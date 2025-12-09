@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# End-to-end check against a running objelith using curl's SigV4 signing.
+# Usage: OBJELITH_ACCESS_KEY=.. OBJELITH_SECRET_KEY=.. scripts/smoke.sh [endpoint]
+set -euo pipefail
+EP=${1:-http://127.0.0.1:9000}
+B=smoke-$RANDOM
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+s3() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
+ok() { echo "ok - $*"; }
+
+s3 -X PUT "$EP/$B" >/dev/null && ok "create bucket"
+
+echo -n "hello world" > "$TMP/small"
+s3 -T "$TMP/small" -H "Content-Type: text/plain" -H "x-amz-meta-color: blue" "$EP/$B/dir/small.txt" >/dev/null
+[ "$(s3 "$EP/$B/dir/small.txt")" = "hello world" ] && ok "small put/get"
+s3 -I "$EP/$B/dir/small.txt" | grep -qi "x-amz-meta-color: blue" && ok "user metadata"
+[ "$(s3 -H "Range: bytes=6-" "$EP/$B/dir/small.txt")" = "world" ] && ok "range on inline object"
+
+head -c 3000000 /dev/urandom > "$TMP/big"
+s3 -T "$TMP/big" "$EP/$B/big.bin" >/dev/null
+s3 -o "$TMP/big.out" "$EP/$B/big.bin" && cmp -s "$TMP/big" "$TMP/big.out" && ok "large put/get"
+s3 -H "Range: bytes=1000000-1999999" -o "$TMP/big.range" "$EP/$B/big.bin"
+cmp -s <(tail -c +1000001 "$TMP/big" | head -c 1000000) "$TMP/big.range" && ok "range on blob object"
+
+for k in a/1 a/2 b/1 c; do echo "$k" | s3 -T - "$EP/$B/list/$k" >/dev/null; done
+L=$(s3 "$EP/$B?list-type=2&prefix=list/&delimiter=/")
+grep -q "<Prefix>list/a/</Prefix>" <<<"$L" && grep -q "<Key>list/c</Key>" <<<"$L" && grep -q "<KeyCount>3</KeyCount>" <<<"$L" && ok "list with delimiter"
+L=$(s3 "$EP/$B?list-type=2&prefix=list/&max-keys=2")
+T=$(sed -n 's:.*<NextContinuationToken>\(.*\)</NextContinuationToken>.*:\1:p' <<<"$L")
+L2=$(s3 "$EP/$B?list-type=2&prefix=list/&max-keys=2&continuation-token=$T")
+grep -q "<Key>list/b/1</Key>" <<<"$L2" && grep -q "<IsTruncated>false</IsTruncated>" <<<"$L2" && ok "list pagination"
+
+head -c 5242880 /dev/urandom > "$TMP/p1"; head -c 1048576 /dev/urandom > "$TMP/p2"
+U=$(s3 -X POST "$EP/$B/mp.bin?uploads" | sed -n 's:.*<UploadId>\(.*\)</UploadId>.*:\1:p')
+E1=$(s3 -T "$TMP/p1" -D - -o /dev/null "$EP/$B/mp.bin?partNumber=1&uploadId=$U" | sed -n 's/^[Ee][Tt]ag: \(.*\)\r$/\1/p')
+E2=$(s3 -T "$TMP/p2" -D - -o /dev/null "$EP/$B/mp.bin?partNumber=2&uploadId=$U" | sed -n 's/^[Ee][Tt]ag: \(.*\)\r$/\1/p')
+s3 -X POST --data-binary "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$E1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$E2</ETag></Part></CompleteMultipartUpload>" "$EP/$B/mp.bin?uploadId=$U" | grep -q -- '-2&quot;' && ok "multipart complete"
+s3 -o "$TMP/mp.out" "$EP/$B/mp.bin" && cmp -s <(cat "$TMP/p1" "$TMP/p2") "$TMP/mp.out" && ok "multipart get"
+s3 -H "Range: bytes=5242870-5242889" -o "$TMP/mp.range" "$EP/$B/mp.bin"
+cmp -s <(cat "$TMP/p1" "$TMP/p2" | tail -c +5242871 | head -c 20) "$TMP/mp.range" && ok "range across parts"
+
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$EP/$B/dir/small.txt")" = 403 ] && ok "anonymous request rejected"
+[ "$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:wrong" "$EP/$B/dir/small.txt")" = 403 ] && ok "bad signature rejected"
+
+s3 -X POST --data-binary "<Delete><Object><Key>dir/small.txt</Key></Object><Object><Key>big.bin</Key></Object><Object><Key>mp.bin</Key></Object></Delete>" "$EP/$B?delete" >/dev/null
+for k in a/1 a/2 b/1 c; do s3 -X DELETE "$EP/$B/list/$k"; done
+[ "$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/$B/big.bin")" = 404 ] && ok "delete objects"
+s3 -X DELETE "$EP/$B" && ok "delete bucket"
+echo "all checks passed"

@@ -1,0 +1,45 @@
+mod auth;
+mod s3;
+mod store;
+
+use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::TcpListener;
+
+fn env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("{name} must be set"))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let dir: PathBuf = std::env::args().nth(1).ok_or("usage: objelith <data-dir>")?.into();
+    let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
+    let creds = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
+    let state = Arc::new(s3::State { store: store::Store::open(&dir)?, creds });
+    let listener = TcpListener::bind(listen).await?;
+    eprintln!("objelith: serving {} on {listen}", dir.display());
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                // Typically EMFILE; keep serving existing connections.
+                eprintln!("objelith: accept: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let state = state.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |req| s3::handle(state.clone(), req));
+            let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(stream), svc);
+            if let Err(e) = conn.await
+                && !e.is_incomplete_message()
+            {
+                eprintln!("objelith: connection from {peer}: {e}");
+            }
+        });
+    }
+}

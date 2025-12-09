@@ -1,0 +1,463 @@
+//! AWS Signature Version 4: request authentication and aws-chunked payload decoding.
+
+use bytes::{Buf, Bytes, BytesMut};
+use hmac::{Hmac, KeyInit, Mac};
+use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
+use hyper::{HeaderMap, StatusCode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
+use sha2::{Digest, Sha256};
+
+use crate::s3::{S3Error, days_from_civil};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// RFC 3986 unreserved characters stay as-is; everything else is %XX.
+pub const STRICT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+pub const PATH: &AsciiSet = &STRICT.remove(b'/');
+
+const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const MAX_SKEW_SECS: i64 = 15 * 60;
+const MAX_PRESIGN_SECS: i64 = 7 * 24 * 3600;
+const MAX_CHUNK: usize = 16 << 20;
+
+pub struct Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+/// How the request body is protected, as declared by `x-amz-content-sha256`.
+pub enum Mode {
+    Unsigned,
+    Sha256([u8; 32]),
+    Chunked(ChunkSigner),
+    UnsignedTrailer,
+}
+
+pub struct ChunkSigner {
+    key: [u8; 32],
+    amz_date: String,
+    scope: String,
+    prev: String,
+}
+
+impl ChunkSigner {
+    fn verify(&mut self, sig: Option<&str>, data: &[u8]) -> Result<(), S3Error> {
+        let sts = format!(
+            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{}\n{EMPTY_SHA256}\n{}",
+            self.amz_date,
+            self.scope,
+            self.prev,
+            hex::encode(Sha256::digest(data))
+        );
+        let sig = sig.ok_or_else(mismatch)?;
+        check_mac(&self.key, &sts, sig)?;
+        self.prev = sig.to_owned();
+        Ok(())
+    }
+}
+
+fn mismatch() -> S3Error {
+    S3Error::new(
+        StatusCode::FORBIDDEN,
+        "SignatureDoesNotMatch",
+        "The request signature we calculated does not match the signature you provided.",
+    )
+}
+
+fn denied(msg: &str) -> S3Error {
+    S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", msg)
+}
+
+fn malformed_auth(msg: &str) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "AuthorizationHeaderMalformed", msg)
+}
+
+fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(msg);
+    mac.finalize().into_bytes().into()
+}
+
+/// Constant-time comparison of a hex signature against HMAC(key, msg).
+fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Error> {
+    let sig = hex::decode(sig_hex).map_err(|_| mismatch())?;
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+    mac.update(msg.as_bytes());
+    mac.verify_slice(&sig).map_err(|_| mismatch())
+}
+
+fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+    let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k = hmac(&k, region.as_bytes());
+    let k = hmac(&k, b"s3");
+    hmac(&k, b"aws4_request")
+}
+
+fn parse_amz_date(s: &str) -> Option<i64> {
+    if s.len() != 16 || s.as_bytes()[8] != b'T' || !s.ends_with('Z') {
+        return None;
+    }
+    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
+    let days = days_from_civil(n(0, 4)?, n(4, 6)?, n(6, 8)?);
+    Some(days * 86400 + n(9, 11)? * 3600 + n(11, 13)? * 60 + n(13, 15)?)
+}
+
+pub fn decode_query(raw: &str) -> Vec<(String, String)> {
+    let dec = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+    raw.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (dec(k), dec(v))
+        })
+        .collect()
+}
+
+/// Authenticates a request (header or presigned-URL form) and returns how its body must be read.
+pub fn verify(
+    creds: &Credentials,
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+    now: i64,
+) -> Result<Mode, S3Error> {
+    let pairs = decode_query(query);
+    let q = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+
+    let (credential, signed_headers, signature, amz_date, payload_hash);
+    if let Some(auth) = h("authorization") {
+        let rest = auth
+            .strip_prefix("AWS4-HMAC-SHA256 ")
+            .ok_or_else(|| denied("Only AWS4-HMAC-SHA256 authorization is supported"))?;
+        let (mut c, mut s, mut g) = (None, None, None);
+        for part in rest.split(',') {
+            match part.trim().split_once('=') {
+                Some(("Credential", v)) => c = Some(v),
+                Some(("SignedHeaders", v)) => s = Some(v),
+                Some(("Signature", v)) => g = Some(v),
+                _ => {}
+            }
+        }
+        let missing = || malformed_auth("Authorization header is missing a field");
+        (credential, signed_headers, signature) = (c.ok_or_else(missing)?, s.ok_or_else(missing)?, g.ok_or_else(missing)?);
+        amz_date = h("x-amz-date").ok_or_else(|| denied("Missing x-amz-date header"))?;
+        payload_hash = h("x-amz-content-sha256").ok_or_else(|| {
+            S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Missing x-amz-content-sha256 header")
+        })?;
+        let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid x-amz-date"))?;
+        if (now - t).abs() > MAX_SKEW_SECS {
+            return Err(S3Error::new(
+                StatusCode::FORBIDDEN,
+                "RequestTimeTooSkewed",
+                "The difference between the request time and the server's time is too large.",
+            ));
+        }
+    } else if let Some(sig) = q("X-Amz-Signature") {
+        if q("X-Amz-Algorithm") != Some("AWS4-HMAC-SHA256") {
+            return Err(denied("Only AWS4-HMAC-SHA256 presigned URLs are supported"));
+        }
+        let missing = || denied("Presigned URL is missing a parameter");
+        credential = q("X-Amz-Credential").ok_or_else(missing)?;
+        signed_headers = q("X-Amz-SignedHeaders").ok_or_else(missing)?;
+        amz_date = q("X-Amz-Date").ok_or_else(missing)?;
+        signature = sig;
+        payload_hash = "UNSIGNED-PAYLOAD";
+        let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid X-Amz-Date"))?;
+        let expires: i64 = q("X-Amz-Expires").and_then(|e| e.parse().ok()).ok_or_else(missing)?;
+        if !(0..=MAX_PRESIGN_SECS).contains(&expires) {
+            return Err(denied("X-Amz-Expires must be between 0 and 604800 seconds"));
+        }
+        if now > t + expires || t > now + MAX_SKEW_SECS {
+            return Err(denied("Request has expired"));
+        }
+    } else {
+        return Err(denied("Anonymous access is not supported"));
+    }
+
+    let [access_key, date, region, service, term] = credential.split('/').collect::<Vec<_>>()[..] else {
+        return Err(malformed_auth("Credential must be <key>/<date>/<region>/s3/aws4_request"));
+    };
+    if access_key != creds.access_key {
+        return Err(S3Error::new(
+            StatusCode::FORBIDDEN,
+            "InvalidAccessKeyId",
+            "The AWS access key Id you provided does not exist in our records.",
+        ));
+    }
+    if service != "s3" || term != "aws4_request" || !amz_date.starts_with(date) || date.len() != 8 {
+        return Err(malformed_auth("Credential scope does not match the request"));
+    }
+    let signed: Vec<&str> = signed_headers.split(';').collect();
+    if !signed.contains(&"host") {
+        return Err(denied("The host header must be signed"));
+    }
+
+    // Canonical request, see https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
+    let raw_path: Vec<u8> = percent_decode_str(path).collect();
+    let mut query: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(k, _)| k != "X-Amz-Signature")
+        .map(|(k, v)| (percent_encode(k.as_bytes(), STRICT).to_string(), percent_encode(v.as_bytes(), STRICT).to_string()))
+        .collect();
+    query.sort();
+    let query: Vec<String> = query.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut canonical = format!("{method}\n{}\n{}\n", percent_encode(&raw_path, PATH), query.join("&"));
+    for name in &signed {
+        let values: Vec<String> = headers
+            .get_all(*name)
+            .iter()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        canonical += &format!("{name}:{}\n", values.join(","));
+    }
+    canonical += &format!("\n{signed_headers}\n{payload_hash}");
+
+    let scope = format!("{date}/{region}/s3/aws4_request");
+    let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical)));
+    let key = signing_key(&creds.secret_key, date, region);
+    check_mac(&key, &sts, signature)?;
+
+    Ok(match payload_hash {
+        "UNSIGNED-PAYLOAD" => Mode::Unsigned,
+        // The -TRAILER variant's trailing checksum and trailer signature are not verified yet;
+        // every data chunk signature still is.
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Mode::Chunked(ChunkSigner {
+            key,
+            amz_date: amz_date.to_owned(),
+            scope,
+            prev: signature.to_ascii_lowercase(),
+        }),
+        "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Mode::UnsignedTrailer,
+        h => Mode::Sha256(
+            hex::decode(h)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"))?,
+        ),
+    })
+}
+
+/// The request body, decoded and verified according to its [`Mode`].
+pub struct Payload {
+    body: UnsyncBoxBody<Bytes, hyper::Error>,
+    mode: Mode,
+    sha: Option<Sha256>,
+    buf: BytesMut,
+    decoded: u64,
+    decoded_len: Option<u64>,
+    done: bool,
+}
+
+fn incomplete() -> S3Error {
+    S3Error::new(
+        StatusCode::BAD_REQUEST,
+        "IncompleteBody",
+        "You did not provide the number of bytes specified by the Content-Length HTTP header.",
+    )
+}
+
+fn bad_chunk() -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Malformed aws-chunked payload")
+}
+
+impl Payload {
+    pub fn new(body: UnsyncBoxBody<Bytes, hyper::Error>, mode: Mode, headers: &HeaderMap) -> Result<Self, S3Error> {
+        let decoded_len = headers
+            .get("x-amz-decoded-content-length")
+            .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(bad_chunk))
+            .transpose()?;
+        Ok(Payload {
+            body,
+            sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
+            mode,
+            buf: BytesMut::new(),
+            decoded: 0,
+            decoded_len,
+            done: false,
+        })
+    }
+
+    /// Next piece of object data. Integrity errors surface before the final `None`,
+    /// so callers must not commit anything until they have seen `Ok(None)`.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, S3Error> {
+        if self.done {
+            return Ok(None);
+        }
+        if !matches!(self.mode, Mode::Chunked(_) | Mode::UnsignedTrailer) {
+            while let Some(frame) = self.body.frame().await {
+                let Ok(data) = frame.map_err(|_| incomplete())?.into_data() else { continue };
+                if let Some(sha) = &mut self.sha {
+                    sha.update(&data);
+                }
+                if !data.is_empty() {
+                    return Ok(Some(data));
+                }
+            }
+            self.done = true;
+            if let (Mode::Sha256(want), Some(sha)) = (&self.mode, self.sha.take())
+                && sha.finalize().as_slice() != want
+            {
+                return Err(S3Error::new(
+                    StatusCode::BAD_REQUEST,
+                    "XAmzContentSHA256Mismatch",
+                    "The provided 'x-amz-content-sha256' header does not match what was computed.",
+                ));
+            }
+            return Ok(None);
+        }
+        loop {
+            if let Some(chunk) = self.decode_chunk()? {
+                if !chunk.is_empty() {
+                    return Ok(Some(chunk));
+                }
+                self.done = true;
+                // Whatever follows the final chunk is trailers.
+                while let Some(frame) = self.body.frame().await {
+                    frame.map_err(|_| incomplete())?;
+                }
+                if self.decoded_len.is_some_and(|n| n != self.decoded) {
+                    return Err(incomplete());
+                }
+                return Ok(None);
+            }
+            match self.body.frame().await {
+                None => return Err(incomplete()),
+                Some(frame) => {
+                    if let Ok(data) = frame.map_err(|_| incomplete())?.into_data() {
+                        self.buf.extend_from_slice(&data);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes the next complete chunk out of `buf` (empty = final chunk), or `None` if more bytes are needed.
+    fn decode_chunk(&mut self) -> Result<Option<Bytes>, S3Error> {
+        let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else {
+            return if self.buf.len() > 1024 { Err(bad_chunk()) } else { Ok(None) };
+        };
+        let line = std::str::from_utf8(&self.buf[..eol]).map_err(|_| bad_chunk())?;
+        let (size, sig) = match line.split_once(';') {
+            Some((size, ext)) => (size, ext.strip_prefix("chunk-signature=").map(str::to_owned)),
+            None => (line, None),
+        };
+        let size = usize::from_str_radix(size, 16).map_err(|_| bad_chunk())?;
+        if size > MAX_CHUNK {
+            return Err(bad_chunk());
+        }
+        let trailer = if size > 0 { 2 } else { 0 };
+        if self.buf.len() < eol + 2 + size + trailer {
+            return Ok(None);
+        }
+        self.buf.advance(eol + 2);
+        let data = self.buf.split_to(size).freeze();
+        if size > 0 {
+            if &self.buf[..2] != b"\r\n" {
+                return Err(bad_chunk());
+            }
+            self.buf.advance(2);
+        }
+        if let Mode::Chunked(signer) = &mut self.mode {
+            signer.verify(sig.as_deref(), &data)?;
+        }
+        self.decoded += size as u64;
+        Ok(Some(data))
+    }
+
+    pub async fn read_all(&mut self, limit: usize) -> Result<Vec<u8>, S3Error> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.next().await? {
+            out.extend_from_slice(&chunk);
+            if out.len() > limit {
+                return Err(S3Error::new(StatusCode::BAD_REQUEST, "MaxMessageLengthExceeded", "Request body is too large"));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::Full;
+
+    // Test vectors from the AWS SigV4 documentation.
+    fn creds() -> Credentials {
+        Credentials {
+            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        }
+    }
+    const T: i64 = 1369353600;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect()
+    }
+
+    #[test]
+    fn amz_date() {
+        assert_eq!(parse_amz_date("20130524T000000Z"), Some(T));
+    }
+
+    #[test]
+    fn get_object_header_auth() {
+        let h = headers(&[
+            ("host", "examplebucket.s3.amazonaws.com"),
+            ("range", "bytes=0-9"),
+            ("x-amz-content-sha256", EMPTY_SHA256),
+            ("x-amz-date", "20130524T000000Z"),
+            ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
+        ]);
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &h, T), Ok(Mode::Sha256(_))));
+        assert!(verify(&creds(), "GET", "/test2.txt", "", &h, T).is_err());
+        assert!(verify(&creds(), "GET", "/test.txt", "", &h, T + 3600).is_err());
+    }
+
+    #[test]
+    fn presigned_url() {
+        let h = headers(&[("host", "examplebucket.s3.amazonaws.com")]);
+        let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Mode::Unsigned)));
+        assert!(verify(&creds(), "GET", "/test.txt", q, &h, T + 86401).is_err());
+    }
+
+    #[tokio::test]
+    async fn streaming_put() {
+        let h = headers(&[
+            ("host", "s3.amazonaws.com"),
+            ("x-amz-date", "20130524T000000Z"),
+            ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ("x-amz-content-sha256", "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"),
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "66560"),
+            ("content-length", "66824"),
+            ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class,Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9"),
+        ]);
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", &h, T).unwrap();
+        let mut body = Vec::new();
+        for (len, sig) in [
+            (65536, "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648"),
+            (1024, "0055627c9e194cb4542bae2aa5492e3c1575bbb81b612b7d234b86a503ef5497"),
+            (0, "b6c6ea8a5354eaf15b3cb7646744f4275b71ea724fed81ceb9323e279d449df9"),
+        ] {
+            body.extend(format!("{len:x};chunk-signature={sig}\r\n").bytes());
+            body.extend(std::iter::repeat_n(b'a', len));
+            body.extend(b"\r\n");
+        }
+        assert_eq!(body.len(), 66824);
+
+        let h = &h;
+        let read = |body: Vec<u8>, mode| async move {
+            let body = Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed_unsync();
+            Payload::new(body, mode, h).unwrap().read_all(1 << 20).await
+        };
+        assert_eq!(read(body.clone(), mode).await.unwrap(), vec![b'a'; 66560]);
+
+        let mut tampered = body;
+        tampered[200] = b'b';
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap();
+        assert!(read(tampered, mode).await.is_err());
+    }
+}
