@@ -26,7 +26,7 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials, PATH, Payload},
-    store::{Blob, INLINE_MAX, ObjectMeta, Part, Store},
+    store::{self, Blob, INLINE_MAX, ObjectMeta, Part, Store},
 };
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -41,7 +41,7 @@ const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
 const READ_CHUNK: usize = 256 << 10;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct S3Error {
     status: StatusCode,
     code: &'static str,
@@ -54,6 +54,9 @@ impl S3Error {
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", message)
+    }
+    pub fn is_internal(&self) -> bool {
+        self.status == StatusCode::INTERNAL_SERVER_ERROR
     }
     pub fn no_such_bucket() -> Self {
         Self::new(StatusCode::NOT_FOUND, "NoSuchBucket", "The specified bucket does not exist")
@@ -90,7 +93,7 @@ impl S3Error {
     }
 
     fn into_response(self, head: bool, target: &str) -> Response<Body> {
-        let message = if self.status.is_server_error() {
+        let message = if self.is_internal() {
             eprintln!("objelith: {} {target}: {}", self.code, self.message);
             "We encountered an internal error. Please try again."
         } else {
@@ -233,7 +236,6 @@ fn status(s: StatusCode) -> Result<Response<Body>, S3Error> {
     Ok(Response::builder().status(s).body(empty())?)
 }
 
-/// Runs blocking storage work off the async threads.
 async fn db<T: Send + 'static>(st: &State, f: impl FnOnce(&Store) -> Result<T, S3Error> + Send + 'static) -> Result<T, S3Error> {
     let store = st.store.clone();
     tokio::task::spawn_blocking(move || f(&store)).await?
@@ -294,7 +296,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     if key.is_empty() {
         return match method {
             Method::PUT if q.0.is_empty() => create_bucket(st, bucket).await,
-            Method::DELETE if q.0.is_empty() => db(st, move |s| s.delete_bucket(&bucket)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
+            Method::DELETE if q.0.is_empty() => st.store.write(move |tx| store::delete_bucket(tx, &bucket)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::HEAD if q.0.is_empty() => db(st, move |s| s.head_bucket(&bucket)).await.and_then(|()| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
                 db(st, move |s| s.head_bucket(&bucket)).await?;
@@ -315,12 +317,12 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-")) => get_object(st, bucket, key, &h, &q, method == Method::HEAD).await,
         Method::DELETE if q.has("uploadId") => {
             let id = q.get("uploadId").unwrap_or_default().to_owned();
-            let garbage = db(st, move |s| s.abort_upload(&id, &bucket, &key)).await?;
+            let garbage = st.store.write(move |tx| store::abort_upload(tx, &id, &bucket, &key)).await?;
             discard(st, garbage);
             status(StatusCode::NO_CONTENT)
         }
         Method::DELETE if q.0.is_empty() => {
-            let garbage = db(st, move |s| s.delete(&bucket, &[key])).await?;
+            let garbage = st.store.write(move |tx| store::delete(tx, &bucket, &[key])).await?;
             discard(st, garbage);
             status(StatusCode::NO_CONTENT)
         }
@@ -356,7 +358,7 @@ async fn create_bucket(st: &State, bucket: String) -> Result<Response<Body>, S3E
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidBucketName", "The specified bucket is not valid."));
     }
     let location = format!("/{bucket}");
-    db(st, move |s| s.create_bucket(&bucket)).await?;
+    st.store.write(move |tx| store::create_bucket(tx, &bucket)).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
@@ -444,7 +446,7 @@ async fn delete_objects(st: &State, bucket: String, mut payload: Payload) -> Res
     if keys.is_empty() || keys.len() > 1000 {
         return Err(S3Error::malformed_xml());
     }
-    let (garbage, keys) = db(st, move |s| Ok((s.delete(&bucket, &keys)?, keys))).await?;
+    let (garbage, keys) = st.store.write(move |tx| Ok((store::delete(tx, &bucket, &keys)?, keys))).await?;
     discard(st, garbage);
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
     for k in keys.iter().filter(|_| !quiet) {
@@ -563,7 +565,7 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     };
     let etag = hex::encode(md5);
     let meta = ObjectMeta { size, etag: etag.clone(), mtime: unix_ms(), headers: stored_headers(h), blobs: blobs.clone() };
-    match db(st, move |s| s.put(&bucket, &key, &meta, inline.as_deref())).await {
+    match st.store.write(move |tx| store::put(tx, &bucket, &key, &meta, inline.as_deref())).await {
         Ok(old) => discard(st, old),
         Err(e) => {
             discard(st, blobs);
@@ -681,7 +683,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mp
 async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     let headers = stored_headers(h);
     let (b, k) = (bucket.clone(), key.clone());
-    let id = db(st, move |s| s.create_upload(&b, &k, headers)).await?;
+    let id = st.store.write(move |tx| store::create_upload(tx, &b, &k, headers)).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
@@ -701,7 +703,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     db(st, move |s| s.check_upload(&i, &b, &k)).await?; // fail before receiving the body
     let (blob, md5) = spill(&st.store, Md5::new(), Vec::new(), &mut payload, content_md5(h)?).await?;
     let part = Part { blob, md5 };
-    match db(st, move |s| s.put_part(&id, &bucket, &key, n, &part)).await {
+    match st.store.write(move |tx| store::put_part(tx, &id, &bucket, &key, n, &part)).await {
         Ok(old) => discard(st, old),
         Err(e) => {
             discard(st, vec![blob]);
@@ -722,7 +724,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, mut
         chosen.push((n, etag.trim().trim_matches('"').to_owned()));
     }
     let (b, k) = (bucket.clone(), key.clone());
-    let (meta, garbage) = db(st, move |s| s.complete_upload(&id, &b, &k, &chosen)).await?;
+    let (meta, garbage) = st.store.write(move |tx| store::complete_upload(tx, &id, &b, &k, &chosen)).await?;
     discard(st, garbage);
     let mut x = format!("{XML_DECL}<CompleteMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Location", &format!("/{bucket}/{key}"));
