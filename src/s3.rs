@@ -26,6 +26,7 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials, PATH, Payload},
+    segment,
     store::{self, Blob, INLINE_MAX, ObjectMeta, Part, Store},
 };
 
@@ -495,14 +496,14 @@ fn check_md5(want: Option<[u8; 16]>, got: [u8; 16]) -> Result<(), S3Error> {
     }
 }
 
-enum Data {
-    Inline(Vec<u8>),
+enum Received {
+    Small(Vec<u8>),
     Blob(Blob),
 }
 
 /// Reads the body, keeping it in memory if it fits in `inline_max` bytes and otherwise streaming
 /// it into a new durable blob. Returns the data and its MD5.
-async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>) -> Result<(Data, [u8; 16]), S3Error> {
+async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>) -> Result<(Received, [u8; 16]), S3Error> {
     let mut md5 = Md5::new();
     let mut buf = Vec::new();
     while let Some(chunk) = payload.next().await? {
@@ -510,12 +511,12 @@ async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_m
         buf.extend_from_slice(&chunk);
         if buf.len() > inline_max {
             let (blob, digest) = spill(store, md5, buf, payload, want_md5).await?;
-            return Ok((Data::Blob(blob), digest));
+            return Ok((Received::Blob(blob), digest));
         }
     }
     let digest = md5.finalize().into();
     check_md5(want_md5, digest)?;
-    Ok((Data::Inline(buf), digest))
+    Ok((Received::Small(buf), digest))
 }
 
 /// Writes `head` and the rest of the body to a new blob file and fsyncs it. Removes the file on failure.
@@ -556,22 +557,20 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let b = bucket.clone();
     db(st, move |s| s.head_bucket(&b)).await?; // fail before receiving the body
     let (data, md5) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?).await?;
-    let (inline, blobs, size) = match data {
-        Data::Inline(v) => {
-            let n = v.len() as u64;
-            (Some(v), vec![], n)
-        }
-        Data::Blob(b) => (None, vec![b], b.len),
-    };
     let etag = hex::encode(md5);
-    let meta = ObjectMeta { size, etag: etag.clone(), mtime: unix_ms(), headers: stored_headers(h), blobs: blobs.clone() };
-    match st.store.write(move |tx| store::put(tx, &bucket, &key, &meta, inline.as_deref())).await {
-        Ok(old) => discard(st, old),
-        Err(e) => {
-            discard(st, blobs);
-            return Err(e);
+    let mut meta = ObjectMeta { size: 0, etag: etag.clone(), mtime: unix_ms(), headers: stored_headers(h), data: store::Data::Blobs(vec![]) };
+    let old = match data {
+        Received::Small(body) => {
+            meta.size = body.len() as u64;
+            let record = segment::encode(&bucket, &key, 0, &body);
+            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, &ObjectMeta { data: store::Data::Segment(loc), ..meta })).await?
         }
-    }
+        Received::Blob(blob) => {
+            (meta.size, meta.data) = (blob.len, store::Data::Blobs(vec![blob]));
+            st.store.write(move |tx| store::put(tx, &bucket, &key, &meta)).await.inspect_err(|_| discard(st, vec![blob]))?
+        }
+    };
+    discard(st, old);
     Ok(Response::builder().header(header::ETAG, format!("\"{etag}\"")).body(empty())?)
 }
 
@@ -597,7 +596,7 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
 }
 
 async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool) -> Result<Response<Body>, S3Error> {
-    let (meta, inline) = db(st, move |s| s.get(&bucket, &key, !head)).await?;
+    let (meta, small) = db(st, move |s| s.get(&bucket, &key, !head)).await?;
     let range = match h.get(header::RANGE).map(|v| v.to_str()) {
         Some(Ok(v)) => parse_range(v, meta.size)?,
         _ => None,
@@ -621,10 +620,10 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     for (k, v) in &q.0 {
         res = res.header(&k["response-".len()..], v);
     }
-    let body = match inline {
+    let body = match small {
         _ if head => empty(),
         Some(data) => full(Bytes::from(data).slice(start as usize..end as usize)),
-        None => stream_blobs(st.store.clone(), meta.blobs, start, end),
+        None => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end),
     };
     Ok(res.body(body)?)
 }
