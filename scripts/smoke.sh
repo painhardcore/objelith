@@ -46,4 +46,18 @@ s3 -X POST --data-binary "<Delete><Object><Key>dir/small.txt</Key></Object><Obje
 for k in a/1 a/2 b/1 c; do s3 -X DELETE "$EP/$B/list/$k"; done
 [ "$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/$B/big.bin")" = 404 ] && ok "delete objects"
 s3 -X DELETE "$EP/$B" && ok "delete bucket"
+V=$B-v
+s3 -X PUT "$EP/$V" >/dev/null
+s3 -X PUT --data-binary '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>' "$EP/$V?versioning" >/dev/null
+s3 "$EP/$V?versioning" | grep -q "<Status>Enabled</Status>" && ok "enable versioning"
+V1=$(echo one | s3 -T - -D - -o /dev/null "$EP/$V/k" | sed -n 's/^[Xx]-[Aa]mz-[Vv]ersion-[Ii]d: \(.*\)\r$/\1/p')
+V2=$(echo two | s3 -T - -D - -o /dev/null "$EP/$V/k" | sed -n 's/^[Xx]-[Aa]mz-[Vv]ersion-[Ii]d: \(.*\)\r$/\1/p')
+[ -n "$V1" ] && [ "$V1" != "$V2" ] && [ "$(s3 "$EP/$V/k?versionId=$V1")" = one ] && [ "$(s3 "$EP/$V/k")" = two ] && ok "get by version id"
+s3 -X DELETE -D - "$EP/$V/k" | grep -qi "x-amz-delete-marker: true" && ok "delete adds a marker"
+curl -s -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/$V/k" | grep -q "^HTTP/1.1 404" && ok "marker hides the key"
+L=$(s3 "$EP/$V?versions")
+[ "$(grep -o "<Version>" <<<"$L" | wc -l)" = 2 ] && [ "$(grep -o "<DeleteMarker>" <<<"$L" | wc -l)" = 1 ] && ok "list object versions"
+for id in $(grep -o "<VersionId>[^<]*" <<<"$L" | cut -c12-); do s3 -X DELETE "$EP/$V/k?versionId=$id"; done
+s3 -X DELETE "$EP/$V" && ok "delete every version, then the bucket"
+
 echo "all checks passed"

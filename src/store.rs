@@ -7,6 +7,11 @@
 //!   segments/<id>.seg    small object bodies, see `segment.rs`
 //!   blobs/<xx>/<id>      one file per large object or multipart part, `xx` = low byte of id
 //!
+//! Versions: every write gets a sequence number (`seq`) that orders versions and identifies them.
+//! The newest version of a key (possibly a delete marker) lives in OBJECTS, so plain reads and
+//! listings need one lookup; older versions live in VERSIONS, newest first. A key has entries in
+//! VERSIONS only if it has one in OBJECTS.
+//!
 //! Crash consistency: segment records and blob files are made durable before the transaction that
 //! references them commits, so committed metadata never points at missing data. A crash can only
 //! leave unreferenced bytes behind: segment garbage is reclaimed by compaction, blob files are not.
@@ -21,7 +26,10 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -36,7 +44,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u64 = 3;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -44,20 +52,41 @@ const COMPACT_EVERY: Duration = Duration::from_secs(10);
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
 
-const META: TableDefinition<&str, u32> = TableDefinition::new("meta");
-/// bucket -> creation time (unix ms)
-const BUCKETS: TableDefinition<&str, i64> = TableDefinition::new("buckets");
-/// (bucket, key) -> ObjectMeta
+/// "format" -> FORMAT_VERSION, "seq" -> highest sequence number used
+const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// bucket -> BucketMeta
+const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
+/// (bucket, key) -> ObjectMeta of the newest version
 const OBJECTS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("objects");
-/// segment id -> bytes of records still referenced by objects
+/// (bucket, key, u64::MAX - seq) -> ObjectMeta of an older version
+const VERSIONS: TableDefinition<(&str, &str, u64), &[u8]> = TableDefinition::new("versions");
+/// segment id -> bytes of records still referenced by object versions
 const SEGMENTS: TableDefinition<u64, u64> = TableDefinition::new("segments");
 /// upload id -> Upload
 const UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("uploads");
 /// (upload id, part number) -> Part
 const PARTS: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("parts");
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Versioning {
+    Unversioned,
+    Enabled,
+    Suspended,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BucketMeta {
+    pub created: i64,
+    pub versioning: Versioning,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ObjectMeta {
+    /// Write order; identifies the version unless it is the null version.
+    pub seq: u64,
+    /// Written while versioning was off or suspended: version id "null".
+    pub null_version: bool,
+    pub delete_marker: bool,
     pub size: u64,
     /// Hex, without quotes.
     pub etag: String,
@@ -76,10 +105,43 @@ pub enum Data {
 }
 
 impl ObjectMeta {
+    /// A new version without a body yet; the caller fills in size, etag and data.
+    pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, data: Data::Blobs(vec![]) }
+    }
+
     pub fn blobs(&self) -> &[Blob] {
         match &self.data {
             Data::Blobs(b) => b,
             Data::Segment(_) => &[],
+        }
+    }
+
+    pub fn version_id(&self) -> String {
+        if self.null_version { "null".into() } else { format!("{:016x}", self.seq) }
+    }
+
+    fn is(&self, v: VersionRef) -> bool {
+        match v {
+            VersionRef::Null => self.null_version,
+            VersionRef::Seq(seq) => !self.null_version && self.seq == seq,
+        }
+    }
+}
+
+/// A version id as clients send it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VersionRef {
+    Null,
+    Seq(u64),
+}
+
+impl VersionRef {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "null" => Some(VersionRef::Null),
+            _ if s.len() == 16 => u64::from_str_radix(s, 16).ok().map(VersionRef::Seq),
+            _ => None,
         }
     }
 }
@@ -112,6 +174,23 @@ pub struct Listing {
     pub last: Option<String>,
 }
 
+pub enum VersionEntry {
+    Version { key: String, meta: ObjectMeta, latest: bool },
+    Prefix(String),
+}
+
+#[derive(Default)]
+pub struct VersionListing {
+    pub entries: Vec<VersionEntry>,
+    pub truncated: bool,
+}
+
+pub struct Deleted {
+    pub version_id: Option<String>,
+    pub delete_marker: bool,
+    pub garbage: Vec<Blob>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: Arc<Database>,
@@ -119,6 +198,7 @@ pub struct Store {
     segments: Arc<Segments>,
     jobs: mpsc::UnboundedSender<Box<dyn Job>>,
     compacting: Arc<Mutex<()>>,
+    seq: Arc<AtomicU64>,
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, S3Error> {
@@ -127,6 +207,11 @@ fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, S3Error> {
 
 fn decode<T: DeserializeOwned>(b: &[u8]) -> Result<T, S3Error> {
     Ok(postcard::from_bytes(b)?)
+}
+
+/// VERSIONS keys sort newest first.
+fn vkey(seq: u64) -> u64 {
+    u64::MAX - seq
 }
 
 fn upload(t: &impl ReadableTable<&'static str, &'static [u8]>, id: &str, bucket: &str, key: &str) -> Result<Upload, S3Error> {
@@ -140,6 +225,100 @@ fn upload(t: &impl ReadableTable<&'static str, &'static [u8]>, id: &str, bucket:
     Ok(up)
 }
 
+fn bucket_meta(t: &impl ReadableTable<&'static str, &'static [u8]>, bucket: &str) -> Result<BucketMeta, S3Error> {
+    match t.get(bucket)? {
+        Some(g) => decode(g.value()),
+        None => Err(S3Error::no_such_bucket()),
+    }
+}
+
+fn latest_in(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>, bucket: &str, key: &str) -> Result<Option<ObjectMeta>, S3Error> {
+    objs.get((bucket, key))?.map(|g| decode(g.value())).transpose()
+}
+
+/// Older versions of a key, newest first.
+fn older_in(versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str) -> Result<Vec<ObjectMeta>, S3Error> {
+    let mut out = Vec::new();
+    for e in versions.range((bucket, key, 0)..=(bucket, key, u64::MAX))? {
+        out.push(decode(e?.1.value())?);
+    }
+    Ok(out)
+}
+
+fn find_version(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>, versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str, v: VersionRef) -> Result<Option<ObjectMeta>, S3Error> {
+    if let Some(l) = latest_in(objs, bucket, key)?
+        && l.is(v)
+    {
+        return Ok(Some(l));
+    }
+    match v {
+        VersionRef::Seq(seq) => versions.get((bucket, key, vkey(seq)))?.map(|g| decode::<ObjectMeta>(g.value())).transpose().map(|m| m.filter(|m| m.is(v))),
+        VersionRef::Null => Ok(older_in(versions, bucket, key)?.into_iter().find(|m| m.null_version)),
+    }
+}
+
+enum Item {
+    Key(String, ObjectMeta),
+    Prefix(String),
+}
+
+/// Visits the newest version of each key under `prefix` after `marker` (or from it, if
+/// `inclusive`), in order, rolling keys that contain `delimiter` after the prefix up into common
+/// prefixes. Stops when `visit` returns false.
+#[allow(clippy::too_many_arguments)]
+fn walk(
+    objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    bucket: &str,
+    prefix: &str,
+    delimiter: Option<&str>,
+    marker: &str,
+    inclusive: bool,
+    skip_delete_markers: bool,
+    mut visit: impl FnMut(Item) -> Result<bool, S3Error>,
+) -> Result<(), S3Error> {
+    let rollup = |key: &str| -> Option<String> {
+        let d = delimiter?;
+        let i = key.get(prefix.len()..)?.find(d)?;
+        Some(key[..prefix.len() + i + d.len()].to_owned())
+    };
+    // A marker inside a common prefix means that prefix was already returned.
+    let mut skip = if marker.starts_with(prefix) && !inclusive { rollup(marker) } else { None };
+    let mut start = marker.max(prefix).to_owned();
+    loop {
+        let mut reseek = None;
+        for e in objs.range((bucket, start.as_str())..)? {
+            let (k, v) = e?;
+            let (b, key) = k.value();
+            if b != bucket || !key.starts_with(prefix) {
+                return Ok(());
+            }
+            if key < marker || (key == marker && !inclusive) || skip.as_deref().is_some_and(|s| key.starts_with(s)) {
+                continue;
+            }
+            let meta: ObjectMeta = decode(v.value())?;
+            if skip_delete_markers && meta.delete_marker {
+                continue;
+            }
+            if let Some(cp) = rollup(key) {
+                if !visit(Item::Prefix(cp.clone()))? {
+                    return Ok(());
+                }
+                // Jump past every key under this prefix instead of scanning them.
+                reseek = Some(format!("{cp}\u{10FFFF}"));
+                skip = Some(cp);
+                break;
+            }
+            if !visit(Item::Key(key.to_owned(), meta))? {
+                return Ok(());
+            }
+        }
+        match reseek {
+            Some(s) => start = s,
+            None => return Ok(()),
+        }
+    }
+}
+
 impl Store {
     /// Opens or creates a data directory. `cache_bytes` bounds the metadata page cache.
     pub fn open(dir: &Path, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
@@ -148,7 +327,7 @@ impl Store {
         }
         let db = Builder::new().set_cache_size(cache_bytes).create(dir.join("meta.redb"))?;
         let tx = db.begin_write()?;
-        {
+        let seq = {
             let mut meta = tx.open_table(META)?;
             let version = meta.get("format")?.map(|g| g.value());
             match version {
@@ -161,10 +340,12 @@ impl Store {
             // Create every table up front so read transactions can always open them.
             tx.open_table(BUCKETS)?;
             tx.open_table(OBJECTS)?;
+            tx.open_table(VERSIONS)?;
             tx.open_table(SEGMENTS)?;
             tx.open_table(UPLOADS)?;
             tx.open_table(PARTS)?;
-        }
+            meta.get("seq")?.map_or(0, |g| g.value())
+        };
         tx.commit()?;
         let db = Arc::new(db);
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -172,7 +353,7 @@ impl Store {
         let (jobs, queue) = mpsc::unbounded_channel();
         let committer_db = db.clone();
         std::thread::Builder::new().name("committer".into()).spawn(move || committer(&committer_db, writer, queue))?;
-        let store = Store { db, dir: dir.to_owned(), segments, jobs, compacting: Arc::default() };
+        let store = Store { db, dir: dir.to_owned(), segments, jobs, compacting: Arc::default(), seq: Arc::new(AtomicU64::new(seq)) };
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
             // Fixed polling interval; trigger from the live-bytes accounting if churn outpaces it.
@@ -184,6 +365,11 @@ impl Store {
             }
         })?;
         Ok(store)
+    }
+
+    /// A sequence number for a new version. Each write persists the highest one it used.
+    pub fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Runs `op` in a write transaction shared with other concurrent writers and returns its
@@ -237,41 +423,42 @@ impl Store {
         let mut out = Vec::new();
         for e in t.iter()? {
             let (k, v) = e?;
-            out.push((k.value().to_owned(), v.value()));
+            out.push((k.value().to_owned(), decode::<BucketMeta>(v.value())?.created));
         }
         Ok(out)
     }
 
-    pub fn head_bucket(&self, bucket: &str) -> Result<(), S3Error> {
+    pub fn bucket(&self, bucket: &str) -> Result<BucketMeta, S3Error> {
         let tx = self.db.begin_read()?;
-        match tx.open_table(BUCKETS)?.get(bucket)? {
-            Some(_) => Ok(()),
-            None => Err(S3Error::no_such_bucket()),
-        }
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)
     }
 
-    /// Object metadata and, if requested, the body of a segment-stored object, verified against its ETag.
-    pub fn get(&self, bucket: &str, key: &str, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>), S3Error> {
+    /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
+    /// segment-stored object, verified against its ETag. Also says whether the bucket has ever
+    /// had versioning enabled. Delete markers come back as errors, as S3 reports them.
+    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, bool), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
         for _ in 0..3 {
             let tx = self.db.begin_read()?;
+            let versioned = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?.versioning != Versioning::Unversioned;
             let objs = tx.open_table(OBJECTS)?;
-            let Some(g) = objs.get((bucket, key))? else {
-                return Err(match tx.open_table(BUCKETS)?.get(bucket)? {
-                    Some(_) => S3Error::no_such_key(),
-                    None => S3Error::no_such_bucket(),
-                });
+            let meta = match version {
+                None => latest_in(&objs, bucket, key)?.ok_or_else(S3Error::no_such_key)?,
+                Some(v) => find_version(&objs, &tx.open_table(VERSIONS)?, bucket, key, v)?.ok_or_else(S3Error::no_such_version)?,
             };
-            let meta: ObjectMeta = decode(g.value())?;
-            let Data::Segment(loc) = meta.data else { return Ok((meta, None)) };
+            if meta.delete_marker {
+                let err = if version.is_some() { S3Error::method_not_allowed() } else { S3Error::no_such_key() };
+                return Err(err.with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", meta.version_id()));
+            }
+            let Data::Segment(loc) = meta.data else { return Ok((meta, None, versioned)) };
             if !with_data {
-                return Ok((meta, None));
+                return Ok((meta, None, versioned));
             }
             match self.segments.read_body(loc, bucket, key, meta.size) {
                 Ok(body) => {
                     check_body(bucket, key, &meta, &body)?;
-                    return Ok((meta, Some(body)));
+                    return Ok((meta, Some(body), versioned));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
@@ -280,56 +467,80 @@ impl Store {
         Err(S3Error::internal(format!("{bucket}/{key}: segment kept moving during the read")))
     }
 
-    /// Keys after `marker` starting with `prefix`, with keys sharing a `delimiter`-terminated
-    /// prefix rolled up into common prefixes. Returns at most `max` entries.
+    /// Keys after `marker` starting with `prefix` whose newest version is not a delete marker,
+    /// with keys sharing a `delimiter`-terminated prefix rolled up. Returns at most `max` entries.
     pub fn list(&self, bucket: &str, prefix: &str, delimiter: Option<&str>, marker: &str, max: usize) -> Result<Listing, S3Error> {
         let tx = self.db.begin_read()?;
-        if tx.open_table(BUCKETS)?.get(bucket)?.is_none() {
-            return Err(S3Error::no_such_bucket());
-        }
-        let objs = tx.open_table(OBJECTS)?;
-        let rollup = |key: &str| -> Option<String> {
-            let d = delimiter?;
-            let i = key.get(prefix.len()..)?.find(d)?;
-            Some(key[..prefix.len() + i + d.len()].to_owned())
-        };
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let mut out = Listing::default();
-        // A marker inside a common prefix means that prefix was already returned.
-        let mut skip = if marker.starts_with(prefix) { rollup(marker) } else { None };
-        let mut start = marker.max(prefix).to_owned();
-        let mut count = 0;
-        'scan: loop {
-            let mut reseek = None;
-            for e in objs.range((bucket, start.as_str())..)? {
-                let (k, v) = e?;
-                let (b, key) = k.value();
-                if b != bucket || !key.starts_with(prefix) {
-                    break 'scan;
+        walk(&tx.open_table(OBJECTS)?, bucket, prefix, delimiter, marker, false, true, |item| {
+            if out.objects.len() + out.prefixes.len() == max {
+                out.truncated = true;
+                return Ok(false);
+            }
+            match item {
+                Item::Key(key, meta) => {
+                    out.last = Some(key.clone());
+                    out.objects.push((key, meta));
                 }
-                if key <= marker || skip.as_deref().is_some_and(|s| key.starts_with(s)) {
+                Item::Prefix(cp) => {
+                    out.last = Some(cp.clone());
+                    out.prefixes.push(cp);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Every version of the keys after `key_marker` (resuming inside it after `version_marker`),
+    /// newest first per key, delete markers included.
+    pub fn list_versions(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: Option<&str>,
+        key_marker: &str,
+        version_marker: Option<VersionRef>,
+        max: usize,
+    ) -> Result<VersionListing, S3Error> {
+        let tx = self.db.begin_read()?;
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+        // Versions of the marker key at or above this seq were already returned.
+        let resume_below = match version_marker {
+            None => None,
+            Some(v) => Some(find_version(&objs, &versions, bucket, key_marker, v)?.ok_or_else(|| S3Error::invalid_argument("Invalid version id specified"))?.seq),
+        };
+        let mut out = VersionListing::default();
+        let mut count = 0;
+        walk(&objs, bucket, prefix, delimiter, key_marker, resume_below.is_some(), false, |item| {
+            let (key, latest) = match item {
+                Item::Prefix(cp) => {
+                    if count == max {
+                        out.truncated = true;
+                        return Ok(false);
+                    }
+                    count += 1;
+                    out.entries.push(VersionEntry::Prefix(cp));
+                    return Ok(true);
+                }
+                Item::Key(key, meta) => (key, meta),
+            };
+            let all = std::iter::once(latest).chain(older_in(&versions, bucket, &key)?);
+            for (i, meta) in all.enumerate() {
+                if key == key_marker && resume_below.is_some_and(|below| meta.seq >= below) {
                     continue;
                 }
                 if count == max {
                     out.truncated = true;
-                    break 'scan;
+                    return Ok(false);
                 }
                 count += 1;
-                if let Some(cp) = rollup(key) {
-                    // Jump past every key under this prefix instead of scanning them.
-                    reseek = Some(format!("{cp}\u{10FFFF}"));
-                    out.last = Some(cp.clone());
-                    out.prefixes.push(cp.clone());
-                    skip = Some(cp);
-                    break;
-                }
-                out.last = Some(key.to_owned());
-                out.objects.push((key.to_owned(), decode(v.value())?));
+                out.entries.push(VersionEntry::Version { key: key.clone(), meta, latest: i == 0 });
             }
-            match reseek {
-                Some(s) => start = s,
-                None => break,
-            }
-        }
+            Ok(true)
+        })?;
         Ok(out)
     }
 
@@ -367,19 +578,17 @@ impl Store {
         segment::scan(&self.segments.path(seg), |rec| -> Result<(), S3Error> {
             let old = Loc { seg, offset: rec.offset };
             let tx = self.db.begin_read()?;
-            let current = match tx.open_table(OBJECTS)?.get((rec.bucket.as_str(), rec.key.as_str()))? {
-                Some(g) => decode::<ObjectMeta>(g.value())?,
-                None => return Ok(()),
-            };
+            let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+            let Some(current) = find_seq(&objs, &versions, &rec.bucket, &rec.key, rec.version)? else { return Ok(()) };
             if current.data != Data::Segment(old) {
-                return Ok(()); // overwritten or deleted: garbage
+                return Ok(()); // garbage: deleted, or a record whose write never committed
             }
             // Refuse to propagate a corrupt body; the segment stays until someone looks at it.
             check_body(&rec.bucket, &rec.key, &current, &rec.body)?;
             pending_bytes += rec.body.len();
             let record = segment::encode(&rec.bucket, &rec.key, rec.version, &rec.body);
-            let (bucket, key) = (rec.bucket, rec.key);
-            pending.push(self.submit(Some(record), move |tx, new| relocate(tx, &bucket, &key, old, new.expect("record job")))?);
+            let (bucket, key, seq) = (rec.bucket, rec.key, rec.version);
+            pending.push(self.submit(Some(record), move |tx, new| relocate(tx, &bucket, &key, seq, old, new.expect("record job")))?);
             if pending_bytes > COMPACT_CHUNK {
                 wait_all(&mut pending)?;
                 pending_bytes = 0;
@@ -395,6 +604,16 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The version with sequence number `seq`, null or not.
+fn find_seq(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>, versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
+    if let Some(l) = latest_in(objs, bucket, key)?
+        && l.seq == seq
+    {
+        return Ok(Some(l));
+    }
+    versions.get((bucket, key, vkey(seq)))?.map(|g| decode(g.value())).transpose()
 }
 
 fn stopped() -> S3Error {
@@ -420,11 +639,8 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 //
 // Each one checks everything that can fail with a client error before its first write.
 
-fn require_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
-    match tx.open_table(BUCKETS)?.get(bucket)? {
-        Some(_) => Ok(()),
-        None => Err(S3Error::no_such_bucket()),
-    }
+fn require_bucket(tx: &WriteTransaction, bucket: &str) -> Result<BucketMeta, S3Error> {
+    bucket_meta(&tx.open_table(BUCKETS)?, bucket)
 }
 
 fn parts(tx: &WriteTransaction, id: &str) -> Result<BTreeMap<u32, Part>, S3Error> {
@@ -457,28 +673,93 @@ fn count_live(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta,
     Ok(())
 }
 
-/// Writes an object's metadata and returns the blobs of the version it replaced.
-fn replace(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
-    let old = match tx.open_table(OBJECTS)?.insert((bucket, key), encode(meta)?.as_slice())? {
-        Some(g) => Some(decode::<ObjectMeta>(g.value())?),
-        None => None,
-    };
-    count_live(tx, bucket, key, meta, true)?;
-    let Some(old) = old else { return Ok(Vec::new()) };
-    count_live(tx, bucket, key, &old, false)?;
-    Ok(old.blobs().to_vec())
+/// Forgets a version's data: its segment bytes become garbage and its blobs are returned.
+fn release(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta, garbage: &mut Vec<Blob>) -> Result<(), S3Error> {
+    count_live(tx, bucket, key, meta, false)?;
+    garbage.extend_from_slice(meta.blobs());
+    Ok(())
 }
 
-/// Points an object at the copy of its record that compaction wrote, if it still uses the old one.
-fn relocate(tx: &WriteTransaction, bucket: &str, key: &str, old: Loc, new: Loc) -> Result<(), S3Error> {
-    let current = match tx.open_table(OBJECTS)?.get((bucket, key))? {
-        Some(g) => decode::<ObjectMeta>(g.value())?,
-        None => return Ok(()),
-    };
-    if current.data == Data::Segment(old) {
-        replace(tx, bucket, key, &ObjectMeta { data: Data::Segment(new), ..current })?;
-    }
+fn set_latest(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    tx.open_table(OBJECTS)?.insert((bucket, key), encode(meta)?.as_slice())?;
     Ok(())
+}
+
+fn set_older(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    tx.open_table(VERSIONS)?.insert((bucket, key, vkey(meta.seq)), encode(meta)?.as_slice())?;
+    Ok(())
+}
+
+/// Adds a version as the newest one, replacing the null version if `meta` is one. Returns the
+/// blobs of a replaced version.
+fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
+    let mut garbage = Vec::new();
+    count_live(tx, bucket, key, meta, true)?;
+    let mut m = tx.open_table(META)?;
+    let highest = m.get("seq")?.map_or(0, |g| g.value());
+    m.insert("seq", highest.max(meta.seq))?;
+    drop(m);
+
+    let mut old = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
+    if meta.null_version {
+        if let Some(null) = old.take_if(|o| o.null_version) {
+            release(tx, bucket, key, &null, &mut garbage)?;
+        } else {
+            let older_null = older_in(&tx.open_table(VERSIONS)?, bucket, key)?.into_iter().find(|o| o.null_version);
+            if let Some(null) = older_null {
+                tx.open_table(VERSIONS)?.remove((bucket, key, vkey(null.seq)))?;
+                release(tx, bucket, key, &null, &mut garbage)?;
+            }
+        }
+    }
+    match old {
+        // A write with a higher seq committed first (concurrent PUTs): it stays the newest.
+        Some(o) if o.seq > meta.seq => set_older(tx, bucket, key, meta)?,
+        Some(o) => {
+            set_older(tx, bucket, key, &o)?;
+            set_latest(tx, bucket, key, meta)?;
+        }
+        None => set_latest(tx, bucket, key, meta)?,
+    }
+    Ok(garbage)
+}
+
+/// Removes one version; if it was the newest, the next newer one takes its place.
+fn remove_version(tx: &WriteTransaction, bucket: &str, key: &str, v: VersionRef) -> Result<Option<ObjectMeta>, S3Error> {
+    let Some(latest) = latest_in(&tx.open_table(OBJECTS)?, bucket, key)? else { return Ok(None) };
+    let older = older_in(&tx.open_table(VERSIONS)?, bucket, key)?;
+    if latest.is(v) {
+        match older.into_iter().next() {
+            Some(next) => {
+                tx.open_table(VERSIONS)?.remove((bucket, key, vkey(next.seq)))?;
+                set_latest(tx, bucket, key, &next)?;
+            }
+            None => {
+                tx.open_table(OBJECTS)?.remove((bucket, key))?;
+            }
+        }
+        return Ok(Some(latest));
+    }
+    let found = older.into_iter().find(|m| m.is(v));
+    if let Some(m) = &found {
+        tx.open_table(VERSIONS)?.remove((bucket, key, vkey(m.seq)))?;
+    }
+    Ok(found)
+}
+
+/// Points a version at the copy of its record that compaction wrote, if it still uses the old one.
+fn relocate(tx: &WriteTransaction, bucket: &str, key: &str, seq: u64, old: Loc, new: Loc) -> Result<(), S3Error> {
+    let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+    let latest = latest_in(&objs, bucket, key)?.is_some_and(|l| l.seq == seq);
+    let Some(current) = find_seq(&objs, &versions, bucket, key, seq)? else { return Ok(()) };
+    drop((objs, versions));
+    if current.data != Data::Segment(old) {
+        return Ok(());
+    }
+    count_live(tx, bucket, key, &current, false)?;
+    let moved = ObjectMeta { data: Data::Segment(new), ..current };
+    count_live(tx, bucket, key, &moved, true)?;
+    if latest { set_latest(tx, bucket, key, &moved) } else { set_older(tx, bucket, key, &moved) }
 }
 
 /// Forgets a compacted segment; false if something still references it.
@@ -496,7 +777,7 @@ pub fn create_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error>
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
     }
-    t.insert(bucket, unix_ms())?;
+    t.insert(bucket, encode(&BucketMeta { created: unix_ms(), versioning: Versioning::Unversioned })?.as_slice())?;
     Ok(())
 }
 
@@ -512,25 +793,56 @@ pub fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error>
     Ok(())
 }
 
-/// Returns the blobs of the replaced version, which the caller should remove.
-pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
-    require_bucket(tx, bucket)?;
-    replace(tx, bucket, key, meta)
+/// Versioning can be enabled or suspended, never turned back off.
+pub fn set_versioning(tx: &WriteTransaction, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
+    let mut meta = require_bucket(tx, bucket)?;
+    meta.versioning = versioning;
+    tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
+    Ok(())
 }
 
-/// Deletes the keys that exist; returns their blobs.
-pub fn delete(tx: &WriteTransaction, bucket: &str, keys: &[String]) -> Result<Vec<Blob>, S3Error> {
-    require_bucket(tx, bucket)?;
+/// Stores a new version. Returns the blobs of a replaced null version and the version id to
+/// report, if the bucket is versioned.
+pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+    let versioning = require_bucket(tx, bucket)?.versioning;
+    meta.null_version = versioning != Versioning::Enabled;
+    let garbage = add_version(tx, bucket, key, &meta)?;
+    Ok((garbage, (versioning != Versioning::Unversioned).then(|| meta.version_id())))
+}
+
+/// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
+/// adding a delete marker (with sequence number `seq`) otherwise.
+pub fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64) -> Result<Deleted, S3Error> {
+    let versioning = require_bucket(tx, bucket)?.versioning;
     let mut garbage = Vec::new();
-    for key in keys {
-        let old = match tx.open_table(OBJECTS)?.remove((bucket, key.as_str()))? {
-            Some(g) => decode::<ObjectMeta>(g.value())?,
-            None => continue,
-        };
-        count_live(tx, bucket, key, &old, false)?;
-        garbage.extend_from_slice(old.blobs());
+    match (version, versioning) {
+        (Some(v), _) => {
+            let removed = remove_version(tx, bucket, key, v)?;
+            if let Some(m) = &removed {
+                release(tx, bucket, key, m, &mut garbage)?;
+            }
+            let version_id = removed.as_ref().map_or_else(|| if v == VersionRef::Null { "null".into() } else { format!("{:016x}", seq_of(v)) }, ObjectMeta::version_id);
+            Ok(Deleted { version_id: Some(version_id), delete_marker: removed.is_some_and(|m| m.delete_marker), garbage })
+        }
+        (None, Versioning::Unversioned) => {
+            if let Some(m) = remove_version(tx, bucket, key, VersionRef::Null)? {
+                release(tx, bucket, key, &m, &mut garbage)?;
+            }
+            Ok(Deleted { version_id: None, delete_marker: false, garbage })
+        }
+        (None, _) => {
+            let marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), ..ObjectMeta::new(seq, vec![]) };
+            let garbage = add_version(tx, bucket, key, &marker)?;
+            Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage })
+        }
     }
-    Ok(garbage)
+}
+
+fn seq_of(v: VersionRef) -> u64 {
+    match v {
+        VersionRef::Seq(s) => s,
+        VersionRef::Null => 0,
+    }
 }
 
 pub fn create_upload(tx: &WriteTransaction, bucket: &str, key: &str, headers: Vec<(String, String)>) -> Result<String, S3Error> {
@@ -551,9 +863,10 @@ pub fn put_part(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, n: u32
     Ok(old)
 }
 
-/// Turns the chosen parts into an object without copying data: the object references the
-/// part blobs directly. Returns the new metadata and the blobs no longer referenced.
-pub fn complete_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, chosen: &[(u32, String)]) -> Result<(ObjectMeta, Vec<Blob>), S3Error> {
+/// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
+/// references the part blobs directly. Returns its ETag, the blobs no longer referenced, and the
+/// version id to report.
+pub fn complete_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, chosen: &[(u32, String)], seq: u64) -> Result<(String, Vec<Blob>, Option<String>), S3Error> {
     if chosen.is_empty() {
         return Err(S3Error::malformed_xml());
     }
@@ -578,17 +891,13 @@ pub fn complete_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str,
         size += part.blob.len;
         blobs.push(part.blob);
     }
-    let meta = ObjectMeta {
-        size,
-        etag: format!("{}-{}", hex::encode(md5s.finalize()), chosen.len()),
-        mtime: unix_ms(),
-        headers: up.headers,
-        data: Data::Blobs(blobs),
-    };
+    let etag = format!("{}-{}", hex::encode(md5s.finalize()), chosen.len());
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
-    garbage.extend(replace(tx, bucket, key, &meta)?);
-    Ok((meta, garbage))
+    let (replaced, version_id) = put(tx, bucket, key, meta)?;
+    garbage.extend(replaced);
+    Ok((etag, garbage, version_id))
 }
 
 /// Returns the blobs of all uploaded parts.
@@ -686,10 +995,16 @@ mod tests {
         (dir, store)
     }
 
-    async fn put_small(store: &Store, bucket: &'static str, key: String, body: Vec<u8>) -> Result<Vec<Blob>, S3Error> {
-        let meta = ObjectMeta { size: body.len() as u64, etag: hex::encode(Md5::digest(&body)), mtime: 0, headers: vec![], data: Data::Blobs(vec![]) };
-        let record = segment::encode(bucket, &key, 0, &body);
-        store.write_record(record, move |tx, loc| put(tx, bucket, &key, &ObjectMeta { data: Data::Segment(loc), ..meta })).await
+    async fn put_small(store: &Store, bucket: &'static str, key: String, body: Vec<u8>) -> Result<Option<String>, S3Error> {
+        let seq = store.next_seq();
+        let meta = ObjectMeta { size: body.len() as u64, etag: hex::encode(Md5::digest(&body)), ..ObjectMeta::new(seq, vec![]) };
+        let record = segment::encode(bucket, &key, seq, &body);
+        let (_, version) = store.write_record(record, move |tx, loc| put(tx, bucket, &key, ObjectMeta { data: Data::Segment(loc), ..meta })).await?;
+        Ok(version)
+    }
+
+    fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
+        Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -709,7 +1024,7 @@ mod tests {
             assert_eq!(w.await.unwrap().is_ok(), i % 10 != 0, "write {i}");
         }
         assert_eq!(store.list("b", "", None, "", 1000).unwrap().objects.len(), 180);
-        assert_eq!(store.get("b", "k001", true).unwrap().1.as_deref(), Some(&b"x"[..]));
+        assert_eq!(body(&store, "k001", None).unwrap(), b"x");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -718,13 +1033,13 @@ mod tests {
         let (dir, store) = temp_store();
         store.write(|tx| create_bucket(tx, "b")).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
-        let body = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
+        let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
         // ~200 KiB of records over 64 KiB test segments, then overwrite 9 in 10 objects.
         for i in 0..200 {
-            put_small(&store, "b", key(i), body(i, 0)).await.unwrap();
+            put_small(&store, "b", key(i), data(i, 0)).await.unwrap();
         }
         for i in (0..200).filter(|i| i % 10 != 0) {
-            put_small(&store, "b", key(i), body(i, 1)).await.unwrap();
+            put_small(&store, "b", key(i), data(i, 1)).await.unwrap();
         }
         let first = store.segments.ids().unwrap()[0];
         let s = store.clone();
@@ -732,12 +1047,87 @@ mod tests {
 
         assert!(!store.segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
         for i in 0..200 {
-            let got = store.get("b", &key(i), true).unwrap().1.unwrap();
-            assert_eq!(got, body(i, if i % 10 == 0 { 0 } else { 1 }), "object {i}");
+            assert_eq!(body(&store, &key(i), None).unwrap(), data(i, if i % 10 == 0 { 0 } else { 1 }), "object {i}");
         }
         let tx = store.db.begin_read().unwrap();
         let live: u64 = tx.open_table(SEGMENTS).unwrap().iter().unwrap().map(|e| e.unwrap().1.value()).sum();
         assert_eq!(live, (0..200).map(|i| segment::record_len("b", &key(i), 1000)).sum::<u64>());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_moves_older_versions() {
+        let (dir, store) = temp_store();
+        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
+        store.write(|tx| set_versioning(tx, "b", Versioning::Enabled)).await.unwrap();
+        let key = |i: u32| format!("k{i:03}");
+        // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
+        // first segments mostly garbage but still holding the surviving older versions.
+        let mut first_versions = Vec::new();
+        for i in 0..150 {
+            first_versions.push(put_small(&store, "b", key(i), vec![i as u8; 1000]).await.unwrap().unwrap());
+        }
+        for i in 0..150 {
+            put_small(&store, "b", key(i), vec![i as u8 + 1; 1000]).await.unwrap();
+        }
+        for i in (0..150).filter(|i| i % 10 != 0) {
+            let (k, v, seq) = (key(i), VersionRef::parse(&first_versions[i as usize]).unwrap(), store.next_seq());
+            store.write(move |tx| delete(tx, "b", &k, Some(v), seq)).await.unwrap();
+        }
+        let first = store.segments.ids().unwrap()[0];
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
+
+        assert!(!store.segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
+        for i in (0..150).step_by(10) {
+            assert_eq!(body(&store, &key(i), Some(&first_versions[i as usize])).unwrap(), vec![i as u8; 1000], "older version of {i}");
+            assert_eq!(body(&store, &key(i), None).unwrap(), vec![i as u8 + 1; 1000], "newest version of {i}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn versioning_lifecycle() {
+        let (dir, store) = temp_store();
+        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
+        assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
+        store.write(|tx| set_versioning(tx, "b", Versioning::Enabled)).await.unwrap();
+        let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
+        let v2 = put_small(&store, "b", "k".into(), b"v2".to_vec()).await.unwrap().unwrap();
+        assert_eq!(body(&store, "k", None).unwrap(), b"v2");
+        assert_eq!(body(&store, "k", Some(&v1)).unwrap(), b"v1");
+        assert_eq!(body(&store, "k", Some("null")).unwrap(), b"v0", "pre-versioning object survives as the null version");
+
+        let seq = store.next_seq();
+        let marker = store.write(move |tx| delete(tx, "b", "k", None, seq)).await.unwrap();
+        assert!(marker.delete_marker);
+        assert!(store.get("b", "k", None, false).is_err());
+        assert!(store.list("b", "", None, "", 10).unwrap().objects.is_empty());
+        let ids = |l: VersionListing| -> Vec<(String, bool)> {
+            l.entries
+                .into_iter()
+                .map(|e| match e {
+                    VersionEntry::Version { meta, latest, .. } => (meta.version_id(), latest),
+                    VersionEntry::Prefix(p) => (p, false),
+                })
+                .collect()
+        };
+        let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
+        let marker_id = marker.version_id.unwrap();
+        assert_eq!(all, [(marker_id.clone(), true), (v2.clone(), false), (v1.clone(), false), ("null".into(), false)]);
+        let page = store.list_versions("b", "", None, "k", Some(VersionRef::parse(&v2).unwrap()), 10).unwrap();
+        assert_eq!(ids(page), [(v1.clone(), false), ("null".into(), false)]);
+
+        let seq = store.next_seq();
+        let m = VersionRef::parse(&marker_id).unwrap();
+        store.write(move |tx| delete(tx, "b", "k", Some(m), seq)).await.unwrap();
+        assert_eq!(body(&store, "k", None).unwrap(), b"v2");
+
+        store.write(|tx| set_versioning(tx, "b", Versioning::Suspended)).await.unwrap();
+        assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap().as_deref(), Some("null"));
+        let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
+        assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
+        assert_eq!(body(&store, "k", Some("null")).unwrap(), b"s1");
         fs::remove_dir_all(dir).unwrap();
     }
 }
