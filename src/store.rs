@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 3;
+const FORMAT_VERSION: u64 = 4;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -153,16 +153,18 @@ pub struct Blob {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Upload {
-    bucket: String,
-    key: String,
-    headers: Vec<(String, String)>,
+pub struct Upload {
+    pub bucket: String,
+    pub key: String,
+    pub headers: Vec<(String, String)>,
+    pub created: i64,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Part {
     pub blob: Blob,
     pub md5: [u8; 16],
+    pub mtime: i64,
 }
 
 #[derive(Default)]
@@ -183,6 +185,48 @@ pub enum VersionEntry {
 pub struct VersionListing {
     pub entries: Vec<VersionEntry>,
     pub truncated: bool,
+}
+
+/// Conditions on the version a write replaces or deletes. They are checked inside the write
+/// transaction, so a conditional write is atomic.
+#[derive(Default, Clone, Debug)]
+pub struct Expect {
+    /// If-Match: an ETag, or "*" for any.
+    pub if_match: Option<String>,
+    /// If-None-Match: an ETag, or "*" for any.
+    pub if_none_match: Option<String>,
+    /// Last-modified time in whole seconds.
+    pub mtime: Option<i64>,
+    pub size: Option<u64>,
+}
+
+impl Expect {
+    pub fn is_empty(&self) -> bool {
+        self.if_match.is_none() && self.if_none_match.is_none() && self.mtime.is_none() && self.size.is_none()
+    }
+
+    /// Checks an existing version; whether a missing one is acceptable is up to the operation.
+    fn check(&self, cur: &ObjectMeta) -> Result<(), S3Error> {
+        // A delete marker exists for "*" but has no ETag.
+        let matches = |etag: &str| etag == "*" || (!cur.delete_marker && etag.trim_matches('"') == cur.etag);
+        let ok = self.if_match.as_deref().is_none_or(matches)
+            && !self.if_none_match.as_deref().is_some_and(matches)
+            && self.mtime.is_none_or(|t| t == cur.mtime.div_euclid(1000))
+            && self.size.is_none_or(|n| n == cur.size);
+        if ok { Ok(()) } else { Err(S3Error::precondition_failed()) }
+    }
+
+    /// For a write that creates a new version: If-Match needs a current object.
+    fn check_replace(&self, tx: &WriteTransaction, bucket: &str, key: &str) -> Result<(), S3Error> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        match latest_in(&tx.open_table(OBJECTS)?, bucket, key)?.filter(|m| !m.delete_marker) {
+            Some(cur) => self.check(&cur),
+            None if self.if_match.is_some() => Err(S3Error::no_such_key()),
+            None => Ok(()),
+        }
+    }
 }
 
 pub struct Deleted {
@@ -473,6 +517,9 @@ impl Store {
         let tx = self.db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let mut out = Listing::default();
+        if max == 0 {
+            return Ok(out); // S3 reports an empty, untruncated page
+        }
         walk(&tx.open_table(OBJECTS)?, bucket, prefix, delimiter, marker, false, true, |item| {
             if out.objects.len() + out.prefixes.len() == max {
                 out.truncated = true;
@@ -507,10 +554,12 @@ impl Store {
         let tx = self.db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
-        // Versions of the marker key at or above this seq were already returned.
+        // Versions of the marker key at or above this seq were already returned. The marker
+        // version may have been deleted since; a null marker that is gone skips the whole key.
         let resume_below = match version_marker {
             None => None,
-            Some(v) => Some(find_version(&objs, &versions, bucket, key_marker, v)?.ok_or_else(|| S3Error::invalid_argument("Invalid version id specified"))?.seq),
+            Some(VersionRef::Seq(seq)) => Some(seq),
+            Some(VersionRef::Null) => Some(find_version(&objs, &versions, bucket, key_marker, VersionRef::Null)?.map_or(0, |m| m.seq)),
         };
         let mut out = VersionListing::default();
         let mut count = 0;
@@ -547,6 +596,38 @@ impl Store {
     pub fn check_upload(&self, id: &str, bucket: &str, key: &str) -> Result<(), S3Error> {
         let tx = self.db.begin_read()?;
         upload(&tx.open_table(UPLOADS)?, id, bucket, key).map(drop)
+    }
+
+    /// Parts numbered above `marker`, at most `max`; true if more follow.
+    pub fn list_parts(&self, id: &str, bucket: &str, key: &str, marker: u32, max: usize) -> Result<(Vec<(u32, Part)>, bool), S3Error> {
+        let tx = self.db.begin_read()?;
+        upload(&tx.open_table(UPLOADS)?, id, bucket, key)?;
+        let mut out = Vec::new();
+        for e in tx.open_table(PARTS)?.range((id, marker.saturating_add(1))..=(id, u32::MAX))? {
+            if out.len() == max {
+                return Ok((out, true));
+            }
+            let (k, v) = e?;
+            out.push((k.value().1, decode(v.value())?));
+        }
+        Ok((out, false))
+    }
+
+    /// In-progress uploads of a bucket under `prefix`, ordered by key, then upload id.
+    // Scans every upload in the store; index uploads by (bucket, key) if many stay open.
+    pub fn list_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, Upload)>, S3Error> {
+        let tx = self.db.begin_read()?;
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        let mut out = Vec::new();
+        for e in tx.open_table(UPLOADS)?.iter()? {
+            let (k, v) = e?;
+            let up: Upload = decode(v.value())?;
+            if up.bucket == bucket && up.key.starts_with(prefix) {
+                out.push((k.value().to_owned(), up));
+            }
+        }
+        out.sort_by(|a, b| (&a.1.key, &a.0).cmp(&(&b.1.key, &b.0)));
+        Ok(out)
     }
 
     /// Rewrites every immutable segment that is less than half live, then deletes it.
@@ -801,19 +882,29 @@ pub fn set_versioning(tx: &WriteTransaction, bucket: &str, versioning: Versionin
     Ok(())
 }
 
-/// Stores a new version. Returns the blobs of a replaced null version and the version id to
-/// report, if the bucket is versioned.
-pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
     let versioning = require_bucket(tx, bucket)?.versioning;
+    expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
     let garbage = add_version(tx, bucket, key, &meta)?;
-    Ok((garbage, (versioning != Versioning::Unversioned).then(|| meta.version_id())))
+    Ok((garbage, (versioning == Versioning::Enabled).then(|| meta.version_id())))
 }
 
 /// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
-/// adding a delete marker (with sequence number `seq`) otherwise.
-pub fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64) -> Result<Deleted, S3Error> {
+/// adding a delete marker (with sequence number `seq`) otherwise. With conditions, the target
+/// must meet them, and a missing target makes the delete a no-op.
+pub fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect) -> Result<Deleted, S3Error> {
     let versioning = require_bucket(tx, bucket)?.versioning;
+    if !expect.is_empty() {
+        let target = match version {
+            Some(v) => find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, v)?,
+            None => latest_in(&tx.open_table(OBJECTS)?, bucket, key)?,
+        };
+        match target {
+            Some(t) => expect.check(&t)?,
+            None => return Ok(Deleted { version_id: None, delete_marker: false, garbage: Vec::new() }),
+        }
+    }
     let mut garbage = Vec::new();
     match (version, versioning) {
         (Some(v), _) => {
@@ -848,7 +939,7 @@ fn seq_of(v: VersionRef) -> u64 {
 pub fn create_upload(tx: &WriteTransaction, bucket: &str, key: &str, headers: Vec<(String, String)>) -> Result<String, S3Error> {
     require_bucket(tx, bucket)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let up = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers };
+    let up = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms() };
     tx.open_table(UPLOADS)?.insert(id.as_str(), encode(&up)?.as_slice())?;
     Ok(id)
 }
@@ -863,18 +954,46 @@ pub fn put_part(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, n: u32
     Ok(old)
 }
 
+/// The ETag of a multipart object: the MD5 of its parts' MD5s, and the part count.
+fn multipart_etag<'a>(part_md5s: impl ExactSizeIterator<Item = &'a [u8]>) -> String {
+    let n = part_md5s.len();
+    let mut md5s = Md5::new();
+    part_md5s.for_each(|m| md5s.update(m));
+    format!("{}-{n}", hex::encode(md5s.finalize()))
+}
+
 /// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
 /// references the part blobs directly. Returns its ETag, the blobs no longer referenced, and the
 /// version id to report.
-pub fn complete_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, chosen: &[(u32, String)], seq: u64) -> Result<(String, Vec<Blob>, Option<String>), S3Error> {
+pub fn complete_upload(
+    tx: &WriteTransaction,
+    id: &str,
+    bucket: &str,
+    key: &str,
+    chosen: &[(u32, String)],
+    seq: u64,
+    expect: &Expect,
+) -> Result<(String, Vec<Blob>, Option<String>), S3Error> {
     if chosen.is_empty() {
         return Err(S3Error::malformed_xml());
     }
-    let up = upload(&tx.open_table(UPLOADS)?, id, bucket, key)?;
+    let up = match upload(&tx.open_table(UPLOADS)?, id, bucket, key) {
+        Ok(up) => up,
+        Err(e) => {
+            // A retried completion (the response was lost) finds the object it created.
+            let md5s: Vec<Vec<u8>> = chosen.iter().filter_map(|(_, etag)| hex::decode(etag).ok()).collect();
+            let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
+            return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
+                Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => Ok((etag, Vec::new(), None)),
+                _ => Err(e),
+            };
+        }
+    };
     require_bucket(tx, bucket)?;
+    expect.check_replace(tx, bucket, key)?;
     let mut parts = parts(tx, id)?;
     let part_numbers: Vec<u32> = parts.keys().copied().collect();
-    let (mut blobs, mut md5s, mut size, mut prev) = (Vec::new(), Md5::new(), 0, 0);
+    let (mut blobs, mut md5s, mut size, mut prev) = (Vec::new(), Vec::new(), 0, 0);
     for (i, (n, etag)) in chosen.iter().enumerate() {
         if *n <= prev {
             return Err(S3Error::invalid_part_order());
@@ -887,15 +1006,15 @@ pub fn complete_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str,
         if i + 1 < chosen.len() && part.blob.len < MIN_PART {
             return Err(S3Error::entity_too_small());
         }
-        md5s.update(part.md5);
+        md5s.push(part.md5);
         size += part.blob.len;
         blobs.push(part.blob);
     }
-    let etag = format!("{}-{}", hex::encode(md5s.finalize()), chosen.len());
+    let etag = multipart_etag(md5s.iter().map(|m| m.as_slice()));
     let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
-    let (replaced, version_id) = put(tx, bucket, key, meta)?;
+    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
     garbage.extend(replaced);
     Ok((etag, garbage, version_id))
 }
@@ -999,7 +1118,7 @@ mod tests {
         let seq = store.next_seq();
         let meta = ObjectMeta { size: body.len() as u64, etag: hex::encode(Md5::digest(&body)), ..ObjectMeta::new(seq, vec![]) };
         let record = segment::encode(bucket, &key, seq, &body);
-        let (_, version) = store.write_record(record, move |tx, loc| put(tx, bucket, &key, ObjectMeta { data: Data::Segment(loc), ..meta })).await?;
+        let (_, version) = store.write_record(record, move |tx, loc| put(tx, bucket, &key, ObjectMeta { data: Data::Segment(loc), ..meta }, &Expect::default())).await?;
         Ok(version)
     }
 
@@ -1072,7 +1191,7 @@ mod tests {
         }
         for i in (0..150).filter(|i| i % 10 != 0) {
             let (k, v, seq) = (key(i), VersionRef::parse(&first_versions[i as usize]).unwrap(), store.next_seq());
-            store.write(move |tx| delete(tx, "b", &k, Some(v), seq)).await.unwrap();
+            store.write(move |tx| delete(tx, "b", &k, Some(v), seq, &Expect::default())).await.unwrap();
         }
         let first = store.segments.ids().unwrap()[0];
         let s = store.clone();
@@ -1099,7 +1218,7 @@ mod tests {
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"v0", "pre-versioning object survives as the null version");
 
         let seq = store.next_seq();
-        let marker = store.write(move |tx| delete(tx, "b", "k", None, seq)).await.unwrap();
+        let marker = store.write(move |tx| delete(tx, "b", "k", None, seq, &Expect::default())).await.unwrap();
         assert!(marker.delete_marker);
         assert!(store.get("b", "k", None, false).is_err());
         assert!(store.list("b", "", None, "", 10).unwrap().objects.is_empty());
@@ -1120,11 +1239,11 @@ mod tests {
 
         let seq = store.next_seq();
         let m = VersionRef::parse(&marker_id).unwrap();
-        store.write(move |tx| delete(tx, "b", "k", Some(m), seq)).await.unwrap();
+        store.write(move |tx| delete(tx, "b", "k", Some(m), seq, &Expect::default())).await.unwrap();
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
 
         store.write(|tx| set_versioning(tx, "b", Versioning::Suspended)).await.unwrap();
-        assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap().as_deref(), Some("null"));
+        assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap(), None, "suspended buckets report no version id");
         let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
         assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"s1");

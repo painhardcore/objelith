@@ -14,6 +14,9 @@ echo -n "hello world" > "$TMP/small"
 s3 -T "$TMP/small" -H "Content-Type: text/plain" -H "x-amz-meta-color: blue" "$EP/$B/dir/small.txt" >/dev/null
 [ "$(s3 "$EP/$B/dir/small.txt")" = "hello world" ] && ok "small put/get"
 s3 -I "$EP/$B/dir/small.txt" | grep -qi "x-amz-meta-color: blue" && ok "user metadata"
+s3 -X PUT -H "x-amz-copy-source: /$B/dir/small.txt" "$EP/$B/copy.txt" | grep -q "<CopyObjectResult" && [ "$(s3 "$EP/$B/copy.txt")" = "hello world" ] && ok "copy object"
+echo x | curl -s -o /dev/null -w "%{http_code}" --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" -H "If-None-Match: *" -T - "$EP/$B/copy.txt" | grep -q 412 && ok "conditional put"
+s3 -X DELETE "$EP/$B/copy.txt"
 [ "$(s3 -H "Range: bytes=6-" "$EP/$B/dir/small.txt")" = "world" ] && ok "range on inline object"
 
 head -c 3000000 /dev/urandom > "$TMP/big"

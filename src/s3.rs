@@ -4,7 +4,10 @@ use std::{
     convert::Infallible,
     io::{self, SeekFrom},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -27,7 +30,7 @@ use tokio::{
 use crate::{
     auth::{self, Credentials, PATH, Payload},
     segment,
-    store::{self, Blob, INLINE_MAX, ObjectMeta, Part, Store, VersionEntry, VersionRef, Versioning},
+    store::{self, Blob, Expect, INLINE_MAX, ObjectMeta, Part, Store, VersionEntry, VersionRef, Versioning},
 };
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -35,12 +38,15 @@ pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub struct State {
     pub store: Store,
     pub creds: Credentials,
+    pub started: u64,
 }
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
 const READ_CHUNK: usize = 256 << 10;
+/// objelith has one user, who owns everything.
+const OWNER: &str = "<Owner><ID>objelith</ID><DisplayName>objelith</DisplayName></Owner>";
 
 #[derive(Debug, Clone)]
 pub struct S3Error {
@@ -94,6 +100,9 @@ impl S3Error {
     pub fn no_such_version() -> Self {
         Self::new(StatusCode::NOT_FOUND, "NoSuchVersion", "The specified version does not exist.")
     }
+    pub fn precondition_failed() -> Self {
+        Self::new(StatusCode::PRECONDITION_FAILED, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+    }
     pub fn method_not_allowed() -> Self {
         Self::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource.")
     }
@@ -104,15 +113,15 @@ impl S3Error {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "A header or query you provided implies functionality that is not implemented.")
     }
 
-    fn into_response(self, head: bool, target: &str) -> Response<Body> {
+    fn into_response(self, head: bool, target: &str, request_id: &str) -> Response<Body> {
         let message = if self.is_internal() {
             eprintln!("objelith: {} {target}: {}", self.code, self.message);
             "We encountered an internal error. Please try again."
         } else {
             &self.message
         };
-        let body = format!("{XML_DECL}<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource></Error>", self.code, esc(message), esc(target));
-        let mut res = Response::new(if head { empty() } else { full(body) });
+        let body = format!("{XML_DECL}<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{request_id}</RequestId></Error>", self.code, esc(message), esc(target));
+        let mut res = Response::new(if head || self.status == StatusCode::NOT_MODIFIED { empty() } else { full(body) });
         *res.status_mut() = self.status;
         res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/xml"));
         for (name, value) in self.headers {
@@ -171,6 +180,21 @@ fn iso8601(ms: i64) -> String {
     let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
     let t = ms.rem_euclid(86_400_000);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
+}
+
+fn parse_iso8601(s: &str) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, dd) = (d.next()??, d.next()??, d.next()??);
+    let time = time.split(['.', '+']).next()?;
+    let mut t = time.splitn(3, ':').map(|p| p.parse::<i64>().ok());
+    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
+    Some(days_from_civil(y, m, dd) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn parse_time(s: &str) -> Option<i64> {
+    httpdate::parse_http_date(s).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).or_else(|| parse_iso8601(s))
 }
 
 fn http_date(ms: i64) -> String {
@@ -265,10 +289,35 @@ fn discard(st: &State, blobs: Vec<Blob>) {
     }
 }
 
+fn expect(h: &HeaderMap) -> Result<Expect, S3Error> {
+    let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
+    let bad = |name: &str| S3Error::invalid_argument(&format!("Invalid {name} header"));
+    Ok(Expect {
+        if_match: get("if-match").map(str::to_owned),
+        if_none_match: get("if-none-match").map(str::to_owned),
+        mtime: get("x-amz-if-match-last-modified-time").map(|t| parse_time(t).ok_or_else(|| bad("x-amz-if-match-last-modified-time"))).transpose()?,
+        size: get("x-amz-if-match-size").map(|n| n.parse().map_err(|_| bad("x-amz-if-match-size"))).transpose()?,
+    })
+}
+
+fn part_number(q: &Query) -> Result<u32, S3Error> {
+    q.get("partNumber")
+        .and_then(|n| n.parse().ok())
+        .filter(|n| (1..=10_000).contains(n))
+        .ok_or_else(|| S3Error::invalid_argument("Part number must be an integer between 1 and 10000, inclusive"))
+}
+
 fn version_param(q: &Query) -> Result<Option<VersionRef>, S3Error> {
     q.get("versionId")
         .map(|v| VersionRef::parse(v).ok_or_else(|| S3Error::invalid_argument("Invalid version id specified")))
         .transpose()
+}
+
+fn version_ref_id(v: VersionRef) -> String {
+    match v {
+        VersionRef::Null => "null".into(),
+        VersionRef::Seq(seq) => format!("{seq:016x}"),
+    }
 }
 
 struct Query(Vec<(String, String)>);
@@ -290,9 +339,16 @@ impl Query {
 }
 
 pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    // Unique per process run: start time and a counter.
+    let request_id = format!("{:X}{:08X}", st.started, REQUESTS.fetch_add(1, Ordering::Relaxed));
     let head = req.method() == Method::HEAD;
     let target = req.uri().path().to_owned();
-    Ok(route(&st, req).await.unwrap_or_else(|e| e.into_response(head, &target)))
+    let mut res = route(&st, req).await.unwrap_or_else(|e| e.into_response(head, &target, &request_id));
+    if let Ok(v) = header::HeaderValue::from_str(&request_id) {
+        res.headers_mut().insert("x-amz-request-id", v);
+    }
+    Ok(res)
 }
 
 async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3Error> {
@@ -317,6 +373,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     }
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
+    const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     if key.is_empty() {
         return match method {
             Method::PUT if q.0.is_empty() => create_bucket(st, bucket).await,
@@ -329,6 +386,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Method::GET if q.has("versioning") => get_versioning(st, bucket).await,
             Method::PUT if q.has("versioning") => put_versioning(st, bucket, payload).await,
             Method::GET if q.has("versions") && q.only(VERSION_LIST_PARAMS) => list_object_versions(st, bucket, &q).await,
+            Method::GET if q.has("uploads") && q.only(UPLOAD_LIST_PARAMS) => list_uploads(st, bucket, &q).await,
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q).await,
             Method::POST if q.has("delete") => delete_objects(st, bucket, payload).await,
             _ => Err(S3Error::not_implemented()),
@@ -338,10 +396,12 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
     }
     match method {
-        Method::PUT if h.contains_key("x-amz-copy-source") => Err(S3Error::not_implemented()),
+        Method::PUT if h.contains_key("x-amz-copy-source") && q.0.is_empty() => copy_object(st, bucket, key, &h).await,
+        Method::PUT if h.contains_key("x-amz-copy-source") && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
+        Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q).await,
         Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload).await,
-        Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId") => {
+        Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
             get_object(st, bucket, key, &h, &q, method == Method::HEAD).await
         }
         Method::DELETE if q.has("uploadId") => {
@@ -351,9 +411,9 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             status(StatusCode::NO_CONTENT)
         }
         Method::DELETE if q.only(&["versionId"]) => {
-            let version = version_param(&q)?;
+            let (version, expect) = (version_param(&q)?, expect(&h)?);
             let seq = st.store.next_seq();
-            let deleted = st.store.write(move |tx| store::delete(tx, &bucket, &key, version, seq)).await?;
+            let deleted = st.store.write(move |tx| store::delete(tx, &bucket, &key, version, seq, &expect)).await?;
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
             if deleted.delete_marker {
@@ -365,7 +425,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Ok(res.body(empty())?)
         }
         Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h).await,
-        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, payload).await,
+        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload).await,
         _ => Err(S3Error::not_implemented()),
     }
 }
@@ -389,6 +449,8 @@ fn valid_bucket_name(b: &str) -> bool {
         && bytes.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-')
         && bytes[0].is_ascii_alphanumeric()
         && bytes[b.len() - 1].is_ascii_alphanumeric()
+        && !["..", ".-", "-."].iter().any(|p| b.contains(p))
+        && b.parse::<std::net::Ipv4Addr>().is_err()
 }
 
 async fn create_bucket(st: &State, bucket: String) -> Result<Response<Body>, S3Error> {
@@ -430,7 +492,8 @@ async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<
     let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
     let mut x = format!("{XML_DECL}<ListBucketResult{XMLNS}>");
     tag(&mut x, "Name", &bucket);
-    tag(&mut x, "Prefix", &enc(&prefix));
+    // V1 returns the prefix as sent; clients only decode it in V2.
+    tag(&mut x, "Prefix", &if v2 { enc(&prefix) } else { prefix.clone() });
     if let Some(d) = &delimiter {
         tag(&mut x, "Delimiter", &enc(d));
     }
@@ -463,6 +526,9 @@ async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<
         tag(&mut x, "LastModified", &iso8601(meta.mtime));
         tag(&mut x, "ETag", &format!("\"{}\"", meta.etag));
         tag(&mut x, "Size", &meta.size.to_string());
+        if !v2 || q.get("fetch-owner") == Some("true") {
+            x += OWNER;
+        }
         x += "<StorageClass>STANDARD</StorageClass></Contents>";
     }
     for cp in &listing.prefixes {
@@ -479,27 +545,60 @@ async fn delete_objects(st: &State, bucket: String, mut payload: Payload) -> Res
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
     let mut targets = Vec::new();
     for o in xml_tags(&body, "Object") {
+        let field = |name| xml_tags(o, name).first().map(|v| xml_unescape(v.trim())).transpose();
+        // Keys may begin or end with spaces.
         let key = xml_unescape(xml_tags(o, "Key").first().ok_or_else(S3Error::malformed_xml)?)?;
-        let version = match xml_tags(o, "VersionId").first() {
-            Some(v) => Some(VersionRef::parse(v.trim()).ok_or_else(|| S3Error::invalid_argument("Invalid version id specified"))?),
+        let version = match field("VersionId")? {
+            Some(v) => Some(VersionRef::parse(&v).ok_or_else(|| S3Error::invalid_argument("Invalid version id specified"))?),
             None => None,
         };
-        targets.push((key, version, st.store.next_seq()));
+        let expect = Expect {
+            if_match: field("ETag")?,
+            mtime: field("LastModifiedTime")?.map(|t| parse_time(&t).ok_or_else(S3Error::malformed_xml)).transpose()?,
+            size: field("Size")?.map(|n| n.parse().map_err(|_| S3Error::malformed_xml())).transpose()?,
+            ..Expect::default()
+        };
+        targets.push((key, version, expect, st.store.next_seq()));
     }
     if targets.is_empty() || targets.len() > 1000 {
         return Err(S3Error::malformed_xml());
     }
+    // Each delete fails before writing or succeeds, so client errors are reported per key; an
+    // internal error fails the whole request.
     let results = st
         .store
-        .write(move |tx| targets.into_iter().map(|(key, version, seq)| Ok((store::delete(tx, &bucket, &key, version, seq)?, key, version))).collect::<Result<Vec<_>, S3Error>>())
+        .write(move |tx| {
+            let mut out = Vec::with_capacity(targets.len());
+            for (key, version, expect, seq) in targets {
+                match store::delete(tx, &bucket, &key, version, seq, &expect) {
+                    Err(e) if e.is_internal() => return Err(e),
+                    r => out.push((r, key, version)),
+                }
+            }
+            Ok(out)
+        })
         .await?;
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
-    for (deleted, key, requested) in results {
+    for (result, key, requested) in results {
+        let deleted = match result {
+            Ok(d) => d,
+            Err(e) => {
+                x += "<Error>";
+                tag(&mut x, "Key", &key);
+                if let Some(v) = requested {
+                    tag(&mut x, "VersionId", &version_ref_id(v));
+                }
+                tag(&mut x, "Code", e.code);
+                tag(&mut x, "Message", &e.message);
+                x += "</Error>";
+                continue;
+            }
+        };
         if !quiet {
             x += "<Deleted>";
             tag(&mut x, "Key", &key);
-            if let (Some(_), Some(v)) = (requested, &deleted.version_id) {
-                tag(&mut x, "VersionId", v);
+            if let Some(v) = requested {
+                tag(&mut x, "VersionId", &version_ref_id(v));
             }
             if deleted.delete_marker {
                 tag(&mut x, "DeleteMarker", "true");
@@ -587,7 +686,6 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query) -> Result<R
             None => {}
         }
     }
-    const OWNER: &str = "<Owner><ID>objelith</ID><DisplayName>objelith</DisplayName></Owner>";
     for entry in &listing.entries {
         match entry {
             VersionEntry::Version { key, meta, latest } => {
@@ -667,7 +765,7 @@ async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_m
         md5.update(&chunk);
         buf.extend_from_slice(&chunk);
         if buf.len() > inline_max {
-            let (blob, digest) = spill(store, md5, buf, payload, want_md5).await?;
+            let (blob, digest) = spill(store, md5, buf, Source::Payload(payload), want_md5).await?;
             return Ok((Received::Blob(blob), digest));
         }
     }
@@ -676,8 +774,30 @@ async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_m
     Ok((Received::Small(buf), digest))
 }
 
-/// Writes `head` and the rest of the body to a new blob file and fsyncs it. Removes the file on failure.
-async fn spill(store: &Store, mut md5: Md5, head: Vec<u8>, payload: &mut Payload, want_md5: Option<[u8; 16]>) -> Result<(Blob, [u8; 16]), S3Error> {
+enum Source<'a> {
+    Payload(&'a mut Payload),
+    Chunks(mpsc::Receiver<io::Result<Bytes>>),
+    Done,
+}
+
+impl Source<'_> {
+    async fn next(&mut self) -> Result<Option<Bytes>, S3Error> {
+        match self {
+            Source::Payload(p) => p.next().await,
+            Source::Chunks(rx) => Ok(rx.recv().await.transpose()?),
+            Source::Done => Ok(None),
+        }
+    }
+}
+
+/// Writes `head` and the chunks of `rest` to a new blob file and fsyncs it. Removes the file on failure.
+async fn spill(
+    store: &Store,
+    mut md5: Md5,
+    head: Vec<u8>,
+    mut rest: Source<'_>,
+    want_md5: Option<[u8; 16]>,
+) -> Result<(Blob, [u8; 16]), S3Error> {
     let id = uuid::Uuid::new_v4().as_u128();
     let path = store.blob_path(id);
     let res: Result<_, S3Error> = async {
@@ -686,7 +806,7 @@ async fn spill(store: &Store, mut md5: Md5, head: Vec<u8>, payload: &mut Payload
         let mut w = BufWriter::with_capacity(1 << 20, file);
         w.write_all(&head).await?;
         let mut len = head.len() as u64;
-        while let Some(chunk) = payload.next().await? {
+        while let Some(chunk) = rest.next().await? {
             md5.update(&chunk);
             w.write_all(&chunk).await?;
             len += chunk.len() as u64;
@@ -713,6 +833,7 @@ async fn spill(store: &Store, mut md5: Md5, head: Vec<u8>, payload: &mut Payload
 async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
     db(st, move |s| s.bucket(&b)).await?; // fail before receiving the body
+    let expect = expect(h)?;
     let (data, md5) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?).await?;
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
@@ -721,11 +842,11 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
         Received::Small(body) => {
             meta.size = body.len() as u64;
             let record = segment::encode(&bucket, &key, seq, &body);
-            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, ObjectMeta { data: store::Data::Segment(loc), ..meta })).await?
+            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, ObjectMeta { data: store::Data::Segment(loc), ..meta }, &expect)).await?
         }
         Received::Blob(blob) => {
             (meta.size, meta.data) = (blob.len, store::Data::Blobs(vec![blob]));
-            st.store.write(move |tx| store::put(tx, &bucket, &key, meta)).await.inspect_err(|_| discard(st, vec![blob]))?
+            st.store.write(move |tx| store::put(tx, &bucket, &key, meta, &expect)).await.inspect_err(|_| discard(st, vec![blob]))?
         }
     };
     discard(st, old);
@@ -734,6 +855,124 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
         res = res.header("x-amz-version-id", v);
     }
     Ok(res.body(empty())?)
+}
+
+/// Evaluates conditional headers in RFC 9110 order. `prefix` is "" for GET/HEAD, where a
+/// matching If-None-Match or unmet If-Modified-Since means 304, and "x-amz-copy-source-" for
+/// copies, where every unmet condition is a 412.
+fn preconditions(h: &HeaderMap, prefix: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    let get = |name: &str| h.get(format!("{prefix}{name}")).and_then(|v| v.to_str().ok());
+    let etag_in = |list: &str| list.split(',').map(str::trim).any(|t| t == "*" || t.trim_matches('"') == meta.etag);
+    let date = |name: &str| get(name).and_then(|d| httpdate::parse_http_date(d).ok());
+    // HTTP dates have second precision.
+    let mtime = UNIX_EPOCH + Duration::from_secs(meta.mtime.max(0) as u64 / 1000);
+    let failed = S3Error::precondition_failed;
+    let not_modified = || {
+        if prefix.is_empty() {
+            S3Error::new(StatusCode::NOT_MODIFIED, "NotModified", "Not Modified").with_header("etag", format!("\"{}\"", meta.etag))
+        } else {
+            failed()
+        }
+    };
+    match get("if-match") {
+        Some(m) if !etag_in(m) => return Err(failed()),
+        Some(_) => {}
+        None if date("if-unmodified-since").is_some_and(|d| mtime > d) => return Err(failed()),
+        None => {}
+    }
+    match get("if-none-match") {
+        Some(m) if etag_in(m) => return Err(not_modified()),
+        Some(_) => {}
+        None if date("if-modified-since").is_some_and(|d| mtime <= d) => return Err(not_modified()),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Bucket, key and version named by x-amz-copy-source: `[/]bucket/key[?versionId=id]`, URL-encoded.
+fn copy_source(h: &HeaderMap) -> Result<(String, String, Option<VersionRef>), S3Error> {
+    let invalid = || S3Error::invalid_argument("Copy Source must mention the source bucket and key: sourcebucket/sourcekey");
+    let raw = h.get("x-amz-copy-source").and_then(|v| v.to_str().ok()).ok_or_else(invalid)?;
+    let (path, version) = match raw.split_once("?versionId=") {
+        Some((p, v)) => (p, Some(VersionRef::parse(v).ok_or_else(|| S3Error::invalid_argument("Invalid version id specified"))?)),
+        None => (raw, None),
+    };
+    let path = percent_decode_str(path).decode_utf8().map_err(|_| invalid())?;
+    let (bucket, key) = path.trim_start_matches('/').split_once('/').filter(|(b, k)| !b.is_empty() && !k.is_empty()).ok_or_else(invalid)?;
+    Ok((bucket.to_owned(), key.to_owned(), version))
+}
+
+/// Copies blob files into new durable blobs, removing the copies on failure.
+async fn copy_blobs(store: &Store, blobs: Vec<Blob>) -> Result<Vec<Blob>, S3Error> {
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut copies = Vec::new();
+        let res = blobs.iter().try_for_each(|b| -> io::Result<()> {
+            let copy = Blob { id: uuid::Uuid::new_v4().as_u128(), len: b.len };
+            copies.push(copy);
+            let path = store.blob_path(copy.id);
+            // copy_file_range under the hood: the kernel moves the bytes.
+            std::fs::copy(store.blob_path(b.id), &path)?;
+            std::fs::File::open(&path)?.sync_data()?;
+            std::fs::File::open(path.parent().expect("blob paths have a parent"))?.sync_all()
+        });
+        match res {
+            Ok(()) => Ok(copies),
+            Err(e) => {
+                store.remove_blobs(&copies);
+                Err(e.into())
+            }
+        }
+    })
+    .await?
+}
+
+async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+    let (src_bucket, src_key, src_version) = copy_source(h)?;
+    let replace = match h.get("x-amz-metadata-directive").map(|v| v.as_bytes()) {
+        None | Some(b"COPY") => false,
+        Some(b"REPLACE") => true,
+        Some(_) => return Err(S3Error::invalid_argument("Unknown metadata directive.")),
+    };
+    if (&src_bucket, &src_key) == (&bucket, &key) && src_version.is_none() && !replace {
+        return Err(S3Error::new(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            "This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.",
+        ));
+    }
+    let b = bucket.clone();
+    db(st, move |s| s.bucket(&b)).await?;
+    let (src, body, src_versioned) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    preconditions(h, "x-amz-copy-source-", &src)?;
+    let seq = st.store.next_seq();
+    let headers = if replace { stored_headers(h) } else { src.headers.clone() };
+    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), ..ObjectMeta::new(seq, headers) };
+    let mtime = meta.mtime;
+    let (old, version_id) = match body {
+        Some(body) => {
+            let record = segment::encode(&bucket, &key, seq, &body);
+            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, ObjectMeta { data: store::Data::Segment(loc), ..meta }, &Expect::default())).await?
+        }
+        None => {
+            let blobs = copy_blobs(&st.store, src.blobs().to_vec()).await?;
+            let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
+            st.store.write(move |tx| store::put(tx, &bucket, &key, meta, &Expect::default())).await.inspect_err(|_| discard(st, blobs))?
+        }
+    };
+    discard(st, old);
+    let mut x = format!("{XML_DECL}<CopyObjectResult{XMLNS}>");
+    tag(&mut x, "LastModified", &iso8601(mtime));
+    tag(&mut x, "ETag", &format!("\"{}\"", src.etag));
+    x += "</CopyObjectResult>";
+    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    if let Some(v) = version_id {
+        res = res.header("x-amz-version-id", v);
+    }
+    if src_versioned {
+        res = res.header("x-amz-copy-source-version-id", src.version_id());
+    }
+    Ok(res.body(full(x))?)
 }
 
 /// Parses a single `bytes=` range into a half-open interval. Unsupported syntax yields `None`
@@ -759,10 +998,23 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
 
 async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool) -> Result<Response<Body>, S3Error> {
     let version = version_param(q)?;
+    let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
     let (meta, small, versioned) = db(st, move |s| s.get(&bucket, &key, version, !head)).await?;
-    let range = match h.get(header::RANGE).map(|v| v.to_str()) {
-        Some(Ok(v)) => parse_range(v, meta.size)?,
-        _ => None,
+    preconditions(h, "", &meta)?;
+    // Multipart objects keep one blob per part, so a part is a range of the object.
+    let multipart = meta.etag.contains('-');
+    let range = match (part, h.get(header::RANGE).map(|v| v.to_str())) {
+        (Some(n), _) if multipart => {
+            let blobs = meta.blobs();
+            let i = n as usize - 1;
+            let b = blobs.get(i).ok_or_else(invalid_part_number)?;
+            let start: u64 = blobs[..i].iter().map(|b| b.len).sum();
+            Some((start, start + b.len))
+        }
+        (Some(1), _) => None,
+        (Some(_), _) => return Err(invalid_part_number()),
+        (None, Some(Ok(v))) => parse_range(v, meta.size)?,
+        (None, _) => None,
     };
     let (start, end) = range.unwrap_or((0, meta.size));
     let mut res = Response::builder()
@@ -774,17 +1026,26 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     if range.is_some() {
         res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{}/{}", end - 1, meta.size));
     }
+    if part.is_some() && multipart {
+        res = res.header("x-amz-mp-parts-count", meta.blobs().len());
+    }
     if !meta.headers.iter().any(|(k, _)| k == "content-type") {
         res = res.header(header::CONTENT_TYPE, "binary/octet-stream");
     }
     for (k, v) in &meta.headers {
-        res = res.header(k, v);
+        // Raw bytes: metadata may hold UTF-8, which from_str (visible ASCII only) rejects.
+        res = res.header(k, header::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
     }
     if versioned {
         res = res.header("x-amz-version-id", meta.version_id());
     }
-    for (k, v) in q.0.iter().filter(|(k, _)| k.starts_with("response-")) {
-        res = res.header(&k["response-".len()..], v);
+    // `headers_mut` is None if a stored header was invalid; `body` below reports that.
+    if let Some(headers) = res.headers_mut() {
+        for (k, v) in q.0.iter().filter(|(k, _)| k.starts_with("response-")) {
+            let name = header::HeaderName::from_bytes(&k.as_bytes()["response-".len()..]).map_err(|_| S3Error::invalid_argument("Invalid response header override"))?;
+            let value = header::HeaderValue::from_str(v).map_err(|_| S3Error::invalid_argument("Invalid response header override"))?;
+            headers.insert(name, value);
+        }
     }
     let body = match small {
         _ if head => empty(),
@@ -792,6 +1053,10 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         None => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end),
     };
     Ok(res.body(body)?)
+}
+
+fn invalid_part_number() -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidPart", "The requested part number does not exist")
 }
 
 struct ChannelBody(mpsc::Receiver<io::Result<Bytes>>);
@@ -806,15 +1071,20 @@ impl hyper::body::Body for ChannelBody {
 
 /// Streams bytes [start, end) of the object made of `blobs`.
 fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64) -> Body {
+    BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end)))
+}
+
+/// Reads bytes [start, end) of the object made of `blobs` in the background. A read error is
+/// the last item, so a response body built from it ends truncated rather than wrong.
+fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
         if let Err(e) = send_blobs(&store, &blobs, start, end, &tx).await {
             eprintln!("objelith: read failed: {e}");
-            // Aborts the response so the client sees a truncated body rather than wrong data.
             let _ = tx.send(Err(e)).await;
         }
     });
-    BodyExt::boxed_unsync(ChannelBody(rx))
+    rx
 }
 
 async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
@@ -859,15 +1129,11 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
 
 async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
-    let n: u32 = q
-        .get("partNumber")
-        .and_then(|n| n.parse().ok())
-        .filter(|n| (1..=10_000).contains(n))
-        .ok_or_else(|| S3Error::invalid_argument("Part number must be an integer between 1 and 10000, inclusive"))?;
+    let n = part_number(q)?;
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     db(st, move |s| s.check_upload(&i, &b, &k)).await?; // fail before receiving the body
-    let (blob, md5) = spill(&st.store, Md5::new(), Vec::new(), &mut payload, content_md5(h)?).await?;
-    let part = Part { blob, md5 };
+    let (blob, md5) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?).await?;
+    let part = Part { blob, md5, mtime: unix_ms() };
     match st.store.write(move |tx| store::put_part(tx, &id, &bucket, &key, n, &part)).await {
         Ok(old) => discard(st, old),
         Err(e) => {
@@ -878,8 +1144,9 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     Ok(Response::builder().header(header::ETAG, format!("\"{}\"", hex::encode(md5))).body(empty())?)
 }
 
-async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
+    let expect = expect(h)?;
     let body = String::from_utf8(payload.read_all(4 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let mut chosen = Vec::new();
     for p in xml_tags(&body, "Part") {
@@ -889,7 +1156,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, mut
         chosen.push((n, etag.trim().trim_matches('"').to_owned()));
     }
     let (b, k, seq) = (bucket.clone(), key.clone(), st.store.next_seq());
-    let (etag, garbage, version_id) = st.store.write(move |tx| store::complete_upload(tx, &id, &b, &k, &chosen, seq)).await?;
+    let (etag, garbage, version_id) = st.store.write(move |tx| store::complete_upload(tx, &id, &b, &k, &chosen, seq, &expect)).await?;
     discard(st, garbage);
     let mut x = format!("{XML_DECL}<CompleteMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Location", &format!("/{bucket}/{key}"));
@@ -902,6 +1169,147 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, mut
         res = res.header("x-amz-version-id", v);
     }
     Ok(res.body(full(x))?)
+}
+
+async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+    let id = q.get("uploadId").unwrap_or_default().to_owned();
+    let n = part_number(q)?;
+    let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
+    db(st, move |s| s.check_upload(&i, &b, &k)).await?;
+    let (src_bucket, src_key, src_version) = copy_source(h)?;
+    let (src, body, src_versioned) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    preconditions(h, "x-amz-copy-source-", &src)?;
+    let (start, end) = match h.get("x-amz-copy-source-range").map(|v| v.to_str().unwrap_or("")) {
+        None => (0, src.size),
+        Some(r) => r
+            .strip_prefix("bytes=")
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+            .filter(|(a, b)| a <= b && *b < src.size)
+            .map(|(a, b)| (a, b + 1))
+            .ok_or_else(|| S3Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", format!("Range specified is not valid for source object of size: {}", src.size)))?,
+    };
+    let (blob, md5) = match body {
+        Some(body) => spill(&st.store, Md5::new(), body[start as usize..end as usize].to_vec(), Source::Done, None).await?,
+        None => {
+            let chunks = blob_chunks(st.store.clone(), src.blobs().to_vec(), start, end);
+            spill(&st.store, Md5::new(), Vec::new(), Source::Chunks(chunks), None).await?
+        }
+    };
+    let part = Part { blob, md5, mtime: unix_ms() };
+    let mtime = part.mtime;
+    match st.store.write(move |tx| store::put_part(tx, &id, &bucket, &key, n, &part)).await {
+        Ok(old) => discard(st, old),
+        Err(e) => {
+            discard(st, vec![blob]);
+            return Err(e);
+        }
+    }
+    let mut x = format!("{XML_DECL}<CopyPartResult{XMLNS}>");
+    tag(&mut x, "LastModified", &iso8601(mtime));
+    tag(&mut x, "ETag", &format!("\"{}\"", hex::encode(md5)));
+    x += "</CopyPartResult>";
+    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    if src_versioned {
+        res = res.header("x-amz-copy-source-version-id", src.version_id());
+    }
+    Ok(res.body(full(x))?)
+}
+
+async fn list_parts(st: &State, bucket: String, key: String, q: &Query) -> Result<Response<Body>, S3Error> {
+    let id = q.get("uploadId").unwrap_or_default().to_owned();
+    let bad = || S3Error::invalid_argument("Invalid list-parts argument");
+    let marker: u32 = q.get("part-number-marker").map(|m| m.parse().map_err(|_| bad())).transpose()?.unwrap_or(0);
+    let max: usize = q.get("max-parts").map(|m| m.parse().map_err(|_| bad())).transpose()?.unwrap_or(1000).min(1000);
+    let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
+    let (parts, truncated) = db(st, move |s| s.list_parts(&i, &b, &k, marker, max)).await?;
+    let mut x = format!("{XML_DECL}<ListPartsResult{XMLNS}>");
+    tag(&mut x, "Bucket", &bucket);
+    tag(&mut x, "Key", &key);
+    tag(&mut x, "UploadId", &id);
+    tag(&mut x, "PartNumberMarker", &marker.to_string());
+    if let Some((n, _)) = parts.last() {
+        tag(&mut x, "NextPartNumberMarker", &n.to_string());
+    }
+    tag(&mut x, "MaxParts", &max.to_string());
+    tag(&mut x, "IsTruncated", if truncated { "true" } else { "false" });
+    for (n, p) in &parts {
+        x += "<Part>";
+        tag(&mut x, "PartNumber", &n.to_string());
+        tag(&mut x, "LastModified", &iso8601(p.mtime));
+        tag(&mut x, "ETag", &format!("\"{}\"", hex::encode(p.md5)));
+        tag(&mut x, "Size", &p.blob.len.to_string());
+        x += "</Part>";
+    }
+    x += &format!("<Initiator><ID>objelith</ID><DisplayName>objelith</DisplayName></Initiator>{OWNER}<StorageClass>STANDARD</StorageClass></ListPartsResult>");
+    xml(x)
+}
+
+async fn list_uploads(st: &State, bucket: String, q: &Query) -> Result<Response<Body>, S3Error> {
+    let prefix = q.get("prefix").unwrap_or("").to_owned();
+    let delimiter = q.get("delimiter").filter(|d| !d.is_empty());
+    let key_marker = q.get("key-marker").unwrap_or("");
+    let id_marker = q.get("upload-id-marker").filter(|_| !key_marker.is_empty()).unwrap_or("");
+    let max: usize = q.get("max-uploads").map(|m| m.parse().map_err(|_| S3Error::invalid_argument("Invalid max-uploads"))).transpose()?.unwrap_or(1000).min(1000);
+    let url = q.get("encoding-type") == Some("url");
+    let (b, p) = (bucket.clone(), prefix.clone());
+    let uploads = db(st, move |s| s.list_uploads(&b, &p)).await?;
+
+    let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
+    let (mut entries, mut prefixes, mut truncated, mut last) = (String::new(), Vec::<String>::new(), false, None);
+    let mut count = 0;
+    // Without an upload id marker, the key marker skips every upload of that key.
+    let after_marker = |id: &str, key: &str| if id_marker.is_empty() { key > key_marker } else { (key, id) > (key_marker, id_marker) };
+    for (id, up) in uploads.iter().filter(|(id, up)| after_marker(id, &up.key)) {
+        let cp = delimiter.and_then(|d| up.key[prefix.len()..].find(d).map(|i| up.key[..prefix.len() + i + d.len()].to_owned()));
+        if cp.as_ref().is_some_and(|cp| prefixes.last() == Some(cp)) {
+            continue;
+        }
+        if count == max {
+            truncated = true;
+            break;
+        }
+        count += 1;
+        match cp {
+            Some(cp) => prefixes.push(cp),
+            None => {
+                entries += "<Upload>";
+                tag(&mut entries, "Key", &enc(&up.key));
+                tag(&mut entries, "UploadId", id);
+                entries += "<Initiator><ID>objelith</ID><DisplayName>objelith</DisplayName></Initiator>";
+                entries += OWNER;
+                entries += "<StorageClass>STANDARD</StorageClass>";
+                tag(&mut entries, "Initiated", &iso8601(up.created));
+                entries += "</Upload>";
+            }
+        }
+        last = Some((up.key.clone(), id.clone()));
+    }
+    let mut x = format!("{XML_DECL}<ListMultipartUploadsResult{XMLNS}>");
+    tag(&mut x, "Bucket", &bucket);
+    tag(&mut x, "KeyMarker", &enc(key_marker));
+    tag(&mut x, "UploadIdMarker", id_marker);
+    if let (true, Some((k, id))) = (truncated, &last) {
+        tag(&mut x, "NextKeyMarker", &enc(k));
+        tag(&mut x, "NextUploadIdMarker", id);
+    }
+    tag(&mut x, "Prefix", &enc(&prefix));
+    if let Some(d) = delimiter {
+        tag(&mut x, "Delimiter", &enc(d));
+    }
+    if url {
+        tag(&mut x, "EncodingType", "url");
+    }
+    tag(&mut x, "MaxUploads", &max.to_string());
+    tag(&mut x, "IsTruncated", if truncated { "true" } else { "false" });
+    x += &entries;
+    for cp in &prefixes {
+        x += "<CommonPrefixes>";
+        tag(&mut x, "Prefix", &enc(cp));
+        x += "</CommonPrefixes>";
+    }
+    x += "</ListMultipartUploadsResult>";
+    xml(x)
 }
 
 #[cfg(test)]
