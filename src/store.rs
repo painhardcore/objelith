@@ -39,12 +39,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+    checksum::{Algo, Checksum},
     s3::{S3Error, unix_ms},
     segment::{self, Loc, Segments, Writer},
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 4;
+const FORMAT_VERSION: u64 = 5;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -94,6 +95,10 @@ pub struct ObjectMeta {
     /// Content-Type, Cache-Control, x-amz-meta-*, ... returned verbatim on GET/HEAD.
     pub headers: Vec<(String, String)>,
     pub data: Data,
+    /// The additional checksum the client sent or asked for, if any.
+    pub checksum: Option<Checksum>,
+    /// For multipart objects with a checksum: each part's checksum, raw, in part order.
+    pub part_checksums: Vec<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -107,7 +112,7 @@ pub enum Data {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, data: Data::Blobs(vec![]) }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
     }
 
     pub fn blobs(&self) -> &[Blob] {
@@ -150,6 +155,8 @@ impl VersionRef {
 pub struct Blob {
     pub id: u128,
     pub len: u64,
+    /// CRC32C of the contents, verified whenever the blob is read in full.
+    pub crc: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -158,6 +165,9 @@ pub struct Upload {
     pub key: String,
     pub headers: Vec<(String, String)>,
     pub created: i64,
+    /// The checksum algorithm every part carries, and whether the object gets a FULL_OBJECT
+    /// checksum (CRCs only) rather than a COMPOSITE one.
+    pub checksum: Option<(Algo, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -165,6 +175,7 @@ pub struct Part {
     pub blob: Blob,
     pub md5: [u8; 16],
     pub mtime: i64,
+    pub checksum: Option<Checksum>,
 }
 
 #[derive(Default)]
@@ -593,9 +604,9 @@ impl Store {
         Ok(out)
     }
 
-    pub fn check_upload(&self, id: &str, bucket: &str, key: &str) -> Result<(), S3Error> {
+    pub fn upload(&self, id: &str, bucket: &str, key: &str) -> Result<Upload, S3Error> {
         let tx = self.db.begin_read()?;
-        upload(&tx.open_table(UPLOADS)?, id, bucket, key).map(drop)
+        upload(&tx.open_table(UPLOADS)?, id, bucket, key)
     }
 
     /// Parts numbered above `marker`, at most `max`; true if more follow.
@@ -936,10 +947,10 @@ fn seq_of(v: VersionRef) -> u64 {
     }
 }
 
-pub fn create_upload(tx: &WriteTransaction, bucket: &str, key: &str, headers: Vec<(String, String)>) -> Result<String, S3Error> {
+pub fn create_upload(tx: &WriteTransaction, bucket: &str, key: &str, headers: Vec<(String, String)>, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
     require_bucket(tx, bucket)?;
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let up = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms() };
+    let up = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms(), checksum };
     tx.open_table(UPLOADS)?.insert(id.as_str(), encode(&up)?.as_slice())?;
     Ok(id)
 }
@@ -962,18 +973,35 @@ fn multipart_etag<'a>(part_md5s: impl ExactSizeIterator<Item = &'a [u8]>) -> Str
     format!("{}-{n}", hex::encode(md5s.finalize()))
 }
 
+/// A part named in CompleteMultipartUpload.
+pub struct ChosenPart {
+    pub number: u32,
+    pub etag: String,
+    /// Base64 checksum, if the client listed one.
+    pub checksum: Option<String>,
+}
+
+pub struct Completed {
+    pub etag: String,
+    /// Blobs no longer referenced.
+    pub garbage: Vec<Blob>,
+    pub version_id: Option<String>,
+    pub checksum: Option<Checksum>,
+}
+
 /// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
-/// references the part blobs directly. Returns its ETag, the blobs no longer referenced, and the
-/// version id to report.
+/// references the part blobs directly. `want` is the object checksum the client expects.
+#[allow(clippy::too_many_arguments)]
 pub fn complete_upload(
     tx: &WriteTransaction,
     id: &str,
     bucket: &str,
     key: &str,
-    chosen: &[(u32, String)],
+    chosen: &[ChosenPart],
+    want: Option<&str>,
     seq: u64,
     expect: &Expect,
-) -> Result<(String, Vec<Blob>, Option<String>), S3Error> {
+) -> Result<Completed, S3Error> {
     if chosen.is_empty() {
         return Err(S3Error::malformed_xml());
     }
@@ -981,10 +1009,12 @@ pub fn complete_upload(
         Ok(up) => up,
         Err(e) => {
             // A retried completion (the response was lost) finds the object it created.
-            let md5s: Vec<Vec<u8>> = chosen.iter().filter_map(|(_, etag)| hex::decode(etag).ok()).collect();
+            let md5s: Vec<Vec<u8>> = chosen.iter().filter_map(|p| hex::decode(&p.etag).ok()).collect();
             let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
             return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
-                Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => Ok((etag, Vec::new(), None)),
+                Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => {
+                    Ok(Completed { etag, garbage: Vec::new(), version_id: None, checksum: cur.checksum })
+                }
                 _ => Err(e),
             };
         }
@@ -993,30 +1023,42 @@ pub fn complete_upload(
     expect.check_replace(tx, bucket, key)?;
     let mut parts = parts(tx, id)?;
     let part_numbers: Vec<u32> = parts.keys().copied().collect();
-    let (mut blobs, mut md5s, mut size, mut prev) = (Vec::new(), Vec::new(), 0, 0);
-    for (i, (n, etag)) in chosen.iter().enumerate() {
-        if *n <= prev {
+    let (mut blobs, mut md5s, mut sums, mut size, mut prev) = (Vec::new(), Vec::new(), Vec::new(), 0, 0);
+    for (i, c) in chosen.iter().enumerate() {
+        if c.number <= prev {
             return Err(S3Error::invalid_part_order());
         }
-        prev = *n;
+        prev = c.number;
         let part = parts
-            .remove(n)
-            .filter(|p| hex::encode(p.md5).eq_ignore_ascii_case(etag))
+            .remove(&c.number)
+            .filter(|p| hex::encode(p.md5).eq_ignore_ascii_case(&c.etag))
+            .filter(|p| c.checksum.as_ref().is_none_or(|want| p.checksum.as_ref().is_some_and(|have| have.encoded() == *want)))
             .ok_or_else(S3Error::invalid_part)?;
         if i + 1 < chosen.len() && part.blob.len < MIN_PART {
             return Err(S3Error::entity_too_small());
+        }
+        if let Some((algo, _)) = up.checksum {
+            let sum = part.checksum.filter(|s| s.algo == algo).ok_or_else(S3Error::invalid_part)?;
+            sums.push((sum.value, part.blob.len));
         }
         md5s.push(part.md5);
         size += part.blob.len;
         blobs.push(part.blob);
     }
     let etag = multipart_etag(md5s.iter().map(|m| m.as_slice()));
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), ..ObjectMeta::new(seq, up.headers) };
+    let checksum = up.checksum.map(|(algo, full_object)| Checksum::of_parts(algo, full_object, &sums));
+    if let Some(want) = want
+        && checksum.as_ref().is_none_or(|c| c.encoded() != want)
+    {
+        return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
+    }
+    let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
     garbage.extend(replaced);
-    Ok((etag, garbage, version_id))
+    Ok(Completed { etag, garbage, version_id, checksum })
 }
 
 /// Returns the blobs of all uploaded parts.

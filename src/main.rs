@@ -1,4 +1,5 @@
 mod auth;
+mod checksum;
 mod s3;
 mod segment;
 mod store;

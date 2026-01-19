@@ -7,7 +7,10 @@ use hyper::{HeaderMap, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 
-use crate::s3::{S3Error, days_from_civil};
+use crate::{
+    checksum::{Algo, Checksum, Hasher},
+    s3::{S3Error, days_from_civil},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -239,7 +242,6 @@ pub fn verify(
     })
 }
 
-/// The request body, decoded and verified according to its [`Mode`].
 pub struct Payload {
     body: UnsyncBoxBody<Bytes, hyper::Error>,
     mode: Mode,
@@ -248,6 +250,11 @@ pub struct Payload {
     decoded: u64,
     decoded_len: Option<u64>,
     done: bool,
+    /// The additional checksum being computed, and the base64 value to expect: from a header,
+    /// from the trailer (None until it arrives), or none at all.
+    sum: Option<(Algo, Hasher)>,
+    want: Option<String>,
+    computed: Option<Checksum>,
 }
 
 fn incomplete() -> S3Error {
@@ -256,6 +263,10 @@ fn incomplete() -> S3Error {
         "IncompleteBody",
         "You did not provide the number of bytes specified by the Content-Length HTTP header.",
     )
+}
+
+fn bad_digest(algo: Algo) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "BadDigest", format!("The {} you specified did not match the calculated checksum.", algo.header()))
 }
 
 fn bad_chunk() -> S3Error {
@@ -268,6 +279,15 @@ impl Payload {
             .get("x-amz-decoded-content-length")
             .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(bad_chunk))
             .transpose()?;
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
+        let mut values = Algo::ALL.into_iter().filter_map(|a| Some((a, header(a.header())?.trim().to_owned())));
+        let (algo, want) = match (values.next(), header("x-amz-trailer")) {
+            (Some(_), _) if values.next().is_some() => return Err(invalid("Expecting a single x-amz-checksum- header")),
+            (Some((a, v)), _) => (Some(a), Some(v)),
+            (None, Some(t)) => (Some(Algo::ALL.into_iter().find(|a| a.header() == t).ok_or_else(|| invalid("Unsupported x-amz-trailer"))?), None),
+            (None, None) => (header("x-amz-sdk-checksum-algorithm").map(|a| Algo::parse(a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
+        };
         Ok(Payload {
             body,
             sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
@@ -276,12 +296,56 @@ impl Payload {
             decoded: 0,
             decoded_len,
             done: false,
+            sum: algo.map(|a| (a, a.hasher())),
+            want,
+            computed: None,
         })
     }
 
-    /// Next piece of object data. Integrity errors surface before the final `None`,
-    /// so callers must not commit anything until they have seen `Ok(None)`.
+    /// Computes `algo` over the body even if the client sent no checksum of it; fails if the
+    /// client sent a different one.
+    pub fn require(&mut self, algo: Algo) -> Result<(), S3Error> {
+        match &self.sum {
+            None => self.sum = Some((algo, algo.hasher())),
+            Some((a, _)) if *a != algo => {
+                return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", format!("Checksum algorithm must be {}", algo.name())));
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// For requests whose x-amz-checksum-* header describes something other than the body:
+    /// CompleteMultipartUpload names the whole object's checksum.
+    pub fn ignore_checksum(&mut self) {
+        (self.sum, self.want) = (None, None);
+    }
+
+    /// The verified additional checksum, once the body has been read to the end.
+    pub fn checksum(&self) -> Option<&Checksum> {
+        self.computed.as_ref()
+    }
+
     pub async fn next(&mut self) -> Result<Option<Bytes>, S3Error> {
+        let chunk = self.next_raw().await?;
+        match (&chunk, self.sum.as_mut()) {
+            (Some(data), Some((_, h))) => h.update(data),
+            (None, Some(_)) if self.computed.is_none() => {
+                let (algo, h) = self.sum.take().expect("checked above");
+                let sum = Checksum { algo, value: h.finalize(), parts: None };
+                if self.want.as_deref().is_some_and(|w| w != sum.encoded()) {
+                    return Err(bad_digest(algo));
+                }
+                self.computed = Some(sum);
+            }
+            _ => {}
+        }
+        Ok(chunk)
+    }
+
+    /// Integrity errors surface before the final `None`, so callers must not commit anything
+    /// until they have seen `Ok(None)`.
+    async fn next_raw(&mut self) -> Result<Option<Bytes>, S3Error> {
         if self.done {
             return Ok(None);
         }
@@ -313,9 +377,17 @@ impl Payload {
                     return Ok(Some(chunk));
                 }
                 self.done = true;
-                // Whatever follows the final chunk is trailers.
+                // Whatever follows the final chunk is trailers: `name:value` lines.
                 while let Some(frame) = self.body.frame().await {
-                    frame.map_err(|_| incomplete())?;
+                    if let Ok(data) = frame.map_err(|_| incomplete())?.into_data() {
+                        self.buf.extend_from_slice(&data);
+                    }
+                }
+                if let Some((algo, _)) = &self.sum
+                    && self.want.is_none()
+                {
+                    let trailers = std::str::from_utf8(&self.buf).map_err(|_| bad_chunk())?;
+                    self.want = trailers.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(algo.header())).map(|(_, v)| v.trim().to_owned()));
                 }
                 if self.decoded_len.is_some_and(|n| n != self.decoded) {
                     return Err(incomplete());
