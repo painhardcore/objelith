@@ -29,8 +29,7 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials, PATH, Payload},
-    checksum::{Algo, BlobCrc, Checksum},
-    segment,
+    checksum::{Algo, Checksum, Crc32c},
     store::{self, Blob, Expect, INLINE_MAX, ObjectMeta, Part, Store, VersionEntry, VersionRef, Versioning},
 };
 
@@ -378,7 +377,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     if key.is_empty() {
         return match method {
             Method::PUT if q.0.is_empty() => create_bucket(st, bucket).await,
-            Method::DELETE if q.0.is_empty() => st.store.write(move |tx| store::delete_bucket(tx, &bucket)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
+            Method::DELETE if q.0.is_empty() => st.store.delete_bucket(&bucket).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::HEAD if q.0.is_empty() => db(st, move |s| s.bucket(&bucket)).await.and_then(|_| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
                 db(st, move |s| s.bucket(&bucket)).await?;
@@ -408,14 +407,15 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         }
         Method::DELETE if q.has("uploadId") => {
             let id = q.get("uploadId").unwrap_or_default().to_owned();
-            let garbage = st.store.write(move |tx| store::abort_upload(tx, &id, &bucket, &key)).await?;
+            let garbage = st.store.abort_upload(&id, &bucket, &key).await?;
             discard(st, garbage);
             status(StatusCode::NO_CONTENT)
         }
         Method::DELETE if q.only(&["versionId"]) => {
             let (version, expect) = (version_param(&q)?, expect(&h)?);
             let seq = st.store.next_seq();
-            let deleted = st.store.write(move |tx| store::delete(tx, &bucket, &key, version, seq, &expect)).await?;
+            let target = store::DeleteTarget { key, version, seq, expect };
+            let deleted = st.store.delete(&bucket, vec![target]).await?.pop().expect("one result per target")?;
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
             if deleted.delete_marker {
@@ -460,7 +460,7 @@ async fn create_bucket(st: &State, bucket: String) -> Result<Response<Body>, S3E
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidBucketName", "The specified bucket is not valid."));
     }
     let location = format!("/{bucket}");
-    st.store.write(move |tx| store::create_bucket(tx, &bucket)).await?;
+    st.store.create_bucket(&bucket).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
@@ -560,26 +560,15 @@ async fn delete_objects(st: &State, bucket: String, mut payload: Payload) -> Res
             size: field("Size")?.map(|n| n.parse().map_err(|_| S3Error::malformed_xml())).transpose()?,
             ..Expect::default()
         };
-        targets.push((key, version, expect, st.store.next_seq()));
+        targets.push(store::DeleteTarget { key, version, seq: st.store.next_seq(), expect });
     }
     if targets.is_empty() || targets.len() > 1000 {
         return Err(S3Error::malformed_xml());
     }
     // Each delete fails before writing or succeeds, so client errors are reported per key; an
     // internal error fails the whole request.
-    let results = st
-        .store
-        .write(move |tx| {
-            let mut out = Vec::with_capacity(targets.len());
-            for (key, version, expect, seq) in targets {
-                match store::delete(tx, &bucket, &key, version, seq, &expect) {
-                    Err(e) if e.is_internal() => return Err(e),
-                    r => out.push((r, key, version)),
-                }
-            }
-            Ok(out)
-        })
-        .await?;
+    let names: Vec<(String, Option<VersionRef>)> = targets.iter().map(|t| (t.key.clone(), t.version)).collect();
+    let results = st.store.delete(&bucket, targets).await?.into_iter().zip(names).map(|(r, (key, version))| (r, key, version));
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
     for (result, key, requested) in results {
         let deleted = match result {
@@ -638,7 +627,7 @@ async fn put_versioning(st: &State, bucket: String, mut payload: Payload) -> Res
     if xml_tags(&body, "MfaDelete").first().is_some_and(|m| m.trim() == "Enabled") {
         return Err(S3Error::not_implemented());
     }
-    st.store.write(move |tx| store::set_versioning(tx, &bucket, versioning)).await?;
+    st.store.set_versioning(&bucket, versioning).await?;
     status(StatusCode::OK)
 }
 
@@ -808,7 +797,7 @@ async fn spill(
         let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await?;
         // Tokio::fs hops to a blocking thread per write; io_uring/O_DIRECT if profiling says so.
         let mut w = BufWriter::with_capacity(1 << 20, file);
-        let (mut crc, mut sum) = (BlobCrc::new(), extra.map(|a| (a, a.hasher())));
+        let (mut crc, mut sum) = (Crc32c::new(), extra.map(|a| (a, a.hasher())));
         let mut len = 0;
         let mut chunk = Bytes::from(head);
         loop {
@@ -858,12 +847,11 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let (old, version_id) = match data {
         Received::Small(body) => {
             meta.size = body.len() as u64;
-            let record = segment::encode(&bucket, &key, seq, &body);
-            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, ObjectMeta { data: store::Data::Segment(loc), ..meta }, &expect)).await?
+            st.store.put(&bucket, &key, meta, Some(&body), expect).await?
         }
         Received::Blob(blob) => {
             (meta.size, meta.data) = (blob.len, store::Data::Blobs(vec![blob]));
-            st.store.write(move |tx| store::put(tx, &bucket, &key, meta, &expect)).await.inspect_err(|_| discard(st, vec![blob]))?
+            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|_| discard(st, vec![blob]))?
         }
     };
     discard(st, old);
@@ -967,14 +955,11 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
     let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), ..ObjectMeta::new(seq, headers) };
     let mtime = meta.mtime;
     let (old, version_id) = match body {
-        Some(body) => {
-            let record = segment::encode(&bucket, &key, seq, &body);
-            st.store.write_record(record, move |tx, loc| store::put(tx, &bucket, &key, ObjectMeta { data: store::Data::Segment(loc), ..meta }, &Expect::default())).await?
-        }
+        Some(body) => st.store.put(&bucket, &key, meta, Some(&body), Expect::default()).await?,
         None => {
             let blobs = copy_blobs(&st.store, src.blobs().to_vec()).await?;
             let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
-            st.store.write(move |tx| store::put(tx, &bucket, &key, meta, &Expect::default())).await.inspect_err(|_| discard(st, blobs))?
+            st.store.put(&bucket, &key, meta, None, Expect::default()).await.inspect_err(|_| discard(st, blobs))?
         }
     };
     discard(st, old);
@@ -1134,7 +1119,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mp
         let mut left = end.min(be) - bs - from;
         // A blob read in full is checked against its CRC32C. The last chunk is held back until
         // the check passes, so a corrupt blob always yields a truncated response.
-        let mut crc = (from == 0 && left == b.len).then(BlobCrc::new);
+        let mut crc = (from == 0 && left == b.len).then(Crc32c::new);
         let mut held: Option<Bytes> = None;
         while left > 0 {
             let mut buf = BytesMut::with_capacity(READ_CHUNK.min(left as usize));
@@ -1182,7 +1167,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
         a => a.map(|a| (a, full_object)),
     };
     let (b, k) = (bucket.clone(), key.clone());
-    let id = st.store.write(move |tx| store::create_upload(tx, &b, &k, headers, checksum)).await?;
+    let id = st.store.create_upload(&b, &k, headers, checksum).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
@@ -1206,7 +1191,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None).await?;
     let checksum = payload.checksum().cloned();
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };
-    match st.store.write(move |tx| store::put_part(tx, &id, &bucket, &key, n, &part)).await {
+    match st.store.put_part(&id, &bucket, &key, n, part).await {
         Ok(old) => discard(st, old),
         Err(e) => {
             discard(st, vec![blob]);
@@ -1230,8 +1215,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         chosen.push(store::ChosenPart { number, etag: etag.trim().trim_matches('"').to_owned(), checksum });
     }
     let want = Algo::ALL.iter().find_map(|a| h.get(a.header()).and_then(|v| v.to_str().ok()).map(str::to_owned));
-    let (b, k, seq) = (bucket.clone(), key.clone(), st.store.next_seq());
-    let done = st.store.write(move |tx| store::complete_upload(tx, &id, &b, &k, &chosen, want.as_deref(), seq, &expect)).await?;
+    let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect).await?;
     let (etag, version_id) = (done.etag, done.version_id);
     discard(st, done.garbage);
     let mut x = format!("{XML_DECL}<CompleteMultipartUploadResult{XMLNS}>");
@@ -1340,7 +1324,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     };
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };
     let mtime = part.mtime;
-    match st.store.write(move |tx| store::put_part(tx, &id, &bucket, &key, n, &part)).await {
+    match st.store.put_part(&id, &bucket, &key, n, part).await {
         Ok(old) => discard(st, old),
         Err(e) => {
             discard(st, vec![blob]);

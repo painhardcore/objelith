@@ -132,12 +132,11 @@ impl Checksum {
     }
 }
 
-/// CRC32C of a blob file's contents.
-pub struct BlobCrc(crc_fast::Digest);
+pub struct Crc32c(crc_fast::Digest);
 
-impl BlobCrc {
+impl Crc32c {
     pub fn new() -> Self {
-        BlobCrc(crc_fast::Digest::new(CrcAlgorithm::Crc32Iscsi))
+        Crc32c(crc_fast::Digest::new(CrcAlgorithm::Crc32Iscsi))
     }
     pub fn update(&mut self, data: &[u8]) {
         self.0.update(data);

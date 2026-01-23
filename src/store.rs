@@ -12,13 +12,15 @@
 //! listings need one lookup; older versions live in VERSIONS, newest first. A key has entries in
 //! VERSIONS only if it has one in OBJECTS.
 //!
-//! Crash consistency: segment records and blob files are made durable before the transaction that
-//! references them commits, so committed metadata never points at missing data. A crash can only
-//! leave unreferenced bytes behind: segment garbage is reclaimed by compaction, blob files are not.
-//!
-//! Writes go through a single committer thread (see [`Store::write`]) that applies every
-//! operation queued during the previous commit in one transaction: one fsync of the active
-//! segment and one commit for many requests.
+//! Writes: every metadata change is an [`Op`], logged in the active segment before it is applied.
+//! A single committer thread takes every op queued during the previous commit, appends their
+//! records with one fsync, and applies them in one redb transaction that commits without an
+//! fsync of its own. About once a second, and before compaction deletes a segment, a commit is
+//! made durable and records the log position it covers (the checkpoint). On startup the ops
+//! logged after the checkpoint are applied again; ops are deterministic, so this reproduces the
+//! state the crash lost. Blob files are made durable before the op that references them is
+//! logged, so committed metadata never points at missing data. A crash can leave unreferenced
+//! bytes behind: segment garbage is reclaimed by compaction, blob files are not.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -29,14 +31,15 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use md5::{Digest, Md5};
-use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 use crate::{
     checksum::{Algo, Checksum},
@@ -45,15 +48,22 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 5;
+const FORMAT_VERSION: u64 = 6;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
 const COMPACT_EVERY: Duration = Duration::from_secs(10);
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
+/// How much logged work a crash can make startup replay.
+#[cfg(not(test))]
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
+/// Tests checkpoint only when compaction forces it, so they can capture states that need replay.
+#[cfg(test)]
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(3600);
 
-/// "format" -> FORMAT_VERSION, "seq" -> highest sequence number used
+/// "format" -> FORMAT_VERSION, "seq" -> highest sequence number used,
+/// "checkpoint_seg"/"checkpoint_offset" -> where replay starts
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// bucket -> BucketMeta
 const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
@@ -135,7 +145,7 @@ impl ObjectMeta {
 }
 
 /// A version id as clients send it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum VersionRef {
     Null,
     Seq(u64),
@@ -200,7 +210,7 @@ pub struct VersionListing {
 
 /// Conditions on the version a write replaces or deletes. They are checked inside the write
 /// transaction, so a conditional write is atomic.
-#[derive(Default, Clone, Debug)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug)]
 pub struct Expect {
     /// If-Match: an ETag, or "*" for any.
     pub if_match: Option<String>,
@@ -251,7 +261,7 @@ pub struct Store {
     db: Arc<Database>,
     dir: PathBuf,
     segments: Arc<Segments>,
-    jobs: mpsc::UnboundedSender<Box<dyn Job>>,
+    jobs: mpsc::Sender<Pending>,
     compacting: Arc<Mutex<()>>,
     seq: Arc<AtomicU64>,
 }
@@ -382,7 +392,7 @@ impl Store {
         }
         let db = Builder::new().set_cache_size(cache_bytes).create(dir.join("meta.redb"))?;
         let tx = db.begin_write()?;
-        let seq = {
+        {
             let mut meta = tx.open_table(META)?;
             let version = meta.get("format")?.map(|g| g.value());
             match version {
@@ -399,16 +409,18 @@ impl Store {
             tx.open_table(SEGMENTS)?;
             tx.open_table(UPLOADS)?;
             tx.open_table(PARTS)?;
-            meta.get("seq")?.map_or(0, |g| g.value())
         };
         tx.commit()?;
-        let db = Arc::new(db);
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
         let writer = segments.writer()?;
-        let (jobs, queue) = mpsc::unbounded_channel();
+        let garbage = replay(&db, &segments, &writer).map_err(|e| format!("replaying the log: {e:?}"))?;
+        let seq = db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
+        let db = Arc::new(db);
+        let (jobs, queue) = mpsc::channel();
         let committer_db = db.clone();
         std::thread::Builder::new().name("committer".into()).spawn(move || committer(&committer_db, writer, queue))?;
         let store = Store { db, dir: dir.to_owned(), segments, jobs, compacting: Arc::default(), seq: Arc::new(AtomicU64::new(seq)) };
+        store.remove_blobs(&garbage);
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
             // Fixed polling interval; trigger from the live-bytes accounting if churn outpaces it.
@@ -427,33 +439,78 @@ impl Store {
         self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Runs `op` in a write transaction shared with other concurrent writers and returns its
-    /// result once that transaction is durable. `op` must not write anything before it fails
-    /// with a client error, because the rest of the batch still commits.
-    pub async fn write<T: Send + 'static>(&self, op: impl FnOnce(&WriteTransaction) -> Result<T, S3Error> + Send + 'static) -> Result<T, S3Error> {
-        self.submit(None, move |tx, _| op(tx))?.await.map_err(|_| stopped())?
-    }
-
-    /// Like `write`, but first appends `record` (see `segment::encode`) to the active segment and
-    /// passes its location to `op`.
-    pub async fn write_record<T: Send + 'static>(
-        &self,
-        record: Vec<u8>,
-        op: impl FnOnce(&WriteTransaction, Loc) -> Result<T, S3Error> + Send + 'static,
-    ) -> Result<T, S3Error> {
-        self.submit(Some(record), move |tx, loc| op(tx, loc.expect("jobs with a record get its location")))?
-            .await
-            .map_err(|_| stopped())?
-    }
-
-    fn submit<T: Send + 'static>(
-        &self,
-        record: Option<Vec<u8>>,
-        op: impl FnOnce(&WriteTransaction, Option<Loc>) -> Result<T, S3Error> + Send + 'static,
-    ) -> Result<oneshot::Receiver<Result<T, S3Error>>, S3Error> {
+    /// Queues `op` for the committer, with the body its record carries, if any. The reply comes
+    /// once the op is logged durably and applied.
+    fn submit(&self, op: Op, body: Option<(&str, &str, u64, &[u8])>) -> Result<oneshot::Receiver<Result<Outcome, S3Error>>, S3Error> {
+        let (bucket, key, version, body) = body.unwrap_or(("", "", 0, &[]));
+        let record = segment::encode(bucket, key, version, body, &encode(&op)?);
         let (reply, result) = oneshot::channel();
-        self.jobs.send(Box::new(Pending { record, op: Some(op), result: None, reply })).map_err(|_| stopped())?;
+        self.jobs.send(Pending { record, op: Some(op), result: None, reply }).map_err(|_| stopped())?;
         Ok(result)
+    }
+
+    async fn run(&self, op: Op, body: Option<(&str, &str, u64, &[u8])>) -> Result<Outcome, S3Error> {
+        self.submit(op, body)?.await.map_err(|_| stopped())?
+    }
+
+    pub async fn create_bucket(&self, bucket: &str) -> Result<(), S3Error> {
+        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms() }, None).await.map(drop)
+    }
+
+    pub async fn delete_bucket(&self, bucket: &str) -> Result<(), S3Error> {
+        self.run(Op::DeleteBucket { bucket: bucket.to_owned() }, None).await.map(drop)
+    }
+
+    /// Versioning can be enabled or suspended, never turned back off.
+    pub async fn set_versioning(&self, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
+        self.run(Op::SetVersioning { bucket: bucket.to_owned(), versioning }, None).await.map(drop)
+    }
+
+    /// Stores a new version if the current one meets `expect`; with `body`, in the log record.
+    /// Returns the blobs of a replaced null version and the version id to report, if versioning
+    /// is enabled.
+    pub async fn put(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+        let seq = meta.seq;
+        if body.is_some() {
+            meta.data = Data::Segment(Loc { seg: 0, offset: 0 }); // the record's own location, once logged
+        }
+        let op = Op::Put { bucket: bucket.to_owned(), key: key.to_owned(), meta, expect };
+        let Outcome::Put(garbage, version_id) = self.run(op, body.map(|b| (bucket, key, seq, b))).await? else { unreachable!("puts report a put") };
+        Ok((garbage, version_id))
+    }
+
+    /// Deletes keys or versions of a bucket. Client errors come per target.
+    pub async fn delete(&self, bucket: &str, targets: Vec<DeleteTarget>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
+        let Outcome::Deleted(results) = self.run(Op::Delete { bucket: bucket.to_owned(), targets }, None).await? else { unreachable!("deletes report deletions") };
+        Ok(results)
+    }
+
+    pub async fn create_upload(&self, bucket: &str, key: &str, headers: Vec<(String, String)>, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let upload = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms(), checksum };
+        self.run(Op::CreateUpload { id: id.clone(), upload }, None).await?;
+        Ok(id)
+    }
+
+    /// Returns the blob of the part this one replaced, if any.
+    pub async fn put_part(&self, id: &str, bucket: &str, key: &str, number: u32, part: Part) -> Result<Vec<Blob>, S3Error> {
+        let op = Op::PutPart { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), number, part };
+        let Outcome::Garbage(garbage) = self.run(op, None).await? else { unreachable!("parts report garbage") };
+        Ok(garbage)
+    }
+
+    /// Turns the chosen parts into a new version. `want` is the object checksum the client expects.
+    pub async fn complete_upload(&self, id: &str, bucket: &str, key: &str, parts: Vec<ChosenPart>, want: Option<String>, expect: Expect) -> Result<Completed, S3Error> {
+        let op = Op::CompleteUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want, seq: self.next_seq(), expect };
+        let Outcome::Completed(done) = self.run(op, None).await? else { unreachable!("completions report completion") };
+        Ok(done)
+    }
+
+    /// Returns the blobs of all uploaded parts.
+    pub async fn abort_upload(&self, id: &str, bucket: &str, key: &str) -> Result<Vec<Blob>, S3Error> {
+        let op = Op::AbortUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned() };
+        let Outcome::Garbage(garbage) = self.run(op, None).await? else { unreachable!("aborts report garbage") };
+        Ok(garbage)
     }
 
     pub fn blob_path(&self, id: u128) -> PathBuf {
@@ -667,7 +724,7 @@ impl Store {
     fn compact_segment(&self, seg: u64) -> Result<(), S3Error> {
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
-        segment::scan(&self.segments.path(seg), |rec| -> Result<(), S3Error> {
+        segment::scan(&self.segments.path(seg), 0, |rec| -> Result<(), S3Error> {
             let old = Loc { seg, offset: rec.offset };
             let tx = self.db.begin_read()?;
             let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
@@ -678,9 +735,8 @@ impl Store {
             // Refuse to propagate a corrupt body; the segment stays until someone looks at it.
             check_body(&rec.bucket, &rec.key, &current, &rec.body)?;
             pending_bytes += rec.body.len();
-            let record = segment::encode(&rec.bucket, &rec.key, rec.version, &rec.body);
-            let (bucket, key, seq) = (rec.bucket, rec.key, rec.version);
-            pending.push(self.submit(Some(record), move |tx, new| relocate(tx, &bucket, &key, seq, old, new.expect("record job")))?);
+            let op = Op::Relocate { bucket: rec.bucket.clone(), key: rec.key.clone(), seq: rec.version, from: old };
+            pending.push(self.submit(op, Some((&rec.bucket, &rec.key, rec.version, &rec.body)))?);
             if pending_bytes > COMPACT_CHUNK {
                 wait_all(&mut pending)?;
                 pending_bytes = 0;
@@ -688,7 +744,10 @@ impl Store {
             Ok(())
         })?;
         wait_all(&mut pending)?;
-        let retired = self.submit(None, move |tx, _| retire(tx, seg))?.blocking_recv().map_err(|_| stopped())??;
+        // Retiring forces a checkpoint, so replay never needs this segment again.
+        let Outcome::Retired(retired) = self.submit(Op::Retire { seg }, None)?.blocking_recv().map_err(|_| stopped())?? else {
+            unreachable!("retiring reports whether it did")
+        };
         if retired {
             self.segments.remove(seg)?;
         } else {
@@ -712,7 +771,7 @@ fn stopped() -> S3Error {
     S3Error::internal("committer thread stopped")
 }
 
-fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<(), S3Error>>>) -> Result<(), S3Error> {
+fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<Outcome, S3Error>>>) -> Result<(), S3Error> {
     for rx in pending.drain(..) {
         rx.blocking_recv().map_err(|_| stopped())??;
     }
@@ -727,9 +786,92 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
     Ok(())
 }
 
-// ---------- write operations, run through Store::write ----------
-//
-// Each one checks everything that can fail with a client error before its first write.
+/// A change to the metadata, as logged and applied. Inputs that are not deterministic (time,
+/// ids, sequence numbers) are chosen before logging, so applying the same ops to the same state
+/// always gives the same result: that is what makes replay after a crash correct.
+/// postcard encodes a variant by its index, so add variants only at the end, here and in every
+/// enum an op carries, or existing logs and snapshots stop decoding.
+#[derive(Serialize, Deserialize)]
+enum Op {
+    CreateBucket { bucket: String, created: i64 },
+    DeleteBucket { bucket: String },
+    SetVersioning { bucket: String, versioning: Versioning },
+    /// A new version; if its data is `Data::Segment`, its body is in the op's own record.
+    Put { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
+    Delete { bucket: String, targets: Vec<DeleteTarget> },
+    CreateUpload { id: String, upload: Upload },
+    PutPart { id: String, bucket: String, key: String, number: u32, part: Part },
+    CompleteUpload { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want: Option<String>, seq: u64, expect: Expect },
+    AbortUpload { id: String, bucket: String, key: String },
+    /// Compaction copied the body of version `seq` from `from` into this op's record.
+    Relocate { bucket: String, key: String, seq: u64, from: Loc },
+    Retire { seg: u64 },
+}
+
+/// One key or version to delete; `seq` numbers the delete marker it may add.
+#[derive(Serialize, Deserialize)]
+pub struct DeleteTarget {
+    pub key: String,
+    pub version: Option<VersionRef>,
+    pub seq: u64,
+    pub expect: Expect,
+}
+
+enum Outcome {
+    Done,
+    Put(Vec<Blob>, Option<String>),
+    Deleted(Vec<Result<Deleted, S3Error>>),
+    Garbage(Vec<Blob>),
+    Completed(Completed),
+    Retired(bool),
+}
+
+impl Outcome {
+    /// Blobs the op stopped referencing.
+    fn garbage(self) -> Vec<Blob> {
+        match self {
+            Outcome::Put(g, _) | Outcome::Garbage(g) => g,
+            Outcome::Completed(c) => c.garbage,
+            Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
+            Outcome::Done | Outcome::Retired(_) => Vec::new(),
+        }
+    }
+}
+
+/// Applies an op whose record is at `loc`. Each op checks everything that can fail with a
+/// client error before its first write, so a failed op changes nothing.
+fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error> {
+    Ok(match op {
+        Op::CreateBucket { bucket, created } => create_bucket(tx, &bucket, created).map(|()| Outcome::Done)?,
+        Op::DeleteBucket { bucket } => delete_bucket(tx, &bucket).map(|()| Outcome::Done)?,
+        Op::SetVersioning { bucket, versioning } => set_versioning(tx, &bucket, versioning).map(|()| Outcome::Done)?,
+        Op::Put { bucket, key, mut meta, expect } => {
+            if let Data::Segment(_) = meta.data {
+                meta.data = Data::Segment(loc);
+            }
+            let (garbage, version_id) = put(tx, &bucket, &key, meta, &expect)?;
+            Outcome::Put(garbage, version_id)
+        }
+        Op::Delete { bucket, targets } => {
+            let mut results = Vec::with_capacity(targets.len());
+            for t in targets {
+                match delete(tx, &bucket, &t.key, t.version, t.seq, &t.expect) {
+                    Err(e) if e.is_internal() => return Err(e),
+                    r => results.push(r),
+                }
+            }
+            Outcome::Deleted(results)
+        }
+        Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload).map(|()| Outcome::Done)?,
+        Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
+        Op::CompleteUpload { id, bucket, key, parts, want, seq, expect } => {
+            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want.as_deref(), seq, &expect)?)
+        }
+        Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
+        Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
+        Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
+    })
+}
 
 fn require_bucket(tx: &WriteTransaction, bucket: &str) -> Result<BucketMeta, S3Error> {
     bucket_meta(&tx.open_table(BUCKETS)?, bucket)
@@ -864,16 +1006,16 @@ fn retire(tx: &WriteTransaction, seg: u64) -> Result<bool, S3Error> {
     Ok(true)
 }
 
-pub fn create_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
+fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64) -> Result<(), S3Error> {
     let mut t = tx.open_table(BUCKETS)?;
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
     }
-    t.insert(bucket, encode(&BucketMeta { created: unix_ms(), versioning: Versioning::Unversioned })?.as_slice())?;
+    t.insert(bucket, encode(&BucketMeta { created, versioning: Versioning::Unversioned })?.as_slice())?;
     Ok(())
 }
 
-pub fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
+fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
     require_bucket(tx, bucket)?;
     let objs = tx.open_table(OBJECTS)?;
     if let Some(e) = objs.range((bucket, "")..)?.next()
@@ -885,15 +1027,14 @@ pub fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error>
     Ok(())
 }
 
-/// Versioning can be enabled or suspended, never turned back off.
-pub fn set_versioning(tx: &WriteTransaction, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
+fn set_versioning(tx: &WriteTransaction, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
     let mut meta = require_bucket(tx, bucket)?;
     meta.versioning = versioning;
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
 }
 
-pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
     let versioning = require_bucket(tx, bucket)?.versioning;
     expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
@@ -904,7 +1045,7 @@ pub fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta,
 /// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
 /// adding a delete marker (with sequence number `seq`) otherwise. With conditions, the target
 /// must meet them, and a missing target makes the delete a no-op.
-pub fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect) -> Result<Deleted, S3Error> {
+fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect) -> Result<Deleted, S3Error> {
     let versioning = require_bucket(tx, bucket)?.versioning;
     if !expect.is_empty() {
         let target = match version {
@@ -947,16 +1088,14 @@ fn seq_of(v: VersionRef) -> u64 {
     }
 }
 
-pub fn create_upload(tx: &WriteTransaction, bucket: &str, key: &str, headers: Vec<(String, String)>, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
-    require_bucket(tx, bucket)?;
-    let id = uuid::Uuid::new_v4().simple().to_string();
-    let up = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms(), checksum };
-    tx.open_table(UPLOADS)?.insert(id.as_str(), encode(&up)?.as_slice())?;
-    Ok(id)
+fn create_upload(tx: &WriteTransaction, id: &str, up: &Upload) -> Result<(), S3Error> {
+    require_bucket(tx, &up.bucket)?;
+    tx.open_table(UPLOADS)?.insert(id, encode(up)?.as_slice())?;
+    Ok(())
 }
 
 /// Returns the blob of the part this one replaced, if any.
-pub fn put_part(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, n: u32, part: &Part) -> Result<Vec<Blob>, S3Error> {
+fn put_part(tx: &WriteTransaction, id: &str, bucket: &str, key: &str, n: u32, part: &Part) -> Result<Vec<Blob>, S3Error> {
     upload(&tx.open_table(UPLOADS)?, id, bucket, key)?;
     let old = match tx.open_table(PARTS)?.insert((id, n), encode(part)?.as_slice())? {
         Some(g) => vec![decode::<Part>(g.value())?.blob],
@@ -974,6 +1113,7 @@ fn multipart_etag<'a>(part_md5s: impl ExactSizeIterator<Item = &'a [u8]>) -> Str
 }
 
 /// A part named in CompleteMultipartUpload.
+#[derive(Serialize, Deserialize)]
 pub struct ChosenPart {
     pub number: u32,
     pub etag: String,
@@ -992,7 +1132,7 @@ pub struct Completed {
 /// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
 /// references the part blobs directly. `want` is the object checksum the client expects.
 #[allow(clippy::too_many_arguments)]
-pub fn complete_upload(
+fn complete_upload(
     tx: &WriteTransaction,
     id: &str,
     bucket: &str,
@@ -1062,88 +1202,148 @@ pub fn complete_upload(
 }
 
 /// Returns the blobs of all uploaded parts.
-pub fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Result<Vec<Blob>, S3Error> {
+fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Result<Vec<Blob>, S3Error> {
     upload(&tx.open_table(UPLOADS)?, id, bucket, key)?;
     let parts = parts(tx, id)?;
     remove_upload(tx, id, parts.keys().copied())?;
     Ok(parts.into_values().map(|p| p.blob).collect())
 }
 
-// ---------- group commit ----------
+/// An op queued for the committer, with its encoded record.
+struct Pending {
+    record: Vec<u8>,
+    op: Option<Op>,
+    result: Option<Result<Outcome, S3Error>>,
+    reply: oneshot::Sender<Result<Outcome, S3Error>>,
+}
 
-/// A write queued for the committer, type-erased so one queue carries every operation.
-trait Job: Send {
-    /// Segment record to append before the operation runs.
-    fn record(&self) -> Option<&[u8]>;
-    /// Applies the operation; false if it failed internally and the batch must not commit.
-    fn run(&mut self, tx: &WriteTransaction, loc: Option<Loc>) -> bool;
+impl Pending {
     /// Delivers the result once the batch has committed or failed.
-    fn finish(self: Box<Self>, batch: &Result<(), S3Error>);
-}
-
-struct Pending<F, T> {
-    record: Option<Vec<u8>>,
-    op: Option<F>,
-    result: Option<Result<T, S3Error>>,
-    reply: oneshot::Sender<Result<T, S3Error>>,
-}
-
-impl<F, T> Job for Pending<F, T>
-where
-    F: FnOnce(&WriteTransaction, Option<Loc>) -> Result<T, S3Error> + Send,
-    T: Send,
-{
-    fn record(&self) -> Option<&[u8]> {
-        self.record.as_deref()
-    }
-
-    fn run(&mut self, tx: &WriteTransaction, loc: Option<Loc>) -> bool {
-        let op = self.op.take().expect("a job runs once");
-        let result = op(tx, loc);
-        let ok = !matches!(&result, Err(e) if e.is_internal());
-        self.result = Some(result);
-        ok
-    }
-
-    fn finish(self: Box<Self>, batch: &Result<(), S3Error>) {
+    fn finish(self, batch: &Result<(), S3Error>) {
         let result = match (batch, self.result) {
             (Ok(()), Some(r)) => r,
             (_, Some(Err(own))) if own.is_internal() => Err(own),
             (Err(e), _) => Err(e.clone()),
-            (Ok(()), None) => unreachable!("a committed batch ran every job"),
+            (Ok(()), None) => unreachable!("a committed batch ran every op"),
         };
         let _ = self.reply.send(result);
     }
 }
 
-fn committer(db: &Database, mut writer: Writer, mut queue: mpsc::UnboundedReceiver<Box<dyn Job>>) {
-    while let Some(first) = queue.blocking_recv() {
+fn committer(db: &Database, mut writer: Writer, queue: mpsc::Receiver<Pending>) {
+    let mut last_checkpoint = Instant::now();
+    let mut dirty = false;
+    loop {
+        let first = match queue.recv_timeout(CHECKPOINT_EVERY) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) if !dirty => continue,
+            Err(e) => {
+                // Idle (or shutting down) with commits that are not durable yet.
+                if let Err(err) = checkpoint(db, &writer) {
+                    eprintln!("objelith: checkpoint failed, writes stop until restart: {err:?}");
+                    return;
+                }
+                (last_checkpoint, dirty) = (Instant::now(), false);
+                match e {
+                    RecvTimeoutError::Timeout => continue,
+                    RecvTimeoutError::Disconnected => return,
+                }
+            }
+        };
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH
             && let Ok(job) = queue.try_recv()
         {
             batch.push(job);
         }
-        let outcome = apply(db, &mut writer, &mut batch);
+        let durable = last_checkpoint.elapsed() >= CHECKPOINT_EVERY || batch.iter().any(|j| matches!(j.op, Some(Op::Retire { .. })));
+        let outcome = apply(db, &mut writer, &mut batch, durable);
+        let failed = outcome.as_ref().err().cloned();
         for job in batch {
             job.finish(&outcome);
+        }
+        if let Some(e) = failed {
+            // The log may hold ops redb did not apply. Stop, so nothing builds on that state;
+            // replay at the next start applies them.
+            eprintln!("objelith: write failed, writes stop until restart: {e:?}");
+            return;
+        }
+        if durable {
+            (last_checkpoint, dirty) = (Instant::now(), false);
+        } else {
+            dirty = true;
         }
     }
 }
 
-fn apply(db: &Database, writer: &mut Writer, batch: &mut [Box<dyn Job>]) -> Result<(), S3Error> {
-    let records: Vec<&[u8]> = batch.iter().filter_map(|j| j.record()).collect();
-    let mut locs = if records.is_empty() { Vec::new() } else { writer.append(&records)? }.into_iter();
-    let tx = db.begin_write()?;
-    for job in batch.iter_mut() {
-        let loc = if job.record().is_some() { locs.next() } else { None };
-        if !job.run(&tx, loc) {
-            // Dropping `tx` aborts the whole batch.
-            return Err(S3Error::internal("write batch aborted by a failed operation"));
+/// Logs the batch's ops with one fsync, then applies them in one transaction. Unless `durable`,
+/// the commit skips its fsync: the log already holds the ops.
+fn apply(db: &Database, writer: &mut Writer, batch: &mut [Pending], durable: bool) -> Result<(), S3Error> {
+    let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
+    let locs = writer.append(&records)?;
+    let mut tx = db.begin_write()?;
+    if !durable {
+        tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
+    }
+    for (job, loc) in batch.iter_mut().zip(locs) {
+        let result = apply_op(&tx, job.op.take().expect("an op runs once"), loc);
+        if let Err(e) = &result
+            && e.is_internal()
+        {
+            return Err(e.clone()); // dropping `tx` aborts the whole batch
         }
+        job.result = Some(result);
+    }
+    if durable {
+        set_checkpoint(&tx, writer.position())?;
     }
     tx.commit()?;
     Ok(())
+}
+
+fn set_checkpoint(tx: &WriteTransaction, at: Loc) -> Result<(), S3Error> {
+    let mut meta = tx.open_table(META)?;
+    meta.insert("checkpoint_seg", at.seg)?;
+    meta.insert("checkpoint_offset", at.offset)?;
+    Ok(())
+}
+
+/// Makes every applied op durable in redb, so replay can start after them.
+fn checkpoint(db: &Database, writer: &Writer) -> Result<(), S3Error> {
+    let tx = db.begin_write()?;
+    set_checkpoint(&tx, writer.position())?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Applies the ops logged after the last checkpoint, then checkpoints at the start of `writer`'s
+/// fresh segment. Returns the blobs those ops stopped referencing.
+fn replay(db: &Database, segments: &Segments, writer: &Writer) -> Result<Vec<Blob>, S3Error> {
+    let tx = db.begin_write()?;
+    let from = {
+        let meta = tx.open_table(META)?;
+        let get = |k| meta.get(k).map(|v| v.map_or(0, |g| g.value()));
+        Loc { seg: get("checkpoint_seg")?, offset: get("checkpoint_offset")? }
+    };
+    let (mut garbage, mut ops) = (Vec::new(), 0);
+    for seg in segments.ids()?.into_iter().filter(|s| *s >= from.seg) {
+        let start = if seg == from.seg { from.offset } else { 0 };
+        segment::scan(&segments.path(seg), start, |rec| -> Result<(), S3Error> {
+            match apply_op(&tx, decode(&rec.op)?, Loc { seg, offset: rec.offset }) {
+                Ok(outcome) => garbage.extend(outcome.garbage()),
+                Err(e) if e.is_internal() => return Err(e),
+                Err(_) => {} // failed the same way when it was first applied
+            }
+            ops += 1;
+            Ok(())
+        })?;
+    }
+    if ops > 0 {
+        eprintln!("objelith: replayed {ops} logged ops");
+    }
+    set_checkpoint(&tx, writer.position())?;
+    tx.commit()?;
+    Ok(garbage)
 }
 
 #[cfg(test)]
@@ -1159,9 +1359,13 @@ mod tests {
     async fn put_small(store: &Store, bucket: &'static str, key: String, body: Vec<u8>) -> Result<Option<String>, S3Error> {
         let seq = store.next_seq();
         let meta = ObjectMeta { size: body.len() as u64, etag: hex::encode(Md5::digest(&body)), ..ObjectMeta::new(seq, vec![]) };
-        let record = segment::encode(bucket, &key, seq, &body);
-        let (_, version) = store.write_record(record, move |tx, loc| put(tx, bucket, &key, ObjectMeta { data: Data::Segment(loc), ..meta }, &Expect::default())).await?;
+        let (_, version) = store.put(bucket, &key, meta, Some(&body), Expect::default()).await?;
         Ok(version)
+    }
+
+    async fn delete_one(store: &Store, key: &str, version: Option<VersionRef>) -> Deleted {
+        let target = DeleteTarget { key: key.to_owned(), version, seq: store.next_seq(), expect: Expect::default() };
+        store.delete("b", vec![target]).await.unwrap().pop().unwrap().unwrap()
     }
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
@@ -1171,7 +1375,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn batched_writes_fail_independently() {
         let (dir, store) = temp_store();
-        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
+        store.create_bucket("b").await.unwrap();
 
         // Every 10th write targets a missing bucket; the others share its batches and must land.
         let writes: Vec<_> = (0..200)
@@ -1192,7 +1396,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_reclaims_overwritten_records() {
         let (dir, store) = temp_store();
-        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
+        store.create_bucket("b").await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
         // ~200 KiB of records over 64 KiB test segments, then overwrite 9 in 10 objects.
@@ -1219,8 +1423,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_moves_older_versions() {
         let (dir, store) = temp_store();
-        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
-        store.write(|tx| set_versioning(tx, "b", Versioning::Enabled)).await.unwrap();
+        store.create_bucket("b").await.unwrap();
+        store.set_versioning("b", Versioning::Enabled).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
         // first segments mostly garbage but still holding the surviving older versions.
@@ -1232,8 +1436,7 @@ mod tests {
             put_small(&store, "b", key(i), vec![i as u8 + 1; 1000]).await.unwrap();
         }
         for i in (0..150).filter(|i| i % 10 != 0) {
-            let (k, v, seq) = (key(i), VersionRef::parse(&first_versions[i as usize]).unwrap(), store.next_seq());
-            store.write(move |tx| delete(tx, "b", &k, Some(v), seq, &Expect::default())).await.unwrap();
+            delete_one(&store, &key(i), Some(VersionRef::parse(&first_versions[i as usize]).unwrap())).await;
         }
         let first = store.segments.ids().unwrap()[0];
         let s = store.clone();
@@ -1250,17 +1453,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn versioning_lifecycle() {
         let (dir, store) = temp_store();
-        store.write(|tx| create_bucket(tx, "b")).await.unwrap();
+        store.create_bucket("b").await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
-        store.write(|tx| set_versioning(tx, "b", Versioning::Enabled)).await.unwrap();
+        store.set_versioning("b", Versioning::Enabled).await.unwrap();
         let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
         let v2 = put_small(&store, "b", "k".into(), b"v2".to_vec()).await.unwrap().unwrap();
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
         assert_eq!(body(&store, "k", Some(&v1)).unwrap(), b"v1");
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"v0", "pre-versioning object survives as the null version");
 
-        let seq = store.next_seq();
-        let marker = store.write(move |tx| delete(tx, "b", "k", None, seq, &Expect::default())).await.unwrap();
+        let marker = delete_one(&store, "k", None).await;
         assert!(marker.delete_marker);
         assert!(store.get("b", "k", None, false).is_err());
         assert!(store.list("b", "", None, "", 10).unwrap().objects.is_empty());
@@ -1279,16 +1481,58 @@ mod tests {
         let page = store.list_versions("b", "", None, "k", Some(VersionRef::parse(&v2).unwrap()), 10).unwrap();
         assert_eq!(ids(page), [(v1.clone(), false), ("null".into(), false)]);
 
-        let seq = store.next_seq();
-        let m = VersionRef::parse(&marker_id).unwrap();
-        store.write(move |tx| delete(tx, "b", "k", Some(m), seq, &Expect::default())).await.unwrap();
+        delete_one(&store, "k", Some(VersionRef::parse(&marker_id).unwrap())).await;
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
 
-        store.write(|tx| set_versioning(tx, "b", Versioning::Suspended)).await.unwrap();
+        store.set_versioning("b", Versioning::Suspended).await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap(), None, "suspended buckets report no version id");
         let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
         assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"s1");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Copies the files a crash would leave: redb as of its last durable commit, the log as written.
+    fn crash_copy(dir: &Path) -> PathBuf {
+        let copy = dir.with_extension("crashed");
+        fs::create_dir_all(copy.join("segments")).unwrap();
+        fs::copy(dir.join("meta.redb"), copy.join("meta.redb")).unwrap();
+        for e in fs::read_dir(dir.join("segments")).unwrap() {
+            let e = e.unwrap();
+            fs::copy(e.path(), copy.join("segments").join(e.file_name())).unwrap();
+        }
+        copy
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replay_restores_acknowledged_writes() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b").await.unwrap();
+        for i in 0..50 {
+            put_small(&store, "b", format!("k{i:02}"), vec![i; 100]).await.unwrap();
+        }
+        put_small(&store, "b", "k00".into(), b"overwritten".to_vec()).await.unwrap();
+        delete_one(&store, "k01", None).await;
+        store.set_versioning("b", Versioning::Enabled).await.unwrap();
+        let v = put_small(&store, "b", "k02".into(), b"versioned".to_vec()).await.unwrap().unwrap();
+
+        let copy = crash_copy(&dir);
+        // The copy's database lacks the writes: only replay can bring them back.
+        let raw = Database::open(copy.join("meta.redb")).unwrap();
+        assert!(raw.begin_read().unwrap().open_table(BUCKETS).unwrap().get("b").unwrap().is_none(), "writes were already durable in redb");
+        drop(raw);
+
+        let recovered = Store::open(&copy, 1 << 20).unwrap();
+        let body = |key: &str, version: Option<&str>| recovered.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true).map(|r| r.1.unwrap());
+        assert_eq!(body("k00", None).unwrap(), b"overwritten");
+        assert!(body("k01", None).is_err(), "deleted object came back");
+        assert_eq!(body("k02", Some(&v)).unwrap(), b"versioned");
+        assert_eq!(body("k02", Some("null")).unwrap(), vec![2; 100]);
+        assert_eq!(body("k49", None).unwrap(), vec![49; 100]);
+        assert_eq!(recovered.list("b", "", None, "", 1000).unwrap().objects.len(), 49);
+        // New writes continue the sequence instead of reusing replayed version ids.
+        assert!(recovered.next_seq() > VersionRef::parse(&v).map(|v| if let VersionRef::Seq(s) = v { s } else { 0 }).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(copy).unwrap();
     }
 }

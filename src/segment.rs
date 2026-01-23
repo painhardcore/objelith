@@ -1,15 +1,19 @@
-//! Append-only segment files that pack small object bodies, so a small object costs neither a
-//! file of its own nor space in the metadata B-tree.
+//! Append-only segment files: the write-ahead log of metadata changes, which also packs small
+//! object bodies, so a small object costs neither a file of its own nor space in the metadata
+//! B-tree.
 //!
 //! Record layout, little-endian:
-//!   magic u32 | version u64 | body_len u32 | bucket_len u16 | key_len u16 | bucket | key | body
-//! The header lets compaction walk a segment and find each record's object without an index.
-//! Each process start writes to a fresh segment, so a torn record can only be the last one in a file.
+//!   magic u32 | crc u32 | version u64 | body_len u32 | op_len u32 | bucket_len u16 | key_len u16 |
+//!   bucket | key | body | op
+//! `crc` is the CRC32C of everything after it. `op` is the logged metadata change (see
+//! `store::Op`). Bucket, key and version let compaction find the object a body belongs to
+//! without an index. Each process start writes to a fresh segment, so a torn record can only be
+//! the last one in a file.
 
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, ErrorKind, Read},
+    io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -20,8 +24,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-const MAGIC: u32 = u32::from_le_bytes(*b"OBJ1");
-const HEADER: u64 = 20;
+use crate::checksum::Crc32c;
+
+const MAGIC: u32 = u32::from_le_bytes(*b"OBJ2");
+const HEADER: u64 = 28;
 #[cfg(not(test))]
 const SEGMENT_MAX: u64 = 256 << 20;
 #[cfg(test)]
@@ -34,20 +40,27 @@ pub struct Loc {
     pub offset: u64,
 }
 
+/// Bytes a record takes without its op: what an object version keeps alive.
 pub fn record_len(bucket: &str, key: &str, body_len: u64) -> u64 {
     HEADER + bucket.len() as u64 + key.len() as u64 + body_len
 }
 
-pub fn encode(bucket: &str, key: &str, version: u64, body: &[u8]) -> Vec<u8> {
-    let mut r = Vec::with_capacity(record_len(bucket, key, body.len() as u64) as usize);
+pub fn encode(bucket: &str, key: &str, version: u64, body: &[u8], op: &[u8]) -> Vec<u8> {
+    let mut r = Vec::with_capacity((record_len(bucket, key, body.len() as u64) as usize) + op.len());
     r.extend(MAGIC.to_le_bytes());
+    r.extend([0; 4]);
     r.extend(version.to_le_bytes());
     r.extend((body.len() as u32).to_le_bytes());
+    r.extend((op.len() as u32).to_le_bytes());
     r.extend((bucket.len() as u16).to_le_bytes());
     r.extend((key.len() as u16).to_le_bytes());
     r.extend(bucket.as_bytes());
     r.extend(key.as_bytes());
     r.extend(body);
+    r.extend(op);
+    let mut crc = Crc32c::new();
+    crc.update(&r[8..]);
+    r[4..8].copy_from_slice(&crc.value().to_le_bytes());
     r
 }
 
@@ -57,12 +70,16 @@ pub struct Record {
     pub key: String,
     pub version: u64,
     pub body: Vec<u8>,
+    pub op: Vec<u8>,
 }
 
-/// Calls `f` for each record in order, stopping at the end or at a torn record.
-pub fn scan<E: From<io::Error>>(path: &Path, mut f: impl FnMut(Record) -> Result<(), E>) -> Result<(), E> {
-    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let mut offset = 0;
+/// Calls `f` for each record from byte `from` on, in order, stopping at the end or at a torn or
+/// corrupt record.
+pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record) -> Result<(), E>) -> Result<(), E> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut r = BufReader::with_capacity(1 << 20, file);
+    let mut offset = from;
     loop {
         let mut h = [0u8; HEADER as usize];
         match r.read_exact(&mut h) {
@@ -73,17 +90,25 @@ pub fn scan<E: From<io::Error>>(path: &Path, mut f: impl FnMut(Record) -> Result
         if int(0, 4) != u64::from(MAGIC) {
             return Ok(());
         }
-        let (version, body_len, bucket_len, key_len) = (int(4, 12), int(12, 16) as usize, int(16, 18) as usize, int(18, 20) as usize);
-        let mut rest = vec![0; bucket_len + key_len + body_len];
+        let (crc, version, body_len, op_len) = (int(4, 8) as u32, int(8, 16), int(16, 20) as usize, int(20, 24) as usize);
+        let (bucket_len, key_len) = (int(24, 26) as usize, int(26, 28) as usize);
+        let mut rest = vec![0; bucket_len + key_len + body_len + op_len];
         match r.read_exact(&mut rest) {
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
             res => res?,
         }
+        let mut check = Crc32c::new();
+        check.update(&h[8..]);
+        check.update(&rest);
+        if check.value() != crc {
+            return Ok(());
+        }
+        let op = rest.split_off(bucket_len + key_len + body_len);
         let body = rest.split_off(bucket_len + key_len);
         let key = rest.split_off(bucket_len);
         let (Ok(bucket), Ok(key)) = (String::from_utf8(rest), String::from_utf8(key)) else { return Ok(()) };
-        let len = record_len(&bucket, &key, body.len() as u64);
-        f(Record { offset, bucket, key, version, body })?;
+        let len = record_len(&bucket, &key, body.len() as u64) + op.len() as u64;
+        f(Record { offset, bucket, key, version, body, op })?;
         offset += len;
     }
 }
@@ -170,6 +195,10 @@ impl Writer {
         Ok(Writer { segments, file, seg, len: 0 })
     }
 
+    pub fn position(&self) -> Loc {
+        Loc { seg: self.seg, offset: self.len }
+    }
+
     /// Appends the records and makes them durable with a single fsync.
     pub fn append(&mut self, records: &[&[u8]]) -> io::Result<Vec<Loc>> {
         let total: u64 = records.iter().map(|r| r.len() as u64).sum();
@@ -199,20 +228,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("objelith-seg-{}", uuid::Uuid::new_v4().simple()));
         let segs = Arc::new(Segments::open(dir.clone()).unwrap());
         let mut w = segs.writer().unwrap();
-        let (a, b) = (encode("b", "k1", 0, b"hello"), encode("b", "key/2", 7, b""));
+        let (a, b) = (encode("b", "k1", 0, b"hello", b"op1"), encode("b", "key/2", 7, b"", b""));
         let locs = w.append(&[&a, &b]).unwrap();
         assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
 
         // A torn tail (crash mid-append) ends the scan without an error.
-        let torn = encode("b", "k3", 0, b"lost");
-        segs.files.read().unwrap()[&locs[0].seg].write_all_at(&torn[..10], w.len).unwrap();
-        let mut seen = Vec::new();
-        scan::<io::Error>(&segs.path(locs[0].seg), |r| {
-            seen.push((r.offset, r.key, r.version, r.body));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(seen, [(0, "k1".into(), 0, b"hello".to_vec()), (locs[1].offset, "key/2".into(), 7, vec![])]);
+        let torn = encode("b", "k3", 0, b"lost", b"");
+        segs.files.read().unwrap()[&locs[0].seg].write_all_at(&torn[..30], w.len).unwrap();
+        let seen = |from| {
+            let mut seen = Vec::new();
+            scan::<io::Error>(&segs.path(locs[0].seg), from, |r| {
+                seen.push((r.offset, r.key, r.version, r.body, r.op));
+                Ok(())
+            })
+            .unwrap();
+            seen
+        };
+        let second = (locs[1].offset, "key/2".into(), 7, vec![], vec![]);
+        assert_eq!(seen(0), [(0, "k1".into(), 0, b"hello".to_vec(), b"op1".to_vec()), second.clone()]);
+        assert_eq!(seen(locs[1].offset), [second], "scan resumes at a record boundary");
+
+        // A flipped byte fails the record's CRC and ends the scan there.
+        segs.files.read().unwrap()[&locs[0].seg].write_all_at(b"X", 30).unwrap();
+        assert!(seen(0).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 }
