@@ -2,7 +2,8 @@
 
 use std::{
     convert::Infallible,
-    io::{self, SeekFrom},
+    io,
+    os::unix::fs::FileExt,
     pin::Pin,
     sync::{
         Arc,
@@ -13,7 +14,7 @@ use std::{
 };
 
 use base64::Engine;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
@@ -23,7 +24,7 @@ use hyper::{
 use md5::{Digest, Md5};
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
+    io::{AsyncWriteExt, BufWriter},
     sync::mpsc,
 };
 
@@ -1104,6 +1105,10 @@ fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64) -> mpsc::Re
     rx
 }
 
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(io::Error::other)?
+}
+
 async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
     let mut offset = 0;
     for b in blobs {
@@ -1112,26 +1117,34 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mp
         if be <= start || bs >= end {
             continue;
         }
-        // An overwrite racing this read can unlink the blob first; defer unlinks if it shows up.
-        let mut f = tokio::fs::File::open(store.blob_path(b.id)).await?;
         let from = start.max(bs) - bs;
-        f.seek(SeekFrom::Start(from)).await?;
-        let mut left = end.min(be) - bs - from;
+        let path = store.blob_path(b.id);
+        // An overwrite racing this read can unlink the blob first; defer unlinks if it shows up.
+        let file = Arc::new(blocking(move || std::fs::File::open(path)).await?);
+        let (mut pos, mut left) = (from, end.min(be) - bs - from);
         // A blob read in full is checked against its CRC32C. The last chunk is held back until
         // the check passes, so a corrupt blob always yields a truncated response.
         let mut crc = (from == 0 && left == b.len).then(Crc32c::new);
         let mut held: Option<Bytes> = None;
         while left > 0 {
-            let mut buf = BytesMut::with_capacity(READ_CHUNK.min(left as usize));
-            let n = f.read_buf(&mut buf).await?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("blob {:032x} is shorter than recorded", b.id)));
-            }
-            left -= n as u64;
-            if let Some(c) = &mut crc {
-                c.update(&buf);
-            }
-            if let Some(prev) = held.replace(buf.freeze())
+            // std rather than tokio::fs, which reads into a buffer of its own and copies.
+            let (file, n, mut c) = (file.clone(), READ_CHUNK.min(left as usize), crc.take());
+            let buf = blocking(move || {
+                let mut buf = vec![0; n];
+                file.read_exact_at(&mut buf, pos)?;
+                if let Some(c) = &mut c {
+                    c.update(&buf);
+                }
+                Ok((buf, c))
+            });
+            let id = b.id;
+            let (buf, c) = buf.await.map_err(|e| match e.kind() {
+                io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), format!("blob {id:032x} is shorter than recorded")),
+                _ => e,
+            })?;
+            crc = c;
+            (pos, left) = (pos + n as u64, left - n as u64);
+            if let Some(prev) = held.replace(Bytes::from(buf))
                 && tx.send(Ok(prev)).await.is_err()
             {
                 return Ok(()); // client went away
