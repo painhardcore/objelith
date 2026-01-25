@@ -48,7 +48,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 6;
+const FORMAT_VERSION: u64 = 7;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -85,10 +85,26 @@ pub enum Versioning {
     Suspended,
 }
 
+/// Tags, sorted by key, keys unique.
+pub type Tags = Vec<(String, String)>;
+
 #[derive(Serialize, Deserialize)]
 pub struct BucketMeta {
     pub created: i64,
     pub versioning: Versioning,
+    pub tags: Tags,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum BucketChange {
+    /// Versioning can be enabled or suspended, never turned back off.
+    Versioning(Versioning),
+    Tags(Tags),
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum VersionChange {
+    Tags(Tags),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -104,6 +120,7 @@ pub struct ObjectMeta {
     pub mtime: i64,
     /// Content-Type, Cache-Control, x-amz-meta-*, ... returned verbatim on GET/HEAD.
     pub headers: Vec<(String, String)>,
+    pub tags: Tags,
     pub data: Data,
     /// The additional checksum the client sent or asked for, if any.
     pub checksum: Option<Checksum>,
@@ -122,7 +139,7 @@ pub enum Data {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
     }
 
     pub fn blobs(&self) -> &[Blob] {
@@ -174,6 +191,7 @@ pub struct Upload {
     pub bucket: String,
     pub key: String,
     pub headers: Vec<(String, String)>,
+    pub tags: Tags,
     pub created: i64,
     /// The checksum algorithm every part carries, and whether the object gets a FULL_OBJECT
     /// checksum (CRCs only) rather than a COMPOSITE one.
@@ -461,9 +479,15 @@ impl Store {
         self.run(Op::DeleteBucket { bucket: bucket.to_owned() }, None).await.map(drop)
     }
 
-    /// Versioning can be enabled or suspended, never turned back off.
-    pub async fn set_versioning(&self, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
-        self.run(Op::SetVersioning { bucket: bucket.to_owned(), versioning }, None).await.map(drop)
+    pub async fn update_bucket(&self, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
+        self.run(Op::UpdateBucket { bucket: bucket.to_owned(), change }, None).await.map(drop)
+    }
+
+    /// Changes the latest version of a key, or the given one. Returns the changed version's id.
+    pub async fn update_version(&self, bucket: &str, key: &str, version: Option<VersionRef>, change: VersionChange) -> Result<String, S3Error> {
+        let op = Op::UpdateVersion { bucket: bucket.to_owned(), key: key.to_owned(), version, change };
+        let Outcome::Version(id) = self.run(op, None).await? else { unreachable!("version updates report the version") };
+        Ok(id)
     }
 
     /// Stores a new version if the current one meets `expect`; with `body`, in the log record.
@@ -485,9 +509,9 @@ impl Store {
         Ok(results)
     }
 
-    pub async fn create_upload(&self, bucket: &str, key: &str, headers: Vec<(String, String)>, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
+    pub async fn create_upload(&self, bucket: &str, key: &str, headers: Vec<(String, String)>, tags: Tags, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let upload = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, created: unix_ms(), checksum };
+        let upload = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, tags, created: unix_ms(), checksum };
         self.run(Op::CreateUpload { id: id.clone(), upload }, None).await?;
         Ok(id)
     }
@@ -795,7 +819,8 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 enum Op {
     CreateBucket { bucket: String, created: i64 },
     DeleteBucket { bucket: String },
-    SetVersioning { bucket: String, versioning: Versioning },
+    UpdateBucket { bucket: String, change: BucketChange },
+    UpdateVersion { bucket: String, key: String, version: Option<VersionRef>, change: VersionChange },
     /// A new version; if its data is `Data::Segment`, its body is in the op's own record.
     Put { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
     Delete { bucket: String, targets: Vec<DeleteTarget> },
@@ -824,6 +849,7 @@ enum Outcome {
     Garbage(Vec<Blob>),
     Completed(Completed),
     Retired(bool),
+    Version(String),
 }
 
 impl Outcome {
@@ -833,7 +859,7 @@ impl Outcome {
             Outcome::Put(g, _) | Outcome::Garbage(g) => g,
             Outcome::Completed(c) => c.garbage,
             Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
-            Outcome::Done | Outcome::Retired(_) => Vec::new(),
+            Outcome::Done | Outcome::Retired(_) | Outcome::Version(_) => Vec::new(),
         }
     }
 }
@@ -844,7 +870,8 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
     Ok(match op {
         Op::CreateBucket { bucket, created } => create_bucket(tx, &bucket, created).map(|()| Outcome::Done)?,
         Op::DeleteBucket { bucket } => delete_bucket(tx, &bucket).map(|()| Outcome::Done)?,
-        Op::SetVersioning { bucket, versioning } => set_versioning(tx, &bucket, versioning).map(|()| Outcome::Done)?,
+        Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
+        Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
         Op::Put { bucket, key, mut meta, expect } => {
             if let Data::Segment(_) = meta.data {
                 meta.data = Data::Segment(loc);
@@ -1011,7 +1038,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64) -> Result<()
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
     }
-    t.insert(bucket, encode(&BucketMeta { created, versioning: Versioning::Unversioned })?.as_slice())?;
+    t.insert(bucket, encode(&BucketMeta { created, versioning: Versioning::Unversioned, tags: Vec::new() })?.as_slice())?;
     Ok(())
 }
 
@@ -1027,11 +1054,35 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
     Ok(())
 }
 
-fn set_versioning(tx: &WriteTransaction, bucket: &str, versioning: Versioning) -> Result<(), S3Error> {
+fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
     let mut meta = require_bucket(tx, bucket)?;
-    meta.versioning = versioning;
+    match change {
+        BucketChange::Versioning(v) => meta.versioning = v,
+        BucketChange::Tags(t) => meta.tags = t,
+    }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
+}
+
+fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, change: VersionChange) -> Result<String, S3Error> {
+    require_bucket(tx, bucket)?;
+    let latest = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
+    let mut meta = match version {
+        None => latest.clone().filter(|m| !m.delete_marker).ok_or_else(S3Error::no_such_key)?,
+        Some(v) => find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, v)?.ok_or_else(S3Error::no_such_version)?,
+    };
+    if meta.delete_marker {
+        return Err(S3Error::method_not_allowed());
+    }
+    match change {
+        VersionChange::Tags(t) => meta.tags = t,
+    }
+    if latest.is_some_and(|l| l.seq == meta.seq) {
+        set_latest(tx, bucket, key, &meta)?;
+    } else {
+        set_older(tx, bucket, key, &meta)?;
+    }
+    Ok(meta.version_id())
 }
 
 fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
@@ -1193,7 +1244,7 @@ fn complete_upload(
         return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, ..ObjectMeta::new(seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
@@ -1424,7 +1475,7 @@ mod tests {
     async fn compaction_moves_older_versions() {
         let (dir, store) = temp_store();
         store.create_bucket("b").await.unwrap();
-        store.set_versioning("b", Versioning::Enabled).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
         // first segments mostly garbage but still holding the surviving older versions.
@@ -1455,7 +1506,7 @@ mod tests {
         let (dir, store) = temp_store();
         store.create_bucket("b").await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
-        store.set_versioning("b", Versioning::Enabled).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
         let v2 = put_small(&store, "b", "k".into(), b"v2".to_vec()).await.unwrap().unwrap();
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
@@ -1484,7 +1535,7 @@ mod tests {
         delete_one(&store, "k", Some(VersionRef::parse(&marker_id).unwrap())).await;
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
 
-        store.set_versioning("b", Versioning::Suspended).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Suspended)).await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap(), None, "suspended buckets report no version id");
         let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
         assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
@@ -1513,7 +1564,7 @@ mod tests {
         }
         put_small(&store, "b", "k00".into(), b"overwritten".to_vec()).await.unwrap();
         delete_one(&store, "k01", None).await;
-        store.set_versioning("b", Versioning::Enabled).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let v = put_small(&store, "b", "k02".into(), b"versioned".to_vec()).await.unwrap().unwrap();
 
         let copy = crash_copy(&dir);

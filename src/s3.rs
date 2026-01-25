@@ -31,7 +31,7 @@ use tokio::{
 use crate::{
     auth::{self, Credentials, PATH, Payload},
     checksum::{Algo, Checksum, Crc32c},
-    store::{self, Blob, Expect, INLINE_MAX, ObjectMeta, Part, Store, VersionEntry, VersionRef, Versioning},
+    store::{self, Blob, BucketChange, Expect, INLINE_MAX, ObjectMeta, Part, Store, Tags, VersionChange, VersionEntry, VersionRef, Versioning},
 };
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -386,6 +386,22 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             }
             Method::GET if q.has("versioning") => get_versioning(st, bucket).await,
             Method::PUT if q.has("versioning") => put_versioning(st, bucket, payload).await,
+            Method::GET if q.has("tagging") => {
+                let tags = db(st, move |s| s.bucket(&bucket)).await?.tags;
+                if tags.is_empty() {
+                    return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchTagSet", "The TagSet does not exist"));
+                }
+                xml(tagging_xml(&tags))
+            }
+            Method::PUT if q.has("tagging") => {
+                let tags = read_tagging(payload, 50).await?;
+                st.store.update_bucket(&bucket, BucketChange::Tags(tags)).await?;
+                status(StatusCode::NO_CONTENT)
+            }
+            Method::DELETE if q.has("tagging") => {
+                st.store.update_bucket(&bucket, BucketChange::Tags(Vec::new())).await?;
+                status(StatusCode::NO_CONTENT)
+            }
             Method::GET if q.has("versions") && q.only(VERSION_LIST_PARAMS) => list_object_versions(st, bucket, &q).await,
             Method::GET if q.has("uploads") && q.only(UPLOAD_LIST_PARAMS) => list_uploads(st, bucket, &q).await,
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q).await,
@@ -402,6 +418,21 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q).await,
         Method::GET if q.has("attributes") && q.only(&["attributes", "versionId"]) => object_attributes(st, bucket, key, &q, &h).await,
+        Method::GET if q.has("tagging") && q.only(&["tagging", "versionId"]) => {
+            let version = version_param(&q)?;
+            let (meta, _, _) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
+            let res = Response::builder().header(header::CONTENT_TYPE, "application/xml").header("x-amz-version-id", meta.version_id());
+            Ok(res.body(full(tagging_xml(&meta.tags)))?)
+        }
+        Method::PUT | Method::DELETE if q.has("tagging") && q.only(&["tagging", "versionId"]) => {
+            let version = version_param(&q)?;
+            let (tags, code) = match method {
+                Method::PUT => (read_tagging(payload, 10).await?, StatusCode::OK),
+                _ => (Vec::new(), StatusCode::NO_CONTENT),
+            };
+            let id = st.store.update_version(&bucket, &key, version, VersionChange::Tags(tags)).await?;
+            Ok(Response::builder().status(code).header("x-amz-version-id", id).body(empty())?)
+        }
         Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload).await,
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
             get_object(st, bucket, key, &h, &q, method == Method::HEAD).await
@@ -628,7 +659,7 @@ async fn put_versioning(st: &State, bucket: String, mut payload: Payload) -> Res
     if xml_tags(&body, "MfaDelete").first().is_some_and(|m| m.trim() == "Enabled") {
         return Err(S3Error::not_implemented());
     }
-    st.store.set_versioning(&bucket, versioning).await?;
+    st.store.update_bucket(&bucket, BucketChange::Versioning(versioning)).await?;
     status(StatusCode::OK)
 }
 
@@ -704,6 +735,52 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query) -> Result<R
     }
     x += "</ListVersionsResult>";
     xml(x)
+}
+
+fn invalid_tag(m: &str) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidTag", m)
+}
+
+fn valid_tags(mut tags: Tags, max: usize) -> Result<Tags, S3Error> {
+    if tags.len() > max {
+        return Err(invalid_tag(&format!("Object tags cannot be greater than {max}")));
+    }
+    if tags.iter().any(|(k, v)| k.is_empty() || k.chars().count() > 128 || v.chars().count() > 256) {
+        return Err(invalid_tag("The TagKey or TagValue you have provided is invalid"));
+    }
+    tags.sort();
+    if tags.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(invalid_tag("Cannot provide multiple Tags with the same key"));
+    }
+    Ok(tags)
+}
+
+/// Tags from the `x-amz-tagging` header, which is URL-query encoded: `k1=v1&k2`.
+fn header_tags(h: &HeaderMap) -> Result<Tags, S3Error> {
+    let Some(v) = h.get("x-amz-tagging") else { return Ok(Vec::new()) };
+    let raw = v.to_str().map_err(|_| invalid_tag("Invalid x-amz-tagging header"))?;
+    valid_tags(auth::decode_query(&raw.replace('+', "%20")), 10)
+}
+
+async fn read_tagging(mut payload: Payload, max: usize) -> Result<Tags, S3Error> {
+    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    let mut tags = Vec::new();
+    for t in xml_tags(&body, "Tag") {
+        let field = |name| xml_tags(t, name).first().map(|v| xml_unescape(v)).transpose();
+        tags.push((field("Key")?.ok_or_else(S3Error::malformed_xml)?, field("Value")?.unwrap_or_default()));
+    }
+    valid_tags(tags, max)
+}
+
+fn tagging_xml(tags: &Tags) -> String {
+    let mut x = format!("{XML_DECL}<Tagging{XMLNS}><TagSet>");
+    for (k, v) in tags {
+        x += "<Tag>";
+        tag(&mut x, "Key", k);
+        tag(&mut x, "Value", v);
+        x += "</Tag>";
+    }
+    x + "</TagSet></Tagging>"
 }
 
 fn stored_headers(h: &HeaderMap) -> Vec<(String, String)> {
@@ -844,7 +921,7 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), ..ObjectMeta::new(seq, stored_headers(h)) };
+    let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), tags: header_tags(h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
     let (old, version_id) = match data {
         Received::Small(body) => {
             meta.size = body.len() as u64;
@@ -953,7 +1030,12 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
     preconditions(h, "x-amz-copy-source-", &src)?;
     let seq = st.store.next_seq();
     let headers = if replace { stored_headers(h) } else { src.headers.clone() };
-    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), ..ObjectMeta::new(seq, headers) };
+    let tags = match h.get("x-amz-tagging-directive").map(|v| v.as_bytes()) {
+        None | Some(b"COPY") => src.tags.clone(),
+        Some(b"REPLACE") => header_tags(h)?,
+        Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
+    };
+    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, ..ObjectMeta::new(seq, headers) };
     let mtime = meta.mtime;
     let (old, version_id) = match body {
         Some(body) => st.store.put(&bucket, &key, meta, Some(&body), Expect::default()).await?,
@@ -1049,6 +1131,9 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     }
     if versioned {
         res = res.header("x-amz-version-id", meta.version_id());
+    }
+    if !meta.tags.is_empty() {
+        res = res.header("x-amz-tagging-count", meta.tags.len());
     }
     // `headers_mut` is None if a stored header was invalid; `body` below reports that.
     if let Some(headers) = res.headers_mut() {
@@ -1180,7 +1265,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
         a => a.map(|a| (a, full_object)),
     };
     let (b, k) = (bucket.clone(), key.clone());
-    let id = st.store.create_upload(&b, &k, headers, checksum).await?;
+    let id = st.store.create_upload(&b, &k, headers, header_tags(h)?, checksum).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
@@ -1481,6 +1566,19 @@ mod tests {
         assert_eq!(parse_range("bytes=0-1,5-6", 100).unwrap(), None);
         assert!(parse_range("bytes=100-", 100).is_err());
         assert!(parse_range("bytes=-5", 0).is_err());
+    }
+
+    #[test]
+    fn tags() {
+        let mut h = HeaderMap::new();
+        h.insert("x-amz-tagging", "foo=bar&bar&a%20b=c+d".parse().unwrap());
+        let pairs = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert_eq!(header_tags(&h).unwrap(), pairs(&[("a b", "c d"), ("bar", ""), ("foo", "bar")]));
+        let many = (0..11).map(|i| (i.to_string(), String::new())).collect();
+        assert_eq!(valid_tags(many, 10).unwrap_err().code, "InvalidTag");
+        assert!(valid_tags(pairs(&[("k", "1"), ("k", "2")]), 10).is_err(), "duplicate keys");
+        assert!(valid_tags(pairs(&[(&"k".repeat(129), "")]), 10).is_err());
+        assert!(valid_tags(pairs(&[("k", &"é".repeat(256))]), 10).is_ok(), "limits count characters");
     }
 
     #[test]
