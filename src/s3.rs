@@ -31,7 +31,10 @@ use tokio::{
 use crate::{
     auth::{self, Credentials, PATH, Payload},
     checksum::{Algo, Checksum, Crc32c},
-    store::{self, Blob, BucketChange, Expect, INLINE_MAX, ObjectMeta, Part, Store, Tags, VersionChange, VersionEntry, VersionRef, Versioning},
+    store::{
+        self, Blob, BucketChange, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
+        VersionRef, Versioning,
+    },
 };
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
@@ -52,7 +55,7 @@ const OWNER: &str = "<Owner><ID>objelith</ID><DisplayName>objelith</DisplayName>
 #[derive(Debug, Clone)]
 pub struct S3Error {
     status: StatusCode,
-    code: &'static str,
+    pub(crate) code: &'static str,
     message: String,
     headers: Vec<(&'static str, String)>,
 }
@@ -82,6 +85,15 @@ impl S3Error {
     }
     pub fn bucket_exists() -> Self {
         Self::new(StatusCode::CONFLICT, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it.")
+    }
+    pub fn access_denied() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "AccessDenied", "Access Denied")
+    }
+    pub fn invalid_bucket_state(message: &str) -> Self {
+        Self::new(StatusCode::CONFLICT, "InvalidBucketState", message)
+    }
+    pub fn invalid_request(message: &str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "InvalidRequest", message)
     }
     pub fn bucket_not_empty() -> Self {
         Self::new(StatusCode::CONFLICT, "BucketNotEmpty", "The bucket you tried to delete is not empty")
@@ -357,7 +369,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     let (method, uri, h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     let mode = auth::verify(&st.creds, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)?;
-    let payload = Payload::new(body.boxed_unsync(), mode, &h)?;
+    let mut payload = Payload::new(body.boxed_unsync(), mode, &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
         .decode_utf8()
@@ -377,7 +389,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     if key.is_empty() {
         return match method {
-            Method::PUT if q.0.is_empty() => create_bucket(st, bucket).await,
+            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h).await,
             Method::DELETE if q.0.is_empty() => st.store.delete_bucket(&bucket).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::HEAD if q.0.is_empty() => db(st, move |s| s.bucket(&bucket)).await.and_then(|_| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
@@ -405,7 +417,9 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Method::GET if q.has("versions") && q.only(VERSION_LIST_PARAMS) => list_object_versions(st, bucket, &q).await,
             Method::GET if q.has("uploads") && q.only(UPLOAD_LIST_PARAMS) => list_uploads(st, bucket, &q).await,
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q).await,
-            Method::POST if q.has("delete") => delete_objects(st, bucket, payload).await,
+            Method::POST if q.has("delete") => delete_objects(st, bucket, &h, payload).await,
+            Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
+            Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, payload).await,
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -423,6 +437,35 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             let (meta, _, _) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
             let res = Response::builder().header(header::CONTENT_TYPE, "application/xml").header("x-amz-version-id", meta.version_id());
             Ok(res.body(full(tagging_xml(&meta.tags)))?)
+        }
+        Method::GET if q.has("retention") && q.only(&["retention", "versionId"]) => {
+            let version = version_param(&q)?;
+            let (meta, _, _) = db(st, move |s| lock_enabled(s, &bucket).and_then(|()| s.get(&bucket, &key, version, false))).await?;
+            let r = meta.retention.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchObjectLockConfiguration", "The specified object does not have a ObjectLock configuration"))?;
+            xml(format!("{XML_DECL}<Retention{XMLNS}><Mode>{}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>", lock_mode_name(r.mode), iso8601(r.until)))
+        }
+        Method::GET if q.has("legal-hold") && q.only(&["legal-hold", "versionId"]) => {
+            let version = version_param(&q)?;
+            let (meta, _, _) = db(st, move |s| lock_enabled(s, &bucket).and_then(|()| s.get(&bucket, &key, version, false))).await?;
+            xml(format!("{XML_DECL}<LegalHold{XMLNS}><Status>{}</Status></LegalHold>", if meta.legal_hold { "ON" } else { "OFF" }))
+        }
+        Method::PUT if (q.has("retention") || q.has("legal-hold")) && q.0.iter().all(|(k, _)| ["retention", "legal-hold", "versionId"].contains(&k.as_str())) => {
+            let version = version_param(&q)?;
+            let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+            let field = |name| xml_tags(&body, name).first().map(|v| v.trim().to_owned());
+            let change = if q.has("retention") {
+                let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
+                let until = field("RetainUntilDate").and_then(|d| parse_iso8601(&d)).ok_or_else(S3Error::malformed_xml)? * 1000;
+                VersionChange::Retention { retention: Retention { mode, until }, bypass: bypass_governance(&h), now: unix_ms() }
+            } else {
+                match field("Status").as_deref() {
+                    Some("ON") => VersionChange::LegalHold(true),
+                    Some("OFF") => VersionChange::LegalHold(false),
+                    _ => return Err(S3Error::malformed_xml()),
+                }
+            };
+            let id = st.store.update_version(&bucket, &key, version, change).await?;
+            Ok(Response::builder().header("x-amz-version-id", id).body(empty())?)
         }
         Method::PUT | Method::DELETE if q.has("tagging") && q.only(&["tagging", "versionId"]) => {
             let version = version_param(&q)?;
@@ -446,7 +489,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         Method::DELETE if q.only(&["versionId"]) => {
             let (version, expect) = (version_param(&q)?, expect(&h)?);
             let seq = st.store.next_seq();
-            let target = store::DeleteTarget { key, version, seq, expect };
+            let target = store::DeleteTarget { key, version, seq, expect, bypass_governance: bypass_governance(&h) };
             let deleted = st.store.delete(&bucket, vec![target]).await?.pop().expect("one result per target")?;
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
@@ -487,12 +530,13 @@ fn valid_bucket_name(b: &str) -> bool {
         && b.parse::<std::net::Ipv4Addr>().is_err()
 }
 
-async fn create_bucket(st: &State, bucket: String) -> Result<Response<Body>, S3Error> {
+async fn create_bucket(st: &State, bucket: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     if !valid_bucket_name(&bucket) {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidBucketName", "The specified bucket is not valid."));
     }
     let location = format!("/{bucket}");
-    st.store.create_bucket(&bucket).await?;
+    let object_lock = h.get("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
+    st.store.create_bucket(&bucket, object_lock).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
@@ -574,7 +618,8 @@ async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<
     xml(x)
 }
 
-async fn delete_objects(st: &State, bucket: String, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+async fn delete_objects(st: &State, bucket: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+    let bypass = bypass_governance(h);
     let body = String::from_utf8(payload.read_all(2 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
     let mut targets = Vec::new();
@@ -592,7 +637,7 @@ async fn delete_objects(st: &State, bucket: String, mut payload: Payload) -> Res
             size: field("Size")?.map(|n| n.parse().map_err(|_| S3Error::malformed_xml())).transpose()?,
             ..Expect::default()
         };
-        targets.push(store::DeleteTarget { key, version, seq: st.store.next_seq(), expect });
+        targets.push(store::DeleteTarget { key, version, seq: st.store.next_seq(), expect, bypass_governance: bypass });
     }
     if targets.is_empty() || targets.len() > 1000 {
         return Err(S3Error::malformed_xml());
@@ -660,6 +705,90 @@ async fn put_versioning(st: &State, bucket: String, mut payload: Payload) -> Res
         return Err(S3Error::not_implemented());
     }
     st.store.update_bucket(&bucket, BucketChange::Versioning(versioning)).await?;
+    status(StatusCode::OK)
+}
+
+fn lock_mode_name(m: LockMode) -> &'static str {
+    match m {
+        LockMode::Governance => "GOVERNANCE",
+        LockMode::Compliance => "COMPLIANCE",
+    }
+}
+
+fn parse_lock_mode(s: &str) -> Option<LockMode> {
+    match s {
+        "GOVERNANCE" => Some(LockMode::Governance),
+        "COMPLIANCE" => Some(LockMode::Compliance),
+        _ => None,
+    }
+}
+
+fn bypass_governance(h: &HeaderMap) -> bool {
+    h.get("x-amz-bypass-governance-retention").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
+}
+
+fn lock_enabled(s: &Store, bucket: &str) -> Result<(), S3Error> {
+    match s.bucket(bucket)?.object_lock {
+        true => Ok(()),
+        false => Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration")),
+    }
+}
+
+fn lock_headers(h: &HeaderMap) -> Result<(Option<Retention>, bool), S3Error> {
+    let get = |name| h.get(name).map(|v| v.to_str().map_err(|_| S3Error::invalid_argument("Invalid object lock header")));
+    let retention = match (get("x-amz-object-lock-mode").transpose()?, get("x-amz-object-lock-retain-until-date").transpose()?) {
+        (None, None) => None,
+        (Some(mode), Some(until)) => Some(Retention {
+            mode: parse_lock_mode(mode).ok_or_else(|| S3Error::invalid_argument("Unknown wormMode directive."))?,
+            until: parse_iso8601(until).ok_or_else(|| S3Error::invalid_argument("Invalid retain-until date"))? * 1000,
+        }),
+        _ => return Err(S3Error::invalid_argument("x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied")),
+    };
+    let legal_hold = match get("x-amz-object-lock-legal-hold").transpose()? {
+        None | Some("OFF") => false,
+        Some("ON") => true,
+        Some(_) => return Err(S3Error::invalid_argument("Legal Hold must be either of 'ON' or 'OFF'")),
+    };
+    Ok((retention, legal_hold))
+}
+
+async fn get_object_lock(st: &State, bucket: String) -> Result<Response<Body>, S3Error> {
+    let meta = db(st, move |s| s.bucket(&bucket)).await?;
+    if !meta.object_lock {
+        return Err(S3Error::new(StatusCode::NOT_FOUND, "ObjectLockConfigurationNotFoundError", "Object Lock configuration does not exist for this bucket"));
+    }
+    let mut x = format!("{XML_DECL}<ObjectLockConfiguration{XMLNS}><ObjectLockEnabled>Enabled</ObjectLockEnabled>");
+    if let Some(d) = meta.default_retention {
+        let period = match d.period {
+            Period::Days(n) => format!("<Days>{n}</Days>"),
+            Period::Years(n) => format!("<Years>{n}</Years>"),
+        };
+        x += &format!("<Rule><DefaultRetention><Mode>{}</Mode>{period}</DefaultRetention></Rule>", lock_mode_name(d.mode));
+    }
+    xml(x + "</ObjectLockConfiguration>")
+}
+
+async fn put_object_lock(st: &State, bucket: String, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    let field = |name| xml_tags(&body, name).first().map(|v| v.trim().to_owned());
+    if field("ObjectLockEnabled").as_deref() != Some("Enabled") {
+        return Err(S3Error::malformed_xml());
+    }
+    let default = match xml_tags(&body, "DefaultRetention").first() {
+        None => None,
+        Some(_) => {
+            let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
+            let invalid = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRetentionPeriod", "The retention period must be a positive integer");
+            let number = |s: String| s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(invalid);
+            let period = match (field("Days"), field("Years")) {
+                (Some(d), None) => Period::Days(number(d)?),
+                (None, Some(y)) => Period::Years(number(y)?),
+                _ => return Err(S3Error::malformed_xml()),
+            };
+            Some(DefaultRetention { mode, period })
+        }
+    };
+    st.store.update_bucket(&bucket, BucketChange::ObjectLock(default)).await?;
     status(StatusCode::OK)
 }
 
@@ -917,11 +1046,12 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let b = bucket.clone();
     db(st, move |s| s.bucket(&b)).await?; // fail before receiving the body
     let expect = expect(h)?;
+    let (retention, legal_hold) = lock_headers(h)?;
     let (data, md5) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?).await?;
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), tags: header_tags(h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
+    let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, ..ObjectMeta::new(seq, stored_headers(h)) };
     let (old, version_id) = match data {
         Received::Small(body) => {
             meta.size = body.len() as u64;
@@ -1135,6 +1265,12 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     if !meta.tags.is_empty() {
         res = res.header("x-amz-tagging-count", meta.tags.len());
     }
+    if let Some(r) = &meta.retention {
+        res = res.header("x-amz-object-lock-mode", lock_mode_name(r.mode)).header("x-amz-object-lock-retain-until-date", iso8601(r.until));
+    }
+    if meta.legal_hold {
+        res = res.header("x-amz-object-lock-legal-hold", "ON");
+    }
     // `headers_mut` is None if a stored header was invalid; `body` below reports that.
     if let Some(headers) = res.headers_mut() {
         for (k, v) in q.0.iter().filter(|(k, _)| k.starts_with("response-")) {
@@ -1265,7 +1401,9 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
         a => a.map(|a| (a, full_object)),
     };
     let (b, k) = (bucket.clone(), key.clone());
-    let id = st.store.create_upload(&b, &k, headers, header_tags(h)?, checksum).await?;
+    let (retention, legal_hold) = lock_headers(h)?;
+    let upload = store::Upload { bucket: b, key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum };
+    let id = st.store.create_upload(upload).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);

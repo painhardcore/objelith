@@ -48,7 +48,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 7;
+const FORMAT_VERSION: u64 = 8;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -93,6 +93,56 @@ pub struct BucketMeta {
     pub created: i64,
     pub versioning: Versioning,
     pub tags: Tags,
+    /// Object lock: versions can carry retention and legal holds. Implies versioning.
+    pub object_lock: bool,
+    pub default_retention: Option<DefaultRetention>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum LockMode {
+    /// Users with the bypass permission can shorten or remove the retention.
+    Governance,
+    /// Nobody can shorten or remove the retention.
+    Compliance,
+}
+
+/// Until when a version cannot be deleted, overwritten or have its retention weakened.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Retention {
+    pub mode: LockMode,
+    /// Unix milliseconds.
+    pub until: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Period {
+    Days(u32),
+    Years(u32),
+}
+
+/// The retention a lock-enabled bucket gives new versions that ask for none.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DefaultRetention {
+    pub mode: LockMode,
+    pub period: Period,
+}
+
+impl DefaultRetention {
+    fn from(&self, mtime: i64) -> Retention {
+        // A year is 365 days; leap days only matter at the end of multi-year periods.
+        let days = match self.period {
+            Period::Days(d) => i64::from(d),
+            Period::Years(y) => i64::from(y) * 365,
+        };
+        Retention { mode: self.mode, until: mtime + days * 86_400_000 }
+    }
+}
+
+impl ObjectMeta {
+    /// Whether deleting this version, or weakening its retention, is refused at time `now`.
+    fn locked(&self, bypass_governance: bool, now: i64) -> bool {
+        self.legal_hold || self.retention.as_ref().is_some_and(|r| r.until > now && (r.mode == LockMode::Compliance || !bypass_governance))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,11 +150,16 @@ pub enum BucketChange {
     /// Versioning can be enabled or suspended, never turned back off.
     Versioning(Versioning),
     Tags(Tags),
+    /// Enables object lock, with this default retention.
+    ObjectLock(Option<DefaultRetention>),
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum VersionChange {
     Tags(Tags),
+    /// Shortening or removing an active retention needs GOVERNANCE mode and `bypass`.
+    Retention { retention: Retention, bypass: bool, now: i64 },
+    LegalHold(bool),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -121,6 +176,8 @@ pub struct ObjectMeta {
     /// Content-Type, Cache-Control, x-amz-meta-*, ... returned verbatim on GET/HEAD.
     pub headers: Vec<(String, String)>,
     pub tags: Tags,
+    pub retention: Option<Retention>,
+    pub legal_hold: bool,
     pub data: Data,
     /// The additional checksum the client sent or asked for, if any.
     pub checksum: Option<Checksum>,
@@ -139,7 +196,7 @@ pub enum Data {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
     }
 
     pub fn blobs(&self) -> &[Blob] {
@@ -192,6 +249,8 @@ pub struct Upload {
     pub key: String,
     pub headers: Vec<(String, String)>,
     pub tags: Tags,
+    pub retention: Option<Retention>,
+    pub legal_hold: bool,
     pub created: i64,
     /// The checksum algorithm every part carries, and whether the object gets a FULL_OBJECT
     /// checksum (CRCs only) rather than a COMPOSITE one.
@@ -216,7 +275,7 @@ pub struct Listing {
 }
 
 pub enum VersionEntry {
-    Version { key: String, meta: ObjectMeta, latest: bool },
+    Version { key: String, meta: Box<ObjectMeta>, latest: bool },
     Prefix(String),
 }
 
@@ -341,7 +400,7 @@ fn find_version(objs: &impl ReadableTable<(&'static str, &'static str), &'static
 }
 
 enum Item {
-    Key(String, ObjectMeta),
+    Key(String, Box<ObjectMeta>),
     Prefix(String),
 }
 
@@ -391,7 +450,7 @@ fn walk(
                 skip = Some(cp);
                 break;
             }
-            if !visit(Item::Key(key.to_owned(), meta))? {
+            if !visit(Item::Key(key.to_owned(), Box::new(meta)))? {
                 return Ok(());
             }
         }
@@ -471,8 +530,9 @@ impl Store {
         self.submit(op, body)?.await.map_err(|_| stopped())?
     }
 
-    pub async fn create_bucket(&self, bucket: &str) -> Result<(), S3Error> {
-        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms() }, None).await.map(drop)
+    /// With `object_lock`, the bucket starts versioned and lock-enabled.
+    pub async fn create_bucket(&self, bucket: &str, object_lock: bool) -> Result<(), S3Error> {
+        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms(), object_lock }, None).await.map(drop)
     }
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<(), S3Error> {
@@ -505,13 +565,12 @@ impl Store {
 
     /// Deletes keys or versions of a bucket. Client errors come per target.
     pub async fn delete(&self, bucket: &str, targets: Vec<DeleteTarget>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
-        let Outcome::Deleted(results) = self.run(Op::Delete { bucket: bucket.to_owned(), targets }, None).await? else { unreachable!("deletes report deletions") };
+        let Outcome::Deleted(results) = self.run(Op::Delete { bucket: bucket.to_owned(), targets, now: unix_ms() }, None).await? else { unreachable!("deletes report deletions") };
         Ok(results)
     }
 
-    pub async fn create_upload(&self, bucket: &str, key: &str, headers: Vec<(String, String)>, tags: Tags, checksum: Option<(Algo, bool)>) -> Result<String, S3Error> {
+    pub async fn create_upload(&self, upload: Upload) -> Result<String, S3Error> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let upload = Upload { bucket: bucket.to_owned(), key: key.to_owned(), headers, tags, created: unix_ms(), checksum };
         self.run(Op::CreateUpload { id: id.clone(), upload }, None).await?;
         Ok(id)
     }
@@ -620,7 +679,7 @@ impl Store {
             match item {
                 Item::Key(key, meta) => {
                     out.last = Some(key.clone());
-                    out.objects.push((key, meta));
+                    out.objects.push((key, *meta));
                 }
                 Item::Prefix(cp) => {
                     out.last = Some(cp.clone());
@@ -668,7 +727,7 @@ impl Store {
                 }
                 Item::Key(key, meta) => (key, meta),
             };
-            let all = std::iter::once(latest).chain(older_in(&versions, bucket, &key)?);
+            let all = std::iter::once(latest).chain(older_in(&versions, bucket, &key)?.into_iter().map(Box::new));
             for (i, meta) in all.enumerate() {
                 if key == key_marker && resume_below.is_some_and(|below| meta.seq >= below) {
                     continue;
@@ -817,13 +876,14 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 /// enum an op carries, or existing logs and snapshots stop decoding.
 #[derive(Serialize, Deserialize)]
 enum Op {
-    CreateBucket { bucket: String, created: i64 },
+    CreateBucket { bucket: String, created: i64, object_lock: bool },
     DeleteBucket { bucket: String },
     UpdateBucket { bucket: String, change: BucketChange },
     UpdateVersion { bucket: String, key: String, version: Option<VersionRef>, change: VersionChange },
     /// A new version; if its data is `Data::Segment`, its body is in the op's own record.
     Put { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
-    Delete { bucket: String, targets: Vec<DeleteTarget> },
+    /// `now` decides whether retention periods have passed.
+    Delete { bucket: String, targets: Vec<DeleteTarget>, now: i64 },
     CreateUpload { id: String, upload: Upload },
     PutPart { id: String, bucket: String, key: String, number: u32, part: Part },
     CompleteUpload { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want: Option<String>, seq: u64, expect: Expect },
@@ -840,6 +900,8 @@ pub struct DeleteTarget {
     pub version: Option<VersionRef>,
     pub seq: u64,
     pub expect: Expect,
+    /// x-amz-bypass-governance-retention: GOVERNANCE retention does not protect the version.
+    pub bypass_governance: bool,
 }
 
 enum Outcome {
@@ -868,7 +930,7 @@ impl Outcome {
 /// client error before its first write, so a failed op changes nothing.
 fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error> {
     Ok(match op {
-        Op::CreateBucket { bucket, created } => create_bucket(tx, &bucket, created).map(|()| Outcome::Done)?,
+        Op::CreateBucket { bucket, created, object_lock } => create_bucket(tx, &bucket, created, object_lock).map(|()| Outcome::Done)?,
         Op::DeleteBucket { bucket } => delete_bucket(tx, &bucket).map(|()| Outcome::Done)?,
         Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
         Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
@@ -879,10 +941,10 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             let (garbage, version_id) = put(tx, &bucket, &key, meta, &expect)?;
             Outcome::Put(garbage, version_id)
         }
-        Op::Delete { bucket, targets } => {
+        Op::Delete { bucket, targets, now } => {
             let mut results = Vec::with_capacity(targets.len());
             for t in targets {
-                match delete(tx, &bucket, &t.key, t.version, t.seq, &t.expect) {
+                match delete(tx, &bucket, &t.key, t.version, t.seq, &t.expect, t.bypass_governance, now) {
                     Err(e) if e.is_internal() => return Err(e),
                     r => results.push(r),
                 }
@@ -1033,12 +1095,18 @@ fn retire(tx: &WriteTransaction, seg: u64) -> Result<bool, S3Error> {
     Ok(true)
 }
 
-fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64) -> Result<(), S3Error> {
+fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock: bool) -> Result<(), S3Error> {
     let mut t = tx.open_table(BUCKETS)?;
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
     }
-    t.insert(bucket, encode(&BucketMeta { created, versioning: Versioning::Unversioned, tags: Vec::new() })?.as_slice())?;
+    t.insert(bucket, encode(&BucketMeta {
+        created,
+        versioning: if object_lock { Versioning::Enabled } else { Versioning::Unversioned },
+        tags: Vec::new(),
+        object_lock,
+        default_retention: None,
+    })?.as_slice())?;
     Ok(())
 }
 
@@ -1057,15 +1125,25 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
 fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
     let mut meta = require_bucket(tx, bucket)?;
     match change {
+        BucketChange::Versioning(v) if v != Versioning::Enabled && meta.object_lock => {
+            return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended on a bucket with object lock"));
+        }
         BucketChange::Versioning(v) => meta.versioning = v,
         BucketChange::Tags(t) => meta.tags = t,
+        BucketChange::ObjectLock(_) if meta.versioning != Versioning::Enabled => {
+            return Err(S3Error::invalid_bucket_state("Object lock needs versioning enabled"));
+        }
+        BucketChange::ObjectLock(d) => (meta.object_lock, meta.default_retention) = (true, d),
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
 }
 
 fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, change: VersionChange) -> Result<String, S3Error> {
-    require_bucket(tx, bucket)?;
+    let object_lock = require_bucket(tx, bucket)?.object_lock;
+    if !object_lock && !matches!(change, VersionChange::Tags(_)) {
+        return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
+    }
     let latest = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
     let mut meta = match version {
         None => latest.clone().filter(|m| !m.delete_marker).ok_or_else(S3Error::no_such_key)?,
@@ -1076,6 +1154,15 @@ fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Optio
     }
     match change {
         VersionChange::Tags(t) => meta.tags = t,
+        VersionChange::Retention { retention, bypass, now } => {
+            let weaker = meta.retention.as_ref().is_some_and(|old| old.mode != retention.mode || retention.until < old.until);
+            // A legal hold does not stop retention changes.
+            if weaker && (ObjectMeta { legal_hold: false, ..meta.clone() }).locked(bypass, now) {
+                return Err(S3Error::access_denied());
+            }
+            meta.retention = Some(retention);
+        }
+        VersionChange::LegalHold(on) => meta.legal_hold = on,
     }
     if latest.is_some_and(|l| l.seq == meta.seq) {
         set_latest(tx, bucket, key, &meta)?;
@@ -1086,7 +1173,14 @@ fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Optio
 }
 
 fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
-    let versioning = require_bucket(tx, bucket)?.versioning;
+    let b = require_bucket(tx, bucket)?;
+    let versioning = b.versioning;
+    if (meta.retention.is_some() || meta.legal_hold) && !b.object_lock {
+        return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
+    }
+    if meta.retention.is_none() {
+        meta.retention = b.default_retention.map(|d| d.from(meta.mtime));
+    }
     expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
     let garbage = add_version(tx, bucket, key, &meta)?;
@@ -1096,8 +1190,16 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
 /// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
 /// adding a delete marker (with sequence number `seq`) otherwise. With conditions, the target
 /// must meet them, and a missing target makes the delete a no-op.
-fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect) -> Result<Deleted, S3Error> {
-    let versioning = require_bucket(tx, bucket)?.versioning;
+#[allow(clippy::too_many_arguments)]
+fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect, bypass: bool, now: i64) -> Result<Deleted, S3Error> {
+    let b = require_bucket(tx, bucket)?;
+    let versioning = b.versioning;
+    // Object lock protects versions; deletes without a version only add a delete marker.
+    if let (true, Some(v)) = (b.object_lock, version)
+        && find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, v)?.is_some_and(|m| m.locked(bypass, now))
+    {
+        return Err(S3Error::access_denied());
+    }
     if !expect.is_empty() {
         let target = match version {
             Some(v) => find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, v)?,
@@ -1244,7 +1346,7 @@ fn complete_upload(
         return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, ..ObjectMeta::new(seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
@@ -1415,7 +1517,7 @@ mod tests {
     }
 
     async fn delete_one(store: &Store, key: &str, version: Option<VersionRef>) -> Deleted {
-        let target = DeleteTarget { key: key.to_owned(), version, seq: store.next_seq(), expect: Expect::default() };
+        let target = DeleteTarget { key: key.to_owned(), version, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
         store.delete("b", vec![target]).await.unwrap().pop().unwrap().unwrap()
     }
 
@@ -1426,7 +1528,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn batched_writes_fail_independently() {
         let (dir, store) = temp_store();
-        store.create_bucket("b").await.unwrap();
+        store.create_bucket("b", false).await.unwrap();
 
         // Every 10th write targets a missing bucket; the others share its batches and must land.
         let writes: Vec<_> = (0..200)
@@ -1447,7 +1549,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_reclaims_overwritten_records() {
         let (dir, store) = temp_store();
-        store.create_bucket("b").await.unwrap();
+        store.create_bucket("b", false).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
         // ~200 KiB of records over 64 KiB test segments, then overwrite 9 in 10 objects.
@@ -1474,7 +1576,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_moves_older_versions() {
         let (dir, store) = temp_store();
-        store.create_bucket("b").await.unwrap();
+        store.create_bucket("b", false).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
@@ -1504,7 +1606,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn versioning_lifecycle() {
         let (dir, store) = temp_store();
-        store.create_bucket("b").await.unwrap();
+        store.create_bucket("b", false).await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
@@ -1543,6 +1645,38 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn object_lock_protects_versions() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", true).await.unwrap();
+        let until = unix_ms() + 3_600_000;
+        let put = |mode| {
+            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, retention: Some(Retention { mode, until }), ..ObjectMeta::new(store.next_seq(), vec![]) };
+            store.put("b", "k", meta, Some(b"x"), Expect::default())
+        };
+        let delete = |v: &str, bypass| {
+            let target = DeleteTarget { key: "k".into(), version: VersionRef::parse(v), seq: store.next_seq(), expect: Expect::default(), bypass_governance: bypass };
+            store.delete("b", vec![target])
+        };
+        let governed = put(LockMode::Governance).await.unwrap().1.unwrap();
+        let compliant = put(LockMode::Compliance).await.unwrap().1.unwrap();
+
+        let code = |r: Vec<Result<Deleted, S3Error>>| r.into_iter().next().unwrap().map(drop).map_err(|e| e.code);
+        assert_eq!(code(delete(&governed, false).await.unwrap()), Err("AccessDenied"));
+        assert_eq!(code(delete(&compliant, true).await.unwrap()), Err("AccessDenied"), "bypass does not unlock COMPLIANCE");
+        let weaken = VersionChange::Retention { retention: Retention { mode: LockMode::Governance, until }, bypass: true, now: unix_ms() };
+        assert_eq!(store.update_version("b", "k", VersionRef::parse(&compliant), weaken).await.unwrap_err().code, "AccessDenied");
+        let extend = VersionChange::Retention { retention: Retention { mode: LockMode::Compliance, until: until + 1 }, bypass: false, now: unix_ms() };
+        store.update_version("b", "k", VersionRef::parse(&compliant), extend).await.unwrap();
+        // A delete without a version only adds a delete marker, which locks do not prevent.
+        let marker = DeleteTarget { key: "k".into(), version: None, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        assert!(store.delete("b", vec![marker]).await.unwrap()[0].as_ref().unwrap().delete_marker);
+        assert_eq!(code(delete(&governed, true).await.unwrap()), Ok(()));
+        let suspend = store.update_bucket("b", BucketChange::Versioning(Versioning::Suspended)).await;
+        assert_eq!(suspend.unwrap_err().code, "InvalidBucketState");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Copies the files a crash would leave: redb as of its last durable commit, the log as written.
     fn crash_copy(dir: &Path) -> PathBuf {
         let copy = dir.with_extension("crashed");
@@ -1558,7 +1692,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn replay_restores_acknowledged_writes() {
         let (dir, store) = temp_store();
-        store.create_bucket("b").await.unwrap();
+        store.create_bucket("b", false).await.unwrap();
         for i in 0..50 {
             put_small(&store, "b", format!("k{i:02}"), vec![i; 100]).await.unwrap();
         }
