@@ -1,0 +1,390 @@
+//! Bucket lifecycle rules: expiring current versions, noncurrent versions and delete markers,
+//! and aborting stale multipart uploads. A background task applies them through the store's
+//! ordinary logged deletes, so object lock and conditional logic apply unchanged.
+
+use std::{sync::LazyLock, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    s3::{S3Error, iso8601, parse_iso8601, tag, unix_ms, xml_tags, xml_unescape},
+    store::{DeleteTarget, Expect, ObjectMeta, Store, Tags, VersionEntry, VersionRef},
+};
+
+const DAY_MS: i64 = 86_400_000;
+
+/// How long a lifecycle "day" lasts. OBJELITH_LIFECYCLE_DAY_SECS shortens it for testing, like
+/// RGW's rgw_lc_debug_interval.
+static DAY: LazyLock<i64> = LazyLock::new(|| std::env::var("OBJELITH_LIFECYCLE_DAY_SECS").ok().and_then(|s| s.parse::<i64>().ok()).map_or(DAY_MS, |s| s * 1000));
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Filter {
+    pub prefix: String,
+    pub tags: Tags,
+    pub size_gt: Option<u64>,
+    pub size_lt: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub id: String,
+    pub enabled: bool,
+    pub filter: Filter,
+    /// The prefix came as a rule-level <Prefix>, not inside <Filter>; GET returns it the same way.
+    pub legacy_prefix: bool,
+    pub expire_days: Option<u32>,
+    /// Unix milliseconds.
+    pub expire_date: Option<i64>,
+    /// Remove delete markers that have no older versions left.
+    pub expired_delete_marker: bool,
+    pub noncurrent_days: Option<u32>,
+    /// Noncurrent versions to keep however old they are.
+    pub newer_noncurrent: Option<u32>,
+    pub abort_upload_days: Option<u32>,
+}
+
+impl Rule {
+    fn matches(&self, key: &str, meta: &ObjectMeta) -> bool {
+        let f = &self.filter;
+        self.enabled
+            && key.starts_with(&f.prefix)
+            && f.tags.iter().all(|t| meta.tags.contains(t))
+            && f.size_gt.is_none_or(|n| meta.size > n)
+            && f.size_lt.is_none_or(|n| meta.size < n)
+    }
+
+    fn expiry(&self, meta: &ObjectMeta, day: i64) -> Option<i64> {
+        match (self.expire_days, self.expire_date) {
+            (Some(d), _) => Some(after_days(meta.mtime, d, day)),
+            (None, date) => date,
+        }
+    }
+}
+
+/// `days` after `t`. Real days end at the next midnight UTC, as on S3.
+fn after_days(t: i64, days: u32, day: i64) -> i64 {
+    let t = t + i64::from(days) * day;
+    if day == DAY_MS { t.div_euclid(DAY_MS) * DAY_MS + if t.rem_euclid(DAY_MS) == 0 { 0 } else { DAY_MS } } else { t }
+}
+
+pub fn expiration_header(rules: &[Rule], key: &str, meta: &ObjectMeta) -> Option<String> {
+    let (at, id) = rules.iter().filter(|r| r.matches(key, meta)).filter_map(|r| Some((r.expiry(meta, DAY_MS)?, &r.id))).min()?;
+    Some(format!("expiry-date=\"{}\", rule-id=\"{id}\"", crate::s3::http_date(at)))
+}
+
+fn invalid(m: &str) -> S3Error {
+    S3Error::invalid_argument(m)
+}
+
+fn number<T: std::str::FromStr>(s: &str) -> Result<T, S3Error> {
+    s.trim().parse().map_err(|_| invalid("Invalid number in lifecycle configuration"))
+}
+
+fn first<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    xml_tags(xml, name).first().copied()
+}
+
+/// Parses a LifecycleConfiguration. Rules without an ID get `new_id()`.
+pub fn parse(xml: &str, mut new_id: impl FnMut() -> String) -> Result<Vec<Rule>, S3Error> {
+    let mut rules: Vec<Rule> = Vec::new();
+    for r in xml_tags(xml, "Rule") {
+        let id = first(r, "ID").map(xml_unescape).transpose()?.unwrap_or_else(&mut new_id);
+        if id.len() > 255 {
+            return Err(invalid("Rule ID must be at most 255 characters"));
+        }
+        if rules.iter().any(|o| o.id == id) {
+            return Err(invalid("Rule ID must be unique"));
+        }
+        let enabled = match first(r, "Status").map(str::trim) {
+            Some("Enabled") => true,
+            Some("Disabled") => false,
+            _ => return Err(S3Error::malformed_xml()),
+        };
+        let (filter, legacy_prefix) = match first(r, "Filter") {
+            Some(f) => {
+                let mut tags = Vec::new();
+                for t in xml_tags(f, "Tag") {
+                    tags.push((xml_unescape(first(t, "Key").ok_or_else(S3Error::malformed_xml)?)?, xml_unescape(first(t, "Value").unwrap_or(""))?));
+                }
+                let filter = Filter {
+                    prefix: first(f, "Prefix").map(xml_unescape).transpose()?.unwrap_or_default(),
+                    tags,
+                    size_gt: first(f, "ObjectSizeGreaterThan").map(number).transpose()?,
+                    size_lt: first(f, "ObjectSizeLessThan").map(number).transpose()?,
+                };
+                (filter, false)
+            }
+            None => (Filter { prefix: first(r, "Prefix").map(xml_unescape).transpose()?.unwrap_or_default(), ..Filter::default() }, true),
+        };
+        // S3 only takes dates at midnight UTC.
+        let date = |s: &str| parse_iso8601(s).map(|t| t * 1000).filter(|t| t % DAY_MS == 0).ok_or_else(|| invalid("Invalid date in lifecycle configuration"));
+        let days = |s: &str| number::<u32>(s).and_then(|d| if d == 0 { Err(invalid("Days must be a positive integer")) } else { Ok(d) });
+        if let Some(t) = xml_tags(r, "Transition").into_iter().chain(xml_tags(r, "NoncurrentVersionTransition")).next() {
+            first(t, "Date").map(date).transpose()?;
+            return Err(S3Error::not_implemented()); // there is a single storage class
+        }
+        let expiration = first(r, "Expiration").unwrap_or("");
+        let noncurrent = first(r, "NoncurrentVersionExpiration");
+        let rule = Rule {
+            id,
+            enabled,
+            filter,
+            legacy_prefix,
+            expire_days: first(expiration, "Days").map(days).transpose()?,
+            expire_date: first(expiration, "Date").map(date).transpose()?,
+            expired_delete_marker: first(expiration, "ExpiredObjectDeleteMarker").is_some_and(|v| v.trim() == "true"),
+            noncurrent_days: noncurrent.and_then(|n| first(n, "NoncurrentDays")).map(days).transpose()?,
+            newer_noncurrent: noncurrent.and_then(|n| first(n, "NewerNoncurrentVersions")).map(number).transpose()?,
+            abort_upload_days: first(r, "AbortIncompleteMultipartUpload").and_then(|a| first(a, "DaysAfterInitiation")).map(days).transpose()?,
+        };
+        if rule.expire_days.is_some() && rule.expire_date.is_some() {
+            return Err(S3Error::malformed_xml());
+        }
+        rules.push(rule);
+    }
+    if rules.is_empty() || rules.len() > 1000 {
+        return Err(S3Error::malformed_xml());
+    }
+    Ok(rules)
+}
+
+pub fn render(rules: &[Rule]) -> String {
+    let mut x = String::from("<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    for r in rules {
+        x += "<Rule>";
+        tag(&mut x, "ID", &r.id);
+        let f = &r.filter;
+        if r.legacy_prefix {
+            tag(&mut x, "Prefix", &f.prefix);
+        } else {
+            let mut conditions = String::new();
+            let mut count = 0;
+            if !f.prefix.is_empty() {
+                tag(&mut conditions, "Prefix", &f.prefix);
+                count += 1;
+            }
+            for (k, v) in &f.tags {
+                conditions += "<Tag>";
+                tag(&mut conditions, "Key", k);
+                tag(&mut conditions, "Value", v);
+                conditions += "</Tag>";
+                count += 1;
+            }
+            for (name, n) in [("ObjectSizeGreaterThan", f.size_gt), ("ObjectSizeLessThan", f.size_lt)] {
+                if let Some(n) = n {
+                    tag(&mut conditions, name, &n.to_string());
+                    count += 1;
+                }
+            }
+            x += &match count {
+                0 => "<Filter><Prefix></Prefix></Filter>".to_owned(),
+                1 => format!("<Filter>{conditions}</Filter>"),
+                _ => format!("<Filter><And>{conditions}</And></Filter>"),
+            };
+        }
+        tag(&mut x, "Status", if r.enabled { "Enabled" } else { "Disabled" });
+        if r.expire_days.is_some() || r.expire_date.is_some() || r.expired_delete_marker {
+            x += "<Expiration>";
+            if let Some(d) = r.expire_days {
+                tag(&mut x, "Days", &d.to_string());
+            }
+            if let Some(d) = r.expire_date {
+                tag(&mut x, "Date", &iso8601(d));
+            }
+            if r.expired_delete_marker {
+                tag(&mut x, "ExpiredObjectDeleteMarker", "true");
+            }
+            x += "</Expiration>";
+        }
+        if let Some(d) = r.noncurrent_days {
+            x += "<NoncurrentVersionExpiration>";
+            tag(&mut x, "NoncurrentDays", &d.to_string());
+            if let Some(n) = r.newer_noncurrent {
+                tag(&mut x, "NewerNoncurrentVersions", &n.to_string());
+            }
+            x += "</NoncurrentVersionExpiration>";
+        }
+        if let Some(d) = r.abort_upload_days {
+            x += &format!("<AbortIncompleteMultipartUpload><DaysAfterInitiation>{d}</DaysAfterInitiation></AbortIncompleteMultipartUpload>");
+        }
+        x += "</Rule>";
+    }
+    x + "</LifecycleConfiguration>"
+}
+
+#[derive(Debug, PartialEq)]
+enum Action {
+    /// Expire the current version: a delete marker in versioned buckets.
+    Current(String),
+    Version(String, VersionRef),
+    Abort(String, String),
+}
+
+pub async fn run(store: Store) {
+    let every = Duration::from_millis((*DAY / 10).clamp(1000, 3_600_000) as u64);
+    loop {
+        tokio::time::sleep(every).await;
+        if let Err(e) = apply_all(&store).await {
+            eprintln!("objelith: lifecycle: {e:?}");
+        }
+    }
+}
+
+async fn apply_all(store: &Store) -> Result<(), S3Error> {
+    let s = store.clone();
+    let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
+    for (bucket, _) in buckets {
+        let (s, b) = (store.clone(), bucket.clone());
+        let actions = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
+        let mut targets = Vec::new();
+        for a in actions {
+            let (key, version) = match a {
+                Action::Current(key) => (key, None),
+                Action::Version(key, v) => (key, Some(v)),
+                Action::Abort(id, key) => {
+                    match store.abort_upload(&id, &bucket, &key).await {
+                        Ok(garbage) => store.remove_blobs(&garbage),
+                        Err(e) if e.is_internal() => return Err(e),
+                        Err(_) => {} // completed or aborted meanwhile
+                    }
+                    continue;
+                }
+            };
+            targets.push(DeleteTarget { key, version, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false });
+        }
+        for batch in targets.chunks(1000) {
+            // Client errors, such as a locked version, leave that version alone.
+            for d in store.delete(&bucket, batch.to_vec()).await?.into_iter().flatten() {
+                store.remove_blobs(&d.garbage);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Everything in `bucket` that its rules expire at time `now`. Blocking.
+// Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
+fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S3Error> {
+    let rules = store.bucket(bucket)?.lifecycle;
+    let mut out = Vec::new();
+    if rules.is_empty() {
+        return Ok(out);
+    }
+    // Versions come newest first per key; a noncurrent version became noncurrent when the
+    // version above it was written.
+    let (mut key_marker, mut version_marker) = (String::new(), None);
+    let mut lone_marker: Option<(String, VersionRef)> = None;
+    let (mut noncurrent_index, mut successor_mtime) = (0u32, 0i64);
+    loop {
+        let page = store.list_versions(bucket, "", None, &key_marker, version_marker, 1000)?;
+        for e in &page.entries {
+            let VersionEntry::Version { key, meta, latest } = e else { continue };
+            if let Some((k, v)) = lone_marker.take()
+                && k != *key
+            {
+                out.push(Action::Version(k, v));
+            }
+            if *latest {
+                (noncurrent_index, successor_mtime) = (0, meta.mtime);
+                let rule_hits = rules.iter().filter(|r| r.matches(key, meta));
+                if meta.delete_marker {
+                    // Only removable once no older versions remain; decided at the next key.
+                    let expired = |r: &Rule| r.expired_delete_marker || r.expire_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
+                    if rules.iter().any(|r| r.enabled && key.starts_with(&r.filter.prefix) && expired(r)) {
+                        lone_marker = Some((key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id")));
+                    }
+                } else if rule_hits.filter_map(|r| r.expiry(meta, day)).any(|t| t <= now) {
+                    out.push(Action::Current(key.clone()));
+                }
+            } else {
+                noncurrent_index += 1;
+                let since = std::mem::replace(&mut successor_mtime, meta.mtime);
+                let expired = rules.iter().filter(|r| r.matches(key, meta)).any(|r| {
+                    r.noncurrent_days.is_some_and(|d| after_days(since, d, day) <= now) && noncurrent_index > r.newer_noncurrent.unwrap_or(0)
+                });
+                if expired {
+                    out.push(Action::Version(key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id")));
+                }
+            }
+        }
+        match page.entries.last() {
+            Some(VersionEntry::Version { key, meta, .. }) if page.truncated => {
+                key_marker = key.clone();
+                version_marker = VersionRef::parse(&meta.version_id());
+            }
+            _ => break,
+        }
+    }
+    out.extend(lone_marker.map(|(k, v)| Action::Version(k, v)));
+    for (id, up) in store.list_uploads(bucket, "")? {
+        let stale = rules.iter().any(|r| r.enabled && up.key.starts_with(&r.filter.prefix) && r.abort_upload_days.is_some_and(|d| after_days(up.created, d, day) <= now));
+        if stale {
+            out.push(Action::Abort(id, up.key));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_render_roundtrip() {
+        let xml = "<LifecycleConfiguration><Rule><ID>a</ID><Prefix>logs/</Prefix><Status>Enabled</Status><Expiration><Days>3</Days></Expiration></Rule>\
+                   <Rule><Filter><And><Prefix>p/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter><Status>Disabled</Status>\
+                   <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
+        let rules = parse(xml, || "generated".into()).unwrap();
+        assert_eq!(rules[0].filter.prefix, "logs/");
+        assert!(rules[0].legacy_prefix);
+        assert_eq!(rules[1].id, "generated");
+        assert_eq!(rules[1].filter.tags, [("k".into(), "v".into())]);
+        assert_eq!(parse(&render(&rules), || unreachable!()).unwrap(), rules);
+
+        let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new).unwrap_err().code;
+        assert_eq!(bad("<ID>x</ID><Status>On</Status>"), "MalformedXML");
+        assert_eq!(bad("<Status>Enabled</Status><Expiration><Days>0</Days></Expiration>"), "InvalidArgument");
+        assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>20200101</Date></Expiration>"), "InvalidArgument");
+        assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>1970-08-23T03:28:21Z</Date></Expiration>"), "InvalidArgument", "not midnight");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scan_finds_due_versions() {
+        use crate::store::{BucketChange, Versioning};
+        use md5::{Digest, Md5};
+        let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(&dir, 1 << 20).unwrap();
+        store.create_bucket("b", false).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        let put = |key: &'static str| {
+            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+            store.put("b", key, meta, Some(b"x"), Expect::default())
+        };
+        let mut versions = Vec::new();
+        for _ in 0..4 {
+            versions.push(put("logs/a").await.unwrap().1.unwrap());
+        }
+        put("keep/a").await.unwrap();
+        let xml = "<LifecycleConfiguration><Rule><ID>r</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>\
+                   <Expiration><Days>2</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays>\
+                   <NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
+        store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new).unwrap())).await.unwrap();
+
+        let day = 1000;
+        let at = |days: i64| due(&store, "b", unix_ms() + days * day, day).unwrap();
+        assert_eq!(at(0), []);
+        // After a day the two oldest noncurrent versions go; the newest noncurrent one is kept.
+        let v = |i: usize| Action::Version("logs/a".into(), VersionRef::parse(&versions[i]).unwrap());
+        assert_eq!(at(1), [v(1), v(0)]);
+        assert_eq!(at(3), [Action::Current("logs/a".into()), v(1), v(0)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn real_days_end_at_midnight() {
+        let noon = 10 * DAY_MS + DAY_MS / 2;
+        assert_eq!(after_days(noon, 1, DAY_MS), 12 * DAY_MS);
+        assert_eq!(after_days(10 * DAY_MS, 1, DAY_MS), 11 * DAY_MS);
+        assert_eq!(after_days(noon, 1, 10_000), noon + 10_000, "test days are not rounded");
+    }
+}

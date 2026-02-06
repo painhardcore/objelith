@@ -1,5 +1,6 @@
 mod auth;
 mod checksum;
+mod lifecycle;
 mod s3;
 mod segment;
 mod store;
@@ -22,6 +23,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
     let state = Arc::new(s3::State { store: store::Store::open(&dir, cache_mib << 20)?, creds, started });
+    tokio::spawn(lifecycle::run(state.store.clone()));
     let listener = TcpListener::bind(listen).await?;
     eprintln!("objelith: serving {} on {listen}", dir.display());
     loop {

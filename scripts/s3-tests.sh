@@ -18,7 +18,7 @@ fi
 
 user() { printf '[%s]\ndisplay_name = %s\nuser_id = %s\nemail = %s@example.com\naccess_key = testkey\nsecret_key = testsecret123\n%s\n' "$1" "$2" "$2" "$2" "${3:-}"; }
 {
-  printf '[DEFAULT]\nhost = 127.0.0.1\nport = %s\nis_secure = False\nssl_verify = False\n\n' "$PORT"
+  printf '[DEFAULT]\nhost = 127.0.0.1\nport = %s\nis_secure = False\nssl_verify = False\nlc_debug_interval = 10\n\n' "$PORT"
   printf '[fixtures]\nbucket prefix = s3t-{random}-\niam name prefix = s3-tests-\niam path prefix = /s3-tests/\n\n'
   user "s3 main" objelith "api_name = default"
   user "s3 alt" alt
@@ -29,12 +29,13 @@ user() { printf '[%s]\ndisplay_name = %s\nuser_id = %s\nemail = %s@example.com\n
 } > "$WORK/s3tests.conf"
 
 rm -rf "$WORK/data"
-OBJELITH_ACCESS_KEY=testkey OBJELITH_SECRET_KEY=testsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT "$BIN" "$WORK/data" > "$WORK/server.log" 2>&1 &
+# Lifecycle tests count a day as lc_debug_interval seconds.
+OBJELITH_LIFECYCLE_DAY_SECS=10 OBJELITH_ACCESS_KEY=testkey OBJELITH_SECRET_KEY=testsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT "$BIN" "$WORK/data" > "$WORK/server.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER' EXIT
 sleep 0.5
 
 cd "$WORK/s3-tests"
 S3TEST_CONF="$WORK/s3tests.conf" "$WORK/venv/bin/python" -m pytest s3tests/functional/test_s3.py -q -p no:cacheprovider \
-  --timeout 60 --junitxml="$WORK/results.xml" ${2:+-k "$2"} > "$WORK/results.log" 2>&1 || true
+  --timeout 180 --junitxml="$WORK/results.xml" ${2:+-k "$2"} > "$WORK/results.log" 2>&1 || true
 tail -1 "$WORK/results.log"

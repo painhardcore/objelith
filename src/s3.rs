@@ -30,6 +30,7 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials, PATH, Payload},
+    lifecycle,
     checksum::{Algo, Checksum, Crc32c},
     store::{
         self, Blob, BucketChange, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
@@ -122,7 +123,7 @@ impl S3Error {
     pub fn invalid_argument(message: &str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "InvalidArgument", message)
     }
-    fn not_implemented() -> Self {
+    pub fn not_implemented() -> Self {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "A header or query you provided implies functionality that is not implemented.")
     }
 
@@ -189,13 +190,13 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn iso8601(ms: i64) -> String {
+pub(crate) fn iso8601(ms: i64) -> String {
     let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
     let t = ms.rem_euclid(86_400_000);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
 }
 
-fn parse_iso8601(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601(s: &str) -> Option<i64> {
     let s = s.trim().trim_end_matches('Z');
     let (date, time) = s.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
@@ -210,7 +211,7 @@ fn parse_time(s: &str) -> Option<i64> {
     httpdate::parse_http_date(s).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).or_else(|| parse_iso8601(s))
 }
 
-fn http_date(ms: i64) -> String {
+pub(crate) fn http_date(ms: i64) -> String {
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
 }
 
@@ -229,12 +230,12 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn tag(out: &mut String, name: &str, value: &str) {
+pub(crate) fn tag(out: &mut String, name: &str, value: &str) {
     out.push_str(&format!("<{name}>{}</{name}>", esc(value)));
 }
 
 /// Inner text of every `<name>...</name>` element, in document order (no nesting of the same name).
-fn xml_tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+pub(crate) fn xml_tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     let (open, close) = (format!("<{name}>"), format!("</{name}>"));
     let mut out = Vec::new();
     let mut rest = xml;
@@ -247,7 +248,7 @@ fn xml_tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     out
 }
 
-fn xml_unescape(s: &str) -> Result<String, S3Error> {
+pub(crate) fn xml_unescape(s: &str) -> Result<String, S3Error> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('&') {
@@ -419,6 +420,23 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q).await,
             Method::POST if q.has("delete") => delete_objects(st, bucket, &h, payload).await,
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
+            Method::GET if q.has("lifecycle") => {
+                let rules = db(st, move |s| s.bucket(&bucket)).await?.lifecycle;
+                if rules.is_empty() {
+                    return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchLifecycleConfiguration", "The lifecycle configuration does not exist"));
+                }
+                xml(format!("{XML_DECL}{}", lifecycle::render(&rules)))
+            }
+            Method::PUT if q.has("lifecycle") => {
+                let body = String::from_utf8(payload.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
+                let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string())?;
+                st.store.update_bucket(&bucket, BucketChange::Lifecycle(rules)).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("lifecycle") => {
+                st.store.update_bucket(&bucket, BucketChange::Lifecycle(Vec::new())).await?;
+                status(StatusCode::NO_CONTENT)
+            }
             Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, payload).await,
             _ => Err(S3Error::not_implemented()),
         };
@@ -1044,7 +1062,7 @@ async fn spill(
 
 async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
-    db(st, move |s| s.bucket(&b)).await?; // fail before receiving the body
+    let rules = db(st, move |s| s.bucket(&b)).await?.lifecycle; // fails before receiving the body
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let (data, md5) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?).await?;
@@ -1052,13 +1070,15 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
     let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, ..ObjectMeta::new(seq, stored_headers(h)) };
+    meta.size = match &data {
+        Received::Small(body) => body.len() as u64,
+        Received::Blob(blob) => blob.len,
+    };
+    let expiration = lifecycle::expiration_header(&rules, &key, &meta);
     let (old, version_id) = match data {
-        Received::Small(body) => {
-            meta.size = body.len() as u64;
-            st.store.put(&bucket, &key, meta, Some(&body), expect).await?
-        }
+        Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
         Received::Blob(blob) => {
-            (meta.size, meta.data) = (blob.len, store::Data::Blobs(vec![blob]));
+            meta.data = store::Data::Blobs(vec![blob]);
             st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|_| discard(st, vec![blob]))?
         }
     };
@@ -1066,6 +1086,9 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let mut res = with_checksum(Response::builder().header(header::ETAG, format!("\"{etag}\"")), checksum.as_ref());
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
+    }
+    if let Some(e) = expiration {
+        res = res.header("x-amz-expiration", e);
     }
     Ok(res.body(empty())?)
 }
@@ -1156,7 +1179,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
     }
     let b = bucket.clone();
     db(st, move |s| s.bucket(&b)).await?;
-    let (src, body, src_versioned) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let seq = st.store.next_seq();
     let headers = if replace { stored_headers(h) } else { src.headers.clone() };
@@ -1184,7 +1207,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
     }
-    if src_versioned {
+    if src_b.versioned() {
         res = res.header("x-amz-copy-source-version-id", src.version_id());
     }
     Ok(res.body(full(x))?)
@@ -1214,7 +1237,8 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
 async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool) -> Result<Response<Body>, S3Error> {
     let version = version_param(q)?;
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
-    let (meta, small, versioned) = db(st, move |s| s.get(&bucket, &key, version, !head)).await?;
+    let k = key.clone();
+    let (meta, small, b) = db(st, move |s| s.get(&bucket, &k, version, !head)).await?;
     preconditions(h, "", &meta)?;
     // Multipart objects keep one blob per part, so a part is a range of the object.
     let multipart = meta.etag.contains('-');
@@ -1259,8 +1283,13 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         // Raw bytes: metadata may hold UTF-8, which from_str (visible ASCII only) rejects.
         res = res.header(k, header::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
     }
-    if versioned {
+    if b.versioned() {
         res = res.header("x-amz-version-id", meta.version_id());
+    }
+    if version.is_none()
+        && let Some(e) = lifecycle::expiration_header(&b.lifecycle, &key, &meta)
+    {
+        res = res.header("x-amz-expiration", e);
     }
     if !meta.tags.is_empty() {
         res = res.header("x-amz-tagging-count", meta.tags.len());
@@ -1477,7 +1506,7 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
     let bad = || S3Error::invalid_argument("Invalid part-number marker or max-parts");
     let marker: usize = h.get("x-amz-part-number-marker").map(|v| v.to_str().ok().and_then(|v| v.parse().ok()).ok_or_else(bad)).transpose()?.unwrap_or(0);
     let max: usize = h.get("x-amz-max-parts").map(|v| v.to_str().ok().and_then(|v| v.parse().ok()).ok_or_else(bad)).transpose()?.unwrap_or(1000).min(1000);
-    let (meta, _, versioned) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
+    let (meta, _, b) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
     let has = |a: &str| wanted.iter().any(|w| w == a);
     let mut x = format!("{XML_DECL}<GetObjectAttributesResponse{XMLNS}>");
     if has("ETag") {
@@ -1519,7 +1548,7 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
     }
     x += "</GetObjectAttributesResponse>";
     let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml").header(header::LAST_MODIFIED, http_date(meta.mtime));
-    if versioned {
+    if b.versioned() {
         res = res.header("x-amz-version-id", meta.version_id());
     }
     Ok(res.body(full(x))?)
@@ -1531,7 +1560,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     let up = db(st, move |s| s.upload(&i, &b, &k)).await?;
     let (src_bucket, src_key, src_version) = copy_source(h)?;
-    let (src, body, src_versioned) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (start, end) = match h.get("x-amz-copy-source-range").map(|v| v.to_str().unwrap_or("")) {
         None => (0, src.size),
@@ -1575,7 +1604,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     }
     x += "</CopyPartResult>";
     let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
-    if src_versioned {
+    if src_b.versioned() {
         res = res.header("x-amz-copy-source-version-id", src.version_id());
     }
     Ok(res.body(full(x))?)

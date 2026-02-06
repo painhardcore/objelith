@@ -43,12 +43,13 @@ use tokio::sync::oneshot;
 
 use crate::{
     checksum::{Algo, Checksum},
+    lifecycle,
     s3::{S3Error, unix_ms},
     segment::{self, Loc, Segments, Writer},
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 8;
+const FORMAT_VERSION: u64 = 9;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -96,6 +97,14 @@ pub struct BucketMeta {
     /// Object lock: versions can carry retention and legal holds. Implies versioning.
     pub object_lock: bool,
     pub default_retention: Option<DefaultRetention>,
+    pub lifecycle: Vec<lifecycle::Rule>,
+}
+
+impl BucketMeta {
+    /// Whether versioning was ever enabled: version ids are reported then.
+    pub fn versioned(&self) -> bool {
+        self.versioning != Versioning::Unversioned
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -152,6 +161,8 @@ pub enum BucketChange {
     Tags(Tags),
     /// Enables object lock, with this default retention.
     ObjectLock(Option<DefaultRetention>),
+    /// Replaces the lifecycle rules; none removes the configuration.
+    Lifecycle(Vec<lifecycle::Rule>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -629,14 +640,14 @@ impl Store {
     }
 
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
-    /// segment-stored object, verified against its ETag. Also says whether the bucket has ever
-    /// had versioning enabled. Delete markers come back as errors, as S3 reports them.
-    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, bool), S3Error> {
+    /// segment-stored object, verified against its ETag, and the bucket's configuration. Delete
+    /// markers come back as errors, as S3 reports them.
+    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, BucketMeta), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
         for _ in 0..3 {
             let tx = self.db.begin_read()?;
-            let versioned = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?.versioning != Versioning::Unversioned;
+            let b = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
             let objs = tx.open_table(OBJECTS)?;
             let meta = match version {
                 None => latest_in(&objs, bucket, key)?.ok_or_else(S3Error::no_such_key)?,
@@ -646,14 +657,14 @@ impl Store {
                 let err = if version.is_some() { S3Error::method_not_allowed() } else { S3Error::no_such_key() };
                 return Err(err.with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", meta.version_id()));
             }
-            let Data::Segment(loc) = meta.data else { return Ok((meta, None, versioned)) };
+            let Data::Segment(loc) = meta.data else { return Ok((meta, None, b)) };
             if !with_data {
-                return Ok((meta, None, versioned));
+                return Ok((meta, None, b));
             }
             match self.segments.read_body(loc, bucket, key, meta.size) {
                 Ok(body) => {
                     check_body(bucket, key, &meta, &body)?;
-                    return Ok((meta, Some(body), versioned));
+                    return Ok((meta, Some(body), b));
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
@@ -894,7 +905,7 @@ enum Op {
 }
 
 /// One key or version to delete; `seq` numbers the delete marker it may add.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct DeleteTarget {
     pub key: String,
     pub version: Option<VersionRef>,
@@ -1106,6 +1117,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         tags: Vec::new(),
         object_lock,
         default_retention: None,
+        lifecycle: Vec::new(),
     })?.as_slice())?;
     Ok(())
 }
@@ -1134,6 +1146,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
             return Err(S3Error::invalid_bucket_state("Object lock needs versioning enabled"));
         }
         BucketChange::ObjectLock(d) => (meta.object_lock, meta.default_retention) = (true, d),
+        BucketChange::Lifecycle(rules) => meta.lifecycle = rules,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
