@@ -32,6 +32,7 @@ use crate::{
     auth::{self, Credentials, PATH, Payload},
     lifecycle,
     checksum::{Algo, Checksum, Crc32c},
+    sse::{self, DataKey, Sse},
     store::{
         self, Blob, BucketChange, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
         VersionRef, Versioning,
@@ -43,6 +44,7 @@ pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub struct State {
     pub store: Store,
     pub creds: Credentials,
+    pub keys: sse::Keys,
     pub started: u64,
 }
 
@@ -438,6 +440,23 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
                 status(StatusCode::NO_CONTENT)
             }
             Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, payload).await,
+            Method::GET if q.has("encryption") => {
+                let mode = db(st, move |s| s.bucket(&bucket)).await?.encryption.ok_or_else(|| {
+                    S3Error::new(StatusCode::NOT_FOUND, "ServerSideEncryptionConfigurationNotFoundError", "The server side encryption configuration was not found")
+                })?;
+                xml(encryption_xml(&mode))
+            }
+            Method::PUT if q.has("encryption") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let mode = parse_encryption(&body)?;
+                st.keys.require_secret()?;
+                st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("encryption") => {
+                st.store.update_bucket(&bucket, BucketChange::Encryption(None)).await?;
+                status(StatusCode::NO_CONTENT)
+            }
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -973,21 +992,38 @@ enum Received {
 }
 
 /// Reads the body, keeping it in memory if it fits in `inline_max` bytes and otherwise streaming
-/// it into a new durable blob. Returns the data and its MD5.
-async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>) -> Result<(Received, [u8; 16]), S3Error> {
+/// it into a new durable blob, sealed with `key` if given. Returns the data as stored, its MD5
+/// and its plaintext size.
+async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>) -> Result<(Received, [u8; 16], u64), S3Error> {
     let mut md5 = Md5::new();
     let mut buf = Vec::new();
     while let Some(chunk) = payload.next().await? {
         md5.update(&chunk);
         buf.extend_from_slice(&chunk);
         if buf.len() > inline_max {
-            let (blob, digest, _) = spill(store, md5, buf, Source::Payload(payload), want_md5, None).await?;
-            return Ok((Received::Blob(blob), digest));
+            let (blob, digest, _) = spill(store, md5, buf, Source::Payload(payload), want_md5, None, key).await?;
+            return Ok((Received::Blob(blob), digest, blob.len));
         }
     }
     let digest = md5.finalize().into();
     check_md5(want_md5, digest)?;
-    Ok((Received::Small(buf), digest))
+    let size = buf.len() as u64;
+    Ok((Received::Small(seal(key, buf)), digest, size))
+}
+
+/// An inline body as stored: sealed as blob 0, the only body under its data key.
+fn seal(key: Option<&DataKey>, plain: Vec<u8>) -> Vec<u8> {
+    match key {
+        Some(k) => k.seal_all(0, &plain),
+        None => plain,
+    }
+}
+
+fn unseal(key: Option<&DataKey>, stored: Vec<u8>) -> Result<Vec<u8>, S3Error> {
+    match key {
+        Some(k) => Ok(k.open_all(0, &stored)?),
+        None => Ok(stored),
+    }
 }
 
 enum Source<'a> {
@@ -1006,8 +1042,9 @@ impl Source<'_> {
     }
 }
 
-/// Writes `head` and the chunks of `rest` to a new blob file and fsyncs it. Removes the file on
-/// failure. `md5` must already cover `head`. Also computes the `extra` checksum, if given.
+/// Writes `head` and the chunks of `rest` to a new blob file, sealed with `key` if given, and
+/// fsyncs it. Removes the file on failure. `md5` must already cover `head`. Also computes the
+/// `extra` checksum, if given. Checksums cover the plaintext; the CRC32C covers the file.
 async fn spill(
     store: &Store,
     mut md5: Md5,
@@ -1015,6 +1052,7 @@ async fn spill(
     mut rest: Source<'_>,
     want_md5: Option<[u8; 16]>,
     extra: Option<Algo>,
+    key: Option<&DataKey>,
 ) -> Result<(Blob, [u8; 16], Option<Checksum>), S3Error> {
     let id = uuid::Uuid::new_v4().as_u128();
     let path = store.blob_path(id);
@@ -1023,15 +1061,26 @@ async fn spill(
         // Tokio::fs hops to a blocking thread per write; io_uring/O_DIRECT if profiling says so.
         let mut w = BufWriter::with_capacity(1 << 20, file);
         let (mut crc, mut sum) = (Crc32c::new(), extra.map(|a| (a, a.hasher())));
+        let mut sealer = key.map(|k| sse::Sealer::new(k, id));
         let mut len = 0;
         let mut chunk = Bytes::from(head);
         loop {
-            crc.update(&chunk);
             if let Some((_, h)) = &mut sum {
                 h.update(&chunk);
             }
-            w.write_all(&chunk).await?;
             len += chunk.len() as u64;
+            match &mut sealer {
+                None => {
+                    crc.update(&chunk);
+                    w.write_all(&chunk).await?;
+                }
+                Some(s) => {
+                    for sealed in s.push(&chunk) {
+                        crc.update(&sealed);
+                        w.write_all(&sealed).await?;
+                    }
+                }
+            }
             match rest.next().await? {
                 Some(next) => {
                     md5.update(&next);
@@ -1039,6 +1088,10 @@ async fn spill(
                 }
                 None => break,
             }
+        }
+        if let Some(last) = sealer.and_then(sse::Sealer::finish) {
+            crc.update(&last);
+            w.write_all(&last).await?;
         }
         w.flush().await?;
         let digest: [u8; 16] = md5.finalize().into();
@@ -1062,28 +1115,26 @@ async fn spill(
 
 async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
-    let rules = db(st, move |s| s.bucket(&b)).await?.lifecycle; // fails before receiving the body
+    let bm = db(st, move |s| s.bucket(&b)).await?; // fails before receiving the body
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
-    let (data, md5) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?).await?;
+    let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
+    let (data, md5, size) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?, data_key.as_ref()).await?;
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let mut meta = ObjectMeta { etag: etag.clone(), checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, ..ObjectMeta::new(seq, stored_headers(h)) };
-    meta.size = match &data {
-        Received::Small(body) => body.len() as u64,
-        Received::Blob(blob) => blob.len,
-    };
-    let expiration = lifecycle::expiration_header(&rules, &key, &meta);
+    let meta = ObjectMeta { etag: etag.clone(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), ..ObjectMeta::new(seq, stored_headers(h)) };
+    let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
     let (old, version_id) = match data {
         Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
         Received::Blob(blob) => {
-            meta.data = store::Data::Blobs(vec![blob]);
+            let meta = ObjectMeta { data: store::Data::Blobs(vec![blob]), ..meta };
             st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|_| discard(st, vec![blob]))?
         }
     };
     discard(st, old);
-    let mut res = with_checksum(Response::builder().header(header::ETAG, format!("\"{etag}\"")), checksum.as_ref());
+    let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{etag}\"")), checksum.as_ref());
+    let mut res = with_sse(res, sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
     }
@@ -1163,6 +1214,61 @@ async fn copy_blobs(store: &Store, blobs: Vec<Blob>) -> Result<Vec<Blob>, S3Erro
     .await?
 }
 
+async fn reseal_blobs(store: &Store, blobs: &[Blob], from: Option<DataKey>, to: Option<&DataKey>) -> Result<Vec<Blob>, S3Error> {
+    let mut copies = Vec::new();
+    for b in blobs {
+        let chunks = blob_chunks(store.clone(), vec![*b], 0, b.len, from.clone());
+        match spill(store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, None, to).await {
+            Ok((blob, _, _)) => copies.push(blob),
+            Err(e) => {
+                store.remove_blobs(&copies);
+                return Err(e);
+            }
+        }
+    }
+    Ok(copies)
+}
+
+/// How a new object or upload is stored encrypted, its data key, and the request (for response
+/// headers). All `None` when it is not encrypted.
+type NewKey = (Option<Sse>, Option<DataKey>, Option<sse::Request>);
+
+fn new_key(st: &State, req: Option<sse::Request>, default: Option<&sse::Mode>) -> Result<NewKey, S3Error> {
+    let Some(req) = req.or_else(|| default.and_then(sse::Request::from_mode)) else { return Ok((None, None, None)) };
+    let (sse, key) = st.keys.create(&req)?;
+    Ok((Some(sse), Some(key), Some(req)))
+}
+
+fn with_sse(mut res: hyper::http::response::Builder, mode: Option<&sse::Mode>, req: Option<&sse::Request>) -> hyper::http::response::Builder {
+    for (k, v) in mode.map(|m| sse::headers(m, req)).unwrap_or_default() {
+        res = res.header(k, v);
+    }
+    res
+}
+
+fn encryption_xml(mode: &sse::Mode) -> String {
+    let mut x = format!("{XML_DECL}<ServerSideEncryptionConfiguration{XMLNS}><Rule><ApplyServerSideEncryptionByDefault>");
+    match mode {
+        sse::Mode::Kms(id) => {
+            tag(&mut x, "SSEAlgorithm", "aws:kms");
+            tag(&mut x, "KMSMasterKeyID", id);
+        }
+        _ => tag(&mut x, "SSEAlgorithm", "AES256"),
+    }
+    x + "</ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>"
+}
+
+fn parse_encryption(body: &str) -> Result<sse::Mode, S3Error> {
+    let rule = xml_tags(body, "ApplyServerSideEncryptionByDefault").first().copied().ok_or_else(S3Error::malformed_xml)?;
+    let algo = xml_tags(rule, "SSEAlgorithm").first().map(|a| a.trim());
+    let id = xml_tags(rule, "KMSMasterKeyID").first().map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
+    match (algo, id) {
+        (Some("AES256"), None) => Ok(sse::Mode::S3),
+        (Some("aws:kms"), Some(id)) => Ok(sse::Mode::Kms(id)),
+        _ => Err(S3Error::malformed_xml()),
+    }
+}
+
 async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     let (src_bucket, src_key, src_version) = copy_source(h)?;
     let replace = match h.get("x-amz-metadata-directive").map(|v| v.as_bytes()) {
@@ -1170,7 +1276,9 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
         Some(b"REPLACE") => true,
         Some(_) => return Err(S3Error::invalid_argument("Unknown metadata directive.")),
     };
-    if (&src_bucket, &src_key) == (&bucket, &key) && src_version.is_none() && !replace {
+    let want_sse = sse::for_write(h)?;
+    let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
+    if (&src_bucket, &src_key) == (&bucket, &key) && src_version.is_none() && !replace && want_sse.is_none() {
         return Err(S3Error::new(
             StatusCode::BAD_REQUEST,
             "InvalidRequest",
@@ -1178,9 +1286,11 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
         ));
     }
     let b = bucket.clone();
-    db(st, move |s| s.bucket(&b)).await?;
+    let dest_b = db(st, move |s| s.bucket(&b)).await?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
+    let (sse, data_key, sse_req) = new_key(st, want_sse, dest_b.encryption.as_ref())?;
     let seq = st.store.next_seq();
     let headers = if replace { stored_headers(h) } else { src.headers.clone() };
     let tags = match h.get("x-amz-tagging-directive").map(|v| v.as_bytes()) {
@@ -1188,12 +1298,18 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
         Some(b"REPLACE") => header_tags(h)?,
         Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
     };
-    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, ..ObjectMeta::new(seq, headers) };
+    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, sse: sse.clone(), ..ObjectMeta::new(seq, headers) };
     let mtime = meta.mtime;
     let (old, version_id) = match body {
-        Some(body) => st.store.put(&bucket, &key, meta, Some(&body), Expect::default()).await?,
+        Some(body) => {
+            let body = seal(data_key.as_ref(), unseal(src_data_key.as_ref(), body)?);
+            st.store.put(&bucket, &key, meta, Some(&body), Expect::default()).await?
+        }
         None => {
-            let blobs = copy_blobs(&st.store, src.blobs().to_vec()).await?;
+            let blobs = match (&src_data_key, &data_key) {
+                (None, None) => copy_blobs(&st.store, src.blobs().to_vec()).await?,
+                _ => reseal_blobs(&st.store, src.blobs(), src_data_key, data_key.as_ref()).await?,
+            };
             let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
             st.store.put(&bucket, &key, meta, None, Expect::default()).await.inspect_err(|_| discard(st, blobs))?
         }
@@ -1203,7 +1319,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
     tag(&mut x, "LastModified", &iso8601(mtime));
     tag(&mut x, "ETag", &format!("\"{}\"", src.etag));
     x += "</CopyObjectResult>";
-    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    let mut res = with_sse(Response::builder().header(header::CONTENT_TYPE, "application/xml"), sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
     }
@@ -1237,6 +1353,7 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
 async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool) -> Result<Response<Body>, S3Error> {
     let version = version_param(q)?;
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
+    let sse_req = sse::supplied(h)?;
     let k = key.clone();
     let (meta, small, b) = db(st, move |s| s.get(&bucket, &k, version, !head)).await?;
     preconditions(h, "", &meta)?;
@@ -1256,6 +1373,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         (None, _) => None,
     };
     let (start, end) = range.unwrap_or((0, meta.size));
+    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
     let mut res = Response::builder()
         .status(if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header(header::ETAG, format!("\"{}\"", meta.etag))
@@ -1300,6 +1418,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     if meta.legal_hold {
         res = res.header("x-amz-object-lock-legal-hold", "ON");
     }
+    res = with_sse(res, meta.sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     // `headers_mut` is None if a stored header was invalid; `body` below reports that.
     if let Some(headers) = res.headers_mut() {
         for (k, v) in q.0.iter().filter(|(k, _)| k.starts_with("response-")) {
@@ -1310,8 +1429,8 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     }
     let body = match small {
         _ if head => empty(),
-        Some(data) => full(Bytes::from(data).slice(start as usize..end as usize)),
-        None => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end),
+        Some(data) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
+        None => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end, data_key),
     };
     Ok(res.body(body)?)
 }
@@ -1337,17 +1456,17 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
-/// Streams bytes [start, end) of the object made of `blobs`.
-fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64) -> Body {
-    BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end)))
+fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
+    BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end, key)))
 }
 
-/// Reads bytes [start, end) of the object made of `blobs` in the background. A read error is
-/// the last item, so a response body built from it ends truncated rather than wrong.
-fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64) -> mpsc::Receiver<io::Result<Bytes>> {
+/// Reads bytes [start, end) of the object made of `blobs` in the background, decrypted with
+/// `key` if given. A read error is the last item, so a response body built from it ends
+/// truncated rather than wrong.
+fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
-        if let Err(e) = send_blobs(&store, &blobs, start, end, &tx).await {
+        if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx).await {
             eprintln!("objelith: read failed: {e}");
             let _ = tx.send(Err(e)).await;
         }
@@ -1359,7 +1478,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 
     tokio::task::spawn_blocking(f).await.map_err(io::Error::other)?
 }
 
-async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
+async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
     let mut offset = 0;
     for b in blobs {
         let (bs, be) = (offset, offset + b.len);
@@ -1371,30 +1490,43 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, tx: &mp
         let path = store.blob_path(b.id);
         // An overwrite racing this read can unlink the blob first; defer unlinks if it shows up.
         let file = Arc::new(blocking(move || std::fs::File::open(path)).await?);
-        let (mut pos, mut left) = (from, end.min(be) - bs - from);
+        let (mut pos, stop) = (from, end.min(be) - bs);
         // A blob read in full is checked against its CRC32C. The last chunk is held back until
         // the check passes, so a corrupt blob always yields a truncated response.
-        let mut crc = (from == 0 && left == b.len).then(Crc32c::new);
+        let mut crc = (from == 0 && stop == b.len).then(Crc32c::new);
         let mut held: Option<Bytes> = None;
-        while left > 0 {
+        while pos < stop {
+            // Where to read and the plaintext offset it starts at: sealed blobs are read in
+            // whole chunks.
+            let (at, n, base) = match key {
+                None => (pos, READ_CHUNK.min((stop - pos) as usize), pos),
+                Some(_) => {
+                    let (at, n, base, _) = sse::chunk_at(b.len, pos / sse::CHUNK as u64);
+                    (at, n, base)
+                }
+            };
             // std rather than tokio::fs, which reads into a buffer of its own and copies.
-            let (file, n, mut c) = (file.clone(), READ_CHUNK.min(left as usize), crc.take());
+            let (file, mut c, k, id) = (file.clone(), crc.take(), key.cloned(), b.id);
             let buf = blocking(move || {
                 let mut buf = vec![0; n];
-                file.read_exact_at(&mut buf, pos)?;
+                file.read_exact_at(&mut buf, at)?;
                 if let Some(c) = &mut c {
                     c.update(&buf);
                 }
+                if let Some(k) = &k {
+                    k.open(id, base / sse::CHUNK as u64, &mut buf)?;
+                }
                 Ok((buf, c))
             });
-            let id = b.id;
             let (buf, c) = buf.await.map_err(|e| match e.kind() {
                 io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), format!("blob {id:032x} is shorter than recorded")),
                 _ => e,
             })?;
             crc = c;
-            (pos, left) = (pos + n as u64, left - n as u64);
-            if let Some(prev) = held.replace(Bytes::from(buf))
+            let next = (base + buf.len() as u64).min(stop);
+            let buf = Bytes::from(buf).slice((pos - base) as usize..(next - base) as usize);
+            pos = next;
+            if let Some(prev) = held.replace(buf)
                 && tx.send(Ok(prev)).await.is_err()
             {
                 return Ok(()); // client went away
@@ -1431,14 +1563,18 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
     };
     let (b, k) = (bucket.clone(), key.clone());
     let (retention, legal_hold) = lock_headers(h)?;
-    let upload = store::Upload { bucket: b, key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum };
+    let want_sse = sse::for_write(h)?;
+    let default = db(st, move |s| s.bucket(&b)).await?.encryption;
+    let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref())?;
+    let mode = sse.as_ref().map(|s| s.mode.clone());
+    let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse };
     let id = st.store.create_upload(upload).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
     tag(&mut x, "UploadId", &id);
     x += "</InitiateMultipartUploadResult>";
-    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    let mut res = with_sse(Response::builder().header(header::CONTENT_TYPE, "application/xml"), mode.as_ref(), sse_req.as_ref());
     if let Some((algo, full_object)) = checksum {
         res = res.header("x-amz-checksum-algorithm", algo.name()).header("x-amz-checksum-type", if full_object { "FULL_OBJECT" } else { "COMPOSITE" });
     }
@@ -1453,7 +1589,9 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
     }
-    let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None).await?;
+    let sse_req = sse::customer(h, sse::CUSTOMER)?;
+    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+    let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None, data_key.as_ref()).await?;
     let checksum = payload.checksum().cloned();
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };
     match st.store.put_part(&id, &bucket, &key, n, part).await {
@@ -1463,12 +1601,23 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
             return Err(e);
         }
     }
-    Ok(with_checksum(Response::builder().header(header::ETAG, format!("\"{}\"", hex::encode(md5))), checksum.as_ref()).body(empty())?)
+    let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{}\"", hex::encode(md5))), checksum.as_ref());
+    Ok(with_sse(res, up.sse.as_ref().map(|s| &s.mode), sse_req.as_ref()).body(empty())?)
 }
 
 async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let expect = expect(h)?;
+    let sse_req = sse::customer(h, sse::CUSTOMER)?;
+    // An SSE-C upload completes only with its key.
+    let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
+    match db(st, move |s| s.upload(&i, &b, &k)).await {
+        Ok(up) => {
+            st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+        }
+        Err(e) if e.code == "NoSuchUpload" => {} // perhaps a retried completion, which the store answers
+        Err(e) => return Err(e),
+    }
     payload.ignore_checksum();
     let body = String::from_utf8(payload.read_all(4 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let mut chosen = Vec::new();
@@ -1493,7 +1642,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         tag(&mut x, "ChecksumType", c.kind());
     }
     x += "</CompleteMultipartUploadResult>";
-    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    let mut res = with_sse(Response::builder().header(header::CONTENT_TYPE, "application/xml"), done.sse.as_ref(), sse_req.as_ref());
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
     }
@@ -1506,7 +1655,9 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
     let bad = || S3Error::invalid_argument("Invalid part-number marker or max-parts");
     let marker: usize = h.get("x-amz-part-number-marker").map(|v| v.to_str().ok().and_then(|v| v.parse().ok()).ok_or_else(bad)).transpose()?.unwrap_or(0);
     let max: usize = h.get("x-amz-max-parts").map(|v| v.to_str().ok().and_then(|v| v.parse().ok()).ok_or_else(bad)).transpose()?.unwrap_or(1000).min(1000);
+    let sse_req = sse::supplied(h)?;
     let (meta, _, b) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
+    st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
     let has = |a: &str| wanted.iter().any(|w| w == a);
     let mut x = format!("{XML_DECL}<GetObjectAttributesResponse{XMLNS}>");
     if has("ETag") {
@@ -1559,8 +1710,12 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     let n = part_number(q)?;
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     let up = db(st, move |s| s.upload(&i, &b, &k)).await?;
+    let sse_req = sse::customer(h, sse::CUSTOMER)?;
+    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+    let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
     let (src_bucket, src_key, src_version) = copy_source(h)?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (start, end) = match h.get("x-amz-copy-source-range").map(|v| v.to_str().unwrap_or("")) {
         None => (0, src.size),
@@ -1579,12 +1734,13 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     let algo = up.checksum.map(|(a, _)| a);
     let (blob, md5, checksum) = match body {
         Some(body) => {
+            let body = unseal(src_data_key.as_ref(), body)?;
             let slice = &body[start as usize..end as usize];
-            spill(&st.store, Md5::new_with_prefix(slice), slice.to_vec(), Source::Done, None, algo).await?
+            spill(&st.store, Md5::new_with_prefix(slice), slice.to_vec(), Source::Done, None, algo, data_key.as_ref()).await?
         }
         None => {
-            let chunks = blob_chunks(st.store.clone(), src.blobs().to_vec(), start, end);
-            spill(&st.store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, algo).await?
+            let chunks = blob_chunks(st.store.clone(), src.blobs().to_vec(), start, end, src_data_key);
+            spill(&st.store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, algo, data_key.as_ref()).await?
         }
     };
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };
@@ -1603,7 +1759,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
         tag(&mut x, &c.algo.xml_tag(), &c.encoded());
     }
     x += "</CopyPartResult>";
-    let mut res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+    let mut res = with_sse(Response::builder().header(header::CONTENT_TYPE, "application/xml"), up.sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if src_b.versioned() {
         res = res.header("x-amz-copy-source-version-id", src.version_id());
     }

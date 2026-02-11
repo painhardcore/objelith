@@ -45,11 +45,12 @@ use crate::{
     checksum::{Algo, Checksum},
     lifecycle,
     s3::{S3Error, unix_ms},
+    sse::{self, Sse},
     segment::{self, Loc, Segments, Writer},
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 9;
+const FORMAT_VERSION: u64 = 10;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -98,6 +99,8 @@ pub struct BucketMeta {
     pub object_lock: bool,
     pub default_retention: Option<DefaultRetention>,
     pub lifecycle: Vec<lifecycle::Rule>,
+    /// Default encryption for writes that ask for none: SSE-S3 or SSE-KMS.
+    pub encryption: Option<sse::Mode>,
 }
 
 impl BucketMeta {
@@ -163,6 +166,7 @@ pub enum BucketChange {
     ObjectLock(Option<DefaultRetention>),
     /// Replaces the lifecycle rules; none removes the configuration.
     Lifecycle(Vec<lifecycle::Rule>),
+    Encryption(Option<sse::Mode>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,6 +198,8 @@ pub struct ObjectMeta {
     pub checksum: Option<Checksum>,
     /// For multipart objects with a checksum: each part's checksum, raw, in part order.
     pub part_checksums: Vec<Vec<u8>>,
+    /// Encrypted bodies are sealed in chunks; `size` stays the plaintext size.
+    pub sse: Option<Sse>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -207,7 +213,12 @@ pub enum Data {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new() }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new(), sse: None }
+    }
+
+    /// Bytes the body takes on disk.
+    pub fn stored_len(&self) -> u64 {
+        if self.sse.is_some() { sse::stored_len(self.size) } else { self.size }
     }
 
     pub fn blobs(&self) -> &[Blob] {
@@ -266,6 +277,8 @@ pub struct Upload {
     /// The checksum algorithm every part carries, and whether the object gets a FULL_OBJECT
     /// checksum (CRCs only) rather than a COMPOSITE one.
     pub checksum: Option<(Algo, bool)>,
+    /// The encryption of every part, and of the object.
+    pub sse: Option<Sse>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -661,7 +674,7 @@ impl Store {
             if !with_data {
                 return Ok((meta, None, b));
             }
-            match self.segments.read_body(loc, bucket, key, meta.size) {
+            match self.segments.read_body(loc, bucket, key, meta.stored_len()) {
                 Ok(body) => {
                     check_body(bucket, key, &meta, &body)?;
                     return Ok((meta, Some(body), b));
@@ -872,9 +885,10 @@ fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<Outcome, S3Error>>>) -> R
     Ok(())
 }
 
-/// Detects corruption of segment-stored bodies: their ETag is their MD5.
+/// Detects corruption of segment-stored bodies: their ETag is their MD5. Encrypted bodies are
+/// checked by their GCM tags when decrypted instead.
 fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result<(), S3Error> {
-    if hex::encode(Md5::digest(body)) != meta.etag {
+    if meta.sse.is_none() && hex::encode(Md5::digest(body)) != meta.etag {
         return Err(S3Error::internal(format!("{bucket}/{key}: stored body does not match its checksum")));
     }
     Ok(())
@@ -999,7 +1013,7 @@ fn remove_upload(tx: &WriteTransaction, id: &str, part_numbers: impl Iterator<It
 /// Tracks how many bytes of a segment are still referenced, which drives compaction.
 fn count_live(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta, add: bool) -> Result<(), S3Error> {
     if let Data::Segment(loc) = meta.data {
-        let len = segment::record_len(bucket, key, meta.size);
+        let len = segment::record_len(bucket, key, meta.stored_len());
         let mut t = tx.open_table(SEGMENTS)?;
         let live = t.get(loc.seg)?.map_or(0, |g| g.value());
         t.insert(loc.seg, if add { live + len } else { live.saturating_sub(len) })?;
@@ -1118,6 +1132,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         object_lock,
         default_retention: None,
         lifecycle: Vec::new(),
+        encryption: None,
     })?.as_slice())?;
     Ok(())
 }
@@ -1147,6 +1162,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         }
         BucketChange::ObjectLock(d) => (meta.object_lock, meta.default_retention) = (true, d),
         BucketChange::Lifecycle(rules) => meta.lifecycle = rules,
+        BucketChange::Encryption(e) => meta.encryption = e,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
@@ -1293,6 +1309,7 @@ pub struct Completed {
     pub garbage: Vec<Blob>,
     pub version_id: Option<String>,
     pub checksum: Option<Checksum>,
+    pub sse: Option<sse::Mode>,
 }
 
 /// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
@@ -1319,7 +1336,7 @@ fn complete_upload(
             let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
             return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
                 Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => {
-                    Ok(Completed { etag, garbage: Vec::new(), version_id: None, checksum: cur.checksum })
+                    Ok(Completed { etag, garbage: Vec::new(), version_id: None, checksum: cur.checksum, sse: cur.sse.map(|s| s.mode) })
                 }
                 _ => Err(e),
             };
@@ -1359,12 +1376,13 @@ fn complete_upload(
         return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, ..ObjectMeta::new(seq, up.headers) };
+    let mode = up.sse.as_ref().map(|s| s.mode.clone());
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
     garbage.extend(replaced);
-    Ok(Completed { etag, garbage, version_id, checksum })
+    Ok(Completed { etag, garbage, version_id, checksum, sse: mode })
 }
 
 /// Returns the blobs of all uploaded parts.

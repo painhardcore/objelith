@@ -3,6 +3,7 @@ mod checksum;
 mod lifecycle;
 mod s3;
 mod segment;
+mod sse;
 mod store;
 
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -22,7 +23,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let creds = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
-    let state = Arc::new(s3::State { store: store::Store::open(&dir, cache_mib << 20)?, creds, started });
+    let keys = sse::Keys::from_env()?;
+    let state = Arc::new(s3::State { store: store::Store::open(&dir, cache_mib << 20)?, creds, keys, started });
     tokio::spawn(lifecycle::run(state.store.clone()));
     let listener = TcpListener::bind(listen).await?;
     eprintln!("objelith: serving {} on {listen}", dir.display());
