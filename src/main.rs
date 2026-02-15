@@ -1,8 +1,10 @@
 mod auth;
 mod checksum;
+mod cors;
 mod lifecycle;
 mod s3;
 mod segment;
+mod post;
 mod sse;
 mod store;
 

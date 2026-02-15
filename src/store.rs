@@ -43,14 +43,14 @@ use tokio::sync::oneshot;
 
 use crate::{
     checksum::{Algo, Checksum},
-    lifecycle,
+    cors, lifecycle,
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
     segment::{self, Loc, Segments, Writer},
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 10;
+const FORMAT_VERSION: u64 = 11;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -101,6 +101,7 @@ pub struct BucketMeta {
     pub lifecycle: Vec<lifecycle::Rule>,
     /// Default encryption for writes that ask for none: SSE-S3 or SSE-KMS.
     pub encryption: Option<sse::Mode>,
+    pub cors: Vec<cors::Rule>,
 }
 
 impl BucketMeta {
@@ -167,6 +168,8 @@ pub enum BucketChange {
     /// Replaces the lifecycle rules; none removes the configuration.
     Lifecycle(Vec<lifecycle::Rule>),
     Encryption(Option<sse::Mode>),
+    /// Replaces the CORS rules; none removes the configuration.
+    Cors(Vec<cors::Rule>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1133,6 +1136,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         default_retention: None,
         lifecycle: Vec::new(),
         encryption: None,
+        cors: Vec::new(),
     })?.as_slice())?;
     Ok(())
 }
@@ -1163,6 +1167,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::ObjectLock(d) => (meta.object_lock, meta.default_retention) = (true, d),
         BucketChange::Lifecycle(rules) => meta.lifecycle = rules,
         BucketChange::Encryption(e) => meta.encryption = e,
+        BucketChange::Cors(rules) => meta.cors = rules,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())

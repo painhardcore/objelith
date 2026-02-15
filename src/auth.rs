@@ -59,7 +59,7 @@ impl ChunkSigner {
     }
 }
 
-fn mismatch() -> S3Error {
+pub(crate) fn mismatch() -> S3Error {
     S3Error::new(
         StatusCode::FORBIDDEN,
         "SignatureDoesNotMatch",
@@ -82,14 +82,14 @@ pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 /// Constant-time comparison of a hex signature against HMAC(key, msg).
-fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Error> {
+pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Error> {
     let sig = hex::decode(sig_hex).map_err(|_| mismatch())?;
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(msg.as_bytes());
     mac.verify_slice(&sig).map_err(|_| mismatch())
 }
 
-fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
     let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
     let k = hmac(&k, region.as_bytes());
     let k = hmac(&k, b"s3");

@@ -1,0 +1,207 @@
+//! Browser uploads: a POST to a bucket with a multipart/form-data body, authorized by a signed
+//! policy document in the form instead of a signed request.
+
+use std::collections::HashSet;
+
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use bytes::Bytes;
+use hmac::{Hmac, KeyInit, Mac};
+use hyper::StatusCode;
+use serde_json::Value;
+use sha1::Sha1;
+
+use crate::auth::{self, Credentials};
+use crate::s3::{S3Error, parse_iso8601};
+
+// The form is buffered whole; stream the file field if large browser uploads matter.
+pub const MAX_FORM: usize = 64 << 20;
+
+pub struct Form {
+    /// Lowercased names, in order: S3 matches form field names case-insensitively.
+    fields: Vec<(String, String)>,
+    pub file: Bytes,
+}
+
+impl Form {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    pub fn fields(&self) -> &[(String, String)] {
+        &self.fields
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Parses a multipart/form-data body. Fields after the file are ignored, as on S3, and
+/// `${filename}` in the key becomes the file's name.
+pub fn parse(content_type: &str, body: Bytes) -> Result<Form, S3Error> {
+    let bad = || S3Error::new(StatusCode::BAD_REQUEST, "MalformedPOSTRequest", "The body of your POST request is not well-formed multipart/form-data.");
+    let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"')).filter(|b| !b.is_empty()).ok_or_else(bad)?;
+    let delim = format!("\r\n--{boundary}");
+    // The first delimiter has no CRLF before it.
+    let mut pos = find(&body, &delim.as_bytes()[2..]).ok_or_else(bad)? + delim.len() - 2;
+    let (mut fields, mut file, mut filename) = (Vec::new(), None, None);
+    while body[pos..].starts_with(b"\r\n") {
+        let start = pos + 2;
+        let head_end = start + find(&body[start..], b"\r\n\r\n").ok_or_else(bad)?;
+        let head = std::str::from_utf8(&body[start..head_end]).map_err(|_| bad())?;
+        let content = head_end + 4;
+        let end = content + find(&body[content..], delim.as_bytes()).ok_or_else(bad)?;
+        let disposition = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v)).ok_or_else(bad)?;
+        let param = |p: &str| disposition.split(';').find_map(|kv| kv.trim().strip_prefix(p)?.strip_prefix('=').map(|v| v.trim_matches('"').to_owned()));
+        let name = param("name").ok_or_else(bad)?.to_ascii_lowercase();
+        if name == "file" {
+            file = Some(body.slice(content..end));
+            filename = param("filename");
+            break;
+        }
+        fields.push((name, String::from_utf8(body[content..end].to_vec()).map_err(|_| bad())?));
+        pos = end + delim.len();
+    }
+    let file = file.ok_or_else(|| S3Error::invalid_argument("POST requires exactly one file upload per request."))?;
+    if let (Some(name), Some((_, key))) = (filename, fields.iter_mut().find(|(n, _)| n == "key")) {
+        *key = key.replace("${filename}", &name);
+    }
+    Ok(Form { fields, file })
+}
+
+fn invalid_policy(msg: &str) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidPolicyDocument", format!("Invalid Policy: {msg}"))
+}
+
+fn policy_denied(msg: String) -> S3Error {
+    S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", format!("Invalid according to Policy: {msg}"))
+}
+
+/// Checks the form's signature over its policy, then the policy against the form.
+pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Result<(), S3Error> {
+    // Anonymous uploads need a publicly writable bucket, which objelith does not have.
+    let policy = form.get("policy").ok_or_else(S3Error::access_denied)?;
+    let wrong_key = || S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.");
+    if let Some(sig) = form.get("x-amz-signature") {
+        if form.get("x-amz-algorithm") != Some("AWS4-HMAC-SHA256") {
+            return Err(S3Error::invalid_argument("Only AWS4-HMAC-SHA256 is supported"));
+        }
+        let credential = form.get("x-amz-credential").ok_or_else(|| S3Error::invalid_argument("Missing x-amz-credential"))?;
+        let mut parts = credential.split('/');
+        let (key, date, region) = (parts.next(), parts.next(), parts.next());
+        if key != Some(creds.access_key.as_str()) {
+            return Err(wrong_key());
+        }
+        let (Some(date), Some(region)) = (date, region) else { return Err(S3Error::invalid_argument("Malformed x-amz-credential")) };
+        auth::check_mac(&auth::signing_key(&creds.secret_key, date, region), policy, sig)?;
+    } else if let Some(sig) = form.get("signature") {
+        if form.get("awsaccesskeyid") != Some(creds.access_key.as_str()) {
+            return Err(wrong_key());
+        }
+        let mut mac = Hmac::<Sha1>::new_from_slice(creds.secret_key.as_bytes()).expect("HMAC accepts keys of any length");
+        mac.update(policy.as_bytes());
+        let sig = B64.decode(sig).map_err(|_| auth::mismatch())?;
+        mac.verify_slice(&sig).map_err(|_| auth::mismatch())?;
+    } else {
+        return Err(S3Error::invalid_argument("POST requires a signature with its policy"));
+    }
+
+    let doc: Value = B64.decode(policy).ok().and_then(|d| serde_json::from_slice(&d).ok()).ok_or_else(|| invalid_policy("cannot decode the policy document"))?;
+    let expiration = doc.get("expiration").and_then(Value::as_str).ok_or_else(|| invalid_policy("missing or malformed expiration"))?;
+    if parse_iso8601(expiration).ok_or_else(|| invalid_policy("invalid expiration"))? < now {
+        return Err(policy_denied("Policy expired.".into()));
+    }
+    let conditions = doc.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid_policy("missing conditions"))?;
+    let field = |name: &str| if name == "bucket" { bucket } else { form.get(name).unwrap_or("") };
+    let mut covered = HashSet::new();
+    for c in conditions {
+        let failed = || policy_denied(format!("Policy Condition failed: {c}"));
+        match c {
+            Value::Object(m) => {
+                let [(name, want)] = m.iter().collect::<Vec<_>>()[..] else { return Err(invalid_policy("a condition object needs exactly one field")) };
+                let (name, want) = (name.to_ascii_lowercase(), want.as_str().ok_or_else(|| invalid_policy("condition values must be strings"))?);
+                if field(&name) != want {
+                    return Err(failed());
+                }
+                covered.insert(name);
+            }
+            Value::Array(a) => match (a.first().and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref(), a.len()) {
+                (Some(op @ ("eq" | "starts-with")), 3) => {
+                    let name = a[1].as_str().and_then(|n| n.strip_prefix('$')).ok_or_else(|| invalid_policy("condition fields start with $"))?.to_ascii_lowercase();
+                    let want = a[2].as_str().ok_or_else(|| invalid_policy("condition values must be strings"))?;
+                    let have = field(&name);
+                    if !(if op == "eq" { have == want } else { have.starts_with(want) }) {
+                        return Err(failed());
+                    }
+                    covered.insert(name);
+                }
+                (Some("content-length-range"), 3) => {
+                    let (Some(min), Some(max)) = (a[1].as_u64(), a[2].as_u64()) else { return Err(invalid_policy("content-length-range needs two non-negative integers")) };
+                    let len = form.file.len() as u64;
+                    if len > max {
+                        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size"));
+                    }
+                    if len < min {
+                        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size"));
+                    }
+                }
+                _ => return Err(invalid_policy("unknown condition")),
+            },
+            _ => return Err(invalid_policy("a condition must be an object or an array")),
+        }
+    }
+    // Every field the client sets must be allowed by the policy, except the signature itself,
+    // integrity checksums and x-ignore- fields.
+    let exempt = |n: &str| ["policy", "signature", "awsaccesskeyid", "x-amz-signature"].contains(&n) || n.starts_with("x-ignore-") || n.starts_with("x-amz-checksum-");
+    if let Some((name, _)) = form.fields.iter().find(|(n, _)| !exempt(n) && !covered.contains(n)) {
+        return Err(policy_denied(format!("Extra input fields: {name}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(fields: &[(&str, &str)], file: &str) -> Bytes {
+        let mut b = String::new();
+        for (n, v) in fields {
+            b += &format!("--XyZ\r\nContent-Disposition: form-data; name=\"{n}\"\r\n\r\n{v}\r\n");
+        }
+        b += &format!("--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n{file}\r\n--XyZ--\r\n");
+        Bytes::from(b)
+    }
+
+    fn signed(policy: &str, extra: &[(&str, &str)]) -> Form {
+        let creds = Credentials { access_key: "ak".into(), secret_key: "sk".into() };
+        let p = B64.encode(policy);
+        let mut mac = Hmac::<Sha1>::new_from_slice(creds.secret_key.as_bytes()).unwrap();
+        mac.update(p.as_bytes());
+        let sig = B64.encode(mac.finalize().into_bytes());
+        let mut fields = vec![("KEY", "up/${filename}"), ("AWSAccessKeyId", "ak"), ("policy", p.as_str()), ("signature", sig.as_str())];
+        fields.extend_from_slice(extra);
+        parse("multipart/form-data; boundary=XyZ", form(&fields, "hello\r\nworld")).unwrap()
+    }
+
+    #[test]
+    fn parses_and_checks_policies() {
+        let creds = Credentials { access_key: "ak".into(), secret_key: "sk".into() };
+        let ok = r#"{"expiration":"2099-01-01T00:00:00Z","conditions":[{"bucket":"b1"},["StArTs-WiTh","$KeY","up/"],["content-length-range",1,100]]}"#;
+        let f = signed(ok, &[]);
+        assert_eq!(f.get("key"), Some("up/a.txt"));
+        assert_eq!(&f.file[..], b"hello\r\nworld");
+        authorize(&f, "b1", &creds, 0).unwrap();
+        let code = |f: &Form, bucket| authorize(f, bucket, &creds, 0).unwrap_err().code;
+        assert_eq!(code(&f, "b2"), "AccessDenied");
+        assert_eq!(code(&signed(ok, &[("x-amz-meta-a", "1")]), "b1"), "AccessDenied", "fields must be covered");
+        authorize(&signed(ok, &[("x-ignore-a", "1")]), "b1", &creds, 0).unwrap();
+        let small = ok.replace("100]", "3]");
+        assert_eq!(code(&signed(&small, &[]), "b1"), "EntityTooLarge");
+        let expired = ok.replace("2099", "2000");
+        assert_eq!(authorize(&signed(&expired, &[]), "b1", &creds, 1 << 40).unwrap_err().code, "AccessDenied");
+        assert_eq!(code(&signed(&ok.replace("conditions", "CONDITIONS"), &[]), "b1"), "InvalidPolicyDocument");
+        let mut tampered = signed(ok, &[]);
+        tampered.fields[2].1 = B64.encode(ok.replace("up/", ""));
+        assert_eq!(code(&tampered, "b1"), "SignatureDoesNotMatch");
+    }
+}

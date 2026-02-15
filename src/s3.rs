@@ -22,7 +22,7 @@ use hyper::{
     header,
 };
 use md5::{Digest, Md5};
-use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tokio::{
     io::{AsyncWriteExt, BufWriter},
     sync::mpsc,
@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials, PATH, Payload},
-    lifecycle,
+    cors, lifecycle, post,
     checksum::{Algo, Checksum, Crc32c},
     sse::{self, DataKey, Sse},
     store::{
@@ -360,10 +360,50 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     let request_id = format!("{:X}{:08X}", st.started, REQUESTS.fetch_add(1, Ordering::Relaxed));
     let head = req.method() == Method::HEAD;
     let target = req.uri().path().to_owned();
-    let mut res = route(&st, req).await.unwrap_or_else(|e| e.into_response(head, &target, &request_id));
+    let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
+    let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
+    let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
+    let mut res = if req.method() == Method::OPTIONS {
+        preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
+    } else {
+        // A cross-origin request gets the headers of the rule allowing its method, errors included.
+        let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
+        let mut res = route(&st, req).await;
+        if let (Some(origin), Some(bucket)) = (origin, bucket)
+            && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
+            && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
+        {
+            match &mut res {
+                Ok(r) => add_headers(r.headers_mut(), headers),
+                Err(e) => e.headers.extend(headers),
+            }
+        }
+        res
+    }
+    .unwrap_or_else(|e| e.into_response(head, &target, &request_id));
     if let Ok(v) = header::HeaderValue::from_str(&request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
     }
+    Ok(res)
+}
+
+fn add_headers(map: &mut HeaderMap, headers: Vec<(&'static str, String)>) {
+    for (k, v) in headers {
+        map.insert(k, header::HeaderValue::from_str(&v).expect("CORS header values are printable ASCII"));
+    }
+}
+
+/// A CORS preflight (OPTIONS): unauthenticated, answered from the bucket's CORS rules.
+async fn preflight(st: &State, bucket: Option<String>, origin: Option<&str>, method: Option<&str>, headers: Option<&str>) -> Result<Response<Body>, S3Error> {
+    let (Some(bucket), Some(origin), Some(method)) = (bucket, origin, method) else {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "BadRequest", "Insufficient information. Origin request header and Access-Control-Request-Method are needed."));
+    };
+    let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
+    let headers: Vec<&str> = headers.map(|h| h.split(',').map(str::trim).filter(|h| !h.is_empty()).collect()).unwrap_or_default();
+    let allowed = cors::response_headers(&rules, origin, method, &headers)
+        .ok_or_else(|| S3Error::new(StatusCode::FORBIDDEN, "AccessForbidden", "CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec."))?;
+    let mut res = Response::new(empty());
+    add_headers(res.headers_mut(), allowed);
     Ok(res)
 }
 
@@ -371,6 +411,14 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     let (parts, body) = req.into_parts();
     let (method, uri, h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
+    // Browser uploads carry their authorization in the form.
+    let is_form = h.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"));
+    if method == Method::POST && raw_query.is_empty() && is_form {
+        let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
+        if !bucket.is_empty() && !bucket.contains('/') {
+            return post_object(st, bucket.into_owned(), &h, body).await;
+        }
+    }
     let mode = auth::verify(&st.creds, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)?;
     let mut payload = Payload::new(body.boxed_unsync(), mode, &h)?;
     let q = Query::parse(raw_query);
@@ -452,6 +500,22 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
                 st.keys.require_secret()?;
                 st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
                 status(StatusCode::OK)
+            }
+            Method::GET if q.has("cors") => {
+                let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
+                if rules.is_empty() {
+                    return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchCORSConfiguration", "The CORS configuration does not exist"));
+                }
+                xml(format!("{XML_DECL}{}", cors::render(&rules)))
+            }
+            Method::PUT if q.has("cors") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                st.store.update_bucket(&bucket, BucketChange::Cors(cors::parse(&body)?)).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("cors") => {
+                st.store.update_bucket(&bucket, BucketChange::Cors(Vec::new())).await?;
+                status(StatusCode::NO_CONTENT)
             }
             Method::DELETE if q.has("encryption") => {
                 st.store.update_bucket(&bucket, BucketChange::Encryption(None)).await?;
@@ -930,8 +994,12 @@ fn header_tags(h: &HeaderMap) -> Result<Tags, S3Error> {
 
 async fn read_tagging(mut payload: Payload, max: usize) -> Result<Tags, S3Error> {
     let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    parse_tagging(&body, max)
+}
+
+fn parse_tagging(body: &str, max: usize) -> Result<Tags, S3Error> {
     let mut tags = Vec::new();
-    for t in xml_tags(&body, "Tag") {
+    for t in xml_tags(body, "Tag") {
         let field = |name| xml_tags(t, name).first().map(|v| xml_unescape(v)).transpose();
         tags.push((field("Key")?.ok_or_else(S3Error::malformed_xml)?, field("Value")?.unwrap_or_default()));
     }
@@ -1142,6 +1210,52 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
         res = res.header("x-amz-expiration", e);
     }
     Ok(res.body(empty())?)
+}
+
+/// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
+/// the form's fields as the request headers.
+async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming) -> Result<Response<Body>, S3Error> {
+    let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
+    let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
+    post::authorize(&form, &bucket, &st.creds, unix_ms() / 1000)?;
+    let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
+    let mut fields = HeaderMap::new();
+    for (name, value) in form.fields() {
+        let bad = || S3Error::invalid_argument(&format!("Invalid form field {name}"));
+        fields.append(header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad())?, header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| bad())?);
+    }
+    if let Some(xml) = form.get("tagging") {
+        let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+        let tags: Vec<String> = parse_tagging(xml, 10)?.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
+        fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
+    }
+    let file = Full::new(form.file.clone()).map_err(|never| match never {}).boxed_unsync();
+    let put = put_object(st, bucket.clone(), key.clone(), &fields, Payload::new(file, auth::Mode::Unsigned, &fields)?).await?;
+    let etag = put.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let mut res = Response::builder();
+    if let Some(headers) = res.headers_mut() {
+        headers.extend(put.headers().clone());
+    }
+    let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+    if let Some(url) = form.get("success_action_redirect").or(form.get("redirect")) {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let location = format!("{url}{sep}bucket={}&key={}&etag={}", enc(&bucket), enc(&key), enc(&etag));
+        return Ok(res.status(StatusCode::SEE_OTHER).header(header::LOCATION, location).body(empty())?);
+    }
+    match form.get("success_action_status") {
+        Some("200") => Ok(res.status(StatusCode::OK).body(empty())?),
+        Some("201") => {
+            let mut x = format!("{XML_DECL}<PostResponse>");
+            tag(&mut x, "Location", &format!("/{bucket}/{key}"));
+            tag(&mut x, "Bucket", &bucket);
+            tag(&mut x, "Key", &key);
+            tag(&mut x, "ETag", &etag);
+            x += "</PostResponse>";
+            Ok(res.status(StatusCode::CREATED).header(header::CONTENT_TYPE, "application/xml").body(full(x))?)
+        }
+        _ => Ok(res.status(StatusCode::NO_CONTENT).body(empty())?),
+    }
 }
 
 /// Evaluates conditional headers in RFC 9110 order. `prefix` is "" for GET/HEAD, where a
