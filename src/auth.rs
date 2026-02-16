@@ -117,6 +117,7 @@ pub fn decode_query(raw: &str) -> Vec<(String, String)> {
 }
 
 /// Authenticates a request (header or presigned-URL form) and returns how its body must be read.
+/// `None` for an anonymous request, one that carries no signature at all.
 pub fn verify(
     creds: &Credentials,
     method: &str,
@@ -124,7 +125,7 @@ pub fn verify(
     query: &str,
     headers: &HeaderMap,
     now: i64,
-) -> Result<Mode, S3Error> {
+) -> Result<Option<Mode>, S3Error> {
     let pairs = decode_query(query);
     let q = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
@@ -172,11 +173,13 @@ pub fn verify(
         if !(0..=MAX_PRESIGN_SECS).contains(&expires) {
             return Err(denied("X-Amz-Expires must be between 0 and 604800 seconds"));
         }
-        if now > t + expires || t > now + MAX_SKEW_SECS {
+        if now >= t + expires || t > now + MAX_SKEW_SECS {
             return Err(denied("Request has expired"));
         }
+    } else if q("Signature").is_some() || q("AWSAccessKeyId").is_some() {
+        return Err(denied("Only AWS4-HMAC-SHA256 presigned URLs are supported"));
     } else {
-        return Err(denied("Anonymous access is not supported"));
+        return Ok(None);
     }
 
     let [access_key, date, region, service, term] = credential.split('/').collect::<Vec<_>>()[..] else {
@@ -222,7 +225,7 @@ pub fn verify(
     let key = signing_key(&creds.secret_key, date, region);
     check_mac(&key, &sts, signature)?;
 
-    Ok(match payload_hash {
+    Ok(Some(match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
         // The -TRAILER variant's trailing checksum and trailer signature are not verified yet;
         // every data chunk signature still is.
@@ -239,7 +242,7 @@ pub fn verify(
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"))?,
         ),
-    })
+    }))
 }
 
 pub struct Payload {
@@ -482,7 +485,7 @@ mod tests {
             ("x-amz-date", "20130524T000000Z"),
             ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
         ]);
-        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &h, T), Ok(Mode::Sha256(_))));
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &h, T), Ok(Some(Mode::Sha256(_)))));
         assert!(verify(&creds(), "GET", "/test2.txt", "", &h, T).is_err());
         assert!(verify(&creds(), "GET", "/test.txt", "", &h, T + 3600).is_err());
     }
@@ -491,7 +494,9 @@ mod tests {
     fn presigned_url() {
         let h = headers(&[("host", "examplebucket.s3.amazonaws.com")]);
         let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
-        assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Mode::Unsigned)));
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Some(Mode::Unsigned))));
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &HeaderMap::new(), T), Ok(None)), "no signature: anonymous");
+        assert!(verify(&creds(), "GET", "/test.txt", "AWSAccessKeyId=a&Signature=b&Expires=1", &HeaderMap::new(), T).is_err(), "SigV2 is refused, not anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", q, &h, T + 86401).is_err());
     }
 
@@ -507,7 +512,7 @@ mod tests {
             ("content-length", "66824"),
             ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class,Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9"),
         ]);
-        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", &h, T).unwrap();
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", &h, T).unwrap().unwrap();
         let mut body = Vec::new();
         for (len, sig) in [
             (65536, "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648"),
@@ -529,7 +534,7 @@ mod tests {
 
         let mut tampered = body;
         tampered[200] = b'b';
-        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap();
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap().unwrap();
         assert!(read(tampered, mode).await.is_err());
     }
 }

@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
 
 use crate::{
+    access::Acl,
     checksum::{Algo, Checksum},
     cors, lifecycle,
     s3::{S3Error, unix_ms},
@@ -50,7 +51,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 11;
+const FORMAT_VERSION: u64 = 12;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -102,6 +103,8 @@ pub struct BucketMeta {
     /// Default encryption for writes that ask for none: SSE-S3 or SSE-KMS.
     pub encryption: Option<sse::Mode>,
     pub cors: Vec<cors::Rule>,
+    /// `None`: the default, owner-only ACL.
+    pub acl: Option<Acl>,
 }
 
 impl BucketMeta {
@@ -170,6 +173,7 @@ pub enum BucketChange {
     Encryption(Option<sse::Mode>),
     /// Replaces the CORS rules; none removes the configuration.
     Cors(Vec<cors::Rule>),
+    Acl(Option<Acl>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -178,6 +182,7 @@ pub enum VersionChange {
     /// Shortening or removing an active retention needs GOVERNANCE mode and `bypass`.
     Retention { retention: Retention, bypass: bool, now: i64 },
     LegalHold(bool),
+    Acl(Option<Acl>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -203,6 +208,8 @@ pub struct ObjectMeta {
     pub part_checksums: Vec<Vec<u8>>,
     /// Encrypted bodies are sealed in chunks; `size` stays the plaintext size.
     pub sse: Option<Sse>,
+    /// `None`: the default, owner-only ACL.
+    pub acl: Option<Acl>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -216,7 +223,7 @@ pub enum Data {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new(), sse: None }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new(), sse: None, acl: None }
     }
 
     /// Bytes the body takes on disk.
@@ -282,6 +289,7 @@ pub struct Upload {
     pub checksum: Option<(Algo, bool)>,
     /// The encryption of every part, and of the object.
     pub sse: Option<Sse>,
+    pub acl: Option<Acl>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1137,6 +1145,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         lifecycle: Vec::new(),
         encryption: None,
         cors: Vec::new(),
+        acl: None,
     })?.as_slice())?;
     Ok(())
 }
@@ -1168,6 +1177,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Lifecycle(rules) => meta.lifecycle = rules,
         BucketChange::Encryption(e) => meta.encryption = e,
         BucketChange::Cors(rules) => meta.cors = rules,
+        BucketChange::Acl(acl) => meta.acl = acl,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())
@@ -1175,7 +1185,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
 
 fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, change: VersionChange) -> Result<String, S3Error> {
     let object_lock = require_bucket(tx, bucket)?.object_lock;
-    if !object_lock && !matches!(change, VersionChange::Tags(_)) {
+    if !object_lock && !matches!(change, VersionChange::Tags(_) | VersionChange::Acl(_)) {
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
     }
     let latest = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
@@ -1197,6 +1207,7 @@ fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Optio
             meta.retention = Some(retention);
         }
         VersionChange::LegalHold(on) => meta.legal_hold = on,
+        VersionChange::Acl(acl) => meta.acl = acl,
     }
     if latest.is_some_and(|l| l.seq == meta.seq) {
         set_latest(tx, bucket, key, &meta)?;
@@ -1382,7 +1393,7 @@ fn complete_upload(
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, ..ObjectMeta::new(seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(seq, up.headers) };
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;

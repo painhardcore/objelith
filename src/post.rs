@@ -77,10 +77,10 @@ fn policy_denied(msg: String) -> S3Error {
     S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", format!("Invalid according to Policy: {msg}"))
 }
 
-/// Checks the form's signature over its policy, then the policy against the form.
-pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Result<(), S3Error> {
-    // Anonymous uploads need a publicly writable bucket, which objelith does not have.
-    let policy = form.get("policy").ok_or_else(S3Error::access_denied)?;
+/// Checks the form's signature over its policy, then the policy against the form. `false` for
+/// an anonymous form, one without a policy, which only a publicly writable bucket accepts.
+pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Result<bool, S3Error> {
+    let Some(policy) = form.get("policy") else { return Ok(false) };
     let wrong_key = || S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.");
     if let Some(sig) = form.get("x-amz-signature") {
         if form.get("x-amz-algorithm") != Some("AWS4-HMAC-SHA256") {
@@ -156,7 +156,7 @@ pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Re
     if let Some((name, _)) = form.fields.iter().find(|(n, _)| !exempt(n) && !covered.contains(n)) {
         return Err(policy_denied(format!("Extra input fields: {name}")));
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

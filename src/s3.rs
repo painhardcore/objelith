@@ -29,6 +29,7 @@ use tokio::{
 };
 
 use crate::{
+    access::{self, Perm},
     auth::{self, Credentials, PATH, Payload},
     cors, lifecycle, post,
     checksum::{Algo, Checksum, Crc32c},
@@ -420,7 +421,8 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         }
     }
     let mode = auth::verify(&st.creds, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)?;
-    let mut payload = Payload::new(body.boxed_unsync(), mode, &h)?;
+    let anonymous = mode.is_none();
+    let mut payload = Payload::new(body.boxed_unsync(), mode.unwrap_or(auth::Mode::Unsigned), &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
         .decode_utf8()
@@ -428,6 +430,20 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     let path = path.strip_prefix('/').unwrap_or(&path);
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
+    const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
+    const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
+    const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
+    if anonymous {
+        if bucket.is_empty() {
+            // Anonymous callers own no buckets.
+            return match method {
+                Method::GET if q.0.is_empty() => xml(format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{OWNER}<Buckets></Buckets></ListAllMyBucketsResult>")),
+                _ => Err(S3Error::access_denied()),
+            };
+        }
+        let list = q.only(LIST_PARAMS) || q.only(VERSION_LIST_PARAMS) || q.only(UPLOAD_LIST_PARAMS);
+        authorize_anonymous(st, &method, &bucket, &key, &q, &h, list).await?;
+    }
 
     if bucket.is_empty() {
         return match method {
@@ -435,9 +451,6 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             _ => Err(S3Error::not_implemented()),
         };
     }
-    const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
-    const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
-    const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     if key.is_empty() {
         return match method {
             Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h).await,
@@ -501,6 +514,12 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
                 st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
                 status(StatusCode::OK)
             }
+            Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(db(st, move |s| s.bucket(&bucket)).await?.acl.as_ref()))),
+            Method::PUT if q.has("acl") => {
+                let acl = read_acl(&h, payload).await?;
+                st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
+                status(StatusCode::OK)
+            }
             Method::GET if q.has("cors") => {
                 let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
                 if rules.is_empty() {
@@ -533,6 +552,17 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q).await,
         Method::GET if q.has("attributes") && q.only(&["attributes", "versionId"]) => object_attributes(st, bucket, key, &q, &h).await,
+        Method::GET if q.has("acl") && q.only(&["acl", "versionId"]) => {
+            let version = version_param(&q)?;
+            let (meta, _, _) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
+            xml(format!("{XML_DECL}{}", access::render(meta.acl.as_ref())))
+        }
+        Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
+            let version = version_param(&q)?;
+            let acl = read_acl(&h, payload).await?;
+            st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
+            status(StatusCode::OK)
+        }
         Method::GET if q.has("tagging") && q.only(&["tagging", "versionId"]) => {
             let version = version_param(&q)?;
             let (meta, _, _) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
@@ -637,8 +667,51 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap) -> Result<Resp
     }
     let location = format!("/{bucket}");
     let object_lock = h.get("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
+    let acl = access::from_headers(h)?;
     st.store.create_bucket(&bucket, object_lock).await?;
+    // Two ops; a crash in between leaves the bucket with the default, owner-only ACL.
+    if let Some(acl) = acl {
+        st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
+    }
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
+}
+
+async fn read_acl(h: &HeaderMap, mut payload: Payload) -> Result<access::Acl, S3Error> {
+    if let Some(acl) = access::from_headers(h)? {
+        return Ok(acl);
+    }
+    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    access::parse(&body)
+}
+
+/// Lets an anonymous request through only if the ACLs grant it to everyone. `list`: a bucket
+/// GET is a listing.
+async fn authorize_anonymous(st: &State, method: &Method, bucket: &str, key: &str, q: &Query, h: &HeaderMap, list: bool) -> Result<(), S3Error> {
+    let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
+    let object_level = !key.is_empty() && (matches!(*method, Method::GET | Method::HEAD) || q.has("acl"));
+    let (bucket_acl, object_acl) = db(st, move |s| {
+        let acl = s.bucket(&b)?.acl;
+        // A missing object is the handler's to report.
+        let object = if object_level { s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl) } else { None };
+        Ok((acl, object))
+    })
+    .await?;
+    let on_bucket = |p| access::anonymous_may(bucket_acl.as_ref(), p);
+    // Without the object, whoever may list the bucket learns that it is missing.
+    let on_object = |p| object_acl.as_ref().map_or_else(|| on_bucket(Perm::Read), |acl| access::anonymous_may(acl.as_ref(), p));
+    let only = |allowed: &[&str]| q.0.iter().all(|(k, _)| allowed.contains(&k.as_str()) || k.starts_with("response-"));
+    let allowed = match (method, key.is_empty()) {
+        (&Method::GET, true) if q.has("acl") => on_bucket(Perm::ReadAcp),
+        (&Method::PUT, true) if q.has("acl") => on_bucket(Perm::WriteAcp),
+        (&Method::GET | &Method::HEAD, true) => (list || q.0.is_empty()) && on_bucket(Perm::Read),
+        (&Method::POST, true) => q.has("delete") && on_bucket(Perm::Write),
+        (&Method::GET, false) if q.has("acl") => on_object(Perm::ReadAcp),
+        (&Method::PUT, false) if q.has("acl") => on_object(Perm::WriteAcp),
+        (&Method::GET | &Method::HEAD, false) => only(&["versionId", "partNumber"]) && on_object(Perm::Read),
+        (&Method::PUT | &Method::POST | &Method::DELETE, false) => !h.contains_key("x-amz-copy-source") && only(&["uploadId", "partNumber", "uploads", "versionId"]) && on_bucket(Perm::Write),
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(S3Error::access_denied()) }
 }
 
 async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<Body>, S3Error> {
@@ -1191,7 +1264,7 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let meta = ObjectMeta { etag: etag.clone(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), ..ObjectMeta::new(seq, stored_headers(h)) };
+    let meta = ObjectMeta { etag: etag.clone(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl: access::from_headers(h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
     let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
     let (old, version_id) = match data {
         Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
@@ -1218,7 +1291,12 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming) 
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
     let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
-    post::authorize(&form, &bucket, &st.creds, unix_ms() / 1000)?;
+    if !post::authorize(&form, &bucket, &st.creds, unix_ms() / 1000)? {
+        let b = bucket.clone();
+        if !access::anonymous_may(db(st, move |s| s.bucket(&b)).await?.acl.as_ref(), Perm::Write) {
+            return Err(S3Error::access_denied());
+        }
+    }
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
     let mut fields = HeaderMap::new();
     for (name, value) in form.fields() {
@@ -1412,7 +1490,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
         Some(b"REPLACE") => header_tags(h)?,
         Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
     };
-    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, sse: sse.clone(), ..ObjectMeta::new(seq, headers) };
+    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, sse: sse.clone(), acl: access::from_headers(h)?, ..ObjectMeta::new(seq, headers) };
     let mtime = meta.mtime;
     let (old, version_id) = match body {
         Some(body) => {
@@ -1681,7 +1759,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
     let default = db(st, move |s| s.bucket(&b)).await?.encryption;
     let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref())?;
     let mode = sse.as_ref().map(|s| s.mode.clone());
-    let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse };
+    let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse, acl: access::from_headers(h)? };
     let id = st.store.create_upload(upload).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
