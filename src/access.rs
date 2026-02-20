@@ -61,6 +61,11 @@ pub fn anonymous_may(acl: Option<&Acl>, perm: Perm) -> bool {
     acl.is_some_and(|a| a.iter().any(|g| g.grantee == Grantee::Group(ALL_USERS.into()) && (g.perm == perm || g.perm == Perm::FullControl)))
 }
 
+/// Whether `acl` grants anything to everyone or to every authenticated AWS user.
+pub fn is_public(acl: Option<&Acl>) -> bool {
+    acl.is_some_and(|a| a.iter().any(|g| matches!(&g.grantee, Grantee::Group(u) if u == ALL_USERS || u == AUTHENTICATED_USERS)))
+}
+
 /// A canned ACL (`x-amz-acl`).
 pub fn canned(name: &str) -> Result<Acl, S3Error> {
     let group = |uri: &str, perm| Grant { grantee: Grantee::Group(uri.into()), perm };

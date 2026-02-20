@@ -1,0 +1,323 @@
+//! Bucket policies (the S3 subset of IAM policy documents) and public access blocks.
+
+use std::net::IpAddr;
+
+use hyper::{HeaderMap, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::s3::{S3Error, tag, xml_tags};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Policy {
+    /// The document as the client sent it, returned as is.
+    pub raw: String,
+    statements: Vec<Statement>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Statement {
+    deny: bool,
+    /// Principal `*`. Statements naming other principals apply to no one, since objelith has
+    /// no other accounts.
+    anyone: bool,
+    actions: Vec<String>,
+    resources: Vec<String>,
+    conditions: Vec<Condition>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+enum Op {
+    Equals,
+    EqualsIgnoreCase,
+    Like,
+    Null,
+    Bool,
+    Ip,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Condition {
+    op: Op,
+    negated: bool,
+    if_exists: bool,
+    /// Lowercased: condition keys are case-insensitive.
+    key: String,
+    values: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Effect {
+    Allow,
+    Deny,
+    /// No statement applies.
+    None,
+}
+
+pub struct Request<'a> {
+    pub action: &'static str,
+    /// `arn:aws:s3:::bucket` or `arn:aws:s3:::bucket/key`.
+    pub resource: String,
+    pub anonymous: bool,
+    pub headers: &'a HeaderMap,
+    pub query: &'a [(String, String)],
+    pub ip: Option<IpAddr>,
+}
+
+impl Request<'_> {
+    /// A condition key's value in this request; `None` if it is absent or unknown.
+    fn value(&self, key: &str) -> Option<String> {
+        let header = |name: &str| self.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        if let Some(name) = key.strip_prefix("s3:").filter(|n| n.starts_with("x-amz-")) {
+            return header(name);
+        }
+        let query = |name: &str| self.query.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        match key {
+            "s3:prefix" | "s3:delimiter" | "s3:max-keys" | "s3:versionid" => query(&key[3..]),
+            "aws:sourceip" => self.ip.map(|ip| ip.to_string()),
+            "aws:securetransport" => Some("false".into()),
+            "aws:useragent" => header("user-agent"),
+            "aws:referer" => header("referer"),
+            "aws:principaltype" => Some(if self.anonymous { "Anonymous" } else { "Account" }.into()),
+            _ => None,
+        }
+    }
+}
+
+/// `*` matches any run of characters, `?` any one.
+fn glob(pattern: &str, value: &str) -> bool {
+    let (p, v): (Vec<char>, Vec<char>) = (pattern.chars().collect(), value.chars().collect());
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < v.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == v[j]) {
+            i += 1;
+            j += 1;
+        } else if i < p.len() && p[i] == '*' {
+            star = Some(i);
+            mark = j;
+            i += 1;
+        } else if let Some(s) = star {
+            i = s + 1;
+            mark += 1;
+            j = mark;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&c| c == '*')
+}
+
+fn in_cidr(cidr: &str, ip: IpAddr) -> bool {
+    let (net, bits) = cidr.split_once('/').unwrap_or((cidr, ""));
+    let Ok(net) = net.parse::<IpAddr>() else { return false };
+    let (net, ip, width) = match (net, ip) {
+        (IpAddr::V4(n), IpAddr::V4(i)) => (u32::from(n) as u128, u32::from(i) as u128, 32),
+        (IpAddr::V6(n), IpAddr::V6(i)) => (u128::from(n), u128::from(i), 128),
+        _ => return false,
+    };
+    let bits: u32 = if bits.is_empty() { width } else { bits.parse().unwrap_or(u32::MAX) };
+    if bits > width {
+        return false;
+    }
+    let shift = width - bits;
+    shift == width || (net >> shift) == (ip >> shift)
+}
+
+impl Condition {
+    fn holds(&self, r: &Request) -> bool {
+        let Some(v) = r.value(&self.key) else {
+            // AWS: a missing key fails a condition, unless it is negated or IfExists.
+            return match self.op {
+                Op::Null => self.values.iter().any(|x| x == "true"),
+                _ => self.if_exists || self.negated,
+            };
+        };
+        let matched = self.values.iter().any(|x| match self.op {
+            Op::Equals => *x == v,
+            Op::EqualsIgnoreCase | Op::Bool => x.eq_ignore_ascii_case(&v),
+            Op::Like => glob(x, &v),
+            Op::Null => x == "false",
+            Op::Ip => v.parse().is_ok_and(|ip| in_cidr(x, ip)),
+        });
+        matched != self.negated
+    }
+}
+
+impl Statement {
+    fn applies(&self, r: &Request) -> bool {
+        self.anyone
+            && self.actions.iter().any(|a| glob(a, &r.action.to_ascii_lowercase()))
+            && self.resources.iter().any(|res| glob(res, &r.resource))
+            && self.conditions.iter().all(|c| c.holds(r))
+    }
+}
+
+impl Policy {
+    pub fn evaluate(&self, r: &Request) -> Effect {
+        let applying = self.statements.iter().filter(|s| s.applies(r));
+        let mut effect = Effect::None;
+        for s in applying {
+            if s.deny {
+                return Effect::Deny;
+            }
+            effect = Effect::Allow;
+        }
+        effect
+    }
+
+    /// Whether the policy grants anything to everyone without conditions.
+    pub fn is_public(&self) -> bool {
+        self.statements.iter().any(|s| !s.deny && s.anyone && s.conditions.is_empty())
+    }
+}
+
+fn malformed(msg: &str) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "MalformedPolicy", msg)
+}
+
+/// A string, or an array of them; booleans and numbers become strings.
+fn strings(v: Option<&Value>, field: &str) -> Result<Vec<String>, S3Error> {
+    let one = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Some(v.to_string()),
+        _ => None,
+    };
+    let out = match v {
+        Some(Value::Array(a)) => a.iter().map(one).collect::<Option<Vec<_>>>(),
+        Some(v) => one(v).map(|s| vec![s]),
+        None => None,
+    };
+    out.filter(|o| !o.is_empty()).ok_or_else(|| malformed(&format!("Policy has an invalid or missing {field}")))
+}
+
+fn conditions(c: &Map<String, Value>) -> Result<Vec<Condition>, S3Error> {
+    let mut out = Vec::new();
+    for (name, keys) in c {
+        let base = name.strip_suffix("IfExists").unwrap_or(name);
+        let (op, negated) = match base {
+            "StringEquals" => (Op::Equals, false),
+            "StringNotEquals" => (Op::Equals, true),
+            "StringEqualsIgnoreCase" => (Op::EqualsIgnoreCase, false),
+            "StringNotEqualsIgnoreCase" => (Op::EqualsIgnoreCase, true),
+            "StringLike" => (Op::Like, false),
+            "StringNotLike" => (Op::Like, true),
+            "Null" => (Op::Null, false),
+            "Bool" => (Op::Bool, false),
+            "IpAddress" => (Op::Ip, false),
+            "NotIpAddress" => (Op::Ip, true),
+            _ => return Err(malformed(&format!("Unsupported condition operator {name}"))),
+        };
+        let keys = keys.as_object().ok_or_else(|| malformed("A condition operator needs an object of keys"))?;
+        for (key, values) in keys {
+            out.push(Condition { op, negated, if_exists: base != name, key: key.to_ascii_lowercase(), values: strings(Some(values), "condition value")? });
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
+    if raw.len() > 20 << 10 {
+        return Err(malformed("Policies must be smaller than 20 KB"));
+    }
+    let doc: Value = serde_json::from_str(raw).map_err(|_| malformed("Policies must be valid JSON"))?;
+    let doc = doc.as_object().ok_or_else(|| malformed("Policies must be JSON objects"))?;
+    if let Some(k) = doc.keys().find(|k| !["Version", "Id", "Statement"].contains(&k.as_str())) {
+        return Err(malformed(&format!("Unknown policy element {k}")));
+    }
+    let statements = match doc.get("Statement") {
+        Some(Value::Array(a)) if !a.is_empty() => a.iter().collect(),
+        Some(s @ Value::Object(_)) => vec![s],
+        _ => return Err(malformed("Missing required field Statement")),
+    };
+    let mut out = Vec::new();
+    for s in statements {
+        let s = s.as_object().ok_or_else(|| malformed("Statements must be JSON objects"))?;
+        if let Some(k) = s.keys().find(|k| !["Sid", "Effect", "Principal", "Action", "Resource", "Condition"].contains(&k.as_str())) {
+            return Err(malformed(&format!("Unsupported policy element {k}")));
+        }
+        let deny = match s.get("Effect").and_then(Value::as_str) {
+            Some("Allow") => false,
+            Some("Deny") => true,
+            _ => return Err(malformed("Effect must be Allow or Deny")),
+        };
+        let anyone = match s.get("Principal") {
+            Some(Value::String(p)) if p == "*" => true,
+            Some(Value::Object(p)) if !p.is_empty() => p.get("AWS").map(|a| strings(Some(a), "Principal")).transpose()?.is_some_and(|a| a.iter().any(|p| p == "*")),
+            _ => return Err(malformed("Invalid principal in policy")),
+        };
+        let actions = strings(s.get("Action"), "Action")?.into_iter().map(|a| a.to_ascii_lowercase()).collect::<Vec<_>>();
+        if actions.iter().any(|a| a != "*" && !a.starts_with("s3:")) {
+            return Err(malformed("Policy has invalid action"));
+        }
+        let resources = strings(s.get("Resource"), "Resource")?;
+        let names_bucket = |r: &String| r.strip_prefix("arn:aws:s3:::").is_some_and(|r| glob(r.split('/').next().unwrap_or(""), bucket));
+        if !resources.iter().all(names_bucket) {
+            return Err(malformed("Policy has invalid resource"));
+        }
+        let conditions = match s.get("Condition") {
+            None => Vec::new(),
+            Some(Value::Object(c)) => conditions(c)?,
+            Some(_) => return Err(malformed("Condition must be an object")),
+        };
+        out.push(Statement { deny, anyone, actions, resources, conditions });
+    }
+    Ok(Policy { raw: raw.to_owned(), statements: out })
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct PublicBlock {
+    pub block_public_acls: bool,
+    pub ignore_public_acls: bool,
+    pub block_public_policy: bool,
+    pub restrict_public_buckets: bool,
+}
+
+const BLOCK_FIELDS: [&str; 4] = ["BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"];
+
+impl PublicBlock {
+    pub fn parse(xml: &str) -> Result<PublicBlock, S3Error> {
+        if !xml.contains("PublicAccessBlockConfiguration") {
+            return Err(S3Error::malformed_xml());
+        }
+        let [a, b, c, d] = BLOCK_FIELDS.map(|f| xml_tags(xml, f).first().is_some_and(|v| v.trim().eq_ignore_ascii_case("true")));
+        Ok(PublicBlock { block_public_acls: a, ignore_public_acls: b, block_public_policy: c, restrict_public_buckets: d })
+    }
+
+    pub fn render(&self) -> String {
+        let mut x = String::from(r#"<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#);
+        let values = [self.block_public_acls, self.ignore_public_acls, self.block_public_policy, self.restrict_public_buckets];
+        for (f, v) in BLOCK_FIELDS.iter().zip(values) {
+            tag(&mut x, f, if v { "true" } else { "false" });
+        }
+        x + "</PublicAccessBlockConfiguration>"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_statements_and_conditions() {
+        let raw = r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Principal":{"AWS":"*"},"Action":"s3:Get*","Resource":"arn:aws:s3:::b1/pub/*"},
+            {"Effect":"Deny","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b1/*","Condition":{"Null":{"s3:x-amz-server-side-encryption":"true"}}},
+            {"Effect":"Deny","Principal":"*","Action":"*","Resource":"arn:aws:s3:::b1/*","Condition":{"NotIpAddress":{"aws:SourceIp":["10.0.0.0/8","::1/128"]}}}]}"#;
+        let p = parse(raw, "b1").unwrap();
+        assert!(p.is_public());
+        let mut h = HeaderMap::new();
+        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), anonymous: true, headers: h, query: &[], ip: ip.parse().ok() });
+        assert_eq!(req("s3:GetObject", "pub/a", "10.1.2.3", &h), Effect::Allow);
+        assert_eq!(req("s3:GetObject", "private/a", "10.1.2.3", &h), Effect::None);
+        assert_eq!(req("s3:GetObject", "pub/a", "192.168.0.1", &h), Effect::Deny);
+        assert_eq!(req("s3:GetObject", "pub/a", "::1", &h), Effect::Allow);
+        assert_eq!(req("s3:PutObject", "x", "10.0.0.1", &h), Effect::Deny);
+        h.insert("x-amz-server-side-encryption", "AES256".parse().unwrap());
+        assert_eq!(req("s3:PutObject", "x", "10.0.0.1", &h), Effect::None);
+
+        assert!(parse(&raw.replace("b1/pub", "b2/pub"), "b1").is_err(), "resource in another bucket");
+        assert!(parse(&raw.replace("NotIpAddress", "NumericLessThan"), "b1").is_err(), "unsupported operator");
+        assert!(parse(&raw.replace("\"Principal\":\"*\"", "\"NotPrincipal\":\"*\""), "b1").is_err());
+        assert!(glob("a*b?c*", "aXXbYcZZ") && !glob("a*b?c", "abc"));
+    }
+}

@@ -5,6 +5,7 @@ mod cors;
 mod lifecycle;
 mod s3;
 mod segment;
+mod policy;
 mod post;
 mod sse;
 mod store;
@@ -44,7 +45,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let _ = stream.set_nodelay(true);
         let state = state.clone();
         tokio::spawn(async move {
-            let svc = service_fn(move |req| s3::handle(state.clone(), req));
+            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                // For aws:SourceIp in bucket policies.
+                req.extensions_mut().insert(peer);
+                s3::handle(state.clone(), req)
+            });
             let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(stream), svc);
             if let Err(e) = conn.await
                 && !e.is_incomplete_message()

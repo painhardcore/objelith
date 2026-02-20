@@ -45,13 +45,14 @@ use crate::{
     access::Acl,
     checksum::{Algo, Checksum},
     cors, lifecycle,
+    policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
     segment::{self, Loc, Segments, Writer},
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 12;
+const FORMAT_VERSION: u64 = 13;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -105,6 +106,8 @@ pub struct BucketMeta {
     pub cors: Vec<cors::Rule>,
     /// `None`: the default, owner-only ACL.
     pub acl: Option<Acl>,
+    pub policy: Option<Policy>,
+    pub public_block: Option<PublicBlock>,
 }
 
 impl BucketMeta {
@@ -174,6 +177,8 @@ pub enum BucketChange {
     /// Replaces the CORS rules; none removes the configuration.
     Cors(Vec<cors::Rule>),
     Acl(Option<Acl>),
+    Policy(Option<Policy>),
+    PublicBlock(Option<PublicBlock>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1146,6 +1151,8 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         encryption: None,
         cors: Vec::new(),
         acl: None,
+        policy: None,
+        public_block: None,
     })?.as_slice())?;
     Ok(())
 }
@@ -1178,6 +1185,8 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Encryption(e) => meta.encryption = e,
         BucketChange::Cors(rules) => meta.cors = rules,
         BucketChange::Acl(acl) => meta.acl = acl,
+        BucketChange::Policy(p) => meta.policy = p,
+        BucketChange::PublicBlock(b) => meta.public_block = b,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())

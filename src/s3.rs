@@ -30,12 +30,13 @@ use tokio::{
 
 use crate::{
     access::{self, Perm},
+    policy::{self, Effect},
     auth::{self, Credentials, PATH, Payload},
     cors, lifecycle, post,
     checksum::{Algo, Checksum, Crc32c},
     sse::{self, DataKey, Sse},
     store::{
-        self, Blob, BucketChange, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
+        self, Blob, BucketChange, BucketMeta, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
         VersionRef, Versioning,
     },
 };
@@ -410,6 +411,7 @@ async fn preflight(st: &State, bucket: Option<String>, origin: Option<&str>, met
 
 async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
+    let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
     let (method, uri, h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
@@ -417,7 +419,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     if method == Method::POST && raw_query.is_empty() && is_form {
         let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
         if !bucket.is_empty() && !bucket.contains('/') {
-            return post_object(st, bucket.into_owned(), &h, body).await;
+            return post_object(st, bucket.into_owned(), &h, body, ip).await;
         }
     }
     let mode = auth::verify(&st.creds, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)?;
@@ -433,16 +435,32 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
-    if anonymous {
-        if bucket.is_empty() {
-            // Anonymous callers own no buckets.
-            return match method {
-                Method::GET if q.0.is_empty() => xml(format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{OWNER}<Buckets></Buckets></ListAllMyBucketsResult>")),
-                _ => Err(S3Error::access_denied()),
-            };
+    if anonymous && bucket.is_empty() {
+        return match method {
+            Method::GET if q.0.is_empty() => xml(format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{OWNER}<Buckets></Buckets></ListAllMyBucketsResult>")),
+            _ => Err(S3Error::access_denied()),
+        };
+    }
+    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), anonymous, headers: &h, query: &q.0, ip };
+    // DeleteObjects authorizes each key.
+    let mut meta = None;
+    if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
+        match action(&method, !key.is_empty(), &q) {
+            Some(a) => meta = authorize(st, &request(a, &bucket, &key), &bucket, &key, &q).await?,
+            None if anonymous => return Err(S3Error::access_denied()),
+            None => {}
         }
-        let list = q.only(LIST_PARAMS) || q.only(VERSION_LIST_PARAMS) || q.only(UPLOAD_LIST_PARAMS);
-        authorize_anonymous(st, &method, &bucket, &key, &q, &h, list).await?;
+        if method == Method::PUT && h.contains_key("x-amz-copy-source") {
+            if anonymous {
+                return Err(S3Error::access_denied());
+            }
+            let (b, k, v) = copy_source(&h)?;
+            authorize(st, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &Query(Vec::new())).await?;
+        }
+    }
+    let block = meta.as_ref().and_then(|m| m.public_block).unwrap_or_default();
+    if block.block_public_acls && access::from_headers(&h)?.is_some_and(|a| access::is_public(Some(&a))) {
+        return Err(S3Error::access_denied());
     }
 
     if bucket.is_empty() {
@@ -481,7 +499,11 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Method::GET if q.has("versions") && q.only(VERSION_LIST_PARAMS) => list_object_versions(st, bucket, &q).await,
             Method::GET if q.has("uploads") && q.only(UPLOAD_LIST_PARAMS) => list_uploads(st, bucket, &q).await,
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q).await,
-            Method::POST if q.has("delete") => delete_objects(st, bucket, &h, payload).await,
+            Method::POST if q.has("delete") => {
+                let meta = st.store.bucket(&bucket)?;
+                let allowed = |key: &str, versioned: bool| verdict(Some(&meta), &request(if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" }, &bucket, key)) == Verdict::Allow;
+                delete_objects(st, &bucket, &h, payload, allowed).await
+            }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
             Method::GET if q.has("lifecycle") => {
                 let rules = db(st, move |s| s.bucket(&bucket)).await?.lifecycle;
@@ -516,10 +538,40 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             }
             Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(db(st, move |s| s.bucket(&bucket)).await?.acl.as_ref()))),
             Method::PUT if q.has("acl") => {
-                let acl = read_acl(&h, payload).await?;
+                let acl = read_acl(&h, payload, block.block_public_acls).await?;
                 st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
                 status(StatusCode::OK)
             }
+            Method::GET if q.has("policy") => {
+                let p = db(st, move |s| s.bucket(&bucket)).await?.policy.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchBucketPolicy", "The bucket policy does not exist"))?;
+                Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(p.raw))?)
+            }
+            Method::PUT if q.has("policy") => {
+                let raw = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "MalformedPolicy", "Policies must be valid JSON"))?;
+                let p = policy::parse(&raw, &bucket)?;
+                if block.block_public_policy && p.is_public() {
+                    return Err(S3Error::access_denied());
+                }
+                st.store.update_bucket(&bucket, BucketChange::Policy(Some(p))).await?;
+                status(StatusCode::NO_CONTENT)
+            }
+            Method::DELETE if q.has("policy") => st.store.update_bucket(&bucket, BucketChange::Policy(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
+            Method::GET if q.has("policyStatus") => {
+                let b = db(st, move |s| s.bucket(&bucket)).await?;
+                let public = b.policy.is_some_and(|p| p.is_public()) || access::is_public(b.acl.as_ref());
+                xml(format!("{XML_DECL}<PolicyStatus{XMLNS}><IsPublic>{public}</IsPublic></PolicyStatus>"))
+            }
+            Method::GET if q.has("publicAccessBlock") => {
+                let b = db(st, move |s| s.bucket(&bucket)).await?.public_block;
+                let b = b.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"))?;
+                xml(format!("{XML_DECL}{}", b.render()))
+            }
+            Method::PUT if q.has("publicAccessBlock") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let b = policy::PublicBlock::parse(&body)?;
+                st.store.update_bucket(&bucket, BucketChange::PublicBlock(Some(b))).await.and_then(|()| status(StatusCode::OK))
+            }
+            Method::DELETE if q.has("publicAccessBlock") => st.store.update_bucket(&bucket, BucketChange::PublicBlock(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("cors") => {
                 let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
                 if rules.is_empty() {
@@ -559,7 +611,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         }
         Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
-            let acl = read_acl(&h, payload).await?;
+            let acl = read_acl(&h, payload, block.block_public_acls).await?;
             st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
             status(StatusCode::OK)
         }
@@ -676,42 +728,149 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap) -> Result<Resp
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
-async fn read_acl(h: &HeaderMap, mut payload: Payload) -> Result<access::Acl, S3Error> {
-    if let Some(acl) = access::from_headers(h)? {
-        return Ok(acl);
+async fn read_acl(h: &HeaderMap, mut payload: Payload, block_public: bool) -> Result<access::Acl, S3Error> {
+    let acl = match access::from_headers(h)? {
+        Some(acl) => acl,
+        None => access::parse(&String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?)?,
+    };
+    if block_public && access::is_public(Some(&acl)) {
+        return Err(S3Error::access_denied());
     }
-    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
-    access::parse(&body)
+    Ok(acl)
 }
 
-/// Lets an anonymous request through only if the ACLs grant it to everyone. `list`: a bucket
-/// GET is a listing.
-async fn authorize_anonymous(st: &State, method: &Method, bucket: &str, key: &str, q: &Query, h: &HeaderMap, list: bool) -> Result<(), S3Error> {
-    let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
-    let object_level = !key.is_empty() && (matches!(*method, Method::GET | Method::HEAD) || q.has("acl"));
-    let (bucket_acl, object_acl) = db(st, move |s| {
-        let acl = s.bucket(&b)?.acl;
-        // A missing object is the handler's to report.
-        let object = if object_level { s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl) } else { None };
-        Ok((acl, object))
+fn arn(bucket: &str, key: &str) -> String {
+    if key.is_empty() { format!("arn:aws:s3:::{bucket}") } else { format!("arn:aws:s3:::{bucket}/{key}") }
+}
+
+fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
+    let pick = |table: &[(&str, &'static str)]| table.iter().find(|(sub, _)| q.has(sub)).map(|(_, a)| *a);
+    let v = q.has("versionId");
+    let ver = |plain, versioned| if v { versioned } else { plain };
+    Some(match (method, object) {
+        (&Method::GET | &Method::HEAD, false) => pick(&[
+            ("acl", "s3:GetBucketAcl"),
+            ("policy", "s3:GetBucketPolicy"),
+            ("policyStatus", "s3:GetBucketPolicyStatus"),
+            ("publicAccessBlock", "s3:GetBucketPublicAccessBlock"),
+            ("cors", "s3:GetBucketCORS"),
+            ("encryption", "s3:GetEncryptionConfiguration"),
+            ("lifecycle", "s3:GetLifecycleConfiguration"),
+            ("versioning", "s3:GetBucketVersioning"),
+            ("tagging", "s3:GetBucketTagging"),
+            ("object-lock", "s3:GetBucketObjectLockConfiguration"),
+            ("location", "s3:GetBucketLocation"),
+            ("versions", "s3:ListBucketVersions"),
+            ("uploads", "s3:ListBucketMultipartUploads"),
+        ])
+        .unwrap_or("s3:ListBucket"),
+        (&Method::PUT, false) => pick(&[
+            ("acl", "s3:PutBucketAcl"),
+            ("policy", "s3:PutBucketPolicy"),
+            ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
+            ("cors", "s3:PutBucketCORS"),
+            ("encryption", "s3:PutEncryptionConfiguration"),
+            ("lifecycle", "s3:PutLifecycleConfiguration"),
+            ("versioning", "s3:PutBucketVersioning"),
+            ("tagging", "s3:PutBucketTagging"),
+            ("object-lock", "s3:PutBucketObjectLockConfiguration"),
+        ])
+        .or(q.0.is_empty().then_some("s3:CreateBucket"))?,
+        (&Method::DELETE, false) => pick(&[
+            ("policy", "s3:DeleteBucketPolicy"),
+            ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
+            ("cors", "s3:PutBucketCORS"),
+            ("encryption", "s3:PutEncryptionConfiguration"),
+            ("lifecycle", "s3:PutLifecycleConfiguration"),
+            ("tagging", "s3:PutBucketTagging"),
+        ])
+        .or(q.0.is_empty().then_some("s3:DeleteBucket"))?,
+        (&Method::GET | &Method::HEAD, true) => pick(&[
+            ("acl", ver("s3:GetObjectAcl", "s3:GetObjectVersionAcl")),
+            ("tagging", ver("s3:GetObjectTagging", "s3:GetObjectVersionTagging")),
+            ("retention", "s3:GetObjectRetention"),
+            ("legal-hold", "s3:GetObjectLegalHold"),
+            ("attributes", ver("s3:GetObjectAttributes", "s3:GetObjectVersionAttributes")),
+            ("uploadId", "s3:ListMultipartUploadParts"),
+        ])
+        .unwrap_or(ver("s3:GetObject", "s3:GetObjectVersion")),
+        (&Method::PUT, true) => pick(&[
+            ("acl", ver("s3:PutObjectAcl", "s3:PutObjectVersionAcl")),
+            ("tagging", ver("s3:PutObjectTagging", "s3:PutObjectVersionTagging")),
+            ("retention", "s3:PutObjectRetention"),
+            ("legal-hold", "s3:PutObjectLegalHold"),
+        ])
+        .unwrap_or("s3:PutObject"),
+        (&Method::POST, true) if q.has("uploads") || q.has("uploadId") => "s3:PutObject",
+        (&Method::DELETE, true) => pick(&[("tagging", ver("s3:DeleteObjectTagging", "s3:DeleteObjectVersionTagging")), ("uploadId", "s3:AbortMultipartUpload")]).unwrap_or(ver("s3:DeleteObject", "s3:DeleteObjectVersion")),
+        _ => return None,
     })
-    .await?;
-    let on_bucket = |p| access::anonymous_may(bucket_acl.as_ref(), p);
-    // Without the object, whoever may list the bucket learns that it is missing.
-    let on_object = |p| object_acl.as_ref().map_or_else(|| on_bucket(Perm::Read), |acl| access::anonymous_may(acl.as_ref(), p));
-    let only = |allowed: &[&str]| q.0.iter().all(|(k, _)| allowed.contains(&k.as_str()) || k.starts_with("response-"));
-    let allowed = match (method, key.is_empty()) {
-        (&Method::GET, true) if q.has("acl") => on_bucket(Perm::ReadAcp),
-        (&Method::PUT, true) if q.has("acl") => on_bucket(Perm::WriteAcp),
-        (&Method::GET | &Method::HEAD, true) => (list || q.0.is_empty()) && on_bucket(Perm::Read),
-        (&Method::POST, true) => q.has("delete") && on_bucket(Perm::Write),
-        (&Method::GET, false) if q.has("acl") => on_object(Perm::ReadAcp),
-        (&Method::PUT, false) if q.has("acl") => on_object(Perm::WriteAcp),
-        (&Method::GET | &Method::HEAD, false) => only(&["versionId", "partNumber"]) && on_object(Perm::Read),
-        (&Method::PUT | &Method::POST | &Method::DELETE, false) => !h.contains_key("x-amz-copy-source") && only(&["uploadId", "partNumber", "uploads", "versionId"]) && on_bucket(Perm::Write),
-        _ => false,
+}
+
+/// The ACL permission that grants `action` to anonymous callers, and whether the object's ACL,
+/// rather than the bucket's, holds it.
+fn acl_permission(action: &str) -> Option<(Perm, bool)> {
+    Some(match action {
+        "s3:ListBucket" | "s3:ListBucketVersions" | "s3:ListBucketMultipartUploads" => (Perm::Read, false),
+        "s3:GetObject" | "s3:GetObjectVersion" => (Perm::Read, true),
+        "s3:PutObject" | "s3:DeleteObject" | "s3:DeleteObjectVersion" | "s3:AbortMultipartUpload" => (Perm::Write, false),
+        "s3:GetBucketAcl" => (Perm::ReadAcp, false),
+        "s3:PutBucketAcl" => (Perm::WriteAcp, false),
+        "s3:GetObjectAcl" | "s3:GetObjectVersionAcl" => (Perm::ReadAcp, true),
+        "s3:PutObjectAcl" | "s3:PutObjectVersionAcl" => (Perm::WriteAcp, true),
+        _ => return None,
+    })
+}
+
+#[derive(PartialEq)]
+enum Verdict {
+    Allow,
+    Deny,
+    ObjectAcl(Perm),
+}
+
+/// An explicit Deny in the bucket policy refuses everyone, except the owner managing the policy
+/// itself, so the owner cannot be locked out. The owner may do anything else. Anonymous callers
+/// need an Allow in the policy or a grant to everyone in the ACLs, as far as the bucket's
+/// public access block lets those count.
+fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request) -> Verdict {
+    let effect = bucket.and_then(|b| b.policy.as_ref()).map_or(Effect::None, |p| p.evaluate(r));
+    if !r.anonymous {
+        let manages_policy = matches!(r.action, "s3:GetBucketPolicy" | "s3:PutBucketPolicy" | "s3:DeleteBucketPolicy");
+        return if effect == Effect::Deny && !manages_policy { Verdict::Deny } else { Verdict::Allow };
+    }
+    let block = bucket.and_then(|b| b.public_block).unwrap_or_default();
+    match (effect, acl_permission(r.action)) {
+        (Effect::Deny, _) => Verdict::Deny,
+        (Effect::Allow, _) if !block.restrict_public_buckets => Verdict::Allow,
+        (_, Some(_)) if block.ignore_public_acls => Verdict::Deny,
+        (_, Some((perm, true))) => Verdict::ObjectAcl(perm),
+        (_, Some((perm, false))) if access::anonymous_may(bucket.and_then(|b| b.acl.as_ref()), perm) => Verdict::Allow,
+        _ => Verdict::Deny,
+    }
+}
+
+async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<BucketMeta>, S3Error> {
+    // The bucket table is small and stays cached, so this read skips the blocking pool.
+    let meta = match st.store.bucket(bucket) {
+        Ok(m) => Some(m),
+        // The handler reports a missing bucket. Anonymous callers learn of it here, as on S3.
+        Err(e) if e.code == "NoSuchBucket" && (!r.anonymous || r.action == "s3:CreateBucket") => None,
+        Err(e) => return Err(e),
     };
-    if allowed { Ok(()) } else { Err(S3Error::access_denied()) }
+    let perm = match verdict(meta.as_ref(), r) {
+        Verdict::Allow => return Ok(meta),
+        Verdict::Deny => return Err(S3Error::access_denied()),
+        Verdict::ObjectAcl(p) => p,
+    };
+    let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
+    let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl))).await?;
+    let allowed = match object_acl {
+        Some(acl) => access::anonymous_may(acl.as_ref(), perm),
+        // The handler reports a missing object, to whoever may list the bucket.
+        None => access::anonymous_may(meta.as_ref().and_then(|m| m.acl.as_ref()), Perm::Read),
+    };
+    if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
 }
 
 async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<Body>, S3Error> {
@@ -792,12 +951,17 @@ async fn list_objects(st: &State, bucket: String, q: &Query) -> Result<Response<
     xml(x)
 }
 
-async fn delete_objects(st: &State, bucket: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+/// `allowed(key, versioned)`: whether the caller may delete the key.
+async fn delete_objects(st: &State, bucket: &str, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&str, bool) -> bool) -> Result<Response<Body>, S3Error> {
     let bypass = bypass_governance(h);
     let body = String::from_utf8(payload.read_all(2 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
-    let mut targets = Vec::new();
-    for o in xml_tags(&body, "Object") {
+    let objects = xml_tags(&body, "Object");
+    if objects.is_empty() || objects.len() > 1000 {
+        return Err(S3Error::malformed_xml());
+    }
+    let (mut targets, mut denied) = (Vec::new(), Vec::new());
+    for o in objects {
         let field = |name| xml_tags(o, name).first().map(|v| xml_unescape(v.trim())).transpose();
         // Keys may begin or end with spaces.
         let key = xml_unescape(xml_tags(o, "Key").first().ok_or_else(S3Error::malformed_xml)?)?;
@@ -811,15 +975,17 @@ async fn delete_objects(st: &State, bucket: String, h: &HeaderMap, mut payload: 
             size: field("Size")?.map(|n| n.parse().map_err(|_| S3Error::malformed_xml())).transpose()?,
             ..Expect::default()
         };
+        if !allowed(&key, version.is_some()) {
+            denied.push((Err(S3Error::access_denied()), key, version));
+            continue;
+        }
         targets.push(store::DeleteTarget { key, version, seq: st.store.next_seq(), expect, bypass_governance: bypass });
-    }
-    if targets.is_empty() || targets.len() > 1000 {
-        return Err(S3Error::malformed_xml());
     }
     // Each delete fails before writing or succeeds, so client errors are reported per key; an
     // internal error fails the whole request.
     let names: Vec<(String, Option<VersionRef>)> = targets.iter().map(|t| (t.key.clone(), t.version)).collect();
-    let results = st.store.delete(&bucket, targets).await?.into_iter().zip(names).map(|(r, (key, version))| (r, key, version));
+    let done = if targets.is_empty() { Vec::new() } else { st.store.delete(bucket, targets).await? };
+    let results = denied.into_iter().chain(done.into_iter().zip(names).map(|(r, (key, version))| (r, key, version)));
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
     for (result, key, requested) in results {
         let deleted = match result {
@@ -1287,16 +1453,11 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
 
 /// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
 /// the form's fields as the request headers.
-async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming) -> Result<Response<Body>, S3Error> {
+async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, ip: Option<std::net::IpAddr>) -> Result<Response<Body>, S3Error> {
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
     let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
-    if !post::authorize(&form, &bucket, &st.creds, unix_ms() / 1000)? {
-        let b = bucket.clone();
-        if !access::anonymous_may(db(st, move |s| s.bucket(&b)).await?.acl.as_ref(), Perm::Write) {
-            return Err(S3Error::access_denied());
-        }
-    }
+    let signed = post::authorize(&form, &bucket, &st.creds, unix_ms() / 1000)?;
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
     let mut fields = HeaderMap::new();
     for (name, value) in form.fields() {
@@ -1307,6 +1468,11 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming) 
         let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
         let tags: Vec<String> = parse_tagging(xml, 10)?.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
+    }
+    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), anonymous: !signed, headers: &fields, query: &[], ip };
+    let meta = authorize(st, &r, &bucket, &key, &Query(Vec::new())).await?;
+    if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields)?.is_some_and(|a| access::is_public(Some(&a))) {
+        return Err(S3Error::access_denied());
     }
     let file = Full::new(form.file.clone()).map_err(|never| match never {}).boxed_unsync();
     let put = put_object(st, bucket.clone(), key.clone(), &fields, Payload::new(file, auth::Mode::Unsigned, &fields)?).await?;
