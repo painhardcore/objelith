@@ -61,7 +61,7 @@ const OWNER: &str = "<Owner><ID>objelith</ID><DisplayName>objelith</DisplayName>
 pub struct S3Error {
     status: StatusCode,
     pub(crate) code: &'static str,
-    message: String,
+    pub(crate) message: String,
     headers: Vec<(&'static str, String)>,
 }
 

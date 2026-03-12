@@ -2,6 +2,7 @@ mod access;
 mod auth;
 mod checksum;
 mod cors;
+mod import;
 mod lifecycle;
 mod s3;
 mod segment;
@@ -22,7 +23,15 @@ fn env(name: &str) -> Result<String, String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let dir: PathBuf = std::env::args().nth(1).ok_or("usage: objelith <data-dir>")?.into();
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("import") {
+        if let Err(e) = import::run(&args[2..]).await {
+            eprintln!("objelith import: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let dir: PathBuf = args.get(1).ok_or("usage: objelith <data-dir> | objelith import <source-url> <target-url> [bucket...]")?.into();
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let creds = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
