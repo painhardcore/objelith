@@ -18,9 +18,11 @@ pub struct Policy {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Statement {
     deny: bool,
-    /// Principal `*`. Statements naming other principals apply to no one, since objelith has
-    /// no other accounts.
+    /// Principal `*`.
     anyone: bool,
+    /// The user ids the statement names, as `arn:aws:iam:::user/<id>`, `arn:aws:iam::<id>:root`,
+    /// a canonical user id, or the bare id.
+    users: Vec<String>,
     actions: Vec<String>,
     resources: Vec<String>,
     conditions: Vec<Condition>,
@@ -58,7 +60,8 @@ pub struct Request<'a> {
     pub action: &'static str,
     /// `arn:aws:s3:::bucket` or `arn:aws:s3:::bucket/key`.
     pub resource: String,
-    pub anonymous: bool,
+    /// The caller's user id; `None` for anonymous callers.
+    pub user: Option<&'a str>,
     pub headers: &'a HeaderMap,
     pub query: &'a [(String, String)],
     pub ip: Option<IpAddr>,
@@ -78,7 +81,8 @@ impl Request<'_> {
             "aws:securetransport" => Some("false".into()),
             "aws:useragent" => header("user-agent"),
             "aws:referer" => header("referer"),
-            "aws:principaltype" => Some(if self.anonymous { "Anonymous" } else { "Account" }.into()),
+            "aws:principaltype" => Some(if self.user.is_some() { "User" } else { "Anonymous" }.into()),
+            "aws:username" | "aws:userid" => self.user.map(str::to_owned),
             _ => None,
         }
     }
@@ -145,7 +149,7 @@ impl Condition {
 
 impl Statement {
     fn applies(&self, r: &Request) -> bool {
-        self.anyone
+        (self.anyone || r.user.is_some_and(|u| self.users.iter().any(|p| p == u)))
             && self.actions.iter().any(|a| glob(a, &r.action.to_ascii_lowercase()))
             && self.resources.iter().any(|res| glob(res, &r.resource))
             && self.conditions.iter().all(|c| c.holds(r))
@@ -240,11 +244,25 @@ pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
             Some("Deny") => true,
             _ => return Err(malformed("Effect must be Allow or Deny")),
         };
-        let anyone = match s.get("Principal") {
-            Some(Value::String(p)) if p == "*" => true,
-            Some(Value::Object(p)) if !p.is_empty() => p.get("AWS").map(|a| strings(Some(a), "Principal")).transpose()?.is_some_and(|a| a.iter().any(|p| p == "*")),
+        let principals = match s.get("Principal") {
+            Some(Value::String(p)) if p == "*" => vec!["*".to_owned()],
+            // Other kinds, such as Service, name no user.
+            Some(Value::Object(p)) if !p.is_empty() => {
+                let mut all = Vec::new();
+                for kind in ["AWS", "CanonicalUser"] {
+                    all.extend(p.get(kind).map(|a| strings(Some(a), "Principal")).transpose()?.unwrap_or_default());
+                }
+                all
+            }
             _ => return Err(malformed("Invalid principal in policy")),
         };
+        let anyone = principals.iter().any(|p| p == "*");
+        let user_id = |p: &String| match p.strip_prefix("arn:aws:iam:") {
+            // arn:aws:iam:<region>:<account>:user/<id> or arn:aws:iam:<region>:<id>:root
+            Some(rest) => rest.rsplit_once(":user/").map(|(_, u)| u.rsplit('/').next().unwrap_or(u).to_owned()).or_else(|| rest.strip_suffix(":root").map(|r| r.rsplit(':').next().unwrap_or("").to_owned())),
+            None => Some(p.clone()),
+        };
+        let users = principals.iter().filter(|p| *p != "*").filter_map(user_id).filter(|u| !u.is_empty()).collect();
         let actions = strings(s.get("Action"), "Action")?.into_iter().map(|a| a.to_ascii_lowercase()).collect::<Vec<_>>();
         if actions.iter().any(|a| a != "*" && !a.starts_with("s3:")) {
             return Err(malformed("Policy has invalid action"));
@@ -259,7 +277,7 @@ pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
             Some(Value::Object(c)) => conditions(c)?,
             Some(_) => return Err(malformed("Condition must be an object")),
         };
-        out.push(Statement { deny, anyone, actions, resources, conditions });
+        out.push(Statement { deny, anyone, users, actions, resources, conditions });
     }
     Ok(Policy { raw: raw.to_owned(), statements: out })
 }
@@ -306,7 +324,7 @@ mod tests {
         let p = parse(raw, "b1").unwrap();
         assert!(p.is_public());
         let mut h = HeaderMap::new();
-        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), anonymous: true, headers: h, query: &[], ip: ip.parse().ok() });
+        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), user: None, headers: h, query: &[], ip: ip.parse().ok() });
         assert_eq!(req("s3:GetObject", "pub/a", "10.1.2.3", &h), Effect::Allow);
         assert_eq!(req("s3:GetObject", "private/a", "10.1.2.3", &h), Effect::None);
         assert_eq!(req("s3:GetObject", "pub/a", "192.168.0.1", &h), Effect::Deny);
@@ -319,5 +337,15 @@ mod tests {
         assert!(parse(&raw.replace("NotIpAddress", "NumericLessThan"), "b1").is_err(), "unsupported operator");
         assert!(parse(&raw.replace("\"Principal\":\"*\"", "\"NotPrincipal\":\"*\""), "b1").is_err());
         assert!(glob("a*b?c*", "aXXbYcZZ") && !glob("a*b?c", "abc"));
+
+        let named = r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/alt","arn:aws:iam::bob:root"],"CanonicalUser":"carol"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::b1"}}"#;
+        let p = parse(named, "b1").unwrap();
+        assert!(!p.is_public());
+        let as_user = |user| p.evaluate(&Request { action: "s3:ListBucket", resource: "arn:aws:s3:::b1".into(), user, headers: &h, query: &[], ip: None });
+        for u in ["alt", "bob", "carol"] {
+            assert_eq!(as_user(Some(u)), Effect::Allow, "{u}");
+        }
+        assert_eq!(as_user(Some("dave")), Effect::None);
+        assert_eq!(as_user(None), Effect::None);
     }
 }

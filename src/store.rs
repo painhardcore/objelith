@@ -52,7 +52,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 13;
+const FORMAT_VERSION: u64 = 14;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -108,6 +108,8 @@ pub struct BucketMeta {
     pub acl: Option<Acl>,
     pub policy: Option<Policy>,
     pub public_block: Option<PublicBlock>,
+    /// The id of the user who created the bucket.
+    pub owner: String,
 }
 
 impl BucketMeta {
@@ -571,8 +573,8 @@ impl Store {
     }
 
     /// With `object_lock`, the bucket starts versioned and lock-enabled.
-    pub async fn create_bucket(&self, bucket: &str, object_lock: bool) -> Result<(), S3Error> {
-        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms(), object_lock }, None).await.map(drop)
+    pub async fn create_bucket(&self, bucket: &str, object_lock: bool, owner: &str, acl: Option<Acl>) -> Result<(), S3Error> {
+        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms(), object_lock, owner: owner.to_owned(), acl }, None).await.map(drop)
     }
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<(), S3Error> {
@@ -652,13 +654,15 @@ impl Store {
         }
     }
 
-    pub fn list_buckets(&self) -> Result<Vec<(String, i64)>, S3Error> {
+    /// Names, creation times and owners.
+    pub fn list_buckets(&self) -> Result<Vec<(String, i64, String)>, S3Error> {
         let tx = self.db.begin_read()?;
         let t = tx.open_table(BUCKETS)?;
         let mut out = Vec::new();
         for e in t.iter()? {
             let (k, v) = e?;
-            out.push((k.value().to_owned(), decode::<BucketMeta>(v.value())?.created));
+            let meta = decode::<BucketMeta>(v.value())?;
+            out.push((k.value().to_owned(), meta.created, meta.owner));
         }
         Ok(out)
     }
@@ -917,7 +921,7 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 /// enum an op carries, or existing logs and snapshots stop decoding.
 #[derive(Serialize, Deserialize)]
 enum Op {
-    CreateBucket { bucket: String, created: i64, object_lock: bool },
+    CreateBucket { bucket: String, created: i64, object_lock: bool, owner: String, acl: Option<Acl> },
     DeleteBucket { bucket: String },
     UpdateBucket { bucket: String, change: BucketChange },
     UpdateVersion { bucket: String, key: String, version: Option<VersionRef>, change: VersionChange },
@@ -971,7 +975,7 @@ impl Outcome {
 /// client error before its first write, so a failed op changes nothing.
 fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error> {
     Ok(match op {
-        Op::CreateBucket { bucket, created, object_lock } => create_bucket(tx, &bucket, created, object_lock).map(|()| Outcome::Done)?,
+        Op::CreateBucket { bucket, created, object_lock, owner, acl } => create_bucket(tx, &bucket, created, object_lock, owner, acl).map(|()| Outcome::Done)?,
         Op::DeleteBucket { bucket } => delete_bucket(tx, &bucket).map(|()| Outcome::Done)?,
         Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
         Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
@@ -1136,7 +1140,7 @@ fn retire(tx: &WriteTransaction, seg: u64) -> Result<bool, S3Error> {
     Ok(true)
 }
 
-fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock: bool) -> Result<(), S3Error> {
+fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock: bool, owner: String, acl: Option<Acl>) -> Result<(), S3Error> {
     let mut t = tx.open_table(BUCKETS)?;
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
@@ -1150,9 +1154,10 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         lifecycle: Vec::new(),
         encryption: None,
         cors: Vec::new(),
-        acl: None,
+        acl,
         policy: None,
         public_block: None,
+        owner,
     })?.as_slice())?;
     Ok(())
 }
@@ -1584,7 +1589,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn batched_writes_fail_independently() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
 
         // Every 10th write targets a missing bucket; the others share its batches and must land.
         let writes: Vec<_> = (0..200)
@@ -1605,7 +1610,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_reclaims_overwritten_records() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
         // ~200 KiB of records over 64 KiB test segments, then overwrite 9 in 10 objects.
@@ -1632,7 +1637,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_moves_older_versions() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
@@ -1662,7 +1667,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn versioning_lifecycle() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
@@ -1704,7 +1709,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn object_lock_protects_versions() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", true).await.unwrap();
+        store.create_bucket("b", true, "o", None).await.unwrap();
         let until = unix_ms() + 3_600_000;
         let put = |mode| {
             let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, retention: Some(Retention { mode, until }), ..ObjectMeta::new(store.next_seq(), vec![]) };
@@ -1748,7 +1753,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn replay_restores_acknowledged_writes() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
         for i in 0..50 {
             put_small(&store, "b", format!("k{i:02}"), vec![i; 100]).await.unwrap();
         }

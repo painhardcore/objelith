@@ -233,7 +233,7 @@ pub async fn run(store: Store) {
 async fn apply_all(store: &Store) -> Result<(), S3Error> {
     let s = store.clone();
     let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
-    for (bucket, _) in buckets {
+    for (bucket, _, _) in buckets {
         let (s, b) = (store.clone(), bucket.clone());
         let actions = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
         let mut targets = Vec::new();
@@ -354,7 +354,7 @@ mod tests {
         use md5::{Digest, Md5};
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(&dir, 1 << 20).unwrap();
-        store.create_bucket("b", false).await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
             let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };

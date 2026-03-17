@@ -10,7 +10,7 @@ use hyper::StatusCode;
 use serde_json::Value;
 use sha1::Sha1;
 
-use crate::auth::{self, Credentials};
+use crate::auth::{self, User, Users};
 use crate::s3::{S3Error, parse_iso8601};
 
 // The form is buffered whole; stream the file field if large browser uploads matter.
@@ -77,10 +77,11 @@ fn policy_denied(msg: String) -> S3Error {
     S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", format!("Invalid according to Policy: {msg}"))
 }
 
-/// Checks the form's signature over its policy, then the policy against the form. `false` for
-/// an anonymous form, one without a policy, which only a publicly writable bucket accepts.
-pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Result<bool, S3Error> {
-    let Some(policy) = form.get("policy") else { return Ok(false) };
+/// Checks the form's signature over its policy, then the policy against the form, and returns
+/// the signer. `None` for an anonymous form, one without a policy.
+pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> Result<Option<&'a User>, S3Error> {
+    let Some(policy) = form.get("policy") else { return Ok(None) };
+    let user;
     let wrong_key = || S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.");
     if let Some(sig) = form.get("x-amz-signature") {
         if form.get("x-amz-algorithm") != Some("AWS4-HMAC-SHA256") {
@@ -89,15 +90,13 @@ pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Re
         let credential = form.get("x-amz-credential").ok_or_else(|| S3Error::invalid_argument("Missing x-amz-credential"))?;
         let mut parts = credential.split('/');
         let (key, date, region) = (parts.next(), parts.next(), parts.next());
-        if key != Some(creds.access_key.as_str()) {
-            return Err(wrong_key());
-        }
+        user = key.and_then(|k| users.get(k)).ok_or_else(wrong_key)?;
+        let creds = &user.creds;
         let (Some(date), Some(region)) = (date, region) else { return Err(S3Error::invalid_argument("Malformed x-amz-credential")) };
         auth::check_mac(&auth::signing_key(&creds.secret_key, date, region), policy, sig)?;
     } else if let Some(sig) = form.get("signature") {
-        if form.get("awsaccesskeyid") != Some(creds.access_key.as_str()) {
-            return Err(wrong_key());
-        }
+        user = form.get("awsaccesskeyid").and_then(|k| users.get(k)).ok_or_else(wrong_key)?;
+        let creds = &user.creds;
         let mut mac = Hmac::<Sha1>::new_from_slice(creds.secret_key.as_bytes()).expect("HMAC accepts keys of any length");
         mac.update(policy.as_bytes());
         let sig = B64.decode(sig).map_err(|_| auth::mismatch())?;
@@ -156,7 +155,7 @@ pub fn authorize(form: &Form, bucket: &str, creds: &Credentials, now: i64) -> Re
     if let Some((name, _)) = form.fields.iter().find(|(n, _)| !exempt(n) && !covered.contains(n)) {
         return Err(policy_denied(format!("Extra input fields: {name}")));
     }
-    Ok(true)
+    Ok(Some(user))
 }
 
 #[cfg(test)]
@@ -173,9 +172,8 @@ mod tests {
     }
 
     fn signed(policy: &str, extra: &[(&str, &str)]) -> Form {
-        let creds = Credentials { access_key: "ak".into(), secret_key: "sk".into() };
         let p = B64.encode(policy);
-        let mut mac = Hmac::<Sha1>::new_from_slice(creds.secret_key.as_bytes()).unwrap();
+        let mut mac = Hmac::<Sha1>::new_from_slice(b"sk").unwrap();
         mac.update(p.as_bytes());
         let sig = B64.encode(mac.finalize().into_bytes());
         let mut fields = vec![("KEY", "up/${filename}"), ("AWSAccessKeyId", "ak"), ("policy", p.as_str()), ("signature", sig.as_str())];
@@ -185,20 +183,20 @@ mod tests {
 
     #[test]
     fn parses_and_checks_policies() {
-        let creds = Credentials { access_key: "ak".into(), secret_key: "sk".into() };
+        let creds = Users::load(auth::Credentials { access_key: "ak".into(), secret_key: "sk".into() }, None).unwrap();
         let ok = r#"{"expiration":"2099-01-01T00:00:00Z","conditions":[{"bucket":"b1"},["StArTs-WiTh","$KeY","up/"],["content-length-range",1,100]]}"#;
         let f = signed(ok, &[]);
         assert_eq!(f.get("key"), Some("up/a.txt"));
         assert_eq!(&f.file[..], b"hello\r\nworld");
-        authorize(&f, "b1", &creds, 0).unwrap();
-        let code = |f: &Form, bucket| authorize(f, bucket, &creds, 0).unwrap_err().code;
+        assert_eq!(authorize(&f, "b1", &creds, 0).unwrap().map(|u| u.id.as_str()), Some(auth::ROOT));
+        let code = |f: &Form, bucket| authorize(f, bucket, &creds, 0).map(|u| u.map(|u| &u.id)).unwrap_err().code;
         assert_eq!(code(&f, "b2"), "AccessDenied");
         assert_eq!(code(&signed(ok, &[("x-amz-meta-a", "1")]), "b1"), "AccessDenied", "fields must be covered");
         authorize(&signed(ok, &[("x-ignore-a", "1")]), "b1", &creds, 0).unwrap();
         let small = ok.replace("100]", "3]");
         assert_eq!(code(&signed(&small, &[]), "b1"), "EntityTooLarge");
         let expired = ok.replace("2099", "2000");
-        assert_eq!(authorize(&signed(&expired, &[]), "b1", &creds, 1 << 40).unwrap_err().code, "AccessDenied");
+        assert_eq!(authorize(&signed(&expired, &[]), "b1", &creds, 1 << 40).map(|u| u.map(|u| &u.id)).unwrap_err().code, "AccessDenied");
         assert_eq!(code(&signed(&ok.replace("conditions", "CONDITIONS"), &[]), "b1"), "InvalidPolicyDocument");
         let mut tampered = signed(ok, &[]);
         tampered.fields[2].1 = B64.encode(ok.replace("up/", ""));

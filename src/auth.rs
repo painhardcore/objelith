@@ -23,9 +23,56 @@ const MAX_SKEW_SECS: i64 = 15 * 60;
 const MAX_PRESIGN_SECS: i64 = 7 * 24 * 3600;
 const MAX_CHUNK: usize = 16 << 20;
 
+#[derive(serde::Deserialize)]
 pub struct Credentials {
     pub access_key: String,
     pub secret_key: String,
+}
+
+/// The id of the root user, whose keys are `OBJELITH_ACCESS_KEY` and `OBJELITH_SECRET_KEY`.
+/// Root may do anything to any bucket.
+pub const ROOT: &str = "objelith";
+
+#[derive(serde::Deserialize)]
+pub struct User {
+    /// Shown as the canonical user id and display name, and named in ACL grants and policies.
+    pub id: String,
+    #[serde(flatten)]
+    pub creds: Credentials,
+}
+
+impl User {
+    pub fn is_root(&self) -> bool {
+        self.id == ROOT
+    }
+}
+
+pub struct Users(Vec<User>);
+
+impl Users {
+    /// The root user, then those of the users file, a JSON array of
+    /// `{"id": .., "access_key": .., "secret_key": ..}` objects, if `file` is given.
+    pub fn load(root: Credentials, file: Option<&str>) -> Result<Users, String> {
+        let mut users = vec![User { id: ROOT.into(), creds: root }];
+        if let Some(path) = file {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+            let more: Vec<User> = serde_json::from_str(&text).map_err(|e| format!("parsing {path}: {e}"))?;
+            users.extend(more);
+        }
+        for (i, u) in users.iter().enumerate() {
+            if u.id.is_empty() || u.creds.access_key.is_empty() || u.creds.secret_key.is_empty() {
+                return Err(format!("user {} needs an id, an access key and a secret key", i));
+            }
+            if users[..i].iter().any(|o| o.id == u.id || o.creds.access_key == u.creds.access_key) {
+                return Err(format!("user {} repeats an id or access key", u.id));
+            }
+        }
+        Ok(Users(users))
+    }
+
+    pub fn get(&self, access_key: &str) -> Option<&User> {
+        self.0.iter().find(|u| u.creds.access_key == access_key)
+    }
 }
 
 /// How the request body is protected, as declared by `x-amz-content-sha256`.
@@ -118,14 +165,14 @@ pub fn decode_query(raw: &str) -> Vec<(String, String)> {
 
 /// Authenticates a request (header or presigned-URL form) and returns how its body must be read.
 /// `None` for an anonymous request, one that carries no signature at all.
-pub fn verify(
-    creds: &Credentials,
+pub fn verify<'a>(
+    users: &'a Users,
     method: &str,
     path: &str,
     query: &str,
     headers: &HeaderMap,
     now: i64,
-) -> Result<Option<Mode>, S3Error> {
+) -> Result<Option<(Mode, &'a User)>, S3Error> {
     let pairs = decode_query(query);
     let q = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
@@ -185,13 +232,10 @@ pub fn verify(
     let [access_key, date, region, service, term] = credential.split('/').collect::<Vec<_>>()[..] else {
         return Err(malformed_auth("Credential must be <key>/<date>/<region>/s3/aws4_request"));
     };
-    if access_key != creds.access_key {
-        return Err(S3Error::new(
-            StatusCode::FORBIDDEN,
-            "InvalidAccessKeyId",
-            "The AWS access key Id you provided does not exist in our records.",
-        ));
-    }
+    let user = users.get(access_key).ok_or_else(|| {
+        S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS access key Id you provided does not exist in our records.")
+    })?;
+    let creds = &user.creds;
     if service != "s3" || term != "aws4_request" || !amz_date.starts_with(date) || date.len() != 8 {
         return Err(malformed_auth("Credential scope does not match the request"));
     }
@@ -225,7 +269,7 @@ pub fn verify(
     let key = signing_key(&creds.secret_key, date, region);
     check_mac(&key, &sts, signature)?;
 
-    Ok(Some(match payload_hash {
+    let mode = match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
         // The -TRAILER variant's trailing checksum and trailer signature are not verified yet;
         // every data chunk signature still is.
@@ -242,7 +286,8 @@ pub fn verify(
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"))?,
         ),
-    }))
+    };
+    Ok(Some((mode, user)))
 }
 
 pub struct Payload {
@@ -459,13 +504,27 @@ mod tests {
     use http_body_util::Full;
 
     // Test vectors from the AWS SigV4 documentation.
-    fn creds() -> Credentials {
-        Credentials {
-            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
-            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-        }
+    fn creds() -> Users {
+        Users::load(Credentials { access_key: "AKIAIOSFODNN7EXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into() }, None).unwrap()
     }
     const T: i64 = 1369353600;
+
+    #[test]
+    fn users_file() {
+        let root = || Credentials { access_key: "rk".into(), secret_key: "rs".into() };
+        let path = std::env::temp_dir().join(format!("objelith-users-{}.json", std::process::id()));
+        let load = |json: &str| {
+            std::fs::write(&path, json).unwrap();
+            Users::load(root(), path.to_str())
+        };
+        let users = load(r#"[{"id": "alt", "access_key": "ak", "secret_key": "as"}]"#).unwrap();
+        assert_eq!(users.get("ak").map(|u| u.id.as_str()), Some("alt"));
+        assert!(users.get("rk").is_some_and(User::is_root) && users.get("nope").is_none());
+        assert!(load(r#"[{"id": "alt", "access_key": "rk", "secret_key": "as"}]"#).is_err(), "repeated access key");
+        assert!(load(r#"[{"id": "objelith", "access_key": "ak", "secret_key": "as"}]"#).is_err(), "repeated id");
+        assert!(load(r#"[{"id": "alt", "access_key": "ak"}]"#).is_err(), "missing secret");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         pairs.iter().map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap())).collect()
@@ -485,7 +544,7 @@ mod tests {
             ("x-amz-date", "20130524T000000Z"),
             ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"),
         ]);
-        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &h, T), Ok(Some(Mode::Sha256(_)))));
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &h, T), Ok(Some((Mode::Sha256(_), _)))));
         assert!(verify(&creds(), "GET", "/test2.txt", "", &h, T).is_err());
         assert!(verify(&creds(), "GET", "/test.txt", "", &h, T + 3600).is_err());
     }
@@ -494,7 +553,7 @@ mod tests {
     fn presigned_url() {
         let h = headers(&[("host", "examplebucket.s3.amazonaws.com")]);
         let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
-        assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Some(Mode::Unsigned))));
+        assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Some((Mode::Unsigned, _)))));
         assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &HeaderMap::new(), T), Ok(None)), "no signature: anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", "AWSAccessKeyId=a&Signature=b&Expires=1", &HeaderMap::new(), T).is_err(), "SigV2 is refused, not anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", q, &h, T + 86401).is_err());
@@ -512,7 +571,7 @@ mod tests {
             ("content-length", "66824"),
             ("authorization", "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=content-encoding;content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-storage-class,Signature=4f232c4386841ef735655705268965c44a0e4690baa4adea153f7db9fa80a0a9"),
         ]);
-        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", &h, T).unwrap().unwrap();
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", &h, T).unwrap().unwrap().0;
         let mut body = Vec::new();
         for (len, sig) in [
             (65536, "ad80c730a21e5b8d04586a2213dd63b9a0e99e0e2307b0ade35a65485a288648"),
@@ -534,7 +593,7 @@ mod tests {
 
         let mut tampered = body;
         tampered[200] = b'b';
-        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap().unwrap();
+        let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap().unwrap().0;
         assert!(read(tampered, mode).await.is_err());
     }
 }

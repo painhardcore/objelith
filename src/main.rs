@@ -33,11 +33,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let dir: PathBuf = args.get(1).ok_or("usage: objelith <data-dir> | objelith import <source-url> <target-url> [bucket...]")?.into();
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
-    let creds = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
+    let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
+    let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
-    let state = Arc::new(s3::State { store: store::Store::open(&dir, cache_mib << 20)?, creds, keys, started });
+    let state = Arc::new(s3::State { store: store::Store::open(&dir, cache_mib << 20)?, users, keys, started });
     tokio::spawn(lifecycle::run(state.store.clone()));
     let listener = TcpListener::bind(listen).await?;
     eprintln!("objelith: serving {} on {listen}", dir.display());
