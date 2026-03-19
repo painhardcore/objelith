@@ -37,6 +37,9 @@ pub const ROOT: &str = "objelith";
 pub struct User {
     /// Shown as the canonical user id and display name, and named in ACL grants and policies.
     pub id: String,
+    /// Lets ACLs grant to the user by email address.
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(flatten)]
     pub creds: Credentials,
 }
@@ -51,9 +54,10 @@ pub struct Users(Vec<User>);
 
 impl Users {
     /// The root user, then those of the users file, a JSON array of
-    /// `{"id": .., "access_key": .., "secret_key": ..}` objects, if `file` is given.
+    /// `{"id": .., "access_key": .., "secret_key": .., "email": ..}` objects (email optional), if
+    /// `file` is given.
     pub fn load(root: Credentials, file: Option<&str>) -> Result<Users, String> {
-        let mut users = vec![User { id: ROOT.into(), creds: root }];
+        let mut users = vec![User { id: ROOT.into(), email: None, creds: root }];
         if let Some(path) = file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
             let more: Vec<User> = serde_json::from_str(&text).map_err(|e| format!("parsing {path}: {e}"))?;
@@ -72,6 +76,14 @@ impl Users {
 
     pub fn get(&self, access_key: &str) -> Option<&User> {
         self.0.iter().find(|u| u.creds.access_key == access_key)
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&User> {
+        self.0.iter().find(|u| u.id == id)
+    }
+
+    pub fn by_email(&self, email: &str) -> Option<&User> {
+        self.0.iter().find(|u| u.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)))
     }
 }
 

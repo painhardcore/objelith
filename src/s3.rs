@@ -553,7 +553,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             }
             Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(db(st, move |s| s.bucket(&bucket)).await?.acl.as_ref(), &owner))),
             Method::PUT if q.has("acl") => {
-                let acl = read_acl(&h, payload, block.block_public_acls, &owner).await?;
+                let acl = read_acl(st, &h, payload, block.block_public_acls, &owner).await?;
                 st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
                 status(StatusCode::OK)
             }
@@ -626,7 +626,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         }
         Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
-            let acl = read_acl(&h, payload, block.block_public_acls, &owner).await?;
+            let acl = read_acl(st, &h, payload, block.block_public_acls, &owner).await?;
             st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
             status(StatusCode::OK)
         }
@@ -738,7 +738,8 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, user: &auth::U
     }
     let location = format!("/{bucket}");
     let object_lock = h.get("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
-    st.store.create_bucket(&bucket, object_lock, &user.id, access::from_headers(h, &user.id)?).await?;
+    let acl = access::from_headers(h, &user.id)?.map(|a| access::resolve(a, &st.users)).transpose()?;
+    st.store.create_bucket(&bucket, object_lock, &user.id, acl).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
@@ -746,10 +747,10 @@ fn header_acl(st: &State, bucket: &str, h: &HeaderMap) -> Result<Option<access::
     if !h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
         return Ok(None);
     }
-    access::from_headers(h, &st.store.bucket(bucket)?.owner)
+    access::from_headers(h, &st.store.bucket(bucket)?.owner)?.map(|a| access::resolve(a, &st.users)).transpose()
 }
 
-async fn read_acl(h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
+async fn read_acl(st: &State, h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
     let acl = match access::from_headers(h, owner)? {
         Some(acl) => acl,
         None => access::parse(&String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?)?,
@@ -757,7 +758,7 @@ async fn read_acl(h: &HeaderMap, mut payload: Payload, block_public: bool, owner
     if block_public && access::is_public(Some(&acl)) {
         return Err(S3Error::access_denied());
     }
-    Ok(acl)
+    access::resolve(acl, &st.users)
 }
 
 fn arn(bucket: &str, key: &str) -> String {

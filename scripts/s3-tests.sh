@@ -27,7 +27,7 @@ user() { printf '[%s]\ndisplay_name = %s\nuser_id = %s\nemail = %s@example.com\n
   user "iam alt root" altroot "account_id = RGW22222222222222222"
 } > "$WORK/s3tests.conf"
 
-printf '[{"id": "alt", "access_key": "altkey", "secret_key": "altsecret123"}]' > "$WORK/users.json"
+printf '[{"id": "alt", "email": "alt@example.com", "access_key": "altkey", "secret_key": "altsecret123"}]' > "$WORK/users.json"
 rm -rf "$WORK/data"
 # Lifecycle tests count a day as lc_debug_interval seconds. SSE-S3 and SSE-KMS need a server secret.
 OBJELITH_USERS_FILE="$WORK/users.json" OBJELITH_KMS_SECRET=$(head -c 32 /dev/urandom | base64) OBJELITH_LIFECYCLE_DAY_SECS=10 OBJELITH_ACCESS_KEY=testkey OBJELITH_SECRET_KEY=testsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT "$BIN" "$WORK/data" > "$WORK/server.log" 2>&1 &

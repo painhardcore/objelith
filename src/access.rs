@@ -2,9 +2,10 @@
 //! decide what other users and anonymous callers may do. A bucket or version without an ACL of
 //! its own has the default one: the bucket owner has full control.
 
-use hyper::HeaderMap;
+use hyper::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::Users;
 use crate::s3::{S3Error, tag, xml_tags, xml_unescape};
 
 const ALL_USERS: &str = "http://acs.amazonaws.com/groups/global/AllUsers";
@@ -16,7 +17,7 @@ pub enum Grantee {
     /// A user id, also shown as the display name.
     User(String),
     Group(String),
-    /// Stored and returned, but grants nothing: users have no email addresses.
+    /// Only in requests: [`resolve`] turns it into the user with that email address.
     Email(String),
 }
 
@@ -89,7 +90,7 @@ pub fn canned(name: &str, owner: &str) -> Result<Acl, S3Error> {
 
 pub fn from_headers(h: &HeaderMap, owner: &str) -> Result<Option<Acl>, S3Error> {
     let bad = || S3Error::invalid_argument("Invalid ACL header");
-    let grant_headers = [("x-amz-grant-full-control", Perm::FullControl), ("x-amz-grant-read", Perm::Read), ("x-amz-grant-write", Perm::Write), ("x-amz-grant-read-acp", Perm::ReadAcp), ("x-amz-grant-write-acp", Perm::WriteAcp)];
+    let grant_headers = [("x-amz-grant-read", Perm::Read), ("x-amz-grant-write", Perm::Write), ("x-amz-grant-read-acp", Perm::ReadAcp), ("x-amz-grant-write-acp", Perm::WriteAcp), ("x-amz-grant-full-control", Perm::FullControl)];
     let has_grants = grant_headers.iter().any(|(n, _)| h.contains_key(*n));
     match (h.get("x-amz-acl"), has_grants) {
         (Some(_), true) => Err(S3Error::invalid_request("Specifying both Canned ACLs and Header Grants is not allowed")),
@@ -117,6 +118,22 @@ pub fn from_headers(h: &HeaderMap, owner: &str) -> Result<Option<Acl>, S3Error> 
     }
 }
 
+/// Checks that the users `acl` grants to exist, and replaces grants by email address with
+/// grants to the user having it.
+pub fn resolve(mut acl: Acl, users: &Users) -> Result<Acl, S3Error> {
+    for g in &mut acl {
+        match &g.grantee {
+            Grantee::User(id) if users.by_id(id).is_none() => return Err(S3Error::invalid_argument("Invalid id")),
+            Grantee::Email(e) => {
+                let user = users.by_email(e).ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "UnresolvableGrantByEmailAddress", "The email address you provided does not match any account on record."))?;
+                g.grantee = Grantee::User(user.id.clone());
+            }
+            _ => {}
+        }
+    }
+    Ok(acl)
+}
+
 pub fn parse(xml: &str) -> Result<Acl, S3Error> {
     let first = |x: &str, name| xml_tags(x, name).first().map(|v| xml_unescape(v.trim())).transpose();
     if !xml.contains("AccessControlPolicy") {
@@ -139,13 +156,16 @@ pub fn parse(xml: &str) -> Result<Acl, S3Error> {
     Ok(acl)
 }
 
+/// Group grants come first, as on RGW: clients index into the list.
 pub fn render(acl: Option<&Acl>, owner: &str) -> String {
     let default = default_acl(owner);
     let mut x = String::from(r#"<AccessControlPolicy xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Owner>"#);
     tag(&mut x, "ID", owner);
     tag(&mut x, "DisplayName", owner);
     x += "</Owner><AccessControlList>";
-    for g in acl.unwrap_or(&default) {
+    let mut grants: Vec<&Grant> = acl.unwrap_or(&default).iter().collect();
+    grants.sort_by_key(|g| !matches!(g.grantee, Grantee::Group(_)));
+    for g in grants {
         x += r#"<Grant><Grantee xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" "#;
         match &g.grantee {
             Grantee::User(id) => {
@@ -179,7 +199,9 @@ mod tests {
         assert!(granted(Some(&public), None, Perm::Read, true));
         assert!(!granted(Some(&public), None, Perm::Write, true));
         assert!(!granted(None, Some("u"), Perm::Read, true));
-        assert_eq!(parse(&render(Some(&public), "o")).unwrap(), public);
+        let xml = render(Some(&public), "o");
+        assert_eq!(render(Some(&parse(&xml).unwrap()), "o"), xml);
+        assert!(xml.find("AllUsers") < xml.find("<ID>o</ID><DisplayName>o</DisplayName></Grantee>"), "group grants first");
         assert_eq!(parse(&render(Some(&vec![]), "o")).unwrap(), vec![]);
         let auth = canned("authenticated-read", "o").unwrap();
         assert!(granted(Some(&auth), Some("u"), Perm::Read, true) && !granted(Some(&auth), None, Perm::Read, true));
@@ -192,5 +214,11 @@ mod tests {
         assert!(!granted(Some(&acl), None, Perm::Write, false) && granted(Some(&acl), Some("someone"), Perm::Write, false), "public grants ignored");
         h.insert("x-amz-acl", "private".parse().unwrap());
         assert!(from_headers(&h, "o").is_err(), "canned and grant headers together");
+
+        let users = Users::load(crate::auth::Credentials { access_key: "k".into(), secret_key: "s".into() }, None).unwrap();
+        let by = |grantee| resolve(vec![Grant { grantee, perm: Perm::Read }], &users).map_err(|e| e.code);
+        assert_eq!(by(Grantee::User(crate::auth::ROOT.into())).unwrap()[0].grantee, Grantee::User(crate::auth::ROOT.into()));
+        assert_eq!(by(Grantee::User("nobody".into())).unwrap_err(), "InvalidArgument");
+        assert_eq!(by(Grantee::Email("x@y".into())).unwrap_err(), "UnresolvableGrantByEmailAddress");
     }
 }
