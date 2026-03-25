@@ -172,10 +172,9 @@ impl Segments {
         Ok(())
     }
 
-    /// Starts a new segment after all existing ones.
-    pub fn writer(self: &Arc<Self>) -> io::Result<Writer> {
-        let next = self.ids()?.last().map_or(1, |id| id + 1);
-        Writer::create(self.clone(), next)
+    /// Starts segment `seg`, which must come after all existing ones.
+    pub fn writer_at(self: &Arc<Self>, seg: u64) -> io::Result<Writer> {
+        Writer::create(self.clone(), seg)
     }
 }
 
@@ -227,7 +226,7 @@ mod tests {
     fn append_scan_read() {
         let dir = std::env::temp_dir().join(format!("objelith-seg-{}", uuid::Uuid::new_v4().simple()));
         let segs = Arc::new(Segments::open(dir.clone()).unwrap());
-        let mut w = segs.writer().unwrap();
+        let mut w = segs.writer_at(1).unwrap();
         let (a, b) = (encode("b", "k1", 0, b"hello", b"op1"), encode("b", "key/2", 7, b"", b""));
         let locs = w.append(&[&a, &b]).unwrap();
         assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Disk failures on a 4-disk set (2 data + 2 parity shards): wipes a disk and corrupts shards on
+# another, takes disks offline, and checks after each step that every object reads back intact
+# and that healing rebuilds the shards.
+#   scripts/disk-test.sh
+set -uo pipefail
+BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
+PORT=${PORT:-9400}; EP=http://127.0.0.1:$PORT
+WORK=$(mktemp -d); SERVER=
+trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+export OBJELITH_ACCESS_KEY=diskkey OBJELITH_SECRET_KEY=disksecret OBJELITH_LISTEN=127.0.0.1:$PORT
+DISKS=("$WORK"/d{0..3})
+s3() { curl -sS --fail --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
+fail() { echo "FAIL: $*"; tail -20 "$WORK/server.log"; exit 1; }
+start() {
+  "$BIN" "${DISKS[@]}" >> "$WORK/server.log" 2>&1 & SERVER=$!
+  for _ in $(seq 50); do curl -s -o /dev/null "$EP" && return; sleep 0.1; done
+  fail "server did not start"
+}
+stop() { kill -9 $SERVER; wait $SERVER 2>/dev/null; }
+put() { # key size
+  head -c "$2" /dev/urandom > "$WORK/body"
+  s3 -o /dev/null -T "$WORK/body" "$EP/bkt/$1" || fail "PUT $1"
+  echo "$1 $(md5sum < "$WORK/body" | cut -c1-32)" >> "$WORK/objects"
+}
+check() { # what
+  local n=0
+  while read -r key sum; do
+    n=$((n + 1))
+    [ "$(s3 "$EP/bkt/$key" | md5sum | cut -c1-32)" = "$sum" ] || fail "$1: $key reads wrong"
+  done < "$WORK/objects"
+  echo "ok: $1 ($n objects intact)"
+}
+shards() { fd -t f . "$1/blobs" | wc -l; }
+wait_for() { # pattern
+  for _ in $(seq 100); do grep -q "$1" "$WORK/server.log" && return; sleep 0.1; done
+  fail "no '$1' in the log"
+}
+
+start
+s3 -X PUT "$EP/bkt" > /dev/null
+for i in $(seq 20); do put "small/$i" $((1000 + RANDOM)); put "large/$i" $((300000 + RANDOM * 100)); done
+put huge 9000000
+check "healthy"
+
+stop
+rm -rf "${DISKS[1]}"
+# Corrupt the middle of some shards on disk 0, which holds data shards: every read sees them.
+for f in $(fd -t f . "${DISKS[0]}/blobs" | head -10); do printf 'XXXX' | dd of="$f" bs=1 seek=100 conv=notrunc status=none; done
+start
+wait_for "copying metadata"
+check "disk 1 wiped, 10 shards on disk 0 corrupt"
+wait_for "checked .* blobs, rebuilt"
+[ "$(shards "${DISKS[1]}")" = "$(shards "${DISKS[2]}")" ] || fail "disk 1 has $(shards "${DISKS[1]}") shards, disk 2 $(shards "${DISKS[2]}")"
+echo "ok: healing rebuilt disk 1 ($(shards "${DISKS[1]}") shards)"
+wait_for "rebuilt [0-9]* shards of blob"
+echo "ok: reads found corrupt shards and healed them ($(grep -c "shards of blob" "$WORK/server.log") blobs)"
+stop; start
+check "after healing"
+grep -q "shards of blob" <(tail -n +"$(grep -n "serving" "$WORK/server.log" | tail -1 | cut -d: -f1)" "$WORK/server.log") && fail "reads still find damage after healing"
+echo "ok: no damage left on disk 0"
+
+stop
+rm -rf "${DISKS[3]}" && touch "${DISKS[3]}" # unusable
+start
+check "disk 3 offline"
+put "while-degraded" 500000
+check "written with disk 3 offline"
+
+stop
+rm -rf "${DISKS[2]}" && touch "${DISKS[2]}"
+"$BIN" "${DISKS[@]}" >> "$WORK/server.log" 2>&1 && fail "started with 2 of 4 disks"
+grep -q "only 2 of 4 disks are online" "$WORK/server.log" || fail "no quorum error"
+echo "ok: refuses to start without a write quorum"
+
+rm -f "${DISKS[2]}" "${DISKS[3]}"
+start
+wait_for "checked .* blobs, rebuilt"
+check "disks 2 and 3 replaced"
+for d in 2 3; do [ "$(shards "${DISKS[$d]}")" = "$(shards "${DISKS[0]}")" ] || fail "disk $d not healed"; done
+echo "ok: replaced disks healed"

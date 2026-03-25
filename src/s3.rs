@@ -3,7 +3,6 @@
 use std::{
     convert::Infallible,
     io,
-    os::unix::fs::FileExt,
     pin::Pin,
     sync::{
         Arc,
@@ -24,16 +23,16 @@ use hyper::{
 use md5::{Digest, Md5};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tokio::{
-    io::{AsyncWriteExt, BufWriter},
     sync::mpsc,
 };
 
 use crate::{
+    erasure::{self, ShardReader, ShardWriter},
     access::{self, Perm},
     policy::{self, Effect},
     auth::{self, PATH, Payload},
     cors, lifecycle, post,
-    checksum::{Algo, Checksum, Crc32c},
+    checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
         self, Blob, BucketChange, BucketMeta, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
@@ -53,7 +52,6 @@ pub struct State {
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
-const READ_CHUNK: usize = 256 << 10;
 /// objelith has one user, who owns everything.
 fn owner_xml(id: &str) -> String {
     let mut x = String::from("<Owner>");
@@ -1376,9 +1374,9 @@ impl Source<'_> {
     }
 }
 
-/// Writes `head` and the chunks of `rest` to a new blob file, sealed with `key` if given, and
-/// fsyncs it. Removes the file on failure. `md5` must already cover `head`. Also computes the
-/// `extra` checksum, if given. Checksums cover the plaintext; the CRC32C covers the file.
+/// Writes `head` and the chunks of `rest` to a new blob, sealed with `key` if given, and makes
+/// it durable. Removes the blob on failure. `md5` must already cover `head`. Also computes the
+/// `extra` checksum, if given. Checksums cover the plaintext.
 async fn spill(
     store: &Store,
     mut md5: Md5,
@@ -1389,32 +1387,37 @@ async fn spill(
     key: Option<&DataKey>,
 ) -> Result<(Blob, [u8; 16], Option<Checksum>), S3Error> {
     let id = uuid::Uuid::new_v4().as_u128();
-    let path = store.blob_path(id);
+    let mut pipe = Pipeline { idle: None, busy: None, spare: None };
     let res: Result<_, S3Error> = async {
-        let file = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await?;
-        // Tokio::fs hops to a blocking thread per write; io_uring/O_DIRECT if profiling says so.
-        let mut w = BufWriter::with_capacity(1 << 20, file);
-        let (mut crc, mut sum) = (Crc32c::new(), extra.map(|a| (a, a.hasher())));
+        let disks = store.disks.clone();
+        pipe.idle = Some(blocking(move || ShardWriter::create(disks, id)).await?);
+        let mut sum = extra.map(|a| (a, a.hasher()));
         let mut sealer = key.map(|k| sse::Sealer::new(k, id));
-        let mut len = 0;
+        let (mut len, mut stored) = (0, 0);
+        let mut block = Vec::with_capacity(erasure::BLOCK);
+        async fn flush(pipe: &mut Pipeline, block: &mut Vec<u8>, all: bool) -> io::Result<()> {
+            while block.len() >= erasure::BLOCK || (all && !block.is_empty()) {
+                let mut next = pipe.spare.take().unwrap_or_else(|| Vec::with_capacity(erasure::BLOCK));
+                next.clear();
+                next.extend_from_slice(block.get(erasure::BLOCK..).unwrap_or_default());
+                block.truncate(erasure::BLOCK);
+                pipe.write(std::mem::replace(block, next)).await?;
+            }
+            Ok(())
+        }
         let mut chunk = Bytes::from(head);
         loop {
             if let Some((_, h)) = &mut sum {
                 h.update(&chunk);
             }
             len += chunk.len() as u64;
+            let before = block.len();
             match &mut sealer {
-                None => {
-                    crc.update(&chunk);
-                    w.write_all(&chunk).await?;
-                }
-                Some(s) => {
-                    for sealed in s.push(&chunk) {
-                        crc.update(&sealed);
-                        w.write_all(&sealed).await?;
-                    }
-                }
+                None => block.extend_from_slice(&chunk),
+                Some(s) => s.push(&chunk).into_iter().for_each(|sealed| block.extend_from_slice(&sealed)),
             }
+            stored += (block.len() - before) as u64;
+            flush(&mut pipe, &mut block, false).await?;
             match rest.next().await? {
                 Some(next) => {
                     md5.update(&next);
@@ -1424,27 +1427,55 @@ async fn spill(
             }
         }
         if let Some(last) = sealer.and_then(sse::Sealer::finish) {
-            crc.update(&last);
-            w.write_all(&last).await?;
+            stored += last.len() as u64;
+            block.extend_from_slice(&last);
         }
-        w.flush().await?;
+        flush(&mut pipe, &mut block, true).await?;
+        let w = pipe.writer().await?;
         let digest: [u8; 16] = md5.finalize().into();
         check_md5(want_md5, digest)?;
-        let file = w.into_inner().into_std().await;
-        let dir = path.parent().expect("blob paths have a parent").to_owned();
-        tokio::task::spawn_blocking(move || {
-            file.sync_data()?;
-            std::fs::File::open(dir)?.sync_all()
-        })
-        .await??;
+        blocking(move || w.finish()).await?;
         let sum = sum.map(|(algo, h)| Checksum { algo, value: h.finalize(), parts: None });
-        Ok((Blob { id, len, crc: crc.value() }, digest, sum))
+        Ok((Blob { id, len, stored }, digest, sum))
     }
     .await;
     if res.is_err() {
-        store.remove_blobs(&[Blob { id, len: 0, crc: 0 }]);
+        // A block still being written would recreate the shards after their removal. Its own
+        // error, if any, adds nothing to the one being reported.
+        let _ = pipe.writer().await;
+        store.disks.remove(id);
     }
     res
+}
+
+/// The writer and the block it wrote.
+type Written = (ShardWriter, Vec<u8>);
+
+/// Writes a blob's blocks on a blocking thread while the next block arrives: one at a time.
+struct Pipeline {
+    idle: Option<ShardWriter>,
+    busy: Option<tokio::task::JoinHandle<io::Result<Written>>>,
+    /// The last block written, for reuse: a fresh 1 MiB buffer costs page faults and zeroing.
+    spare: Option<Vec<u8>>,
+}
+
+impl Pipeline {
+    async fn writer(&mut self) -> io::Result<ShardWriter> {
+        match self.busy.take() {
+            Some(h) => {
+                let (w, block) = h.await.map_err(io::Error::other)??;
+                self.spare = Some(block);
+                Ok(w)
+            }
+            None => self.idle.take().ok_or_else(|| io::Error::other("no blob writer")),
+        }
+    }
+
+    async fn write(&mut self, block: Vec<u8>) -> io::Result<()> {
+        let mut w = self.writer().await?;
+        self.busy = Some(tokio::task::spawn_blocking(move || w.write_block(&block).map(|()| (w, block))));
+        Ok(())
+    }
 }
 
 async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
@@ -1574,19 +1605,15 @@ fn copy_source(h: &HeaderMap) -> Result<(String, String, Option<VersionRef>), S3
     Ok((bucket.to_owned(), key.to_owned(), version))
 }
 
-/// Copies blob files into new durable blobs, removing the copies on failure.
 async fn copy_blobs(store: &Store, blobs: Vec<Blob>) -> Result<Vec<Blob>, S3Error> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         let mut copies = Vec::new();
         let res = blobs.iter().try_for_each(|b| -> io::Result<()> {
             let copy = Blob { id: uuid::Uuid::new_v4().as_u128(), ..*b };
+            store.disks.copy(b.id, copy.id)?;
             copies.push(copy);
-            let path = store.blob_path(copy.id);
-            // copy_file_range under the hood: the kernel moves the bytes.
-            std::fs::copy(store.blob_path(b.id), &path)?;
-            std::fs::File::open(&path)?.sync_data()?;
-            std::fs::File::open(path.parent().expect("blob paths have a parent"))?.sync_all()
+            Ok(())
         });
         match res {
             Ok(()) => Ok(copies),
@@ -1872,58 +1899,42 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
             continue;
         }
         let from = start.max(bs) - bs;
-        let path = store.blob_path(b.id);
-        // An overwrite racing this read can unlink the blob first; defer unlinks if it shows up.
-        let file = Arc::new(blocking(move || std::fs::File::open(path)).await?);
+        // An overwrite racing this read can remove the shards first; defer removal if it shows up.
+        // Every block is checked against its shards' CRCs before it is sent.
+        let mut reader = ShardReader::new(store.disks.clone(), b.id, b.stored);
         let (mut pos, stop) = (from, end.min(be) - bs);
-        // A blob read in full is checked against its CRC32C. The last chunk is held back until
-        // the check passes, so a corrupt blob always yields a truncated response.
-        let mut crc = (from == 0 && stop == b.len).then(Crc32c::new);
-        let mut held: Option<Bytes> = None;
         while pos < stop {
             // Where to read and the plaintext offset it starts at: sealed blobs are read in
             // whole chunks.
             let (at, n, base) = match key {
-                None => (pos, READ_CHUNK.min((stop - pos) as usize), pos),
+                // Up to the end of the block, which the reader then hands over without a copy.
+                None => (pos, (erasure::BLOCK - (pos % erasure::BLOCK as u64) as usize).min((stop - pos) as usize), pos),
                 Some(_) => {
                     let (at, n, base, _) = sse::chunk_at(b.len, pos / sse::CHUNK as u64);
                     (at, n, base)
                 }
             };
-            // std rather than tokio::fs, which reads into a buffer of its own and copies.
-            let (file, mut c, k, id) = (file.clone(), crc.take(), key.cloned(), b.id);
-            let buf = blocking(move || {
-                let mut buf = vec![0; n];
-                file.read_exact_at(&mut buf, at)?;
-                if let Some(c) = &mut c {
-                    c.update(&buf);
-                }
+            let (k, id) = (key.cloned(), b.id);
+            let (r, buf) = blocking(move || {
+                let mut buf = reader.read_at(at, n)?;
                 if let Some(k) = &k {
-                    k.open(id, base / sse::CHUNK as u64, &mut buf)?;
+                    let mut sealed = buf.to_vec();
+                    k.open(id, base / sse::CHUNK as u64, &mut sealed)?;
+                    buf = sealed.into();
                 }
-                Ok((buf, c))
-            });
-            let (buf, c) = buf.await.map_err(|e| match e.kind() {
-                io::ErrorKind::UnexpectedEof => io::Error::new(e.kind(), format!("blob {id:032x} is shorter than recorded")),
-                _ => e,
-            })?;
-            crc = c;
+                Ok((reader, buf))
+            })
+            .await?;
+            reader = r;
             let next = (base + buf.len() as u64).min(stop);
-            let buf = Bytes::from(buf).slice((pos - base) as usize..(next - base) as usize);
+            let buf = buf.slice((pos - base) as usize..(next - base) as usize);
             pos = next;
-            if let Some(prev) = held.replace(buf)
-                && tx.send(Ok(prev)).await.is_err()
-            {
+            if tx.send(Ok(buf)).await.is_err() {
                 return Ok(()); // client went away
             }
         }
-        if crc.is_some_and(|c| c.value() != b.crc) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("blob {:032x} does not match its CRC32C", b.id)));
-        }
-        if let Some(last) = held
-            && tx.send(Ok(last)).await.is_err()
-        {
-            return Ok(());
+        if !reader.bad.is_empty() {
+            store.disks.report_damage(b.id, b.stored);
         }
     }
     Ok(())

@@ -2,16 +2,18 @@
 # Kills objelith with SIGKILL under concurrent writes, restarts it, and checks that every
 # acknowledged write survived with the right content. Repeats for several rounds on one data dir.
 #   scripts/crash-test.sh [rounds] [seconds per round]
+# DISKS=n runs it on a set of n disks (default 1).
 # A process crash keeps the page cache, so this tests replay, not power loss.
 set -uo pipefail
 ROUNDS=${1:-3}; SECS=${2:-5}
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 PORT=${PORT:-9300}; EP=http://127.0.0.1:$PORT
 WORK=$(mktemp -d); trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+DATA=(); for d in $(seq "${DISKS:-1}"); do DATA+=("$WORK/data$d"); done
 export OBJELITH_ACCESS_KEY=crashkey OBJELITH_SECRET_KEY=crashsecret OBJELITH_LISTEN=127.0.0.1:$PORT
 s3() { curl -sS --fail --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
 start() {
-  "$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!
+  "$BIN" "${DATA[@]}" >> "$WORK/server.log" 2>&1 & SERVER=$!
   for _ in $(seq 50); do curl -s -o /dev/null "$EP" && return; sleep 0.1; done
   echo "server did not start"; cat "$WORK/server.log"; exit 1
 }

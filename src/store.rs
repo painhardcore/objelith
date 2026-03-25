@@ -1,11 +1,17 @@
 //! Storage engine: a redb database holds buckets, object metadata and multipart state. Bodies of
-//! objects up to `INLINE_MAX` bytes are packed into append-only segment files; larger bodies live
-//! in immutable blob files.
+//! objects up to `INLINE_MAX` bytes are packed into append-only segment files; larger bodies are
+//! erasure-coded blobs (see `erasure.rs`).
 //!
-//! Layout of the data directory:
+//! Layout of each disk:
 //!   meta.redb            all metadata
 //!   segments/<id>.seg    small object bodies, see `segment.rs`
-//!   blobs/<xx>/<id>      one file per large object or multipart part, `xx` = low byte of id
+//!   blobs/<xx>/<id>      one shard of each large object or multipart part, `xx` = low byte of id
+//!
+//! Disks: every disk holds the same metadata and segments. The committer logs and applies each
+//! batch on every online disk, in parallel; a disk that fails goes offline until restart, and
+//! writes stop when fewer than a write quorum remain. At startup a disk whose log ends early
+//! (it missed writes while offline, or is new) gets a copy of the most complete disk's metadata,
+//! and the healer then checks every blob's shards.
 //!
 //! Versions: every write gets a sequence number (`seq`) that orders versions and identifies them.
 //! The newest version of a key (possibly a delete marker) lives in OBJECTS, so plain reads and
@@ -27,7 +33,7 @@ use std::{
     error::Error,
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -44,7 +50,9 @@ use tokio::sync::oneshot;
 use crate::{
     access::Acl,
     checksum::{Algo, Checksum},
-    cors, lifecycle,
+    cors,
+    erasure::Disks,
+    lifecycle,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
@@ -52,7 +60,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 14;
+const FORMAT_VERSION: u64 = 15;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -67,7 +75,8 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(3600);
 
 /// "format" -> FORMAT_VERSION, "seq" -> highest sequence number used,
-/// "checkpoint_seg"/"checkpoint_offset" -> where replay starts
+/// "checkpoint_seg"/"checkpoint_offset" -> where replay starts, "ops" -> ops applied ever,
+/// which tells how complete a disk's copy is
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// bucket -> BucketMeta
 const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
@@ -274,12 +283,14 @@ impl VersionRef {
     }
 }
 
+/// Erasure-coded on the disks; its shards carry their own checksums.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Blob {
     pub id: u128,
+    /// Plaintext bytes: the blob's share of the object.
     pub len: u64,
-    /// CRC32C of the contents, verified whenever the blob is read in full.
-    pub crc: u32,
+    /// Bytes stored: more than `len` when sealed.
+    pub stored: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -375,11 +386,75 @@ pub struct Deleted {
     pub garbage: Vec<Blob>,
 }
 
+/// One disk's copy of the metadata.
+struct Replica {
+    db: Database,
+    segments: Arc<Segments>,
+}
+
+impl Replica {
+    /// Opens a disk's metadata and replays its log, checkpointing at `start`, where the next
+    /// segment begins. Returns the replica, how many ops it has applied ever, and the blobs the
+    /// replayed ops stopped referencing.
+    fn open(dir: &Path, cache_bytes: usize, start: Loc) -> Result<(Replica, u64, Vec<Blob>), Box<dyn Error>> {
+        let db = Builder::new().set_cache_size(cache_bytes).create(dir.join("meta.redb"))?;
+        let tx = db.begin_write()?;
+        {
+            let mut meta = tx.open_table(META)?;
+            let version = meta.get("format")?.map(|g| g.value());
+            match version {
+                None => {
+                    meta.insert("format", FORMAT_VERSION)?;
+                }
+                Some(FORMAT_VERSION) => {}
+                Some(v) => return Err(format!("unsupported storage format version {v} (this build reads {FORMAT_VERSION})").into()),
+            }
+            // Create every table up front so read transactions can always open them.
+            tx.open_table(BUCKETS)?;
+            tx.open_table(OBJECTS)?;
+            tx.open_table(VERSIONS)?;
+            tx.open_table(SEGMENTS)?;
+            tx.open_table(UPLOADS)?;
+            tx.open_table(PARTS)?;
+        };
+        tx.commit()?;
+        let segments = Arc::new(Segments::open(dir.join("segments"))?);
+        let garbage = replay(&db, &segments, start).map_err(|e| format!("replaying the log: {e:?}"))?;
+        let ops = db.begin_read()?.open_table(META)?.get("ops")?.map_or(0, |g| g.value());
+        Ok((Replica { db, segments }, ops, garbage))
+    }
+}
+
+/// Replaces `to`'s metadata with a copy of `from`'s. Neither may be open. The database goes
+/// last, so a crash midway leaves `to` looking empty, and it is copied again.
+fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::remove_file(to.join("meta.redb")) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let segs = to.join("segments");
+    if segs.exists() {
+        fs::remove_dir_all(&segs)?;
+    }
+    fs::create_dir_all(&segs)?;
+    let copy = |from: &Path, to: &Path| -> std::io::Result<()> {
+        fs::copy(from, to)?;
+        fs::File::open(to)?.sync_data()
+    };
+    for e in fs::read_dir(from.join("segments"))? {
+        let e = e?;
+        copy(&e.path(), &segs.join(e.file_name()))?;
+    }
+    fs::File::open(&segs)?.sync_all()?;
+    copy(&from.join("meta.redb"), &to.join("meta.redb"))?;
+    fs::File::open(to)?.sync_all()
+}
+
 #[derive(Clone)]
 pub struct Store {
-    db: Arc<Database>,
-    dir: PathBuf,
-    segments: Arc<Segments>,
+    /// By disk; `None` for disks offline since startup.
+    replicas: Arc<Vec<Option<Replica>>>,
+    pub disks: Arc<Disks>,
     jobs: mpsc::Sender<Pending>,
     compacting: Arc<Mutex<()>>,
     seq: Arc<AtomicU64>,
@@ -504,41 +579,66 @@ fn walk(
 }
 
 impl Store {
-    /// Opens or creates a data directory. `cache_bytes` bounds the metadata page cache.
-    pub fn open(dir: &Path, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
-        for i in 0..=255u8 {
-            fs::create_dir_all(dir.join("blobs").join(format!("{i:02x}")))?;
-        }
-        let db = Builder::new().set_cache_size(cache_bytes).create(dir.join("meta.redb"))?;
-        let tx = db.begin_write()?;
-        {
-            let mut meta = tx.open_table(META)?;
-            let version = meta.get("format")?.map(|g| g.value());
-            match version {
-                None => {
-                    meta.insert("format", FORMAT_VERSION)?;
-                }
-                Some(FORMAT_VERSION) => {}
-                Some(v) => return Err(format!("unsupported storage format version {v} (this build reads {FORMAT_VERSION})").into()),
+    /// Opens the store on a disk set, healing disks whose metadata is behind. `cache_bytes`
+    /// bounds each disk's metadata page cache.
+    pub fn open(disks: Arc<Disks>, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
+        // Every disk's log continues in a segment with the same id.
+        let mut next = 1;
+        for d in disks.online().collect::<Vec<_>>() {
+            match Segments::open(disks.paths[d].join("segments")).and_then(|s| s.ids()) {
+                Ok(ids) => next = next.max(ids.last().map_or(1, |id| id + 1)),
+                Err(e) => disks.fail(d, &e),
             }
-            // Create every table up front so read transactions can always open them.
-            tx.open_table(BUCKETS)?;
-            tx.open_table(OBJECTS)?;
-            tx.open_table(VERSIONS)?;
-            tx.open_table(SEGMENTS)?;
-            tx.open_table(UPLOADS)?;
-            tx.open_table(PARTS)?;
+        }
+        let start = Loc { seg: next, offset: 0 };
+        let open = |d: usize| match Replica::open(&disks.paths[d], cache_bytes, start) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                disks.fail(d, &e);
+                None
+            }
         };
-        tx.commit()?;
-        let segments = Arc::new(Segments::open(dir.join("segments"))?);
-        let writer = segments.writer()?;
-        let garbage = replay(&db, &segments, &writer).map_err(|e| format!("replaying the log: {e:?}"))?;
-        let seq = db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
-        let db = Arc::new(db);
+        let mut replicas: Vec<Option<(Replica, u64, Vec<Blob>)>> = (0..disks.len()).map(|d| if disks.is_online(d) { open(d) } else { None }).collect();
+        disks.check_quorum()?;
+        // Logs are prefixes of one another: every disk gets the same records until it fails.
+        let most = replicas.iter().flatten().map(|r| r.1).max().unwrap_or(0);
+        let source = replicas.iter().position(|r| r.as_ref().is_some_and(|r| r.1 == most)).expect("a quorum of disks is open");
+        let behind: Vec<usize> = (0..disks.len()).filter(|&d| replicas[d].as_ref().is_some_and(|r| r.1 < most)).collect();
+        let garbage = std::mem::take(&mut replicas[source].as_mut().expect("the source is open").2);
+        if !behind.is_empty() {
+            for d in behind.iter().chain([&source]) {
+                replicas[*d] = None; // closes the database
+            }
+            for &d in &behind {
+                eprintln!("objelith: disk {} missed writes; copying metadata from {}", disks.paths[d].display(), disks.paths[source].display());
+                if let Err(e) = copy_meta(&disks.paths[source], &disks.paths[d]) {
+                    disks.fail(d, &e);
+                }
+            }
+            for d in behind.iter().chain([&source]) {
+                if disks.is_online(*d) {
+                    replicas[*d] = open(*d);
+                }
+            }
+            disks.check_quorum()?;
+        }
+        let replicas: Vec<Option<Replica>> = replicas.into_iter().map(|r| r.map(|r| r.0)).collect();
+        let mut writers = Vec::new();
+        for (d, r) in replicas.iter().enumerate() {
+            if let Some(r) = r {
+                match r.segments.writer_at(next) {
+                    Ok(w) => writers.push((d, w)),
+                    Err(e) => disks.fail(d, &e),
+                }
+            }
+        }
+        disks.check_quorum()?;
+        let replicas = Arc::new(replicas);
+        let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();
-        let committer_db = db.clone();
-        std::thread::Builder::new().name("committer".into()).spawn(move || committer(&committer_db, writer, queue))?;
-        let store = Store { db, dir: dir.to_owned(), segments, jobs, compacting: Arc::default(), seq: Arc::new(AtomicU64::new(seq)) };
+        let (committer_replicas, committer_disks) = (replicas.clone(), disks.clone());
+        std::thread::Builder::new().name("committer".into()).spawn(move || committer(&committer_replicas, &committer_disks, writers, queue))?;
+        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq: Arc::new(AtomicU64::new(seq)) };
         store.remove_blobs(&garbage);
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
@@ -550,7 +650,65 @@ impl Store {
                 }
             }
         })?;
+        let (heal, damaged) = mpsc::channel();
+        store.disks.set_healer(heal);
+        let healer = store.clone();
+        let check_all = !behind.is_empty();
+        std::thread::Builder::new().name("healer".into()).spawn(move || healer.heal(check_all, damaged))?;
         Ok(store)
+    }
+
+    /// The first online disk's metadata, which reads use.
+    fn primary(&self) -> &Replica {
+        Store::primary_of(&self.replicas, &self.disks)
+    }
+
+    fn primary_of<'a>(replicas: &'a [Option<Replica>], disks: &Disks) -> &'a Replica {
+        let online = replicas.iter().enumerate().find_map(|(d, r)| r.as_ref().filter(|_| disks.is_online(d)));
+        // With every disk offline, writes have stopped; reads go on from the last state.
+        online.or_else(|| replicas.iter().flatten().next()).expect("the store opened with a quorum of disks")
+    }
+
+    /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged.
+    fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {
+        if check_all && self.disks.len() > 1 {
+            match self.all_blobs() {
+                Ok(blobs) => {
+                    let mut rebuilt = 0;
+                    for b in &blobs {
+                        match self.disks.heal(b.id, b.stored, false) {
+                            Ok(n) => rebuilt += n,
+                            Err(e) => eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id),
+                        }
+                    }
+                    eprintln!("objelith: checked {} blobs, rebuilt {rebuilt} shards", blobs.len());
+                }
+                Err(e) => eprintln!("objelith: cannot list blobs to heal: {e:?}"),
+            }
+        }
+        for (id, len) in damaged {
+            match self.disks.heal(id, len, true) {
+                Ok(n) if n > 0 => eprintln!("objelith: rebuilt {n} shards of blob {id:032x}"),
+                Ok(_) => {}
+                Err(e) => eprintln!("objelith: cannot heal blob {id:032x}: {e}"),
+            }
+        }
+    }
+
+    // Collects them all in memory (24 bytes each); page through the tables if that grows too big.
+    fn all_blobs(&self) -> Result<Vec<Blob>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let mut out = Vec::new();
+        for e in tx.open_table(OBJECTS)?.iter()? {
+            out.extend(decode::<ObjectMeta>(e?.1.value())?.blobs());
+        }
+        for e in tx.open_table(VERSIONS)?.iter()? {
+            out.extend(decode::<ObjectMeta>(e?.1.value())?.blobs());
+        }
+        for e in tx.open_table(PARTS)?.iter()? {
+            out.push(decode::<Part>(e?.1.value())?.blob);
+        }
+        Ok(out)
     }
 
     /// A sequence number for a new version. Each write persists the highest one it used.
@@ -562,9 +720,11 @@ impl Store {
     /// once the op is logged durably and applied.
     fn submit(&self, op: Op, body: Option<(&str, &str, u64, &[u8])>) -> Result<oneshot::Receiver<Result<Outcome, S3Error>>, S3Error> {
         let (bucket, key, version, body) = body.unwrap_or(("", "", 0, &[]));
-        let record = segment::encode(bucket, key, version, body, &encode(&op)?);
+        let op_bytes = encode(&op)?;
+        let record = segment::encode(bucket, key, version, body, &op_bytes);
         let (reply, result) = oneshot::channel();
-        self.jobs.send(Pending { record, op: Some(op), result: None, reply }).map_err(|_| stopped())?;
+        let pending = Pending { record, op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), result: None, reply };
+        self.jobs.send(pending).map_err(|_| stopped())?;
         Ok(result)
     }
 
@@ -638,25 +798,15 @@ impl Store {
         Ok(garbage)
     }
 
-    pub fn blob_path(&self, id: u128) -> PathBuf {
-        self.dir.join("blobs").join(format!("{:02x}", id as u8)).join(format!("{id:032x}"))
-    }
-
-    // No sweep for blobs orphaned by crashes; add a mark-and-sweep pass when it matters.
     pub fn remove_blobs(&self, blobs: &[Blob]) {
         for b in blobs {
-            let path = self.blob_path(b.id);
-            if let Err(e) = fs::remove_file(&path)
-                && e.kind() != ErrorKind::NotFound
-            {
-                eprintln!("objelith: cannot remove {}: {e}", path.display());
-            }
+            self.disks.remove(b.id);
         }
     }
 
     /// Names, creation times and owners.
     pub fn list_buckets(&self) -> Result<Vec<(String, i64, String)>, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         let t = tx.open_table(BUCKETS)?;
         let mut out = Vec::new();
         for e in t.iter()? {
@@ -668,7 +818,7 @@ impl Store {
     }
 
     pub fn bucket(&self, bucket: &str) -> Result<BucketMeta, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)
     }
 
@@ -679,7 +829,7 @@ impl Store {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
         for _ in 0..3 {
-            let tx = self.db.begin_read()?;
+            let tx = self.primary().db.begin_read()?;
             let b = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
             let objs = tx.open_table(OBJECTS)?;
             let meta = match version {
@@ -694,13 +844,25 @@ impl Store {
             if !with_data {
                 return Ok((meta, None, b));
             }
-            match self.segments.read_body(loc, bucket, key, meta.stored_len()) {
-                Ok(body) => {
-                    check_body(bucket, key, &meta, &body)?;
-                    return Ok((meta, Some(body), b));
+            // Every disk has the body; the first intact copy wins.
+            let mut failure = None;
+            for (d, r) in self.replicas.iter().enumerate() {
+                let Some(r) = r.as_ref().filter(|_| self.disks.is_online(d)) else { continue };
+                match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
+                    Ok(body) => match check_body(bucket, key, &meta, &body) {
+                        Ok(()) => return Ok((meta, Some(body), b)),
+                        Err(e) => failure = Some(e),
+                    },
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        failure = None;
+                        break;
+                    }
+                    Err(e) => failure = Some(e.into()),
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
+            }
+            // A corrupt or unreadable copy is skipped, not repaired.
+            if let Some(e) = failure {
+                return Err(e);
             }
         }
         Err(S3Error::internal(format!("{bucket}/{key}: segment kept moving during the read")))
@@ -709,7 +871,7 @@ impl Store {
     /// Keys after `marker` starting with `prefix` whose newest version is not a delete marker,
     /// with keys sharing a `delimiter`-terminated prefix rolled up. Returns at most `max` entries.
     pub fn list(&self, bucket: &str, prefix: &str, delimiter: Option<&str>, marker: &str, max: usize) -> Result<Listing, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let mut out = Listing::default();
         if max == 0 {
@@ -746,7 +908,7 @@ impl Store {
         version_marker: Option<VersionRef>,
         max: usize,
     ) -> Result<VersionListing, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
         // Versions of the marker key at or above this seq were already returned. The marker
@@ -789,13 +951,13 @@ impl Store {
     }
 
     pub fn upload(&self, id: &str, bucket: &str, key: &str) -> Result<Upload, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         upload(&tx.open_table(UPLOADS)?, id, bucket, key)
     }
 
     /// Parts numbered above `marker`, at most `max`; true if more follow.
     pub fn list_parts(&self, id: &str, bucket: &str, key: &str, marker: u32, max: usize) -> Result<(Vec<(u32, Part)>, bool), S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         upload(&tx.open_table(UPLOADS)?, id, bucket, key)?;
         let mut out = Vec::new();
         for e in tx.open_table(PARTS)?.range((id, marker.saturating_add(1))..=(id, u32::MAX))? {
@@ -811,7 +973,7 @@ impl Store {
     /// In-progress uploads of a bucket under `prefix`, ordered by key, then upload id.
     // Scans every upload in the store; index uploads by (bucket, key) if many stay open.
     pub fn list_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, Upload)>, S3Error> {
-        let tx = self.db.begin_read()?;
+        let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let mut out = Vec::new();
         for e in tx.open_table(UPLOADS)?.iter()? {
@@ -830,7 +992,7 @@ impl Store {
     pub fn compact(&self) -> Result<(), S3Error> {
         let _one_at_a_time = self.compacting.lock().expect("compaction lock");
         let live: HashMap<u64, u64> = {
-            let tx = self.db.begin_read()?;
+            let tx = self.primary().db.begin_read()?;
             let t = tx.open_table(SEGMENTS)?;
             let mut live = HashMap::new();
             for e in t.iter()? {
@@ -839,9 +1001,10 @@ impl Store {
             }
             live
         };
-        let active = self.segments.active();
-        for seg in self.segments.ids()? {
-            if seg < active && live.get(&seg).copied().unwrap_or(0) * 2 < self.segments.size(seg)? {
+        let segments = &self.primary().segments;
+        let active = segments.active();
+        for seg in segments.ids()? {
+            if seg < active && live.get(&seg).copied().unwrap_or(0) * 2 < segments.size(seg)? {
                 self.compact_segment(seg)?;
             }
         }
@@ -851,9 +1014,9 @@ impl Store {
     fn compact_segment(&self, seg: u64) -> Result<(), S3Error> {
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
-        segment::scan(&self.segments.path(seg), 0, |rec| -> Result<(), S3Error> {
+        segment::scan(&self.primary().segments.path(seg), 0, |rec| -> Result<(), S3Error> {
             let old = Loc { seg, offset: rec.offset };
-            let tx = self.db.begin_read()?;
+            let tx = self.primary().db.begin_read()?;
             let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
             let Some(current) = find_seq(&objs, &versions, &rec.bucket, &rec.key, rec.version)? else { return Ok(()) };
             if current.data != Data::Segment(old) {
@@ -876,7 +1039,14 @@ impl Store {
             unreachable!("retiring reports whether it did")
         };
         if retired {
-            self.segments.remove(seg)?;
+            for (d, r) in self.replicas.iter().enumerate() {
+                if let Some(r) = r
+                    && let Err(e) = r.segments.remove(seg)
+                    && e.kind() != ErrorKind::NotFound
+                {
+                    self.disks.fail(d, &e);
+                }
+            }
         } else {
             eprintln!("objelith: segment {seg:016x} still has live records after compaction; keeping it");
         }
@@ -1423,10 +1593,11 @@ fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Res
     Ok(parts.into_values().map(|p| p.blob).collect())
 }
 
-/// An op queued for the committer, with its encoded record.
+/// An op queued for the committer, with its encoded record, which ends with the op.
 struct Pending {
     record: Vec<u8>,
-    op: Option<Op>,
+    op_len: usize,
+    retire: bool,
     result: Option<Result<Outcome, S3Error>>,
     reply: oneshot::Sender<Result<Outcome, S3Error>>,
 }
@@ -1444,7 +1615,9 @@ impl Pending {
     }
 }
 
-fn committer(db: &Database, mut writer: Writer, queue: mpsc::Receiver<Pending>) {
+/// `writers`: the online disks and their log writers.
+fn committer(replicas: &[Option<Replica>], disks: &Disks, mut writers: Vec<(usize, Writer)>, queue: mpsc::Receiver<Pending>) {
+    let db = |d: usize| &replicas[d].as_ref().expect("disks with writers have replicas").db;
     let mut last_checkpoint = Instant::now();
     let mut dirty = false;
     loop {
@@ -1453,8 +1626,14 @@ fn committer(db: &Database, mut writer: Writer, queue: mpsc::Receiver<Pending>) 
             Err(RecvTimeoutError::Timeout) if !dirty => continue,
             Err(e) => {
                 // Idle (or shutting down) with commits that are not durable yet.
-                if let Err(err) = checkpoint(db, &writer) {
-                    eprintln!("objelith: checkpoint failed, writes stop until restart: {err:?}");
+                for (d, w) in &writers {
+                    if let Err(err) = checkpoint(db(*d), w) {
+                        disks.fail(*d, &format!("checkpoint failed: {err:?}"));
+                    }
+                }
+                writers.retain(|(d, _)| disks.is_online(*d));
+                if let Err(err) = disks.check_quorum() {
+                    eprintln!("objelith: writes stop until restart: {err}");
                     return;
                 }
                 (last_checkpoint, dirty) = (Instant::now(), false);
@@ -1470,14 +1649,14 @@ fn committer(db: &Database, mut writer: Writer, queue: mpsc::Receiver<Pending>) 
         {
             batch.push(job);
         }
-        let durable = last_checkpoint.elapsed() >= CHECKPOINT_EVERY || batch.iter().any(|j| matches!(j.op, Some(Op::Retire { .. })));
-        let outcome = apply(db, &mut writer, &mut batch, durable);
+        let durable = last_checkpoint.elapsed() >= CHECKPOINT_EVERY || batch.iter().any(|j| j.retire);
+        let outcome = apply(replicas, disks, &mut writers, &mut batch, durable);
         let failed = outcome.as_ref().err().cloned();
         for job in batch {
             job.finish(&outcome);
         }
         if let Some(e) = failed {
-            // The log may hold ops redb did not apply. Stop, so nothing builds on that state;
+            // The logs may hold ops redb did not apply. Stop, so nothing builds on that state;
             // replay at the next start applies them.
             eprintln!("objelith: write failed, writes stop until restart: {e:?}");
             return;
@@ -1490,28 +1669,77 @@ fn committer(db: &Database, mut writer: Writer, queue: mpsc::Receiver<Pending>) 
     }
 }
 
-/// Logs the batch's ops with one fsync, then applies them in one transaction. Unless `durable`,
-/// the commit skips its fsync: the log already holds the ops.
-fn apply(db: &Database, writer: &mut Writer, batch: &mut [Pending], durable: bool) -> Result<(), S3Error> {
+/// Logs and applies the batch on every disk with a writer, in parallel. Disks that fail go
+/// offline; the batch fails if fewer than a write quorum remain.
+fn apply(replicas: &[Option<Replica>], disks: &Disks, writers: &mut Vec<(usize, Writer)>, batch: &mut [Pending], durable: bool) -> Result<(), S3Error> {
     let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
-    let locs = writer.append(&records)?;
+    let ops: Vec<&[u8]> = batch.iter().map(|j| &j.record[j.record.len() - j.op_len..]).collect();
+    let run = |d: usize, w: &mut Writer| apply_on(&replicas[d].as_ref().expect("disks with writers have replicas").db, w, &records, &ops, durable);
+    let results: Vec<(usize, Result<Results, S3Error>)> = match writers.as_mut_slice() {
+        [(d, w)] => vec![(*d, run(*d, w))],
+        // A thread per disk per batch; keep threads per disk if spawning shows in profiles.
+        many => std::thread::scope(|s| {
+            let run = &run;
+            let handles: Vec<_> = many.iter_mut().map(|(d, w)| (*d, s.spawn(move || run(*d, w)))).collect();
+            handles.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))).collect()
+        }),
+    };
+    let (mut outcomes, mut failure) = (None, None);
+    for (d, r) in results {
+        match r {
+            Ok(o) => {
+                outcomes.get_or_insert(o);
+            }
+            Err(e) => {
+                disks.fail(d, &format!("{e:?}"));
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    writers.retain(|(d, _)| disks.is_online(*d));
+    if let Err(e) = disks.check_quorum() {
+        return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
+    }
+    let outcomes = outcomes.expect("a quorum of disks applied the batch");
+    for (job, result) in batch.iter_mut().zip(outcomes) {
+        job.result = Some(result);
+    }
+    Ok(())
+}
+
+/// Logs the ops with one fsync, then applies them in one transaction. Unless `durable`, the
+/// commit skips its fsync: the log already holds the ops.
+/// Each op's result, in order.
+type Results = Vec<Result<Outcome, S3Error>>;
+
+fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]], durable: bool) -> Result<Results, S3Error> {
+    let locs = writer.append(records)?;
     let mut tx = db.begin_write()?;
     if !durable {
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
-    for (job, loc) in batch.iter_mut().zip(locs) {
-        let result = apply_op(&tx, job.op.take().expect("an op runs once"), loc);
+    let mut out = Vec::with_capacity(ops.len());
+    for (op, loc) in ops.iter().zip(locs) {
+        let result = apply_op(&tx, decode(op)?, loc);
         if let Err(e) = &result
             && e.is_internal()
         {
             return Err(e.clone()); // dropping `tx` aborts the whole batch
         }
-        job.result = Some(result);
+        out.push(result);
     }
+    count_ops(&tx, ops.len() as u64)?;
     if durable {
         set_checkpoint(&tx, writer.position())?;
     }
     tx.commit()?;
+    Ok(out)
+}
+
+fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {
+    let mut meta = tx.open_table(META)?;
+    let ops = meta.get("ops")?.map_or(0, |g| g.value());
+    meta.insert("ops", ops + n)?;
     Ok(())
 }
 
@@ -1530,9 +1758,9 @@ fn checkpoint(db: &Database, writer: &Writer) -> Result<(), S3Error> {
     Ok(())
 }
 
-/// Applies the ops logged after the last checkpoint, then checkpoints at the start of `writer`'s
-/// fresh segment. Returns the blobs those ops stopped referencing.
-fn replay(db: &Database, segments: &Segments, writer: &Writer) -> Result<Vec<Blob>, S3Error> {
+/// Applies the ops logged after the last checkpoint, then checkpoints at `start`, where the next
+/// segment begins. Returns the blobs those ops stopped referencing.
+fn replay(db: &Database, segments: &Segments, start: Loc) -> Result<Vec<Blob>, S3Error> {
     let tx = db.begin_write()?;
     let from = {
         let meta = tx.open_table(META)?;
@@ -1554,8 +1782,9 @@ fn replay(db: &Database, segments: &Segments, writer: &Writer) -> Result<Vec<Blo
     }
     if ops > 0 {
         eprintln!("objelith: replayed {ops} logged ops");
+        count_ops(&tx, ops)?;
     }
-    set_checkpoint(&tx, writer.position())?;
+    set_checkpoint(&tx, start)?;
     tx.commit()?;
     Ok(garbage)
 }
@@ -1563,10 +1792,11 @@ fn replay(db: &Database, segments: &Segments, writer: &Writer) -> Result<Vec<Blo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_store() -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("objelith-test-{}", uuid::Uuid::new_v4().simple()));
-        let store = Store::open(&dir, 1 << 20).unwrap();
+        let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
         (dir, store)
     }
 
@@ -1620,15 +1850,15 @@ mod tests {
         for i in (0..200).filter(|i| i % 10 != 0) {
             put_small(&store, "b", key(i), data(i, 1)).await.unwrap();
         }
-        let first = store.segments.ids().unwrap()[0];
+        let first = store.primary().segments.ids().unwrap()[0];
         let s = store.clone();
         tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
 
-        assert!(!store.segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
+        assert!(!store.primary().segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
         for i in 0..200 {
             assert_eq!(body(&store, &key(i), None).unwrap(), data(i, if i % 10 == 0 { 0 } else { 1 }), "object {i}");
         }
-        let tx = store.db.begin_read().unwrap();
+        let tx = store.primary().db.begin_read().unwrap();
         let live: u64 = tx.open_table(SEGMENTS).unwrap().iter().unwrap().map(|e| e.unwrap().1.value()).sum();
         assert_eq!(live, (0..200).map(|i| segment::record_len("b", &key(i), 1000)).sum::<u64>());
         fs::remove_dir_all(dir).unwrap();
@@ -1652,11 +1882,11 @@ mod tests {
         for i in (0..150).filter(|i| i % 10 != 0) {
             delete_one(&store, &key(i), Some(VersionRef::parse(&first_versions[i as usize]).unwrap())).await;
         }
-        let first = store.segments.ids().unwrap()[0];
+        let first = store.primary().segments.ids().unwrap()[0];
         let s = store.clone();
         tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
 
-        assert!(!store.segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
+        assert!(!store.primary().segments.ids().unwrap().contains(&first), "mostly-dead segment was not compacted");
         for i in (0..150).step_by(10) {
             assert_eq!(body(&store, &key(i), Some(&first_versions[i as usize])).unwrap(), vec![i as u8; 1000], "older version of {i}");
             assert_eq!(body(&store, &key(i), None).unwrap(), vec![i as u8 + 1; 1000], "newest version of {i}");
@@ -1751,6 +1981,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn disks_mirror_metadata_and_heal_at_startup() {
+        let root = std::env::temp_dir().join(format!("objelith-set-{}", uuid::Uuid::new_v4().simple()));
+        let paths: Vec<PathBuf> = (0..3).map(|i| root.join(format!("d{i}"))).collect();
+        let open = |paths: &[PathBuf]| Store::open(Arc::new(Disks::open(paths.to_vec(), None).unwrap()), 1 << 20).unwrap();
+        let store = open(&paths);
+        assert_eq!((store.disks.data, store.disks.parity), (2, 1));
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        put_small(&store, "b", "early".into(), b"1".to_vec()).await.unwrap();
+        // A copy of disk 2 as it was now, as if it went away and came back.
+        let stale = crash_copy(&paths[2]);
+        fs::copy(paths[2].join("format.json"), stale.join("format.json")).unwrap();
+        for i in 0..20 {
+            put_small(&store, "b", format!("k{i}"), vec![i; 10]).await.unwrap();
+        }
+        store.disks.fail(1, &"test");
+        put_small(&store, "b", "degraded".into(), b"2".to_vec()).await.unwrap();
+
+        let restarted: Vec<PathBuf> = (0..3).map(|i| root.join(format!("r{i}"))).collect();
+        for (i, to) in restarted.iter().enumerate() {
+            let c = if i == 2 { stale.clone() } else { crash_copy(&paths[i]) };
+            fs::copy(paths[i].join("format.json"), c.join("format.json")).unwrap();
+            fs::rename(c, to).unwrap();
+        }
+        let store = open(&restarted);
+        let ops = |d: usize| store.replicas[d].as_ref().unwrap().db.begin_read().unwrap().open_table(META).unwrap().get("ops").unwrap().unwrap().value();
+        assert_eq!(ops(2), ops(0), "the stale disk got a copy");
+        assert_eq!(ops(1), ops(0), "the disk that failed late got a copy too");
+        // The healed disk alone serves reads; below the write quorum, writes stop.
+        store.disks.fail(0, &"test");
+        store.disks.fail(1, &"test");
+        assert_eq!(store.get("b", "degraded", None, true).unwrap().1.unwrap(), b"2");
+        assert_eq!(store.list("b", "", None, "", 100).unwrap().objects.len(), 22);
+        assert!(put_small(&store, "b", "lost".into(), b"3".to_vec()).await.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn replay_restores_acknowledged_writes() {
         let (dir, store) = temp_store();
         store.create_bucket("b", false, "o", None).await.unwrap();
@@ -1768,7 +2035,7 @@ mod tests {
         assert!(raw.begin_read().unwrap().open_table(BUCKETS).unwrap().get("b").unwrap().is_none(), "writes were already durable in redb");
         drop(raw);
 
-        let recovered = Store::open(&copy, 1 << 20).unwrap();
+        let recovered = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![copy.clone()], None).unwrap()), 1 << 20).unwrap();
         let body = |key: &str, version: Option<&str>| recovered.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true).map(|r| r.1.unwrap());
         assert_eq!(body("k00", None).unwrap(), b"overwritten");
         assert!(body("k01", None).is_err(), "deleted object came back");

@@ -353,7 +353,7 @@ mod tests {
         use crate::store::{BucketChange, Versioning};
         use md5::{Digest, Md5};
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
-        let store = Store::open(&dir, 1 << 20).unwrap();
+        let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
         store.create_bucket("b", false, "o", None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
