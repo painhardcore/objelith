@@ -79,3 +79,12 @@ wait_for "checked .* blobs, rebuilt"
 check "disks 2 and 3 replaced"
 for d in 2 3; do [ "$(shards "${DISKS[$d]}")" = "$(shards "${DISKS[0]}")" ] || fail "disk $d not healed"; done
 echo "ok: replaced disks healed"
+
+# Parity shards are only read when data shards fail: a scrub finds their damage.
+stop
+for f in $(fd -t f . "${DISKS[3]}/blobs" | head -5); do printf 'XXXX' | dd of="$f" bs=1 seek=100 conv=notrunc status=none; done
+OBJELITH_SCRUB_HOURS=0.0005 start # every 1.8 s
+wait_for "scrubbed .* blobs, rebuilt 5 shards, 0 blobs beyond repair"
+wait_for "scrubbed .* blobs, rebuilt 0 shards"
+echo "ok: a scrub rebuilt 5 corrupt parity shards; the next found none"
+check "after scrubbing"

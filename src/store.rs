@@ -669,30 +669,55 @@ impl Store {
         online.or_else(|| replicas.iter().flatten().next()).expect("the store opened with a quorum of disks")
     }
 
-    /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged.
+    /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged,
+    /// and scrubs every `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
     fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {
         if check_all && self.disks.len() > 1 {
-            match self.all_blobs() {
-                Ok(blobs) => {
-                    let mut rebuilt = 0;
-                    for b in &blobs {
-                        match self.disks.heal(b.id, b.stored, false) {
-                            Ok(n) => rebuilt += n,
-                            Err(e) => eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id),
-                        }
-                    }
-                    eprintln!("objelith: checked {} blobs, rebuilt {rebuilt} shards", blobs.len());
+            self.check_blobs(false);
+        }
+        let hours = std::env::var("OBJELITH_SCRUB_HOURS").ok().and_then(|h| h.parse::<f64>().ok()).unwrap_or(168.0);
+        let every = (hours > 0.0).then(|| Duration::from_secs_f64(hours * 3600.0));
+        let mut next = every.map(|e| Instant::now() + e);
+        loop {
+            let got = match next {
+                Some(at) => damaged.recv_timeout(at.saturating_duration_since(Instant::now())),
+                None => damaged.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match got {
+                Ok((id, len)) => match self.disks.heal(id, len, true) {
+                    Ok(n) if n > 0 => eprintln!("objelith: rebuilt {n} shards of blob {id:032x}"),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("objelith: cannot heal blob {id:032x}: {e}"),
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    self.check_blobs(true);
+                    next = every.map(|e| Instant::now() + e);
                 }
-                Err(e) => eprintln!("objelith: cannot list blobs to heal: {e:?}"),
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
-        for (id, len) in damaged {
-            match self.disks.heal(id, len, true) {
-                Ok(n) if n > 0 => eprintln!("objelith: rebuilt {n} shards of blob {id:032x}"),
-                Ok(_) => {}
-                Err(e) => eprintln!("objelith: cannot heal blob {id:032x}: {e}"),
+    }
+
+    /// Checks every blob's shard files and rebuilds the missing ones; with `deep` (a scrub),
+    /// reads every shard and rebuilds corrupt ones too. With one disk, a scrub can only report.
+    // A scrub reads at full speed; pace it if it hurts foreground traffic.
+    fn check_blobs(&self, deep: bool) {
+        let blobs = match self.all_blobs() {
+            Ok(b) => b,
+            Err(e) => return eprintln!("objelith: cannot list blobs to check: {e:?}"),
+        };
+        let (mut rebuilt, mut failed) = (0, 0);
+        for b in &blobs {
+            match self.disks.heal(b.id, b.stored, deep) {
+                Ok(n) => rebuilt += n,
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id);
+                }
             }
         }
+        let what = if deep { "scrubbed" } else { "checked" };
+        eprintln!("objelith: {what} {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
     }
 
     // Collects them all in memory (24 bytes each); page through the tables if that grows too big.
