@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::Engine;
@@ -28,6 +28,7 @@ use tokio::{
 
 use crate::{
     erasure::{self, ShardReader, ShardWriter},
+    metrics,
     access::{self, Perm},
     policy::{self, Effect},
     auth::{self, PATH, Payload},
@@ -368,6 +369,11 @@ impl Query {
 }
 
 pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    if req.uri().path() == "/_metrics" {
+        return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "")));
+    }
+    let (began, api, method) = (Instant::now(), api_name(&req), method_name(req.method()));
+    let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Unique per process run: start time and a counter.
     let request_id = format!("{:X}{:08X}", st.started, REQUESTS.fetch_add(1, Ordering::Relaxed));
@@ -397,7 +403,61 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     if let Ok(v) = header::HeaderValue::from_str(&request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
     }
+    let sent = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
+    let m = &metrics::METRICS;
+    m.received_bytes.fetch_add(received, Ordering::Relaxed);
+    m.sent_bytes.fetch_add(if head { 0 } else { sent }, Ordering::Relaxed);
+    m.request(api, method, res.status().as_u16(), began.elapsed());
     Ok(res)
+}
+
+fn api_name(req: &Request<Incoming>) -> &'static str {
+    let path = req.uri().path().trim_start_matches('/');
+    let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+    match () {
+        _ if req.method() == Method::OPTIONS => "Preflight",
+        _ if bucket.is_empty() => "ListBuckets",
+        _ => action(req.method(), !key.is_empty(), &Query::parse(req.uri().query().unwrap_or(""))).map_or("Other", |a| a.trim_start_matches("s3:")),
+    }
+}
+
+fn method_name(m: &Method) -> &'static str {
+    match *m {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::PUT => "PUT",
+        Method::POST => "POST",
+        Method::DELETE => "DELETE",
+        Method::OPTIONS => "OPTIONS",
+        _ => "other",
+    }
+}
+
+async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+    if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
+        let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        // Constant time, so the comparison does not reveal how much of the token matched.
+        let same = sent.len() == token.len() && sent.bytes().zip(token.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0;
+        if !same {
+            return Err(S3Error::access_denied());
+        }
+    }
+    let disks = &st.store.disks;
+    let mut gauges = Vec::new();
+    for (d, path) in disks.paths.iter().enumerate() {
+        let labels = format!("{{disk=\"{}\"}}", metrics::label(&path.display().to_string()));
+        gauges.push(("disk_online", "Whether a disk is online (1) or offline until restart (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
+    }
+    gauges.push(("data_shards", "Data shards per block (K).", String::new(), disks.data as f64));
+    gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
+    let buckets = db(st, |s| s.list_buckets()).await?.len();
+    gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
+    gauges.push(("uptime_seconds", "Seconds since the server started.", String::new(), (unix_ms() / 1000) as f64 - st.started as f64));
+    // The second field of /proc/self/statm is the resident set, in pages (4 KiB on the platforms objelith targets).
+    if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok()) {
+        gauges.push(("resident_memory_bytes", "Resident memory of the process.", String::new(), pages * 4096.0));
+    }
+    Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4").body(full(metrics::METRICS.render(&gauges)))?)
 }
 
 fn add_headers(map: &mut HeaderMap, headers: Vec<(&'static str, String)>) {

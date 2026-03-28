@@ -5,6 +5,7 @@ mod cors;
 mod erasure;
 mod import;
 mod lifecycle;
+mod metrics;
 mod s3;
 mod segment;
 mod policy;

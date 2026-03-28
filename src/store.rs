@@ -53,6 +53,7 @@ use crate::{
     cors,
     erasure::Disks,
     lifecycle,
+    metrics::METRICS,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
@@ -685,9 +686,15 @@ impl Store {
             };
             match got {
                 Ok((id, len)) => match self.disks.heal(id, len, true) {
-                    Ok(n) if n > 0 => eprintln!("objelith: rebuilt {n} shards of blob {id:032x}"),
+                    Ok(n) if n > 0 => {
+                        METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
+                        eprintln!("objelith: rebuilt {n} shards of blob {id:032x}");
+                    }
                     Ok(_) => {}
-                    Err(e) => eprintln!("objelith: cannot heal blob {id:032x}: {e}"),
+                    Err(e) => {
+                        METRICS.blobs_beyond_repair.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("objelith: cannot heal blob {id:032x}: {e}");
+                    }
                 },
                 Err(RecvTimeoutError::Timeout) => {
                     self.check_blobs(true);
@@ -715,6 +722,11 @@ impl Store {
                     eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id);
                 }
             }
+        }
+        METRICS.shards_rebuilt.fetch_add(rebuilt as u64, Ordering::Relaxed);
+        METRICS.blobs_beyond_repair.fetch_add(failed, Ordering::Relaxed);
+        if deep {
+            METRICS.scrubs.fetch_add(1, Ordering::Relaxed);
         }
         let what = if deep { "scrubbed" } else { "checked" };
         eprintln!("objelith: {what} {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
@@ -1726,6 +1738,8 @@ fn apply(replicas: &[Option<Replica>], disks: &Disks, writers: &mut Vec<(usize, 
         return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
     }
     let outcomes = outcomes.expect("a quorum of disks applied the batch");
+    METRICS.commit_batches.fetch_add(1, Ordering::Relaxed);
+    METRICS.commit_ops.fetch_add(batch.len() as u64, Ordering::Relaxed);
     for (job, result) in batch.iter_mut().zip(outcomes) {
         job.result = Some(result);
     }
