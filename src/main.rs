@@ -6,6 +6,7 @@ mod erasure;
 mod import;
 mod lifecycle;
 mod metrics;
+mod notify;
 mod s3;
 mod segment;
 mod policy;
@@ -45,8 +46,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
-    let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users, keys, started });
+    let webhooks = notify::Targets::from_env()?;
+    let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users, keys, started, webhooks });
     tokio::spawn(lifecycle::run(state.store.clone()));
+    notify::spawn(state.store.clone(), &state.webhooks);
     let listener = TcpListener::bind(listen).await?;
     eprintln!("objelith: serving {} disks ({} data + {} parity shards) on {listen}", disks.len(), disks.data, disks.parity);
     loop {

@@ -1,0 +1,309 @@
+//! Bucket event notifications. A bucket's notification configuration sends records of its object
+//! writes and deletes to webhooks. Records are queued in the metadata, committed before the
+//! write is acknowledged, and posted to each webhook in order until it answers 2xx: delivery is
+//! at least once, and survives restarts and webhook outages.
+//!
+//! Webhooks are configured at startup: `OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID>=http://host/path`,
+//! with an optional `OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_<ID>` sent as a bearer token. A bucket's
+//! configuration names one by its ARN, `arn:objelith:sqs::<ID>:webhook`.
+
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, Uri, header};
+use hyper_util::rt::TokioIo;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::net::TcpStream;
+
+use crate::{
+    s3::{S3Error, XMLNS, iso8601, tag, xml_tags, xml_unescape},
+    store::Store,
+};
+
+const EVENTS: [&str; 6] = [
+    "s3:ObjectCreated:Put",
+    "s3:ObjectCreated:Post",
+    "s3:ObjectCreated:Copy",
+    "s3:ObjectCreated:CompleteMultipartUpload",
+    "s3:ObjectRemoved:Delete",
+    "s3:ObjectRemoved:DeleteMarkerCreated",
+];
+
+/// One QueueConfiguration: where to send which events for which keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub id: String,
+    pub arn: String,
+    /// `s3:ObjectCreated:Put`, ..., or a whole family: `s3:ObjectCreated:*`.
+    pub events: Vec<String>,
+    pub prefix: String,
+    pub suffix: String,
+}
+
+impl Rule {
+    fn matches(&self, event: &str, key: &str) -> bool {
+        key.starts_with(&self.prefix)
+            && key.ends_with(&self.suffix)
+            && self.events.iter().any(|e| e == event || e.strip_suffix('*').is_some_and(|family| event.starts_with(family)))
+    }
+}
+
+pub fn parse(xml: &str, targets: &Targets, new_id: impl Fn() -> String) -> Result<Vec<Rule>, S3Error> {
+    if !xml_tags(xml, "TopicConfiguration").is_empty() || !xml_tags(xml, "CloudFunctionConfiguration").is_empty() {
+        return Err(S3Error::invalid_argument("Only QueueConfiguration is supported, with webhook ARNs"));
+    }
+    let mut rules = Vec::new();
+    for q in xml_tags(xml, "QueueConfiguration") {
+        let all = |name| xml_tags(q, name).into_iter().map(|v| xml_unescape(v).map(|v| v.trim().to_owned())).collect::<Result<Vec<_>, _>>();
+        let arn = all("Queue")?.pop().ok_or_else(S3Error::malformed_xml)?;
+        if !targets.0.contains_key(&arn) {
+            return Err(S3Error::invalid_argument(&format!("A webhook with ARN {arn} is not configured")));
+        }
+        let events = all("Event")?;
+        if events.is_empty() {
+            return Err(S3Error::malformed_xml());
+        }
+        for e in &events {
+            if !EVENTS.contains(&e.as_str()) && !matches!(e.as_str(), "s3:ObjectCreated:*" | "s3:ObjectRemoved:*") {
+                return Err(S3Error::invalid_argument(&format!("The event {e} is not supported")));
+            }
+        }
+        let (mut prefix, mut suffix) = (String::new(), String::new());
+        for f in xml_tags(q, "FilterRule") {
+            let field = |name| xml_tags(f, name).first().map(|v| xml_unescape(v.trim())).transpose();
+            let value = field("Value")?.unwrap_or_default();
+            match field("Name")?.map(|n| n.to_ascii_lowercase()).as_deref() {
+                Some("prefix") => prefix = value,
+                Some("suffix") => suffix = value,
+                _ => return Err(S3Error::invalid_argument("Filter rule names must be prefix or suffix")),
+            }
+        }
+        let id = all("Id")?.pop().unwrap_or_else(&new_id);
+        rules.push(Rule { id, arn, events, prefix, suffix });
+    }
+    Ok(rules)
+}
+
+pub fn render(rules: &[Rule]) -> String {
+    let mut x = format!("<NotificationConfiguration{XMLNS}>");
+    for r in rules {
+        x += "<QueueConfiguration>";
+        tag(&mut x, "Id", &r.id);
+        tag(&mut x, "Queue", &r.arn);
+        for e in &r.events {
+            tag(&mut x, "Event", e);
+        }
+        if !r.prefix.is_empty() || !r.suffix.is_empty() {
+            x += "<Filter><S3Key>";
+            for (name, value) in [("prefix", &r.prefix), ("suffix", &r.suffix)].into_iter().filter(|(_, v)| !v.is_empty()) {
+                x += "<FilterRule>";
+                tag(&mut x, "Name", name);
+                tag(&mut x, "Value", value);
+                x += "</FilterRule>";
+            }
+            x += "</S3Key></Filter>";
+        }
+        x += "</QueueConfiguration>";
+    }
+    x + "</NotificationConfiguration>"
+}
+
+pub struct Origin {
+    pub request_id: String,
+    pub ip: Option<IpAddr>,
+    /// A user id; empty for anonymous requests.
+    pub principal: String,
+}
+
+pub struct Event<'a> {
+    /// One of [`EVENTS`].
+    pub name: &'static str,
+    pub key: &'a str,
+    /// Size and ETag of a created object.
+    pub created: Option<(u64, &'a str)>,
+    pub version_id: Option<&'a str>,
+    /// Orders the events of a key.
+    pub seq: u64,
+}
+
+/// Like S3, keys in records are URL-encoded, with `+` for spaces.
+const KEY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~').remove(b'/').remove(b' ');
+
+pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event: &Event, now: i64) -> Vec<(String, Vec<u8>)> {
+    let mut object = json!({
+        "key": utf8_percent_encode(event.key, KEY).to_string().replace(' ', "+"),
+        "sequencer": format!("{:016X}", event.seq),
+    });
+    if let Some((size, etag)) = event.created {
+        object["size"] = size.into();
+        object["eTag"] = etag.into();
+    }
+    if let Some(v) = event.version_id {
+        object["versionId"] = v.into();
+    }
+    rules
+        .iter()
+        .filter(|r| r.matches(event.name, event.key))
+        .map(|r| {
+            let record = json!({
+                "eventVersion": "2.1",
+                "eventSource": "objelith:s3",
+                "awsRegion": "us-east-1",
+                "eventTime": iso8601(now),
+                "eventName": event.name.trim_start_matches("s3:"),
+                "userIdentity": { "principalId": origin.principal },
+                "requestParameters": { "sourceIPAddress": origin.ip.map(|ip| ip.to_string()).unwrap_or_default() },
+                "responseElements": { "x-amz-request-id": origin.request_id },
+                "s3": {
+                    "s3SchemaVersion": "1.0",
+                    "configurationId": r.id,
+                    "bucket": { "name": bucket, "ownerIdentity": { "principalId": owner }, "arn": format!("arn:aws:s3:::{bucket}") },
+                    "object": object,
+                },
+            });
+            (r.arn.clone(), json!({ "Records": [record] }).to_string().into_bytes())
+        })
+        .collect()
+}
+
+pub struct Webhook {
+    uri: Uri,
+    token: Option<String>,
+}
+
+/// Configured webhooks, by ARN.
+#[derive(Clone, Default)]
+pub struct Targets(pub Arc<BTreeMap<String, Webhook>>);
+
+impl Targets {
+    pub fn from_env() -> Result<Targets, String> {
+        let mut out = BTreeMap::new();
+        for (name, url) in std::env::vars() {
+            let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") else { continue };
+            let uri: Uri = url.parse().map_err(|e| format!("{name}: {e}"))?;
+            if uri.scheme_str() != Some("http") || uri.authority().is_none() {
+                return Err(format!("{name}: webhooks must be http://host[:port]/path URLs (https is not supported yet)"));
+            }
+            let token = std::env::var(format!("OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_{id}")).ok();
+            out.insert(format!("arn:objelith:sqs::{id}:webhook"), Webhook { uri, token });
+        }
+        Ok(Targets(Arc::new(out)))
+    }
+}
+
+/// Delivers each webhook's queued records, in order, for as long as the server runs.
+pub fn spawn(store: Store, targets: &Targets) {
+    for arn in targets.0.keys() {
+        tokio::spawn(deliver(store.clone(), targets.clone(), arn.clone()));
+    }
+}
+
+async fn deliver(store: Store, targets: Targets, arn: String) {
+    let hook = &targets.0[&arn];
+    let mut conn = None;
+    let mut backoff = Duration::from_millis(100);
+    loop {
+        let a = arn.clone();
+        let s = store.clone();
+        let batch = match tokio::task::spawn_blocking(move || s.queued_events(&a, 64)).await.expect("event read panicked") {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("objelith: cannot read queued events for {arn}: {e:?}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if batch.is_empty() {
+            // Polls an idle queue; wake on enqueue if this latency matters.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        let mut sent = None;
+        for (n, body) in batch {
+            match post(&mut conn, hook, body).await {
+                Ok(()) => sent = Some(n),
+                Err(e) => {
+                    conn = None;
+                    eprintln!("objelith: webhook {arn}: {e}; retrying in {backoff:?}");
+                    break;
+                }
+            }
+        }
+        if let Some(upto) = sent {
+            backoff = Duration::from_millis(100);
+            if let Err(e) = store.events_sent(&arn, upto).await {
+                eprintln!("objelith: cannot remove delivered events for {arn}: {e:?}");
+            }
+        } else {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+}
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+/// Posts one record; anything but a 2xx answer within 10 s is an error.
+async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Result<(), String> {
+    let send = async {
+        if let Some(s) = conn
+            && s.ready().await.is_err()
+        {
+            *conn = None;
+        }
+        let authority = hook.uri.authority().expect("checked at startup");
+        if conn.is_none() {
+            let port = authority.port_u16().unwrap_or(80);
+            let stream = TcpStream::connect((authority.host(), port)).await.map_err(|e| e.to_string())?;
+            let (sender, c) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
+            // A broken connection also fails the request in flight, which reports it.
+            tokio::spawn(async move { drop(c.await) });
+            *conn = Some(sender);
+        }
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri(hook.uri.path_and_query().map_or("/", |p| p.as_str()))
+            .header(header::HOST, authority.as_str())
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(t) = &hook.token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let req = req.body(Full::new(Bytes::from(body))).map_err(|e| e.to_string())?;
+        let res = conn.as_mut().expect("connected above").send_request(req).await.map_err(|e| e.to_string())?;
+        let status = res.status();
+        // Read the body so the connection can be reused.
+        res.into_body().collect().await.map_err(|e| e.to_string())?;
+        if status.is_success() { Ok(()) } else { Err(format!("answered {status}")) }
+    };
+    tokio::time::timeout(Duration::from_secs(10), send).await.map_err(|_| "no answer within 10 s".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_matches_and_renders() {
+        let targets = Targets(Arc::new(BTreeMap::from([("arn:objelith:sqs::1:webhook".to_owned(), Webhook { uri: Uri::from_static("http://h/"), token: None })])));
+        let xml = "<NotificationConfiguration><QueueConfiguration><Queue>arn:objelith:sqs::1:webhook</Queue><Event>s3:ObjectCreated:*</Event>\
+                   <Filter><S3Key><FilterRule><Name>Prefix</Name><Value>img/</Value></FilterRule></S3Key></Filter></QueueConfiguration></NotificationConfiguration>";
+        let rules = parse(xml, &targets, || "gen".to_owned()).unwrap();
+        assert_eq!(rules, vec![Rule { id: "gen".into(), arn: "arn:objelith:sqs::1:webhook".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: "img/".into(), suffix: String::new() }]);
+        assert_eq!(parse(&render(&rules), &targets, || unreachable!()).unwrap(), rules);
+        assert!(parse(&xml.replace("::1:", "::2:"), &targets, || "gen".to_owned()).is_err());
+        assert!(parse(&xml.replace("Created:*", "Created:Nope"), &targets, || "gen".to_owned()).is_err());
+
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into() };
+        let ev = |name, key| Event { name, key, created: Some((5, "e")), version_id: None, seq: 1 };
+        assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectRemoved:Delete", "img/a"), 0).is_empty());
+        assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectCreated:Put", "doc/a"), 0).is_empty());
+        let out = records(&rules, "b", "o", &origin, &ev("s3:ObjectCreated:Copy", "img/a b+c"), 0);
+        let v: serde_json::Value = serde_json::from_slice(&out[0].1).unwrap();
+        assert_eq!(v["Records"][0]["eventName"], "ObjectCreated:Copy");
+        assert_eq!(v["Records"][0]["s3"]["object"]["key"], "img/a+b%2Bc");
+        assert_eq!(v["Records"][0]["s3"]["object"]["size"], 5);
+    }
+}

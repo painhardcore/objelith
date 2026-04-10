@@ -43,7 +43,7 @@ use std::{
 };
 
 use md5::{Digest, Md5};
-use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
 
@@ -54,6 +54,7 @@ use crate::{
     erasure::Disks,
     lifecycle,
     metrics::METRICS,
+    notify,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
@@ -61,7 +62,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 15;
+const FORMAT_VERSION: u64 = 16;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -77,7 +78,7 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(3600);
 
 /// "format" -> FORMAT_VERSION, "seq" -> highest sequence number used,
 /// "checkpoint_seg"/"checkpoint_offset" -> where replay starts, "ops" -> ops applied ever,
-/// which tells how complete a disk's copy is
+/// which tells how complete a disk's copy is, "events" -> event records ever queued
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// bucket -> BucketMeta
 const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
@@ -91,6 +92,8 @@ const SEGMENTS: TableDefinition<u64, u64> = TableDefinition::new("segments");
 const UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("uploads");
 /// (upload id, part number) -> Part
 const PARTS: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("parts");
+/// (webhook ARN, number) -> event record to deliver
+const EVENTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("events");
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Versioning {
@@ -120,6 +123,7 @@ pub struct BucketMeta {
     pub public_block: Option<PublicBlock>,
     /// The id of the user who created the bucket.
     pub owner: String,
+    pub notification: Vec<notify::Rule>,
 }
 
 impl BucketMeta {
@@ -191,6 +195,8 @@ pub enum BucketChange {
     Acl(Option<Acl>),
     Policy(Option<Policy>),
     PublicBlock(Option<PublicBlock>),
+    /// Replaces the notification rules; none removes the configuration.
+    Notification(Vec<notify::Rule>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,6 +423,7 @@ impl Replica {
             tx.open_table(SEGMENTS)?;
             tx.open_table(UPLOADS)?;
             tx.open_table(PARTS)?;
+            tx.open_table(EVENTS)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -828,6 +835,28 @@ impl Store {
         Ok(done)
     }
 
+    /// Queues event records, as (webhook ARN, record), for delivery.
+    pub async fn queue_events(&self, events: Vec<(String, Vec<u8>)>) -> Result<(), S3Error> {
+        self.run(Op::QueueEvents { events }, None).await.map(drop)
+    }
+
+    /// Up to `limit` of a webhook's queued records, oldest first, with their numbers.
+    pub fn queued_events(&self, arn: &str, limit: usize) -> Result<Vec<(u64, Vec<u8>)>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let t = tx.open_table(EVENTS)?;
+        t.range((arn, 0)..=(arn, u64::MAX))?.take(limit).map(|e| e.map(|(k, v)| (k.value().1, v.value().to_vec())).map_err(S3Error::from)).collect()
+    }
+
+    /// Records queued for all webhooks.
+    pub fn queued_event_count(&self) -> Result<u64, S3Error> {
+        Ok(self.primary().db.begin_read()?.open_table(EVENTS)?.len()?)
+    }
+
+    /// Removes a webhook's records up to number `upto`, which it received.
+    pub async fn events_sent(&self, arn: &str, upto: u64) -> Result<(), S3Error> {
+        self.run(Op::EventsSent { arn: arn.to_owned(), upto }, None).await.map(drop)
+    }
+
     /// Returns the blobs of all uploaded parts.
     pub async fn abort_upload(&self, id: &str, bucket: &str, key: &str) -> Result<Vec<Blob>, S3Error> {
         let op = Op::AbortUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned() };
@@ -1143,6 +1172,10 @@ enum Op {
     /// Compaction copied the body of version `seq` from `from` into this op's record.
     Relocate { bucket: String, key: String, seq: u64, from: Loc },
     Retire { seg: u64 },
+    /// Event records to deliver, as (webhook ARN, record).
+    QueueEvents { events: Vec<(String, Vec<u8>)> },
+    /// A webhook received its records up to number `upto`.
+    EventsSent { arn: String, upto: u64 },
 }
 
 /// One key or version to delete; `seq` numbers the delete marker it may add.
@@ -1211,7 +1244,25 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
         Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
+        Op::QueueEvents { events } => queue_events(tx, events).map(|()| Outcome::Done)?,
+        Op::EventsSent { arn, upto } => {
+            tx.open_table(EVENTS)?.retain_in((arn.as_str(), 0)..=(arn.as_str(), upto), |_, _| false)?;
+            Outcome::Done
+        }
     })
+}
+
+/// Numbers the records from the "events" counter, which every disk's copy advances alike.
+fn queue_events(tx: &WriteTransaction, events: Vec<(String, Vec<u8>)>) -> Result<(), S3Error> {
+    let mut meta = tx.open_table(META)?;
+    let mut n = meta.get("events")?.map_or(0, |g| g.value());
+    let mut t = tx.open_table(EVENTS)?;
+    for (arn, record) in events {
+        n += 1;
+        t.insert((arn.as_str(), n), record.as_slice())?;
+    }
+    meta.insert("events", n)?;
+    Ok(())
 }
 
 fn require_bucket(tx: &WriteTransaction, bucket: &str) -> Result<BucketMeta, S3Error> {
@@ -1365,6 +1416,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         policy: None,
         public_block: None,
         owner,
+        notification: Vec::new(),
     })?.as_slice())?;
     Ok(())
 }
@@ -1399,6 +1451,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Acl(acl) => meta.acl = acl,
         BucketChange::Policy(p) => meta.policy = p,
         BucketChange::PublicBlock(b) => meta.public_block = b,
+        BucketChange::Notification(rules) => meta.notification = rules,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())

@@ -29,6 +29,7 @@ use tokio::{
 use crate::{
     erasure::{self, ShardReader, ShardWriter},
     metrics,
+    notify::{self, Event, Origin},
     access::{self, Perm},
     policy::{self, Effect},
     auth::{self, PATH, Payload},
@@ -48,10 +49,11 @@ pub struct State {
     pub users: auth::Users,
     pub keys: sse::Keys,
     pub started: u64,
+    pub webhooks: notify::Targets,
 }
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
-const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
+pub(crate) const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
 /// objelith has one user, who owns everything.
 fn owner_xml(id: &str) -> String {
@@ -387,7 +389,7 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     } else {
         // A cross-origin request gets the headers of the rule allowing its method, errors included.
         let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
-        let mut res = route(&st, req).await;
+        let mut res = route(&st, req, &request_id).await;
         if let (Some(origin), Some(bucket)) = (origin, bucket)
             && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
             && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
@@ -451,6 +453,8 @@ async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S
     gauges.push(("data_shards", "Data shards per block (K).", String::new(), disks.data as f64));
     gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
     let buckets = db(st, |s| s.list_buckets()).await?.len();
+    let queued = db(st, |s| s.queued_event_count()).await?;
+    gauges.push(("events_queued", "Event records waiting for delivery to webhooks.", String::new(), queued as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
     gauges.push(("uptime_seconds", "Seconds since the server started.", String::new(), (unix_ms() / 1000) as f64 - st.started as f64));
     // The second field of /proc/self/statm is the resident set, in pages (4 KiB on the platforms objelith targets).
@@ -480,9 +484,10 @@ async fn preflight(st: &State, bucket: Option<String>, origin: Option<&str>, met
     Ok(res)
 }
 
-async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3Error> {
+async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
+    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned() };
     let (method, uri, h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
@@ -490,7 +495,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
     if method == Method::POST && raw_query.is_empty() && is_form {
         let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
         if !bucket.is_empty() && !bucket.contains('/') {
-            return post_object(st, bucket.into_owned(), &h, body, ip).await;
+            return post_object(st, bucket.into_owned(), &h, body, ip, origin(None)).await;
         }
     }
     let (mode, user) = match auth::verify(&st.users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
@@ -498,6 +503,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         None => (auth::Mode::Unsigned, None),
     };
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
+    let origin = origin(who);
     let mut payload = Payload::new(body.boxed_unsync(), mode, &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
@@ -575,7 +581,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Method::POST if q.has("delete") => {
                 let meta = st.store.bucket(&bucket)?;
                 let allowed = |key: &str, versioned: bool| verdict(Some(&meta), &request(if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" }, &bucket, key)) == Verdict::Allow;
-                delete_objects(st, &bucket, &h, payload, allowed).await
+                delete_objects(st, &bucket, &meta, &h, payload, allowed, &origin).await
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
             Method::GET if q.has("lifecycle") => {
@@ -645,6 +651,13 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
                 st.store.update_bucket(&bucket, BucketChange::PublicBlock(Some(b))).await.and_then(|()| status(StatusCode::OK))
             }
             Method::DELETE if q.has("publicAccessBlock") => st.store.update_bucket(&bucket, BucketChange::PublicBlock(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
+            Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&db(st, move |s| s.bucket(&bucket)).await?.notification))),
+            Method::PUT if q.has("notification") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let rules = notify::parse(&body, &st.webhooks, || uuid::Uuid::new_v4().simple().to_string())?;
+                st.store.update_bucket(&bucket, BucketChange::Notification(rules)).await?;
+                status(StatusCode::OK)
+            }
             Method::GET if q.has("cors") => {
                 let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
                 if rules.is_empty() {
@@ -672,7 +685,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
     }
     match method {
-        Method::PUT if h.contains_key("x-amz-copy-source") && q.0.is_empty() => copy_object(st, bucket, key, &h).await,
+        Method::PUT if h.contains_key("x-amz-copy-source") && q.0.is_empty() => copy_object(st, bucket, key, &h, &origin).await,
         Method::PUT if h.contains_key("x-amz-copy-source") && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q, &owner).await,
@@ -732,7 +745,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             let id = st.store.update_version(&bucket, &key, version, VersionChange::Tags(tags)).await?;
             Ok(Response::builder().status(code).header("x-amz-version-id", id).body(empty())?)
         }
-        Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload).await,
+        Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload, "s3:ObjectCreated:Put", &origin).await,
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
             get_object(st, bucket, key, &h, &q, method == Method::HEAD).await
         }
@@ -745,8 +758,11 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
         Method::DELETE if q.only(&["versionId"]) => {
             let (version, expect) = (version_param(&q)?, expect(&h)?);
             let seq = st.store.next_seq();
-            let target = store::DeleteTarget { key, version, seq, expect, bypass_governance: bypass_governance(&h) };
+            let target = store::DeleteTarget { key: key.clone(), version, seq, expect, bypass_governance: bypass_governance(&h) };
             let deleted = st.store.delete(&bucket, vec![target]).await?.pop().expect("one result per target")?;
+            if let Some(m) = &meta {
+                notify(st, &bucket, m, &origin, &[deleted_event(&key, &deleted, seq)]).await?;
+            }
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
             if deleted.delete_marker {
@@ -758,7 +774,7 @@ async fn route(st: &State, req: Request<Incoming>) -> Result<Response<Body>, S3E
             Ok(res.body(empty())?)
         }
         Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h).await,
-        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload).await,
+        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload, &origin).await,
         _ => Err(S3Error::not_implemented()),
     }
 }
@@ -834,6 +850,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("policyStatus", "s3:GetBucketPolicyStatus"),
             ("publicAccessBlock", "s3:GetBucketPublicAccessBlock"),
             ("cors", "s3:GetBucketCORS"),
+            ("notification", "s3:GetBucketNotification"),
             ("encryption", "s3:GetEncryptionConfiguration"),
             ("lifecycle", "s3:GetLifecycleConfiguration"),
             ("versioning", "s3:GetBucketVersioning"),
@@ -849,6 +866,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("policy", "s3:PutBucketPolicy"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
+            ("notification", "s3:PutBucketNotification"),
             ("encryption", "s3:PutEncryptionConfiguration"),
             ("lifecycle", "s3:PutLifecycleConfiguration"),
             ("versioning", "s3:PutBucketVersioning"),
@@ -1037,7 +1055,7 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
 }
 
 /// `allowed(key, versioned)`: whether the caller may delete the key.
-async fn delete_objects(st: &State, bucket: &str, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&str, bool) -> bool) -> Result<Response<Body>, S3Error> {
+async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&str, bool) -> bool, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let bypass = bypass_governance(h);
     let body = String::from_utf8(payload.read_all(2 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
@@ -1068,8 +1086,11 @@ async fn delete_objects(st: &State, bucket: &str, h: &HeaderMap, mut payload: Pa
     }
     // Each delete fails before writing or succeeds, so client errors are reported per key; an
     // internal error fails the whole request.
-    let names: Vec<(String, Option<VersionRef>)> = targets.iter().map(|t| (t.key.clone(), t.version)).collect();
+    let names: Vec<(String, Option<VersionRef>, u64)> = targets.iter().map(|t| (t.key.clone(), t.version, t.seq)).collect();
     let done = if targets.is_empty() { Vec::new() } else { st.store.delete(bucket, targets).await? };
+    let events: Vec<Event> = done.iter().zip(&names).filter_map(|(r, (key, _, seq))| Some(deleted_event(key, r.as_ref().ok()?, *seq))).collect();
+    notify(st, bucket, bm, origin, &events).await?;
+    let names = names.into_iter().map(|(key, version, _)| (key, version));
     let results = denied.into_iter().chain(done.into_iter().zip(names).map(|(r, (key, version))| (r, key, version)));
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
     for (result, key, requested) in results {
@@ -1538,7 +1559,7 @@ impl Pipeline {
     }
 }
 
-async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
     let bm = db(st, move |s| s.bucket(&b)).await?; // fails before receiving the body
     let expect = expect(h)?;
@@ -1558,6 +1579,7 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
         }
     };
     discard(st, old);
+    notify(st, &bucket, &bm, origin, &[Event { name: event, key: &key, created: Some((size, &etag)), version_id: version_id.as_deref(), seq }]).await?;
     let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{etag}\"")), checksum.as_ref());
     let mut res = with_sse(res, sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
@@ -1569,9 +1591,30 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     Ok(res.body(empty())?)
 }
 
+/// Queues the event records a bucket's notification rules ask for, before the write is
+/// acknowledged: a crash loses no records of acknowledged writes.
+async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, events: &[Event<'_>]) -> Result<(), S3Error> {
+    if bm.notification.is_empty() {
+        return Ok(());
+    }
+    let now = unix_ms();
+    let records: Vec<_> = events.iter().flat_map(|e| notify::records(&bm.notification, bucket, &bm.owner, origin, e, now)).collect();
+    if records.is_empty() {
+        return Ok(());
+    }
+    st.store.queue_events(records).await
+}
+
+/// The event for a delete of `key`, of one version if `versioned`. Removing a delete marker
+/// is a Delete, as on S3: it creates none, and replication must not delete the key for it.
+fn deleted_event<'a>(key: &'a str, d: &'a store::Deleted, seq: u64) -> Event<'a> {
+    let name = if d.delete_marker { "s3:ObjectRemoved:DeleteMarkerCreated" } else { "s3:ObjectRemoved:Delete" };
+    Event { name, key, created: None, version_id: d.version_id.as_deref(), seq }
+}
+
 /// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
 /// the form's fields as the request headers.
-async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, ip: Option<std::net::IpAddr>) -> Result<Response<Body>, S3Error> {
+async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, ip: Option<std::net::IpAddr>, origin: Origin) -> Result<Response<Body>, S3Error> {
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
     let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
@@ -1593,7 +1636,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, 
         return Err(S3Error::access_denied());
     }
     let file = Full::new(form.file.clone()).map_err(|never| match never {}).boxed_unsync();
-    let put = put_object(st, bucket.clone(), key.clone(), &fields, Payload::new(file, auth::Mode::Unsigned, &fields)?).await?;
+    let put = put_object(st, bucket.clone(), key.clone(), &fields, Payload::new(file, auth::Mode::Unsigned, &fields)?, "s3:ObjectCreated:Post", &origin).await?;
     let etag = put.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let mut res = Response::builder();
     if let Some(headers) = res.headers_mut() {
@@ -1741,7 +1784,7 @@ fn parse_encryption(body: &str) -> Result<sse::Mode, S3Error> {
     }
 }
 
-async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let (src_bucket, src_key, src_version) = copy_source(h)?;
     let replace = match h.get("x-amz-metadata-directive").map(|v| v.as_bytes()) {
         None | Some(b"COPY") => false,
@@ -1787,6 +1830,8 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap) -> 
         }
     };
     discard(st, old);
+    let event = Event { name: "s3:ObjectCreated:Copy", key: &key, created: Some((src.size, &src.etag)), version_id: version_id.as_deref(), seq };
+    notify(st, &bucket, &dest_b, origin, &[event]).await?;
     let mut x = format!("{XML_DECL}<CopyObjectResult{XMLNS}>");
     tag(&mut x, "LastModified", &iso8601(mtime));
     tag(&mut x, "ETag", &format!("\"{}\"", src.etag));
@@ -2061,7 +2106,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     Ok(with_sse(res, up.sse.as_ref().map(|s| &s.mode), sse_req.as_ref()).body(empty())?)
 }
 
-async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let expect = expect(h)?;
     let sse_req = sse::customer(h, sse::CUSTOMER)?;
@@ -2088,6 +2133,14 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect).await?;
     let (etag, version_id) = (done.etag, done.version_id);
     discard(st, done.garbage);
+    let b = bucket.clone();
+    let bm = db(st, move |s| s.bucket(&b)).await?;
+    if !bm.notification.is_empty() {
+        let (k, b) = (key.clone(), bucket.clone());
+        let (meta, _, _) = db(st, move |s| s.get(&b, &k, None, false)).await?;
+        let event = Event { name: "s3:ObjectCreated:CompleteMultipartUpload", key: &key, created: Some((meta.size, &etag)), version_id: version_id.as_deref(), seq: meta.seq };
+        notify(st, &bucket, &bm, origin, &[event]).await?;
+    }
     let mut x = format!("{XML_DECL}<CompleteMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Location", &format!("/{bucket}/{key}"));
     tag(&mut x, "Bucket", &bucket);
