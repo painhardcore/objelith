@@ -357,7 +357,9 @@ struct Query(Vec<(String, String)>);
 impl Query {
     fn parse(raw: &str) -> Self {
         // x-id is a hint some SDKs append (`?x-id=PutObject`); it carries no meaning for the server.
-        Query(auth::decode_query(raw).into_iter().filter(|(k, _)| k != "x-id").collect())
+        // Presigned URLs carry their signature in the query; it is checked, not routed.
+        const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires"];
+        Query(auth::decode_query(raw).into_iter().filter(|(k, _)| !IGNORED.contains(&k.as_str()) && !k.starts_with("X-Amz-")).collect())
     }
     fn get(&self, k: &str) -> Option<&str> {
         self.0.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
@@ -514,6 +516,10 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
+    const UNSERVED: &[&str] = &[
+        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "replication", "requestPayment", "website",
+        "versions", "uploads",
+    ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     if anonymous && bucket.is_empty() {
         return match method {
@@ -535,6 +541,11 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             let (b, k, v) = copy_source(&h)?;
             authorize(st, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &Query(Vec::new())).await?;
         }
+    }
+    if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
+        && want.as_bytes() != m.owner.as_bytes()
+    {
+        return Err(S3Error::access_denied());
     }
     let block = meta.as_ref().and_then(|m| m.public_block).unwrap_or_default();
     let owner = meta.as_ref().map_or(auth::ROOT, |m| m.owner.as_str()).to_owned();
@@ -678,6 +689,9 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
                 st.store.update_bucket(&bucket, BucketChange::Encryption(None)).await?;
                 status(StatusCode::NO_CONTENT)
             }
+            // Like S3, a listing ignores query parameters it does not know; subresources objelith
+            // does not serve stay unimplemented.
+            Method::GET if !UNSERVED.iter().any(|r| q.has(r)) => list_objects(st, bucket, &q, &owner).await,
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -689,6 +703,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
         Method::PUT if h.contains_key("x-amz-copy-source") && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q, &owner).await,
+        Method::GET if q.has("torrent") => Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchKey", "Torrents are not supported")),
         Method::GET if q.has("attributes") && q.only(&["attributes", "versionId"]) => object_attributes(st, bucket, key, &q, &h).await,
         Method::GET if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
@@ -970,8 +985,12 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl))).await?;
     let allowed = match object_acl {
         Some(acl) => access::granted(acl.as_ref(), r.user, perm, public),
-        // The handler reports a missing object, to whoever may list the bucket.
-        None => access::granted(meta.as_ref().and_then(|m| m.acl.as_ref()), r.user, Perm::Read, public),
+        // The handler reports a missing object to whoever may list its key, as S3 does.
+        None => {
+            let prefix = [("prefix".to_owned(), key.to_owned())];
+            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip };
+            verdict(meta.as_ref(), &list) == Verdict::Allow
+        }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
 }
@@ -1372,9 +1391,12 @@ fn stored_headers(h: &HeaderMap) -> Vec<(String, String)> {
         let Ok(mut value) = String::from_utf8(value.as_bytes().to_vec()) else { continue };
         if name == "content-encoding" {
             // aws-chunked is transport framing, not a property of the object.
-            value = value.split(',').map(str::trim).filter(|e| *e != "aws-chunked").collect::<Vec<_>>().join(",");
-            if value.is_empty() {
+            let kept: Vec<&str> = value.split(',').map(str::trim).filter(|e| *e != "aws-chunked").collect();
+            if kept.is_empty() {
                 continue;
+            }
+            if kept.len() < value.split(',').count() {
+                value = kept.join(", ");
             }
         }
         out.push((name.to_owned(), value));

@@ -1,5 +1,6 @@
 //! AWS Signature Version 4: request authentication and aws-chunked payload decoding.
 
+use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
@@ -190,7 +191,25 @@ pub fn verify<'a>(
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
 
     let (credential, signed_headers, signature, amz_date, payload_hash);
-    if let Some(auth) = h("authorization") {
+    if let Some(auth) = h("authorization").and_then(|a| a.strip_prefix("AWS ")) {
+        let (key, sig) = auth.split_once(':').ok_or_else(|| malformed_auth("Authorization must be AWS <key>:<signature>"))?;
+        // RFC 1123 dates; some clients write the zone as +0000.
+        let parse = |d: &str| httpdate::parse_http_date(&d.replace("+0000", "GMT")).ok();
+        let date = h("x-amz-date").or(h("date")).and_then(parse).ok_or_else(|| denied("Missing or invalid Date header"))?;
+        let t = date.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        if (now - t).abs() > MAX_SKEW_SECS {
+            return Err(S3Error::new(StatusCode::FORBIDDEN, "RequestTimeTooSkewed", "The difference between the request time and the server's time is too large."));
+        }
+        // With x-amz-date, the Date line is empty: x-amz-date is signed among the x-amz-* headers.
+        let date_line = if h("x-amz-date").is_some() { "" } else { h("date").unwrap_or_default() };
+        return verify_v2(users, method, path, &pairs, headers, key, sig, date_line).map(Some);
+    } else if let (Some(key), Some(sig), Some(expires)) = (q("AWSAccessKeyId"), q("Signature"), q("Expires")) {
+        let at: i64 = expires.parse().map_err(|_| denied("Invalid Expires"))?;
+        if now > at {
+            return Err(denied("Request has expired"));
+        }
+        return verify_v2(users, method, path, &pairs, headers, key, sig, expires).map(Some);
+    } else if let Some(auth) = h("authorization") {
         let rest = auth
             .strip_prefix("AWS4-HMAC-SHA256 ")
             .ok_or_else(|| denied("Only AWS4-HMAC-SHA256 authorization is supported"))?;
@@ -236,7 +255,7 @@ pub fn verify<'a>(
             return Err(denied("Request has expired"));
         }
     } else if q("Signature").is_some() || q("AWSAccessKeyId").is_some() {
-        return Err(denied("Only AWS4-HMAC-SHA256 presigned URLs are supported"));
+        return Err(denied("Presigned URL is missing a parameter"));
     } else {
         return Ok(None);
     }
@@ -300,6 +319,55 @@ pub fn verify<'a>(
         ),
     };
     Ok(Some((mode, user)))
+}
+
+/// Query parameters that signature version 2 signs as part of the resource.
+const V2_SUBRESOURCES: &[&str] = &[
+    "acl", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "logging", "notification", "object-lock", "partNumber", "policy",
+    "publicAccessBlock", "requestPayment", "response-cache-control", "response-content-disposition", "response-content-encoding",
+    "response-content-language", "response-content-type", "response-expires", "restore", "retention", "tagging", "torrent", "uploadId",
+    "uploads", "versionId", "versioning", "versions", "website",
+];
+
+/// Checks a signature version 2 (HMAC-SHA1) signature, from the Authorization header or a
+/// presigned URL; `date` is the Date line of the string to sign. The body is not signed.
+#[allow(clippy::too_many_arguments)]
+fn verify_v2<'a>(users: &'a Users, method: &str, path: &str, pairs: &[(String, String)], headers: &HeaderMap, key: &str, sig: &str, date: &str) -> Result<(Mode, &'a User), S3Error> {
+    let user = users.get(key).ok_or_else(|| S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS access key Id you provided does not exist in our records."))?;
+    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let mut sts = format!("{method}\n{}\n{}\n{date}\n", h("content-md5"), h("content-type"));
+    let mut amz: Vec<(String, String)> = headers
+        .keys()
+        .map(|n| n.as_str())
+        .filter(|n| n.starts_with("x-amz-"))
+        .map(|n| {
+            let values: Vec<String> = headers.get_all(n).iter().map(|v| String::from_utf8_lossy(v.as_bytes()).split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+            (n.to_owned(), values.join(","))
+        })
+        .collect();
+    amz.sort();
+    for (n, v) in amz {
+        sts += &format!("{n}:{v}\n");
+    }
+    sts += path;
+    // The resource of a bucket is /bucket/, whether or not the request path ends in a slash.
+    if !path.trim_start_matches('/').is_empty() && !path.trim_start_matches('/').contains('/') {
+        sts += "/";
+    }
+    let mut sub: Vec<&(String, String)> = pairs.iter().filter(|(k, _)| V2_SUBRESOURCES.contains(&k.as_str())).collect();
+    sub.sort();
+    for (i, (k, v)) in sub.into_iter().enumerate() {
+        sts += if i == 0 { "?" } else { "&" };
+        sts += k;
+        if !v.is_empty() {
+            sts += &format!("={v}");
+        }
+    }
+    let want = base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| mismatch())?;
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(user.creds.secret_key.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(sts.as_bytes());
+    mac.verify_slice(&want).map_err(|_| mismatch())?;
+    Ok((Mode::Unsigned, user))
 }
 
 pub struct Payload {
@@ -567,8 +635,22 @@ mod tests {
         let q = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
         assert!(matches!(verify(&creds(), "GET", "/test.txt", q, &h, T + 10), Ok(Some((Mode::Unsigned, _)))));
         assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &HeaderMap::new(), T), Ok(None)), "no signature: anonymous");
-        assert!(verify(&creds(), "GET", "/test.txt", "AWSAccessKeyId=a&Signature=b&Expires=1", &HeaderMap::new(), T).is_err(), "SigV2 is refused, not anonymous");
+        assert!(verify(&creds(), "GET", "/test.txt", "AWSAccessKeyId=a&Signature=b&Expires=1", &HeaderMap::new(), T).is_err(), "expired SigV2, not anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", q, &h, T + 86401).is_err());
+    }
+
+    /// The examples of https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
+    #[test]
+    fn signature_v2() {
+        const T: i64 = 1175024202;
+        let h = headers(&[("date", "Tue, 27 Mar 2007 19:36:42 +0000"), ("authorization", "AWS AKIAIOSFODNN7EXAMPLE:bWq2s1WEIj+Ydj0vQ697zp+IXMU=")]);
+        assert!(matches!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", "", &h, T), Ok(Some((Mode::Unsigned, _)))));
+        assert!(verify(&creds(), "GET", "/johnsmith/photos/kitten.jpg", "", &h, T).is_err());
+        assert!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", "acl", &h, T).is_err(), "subresources are signed");
+        assert!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", "", &h, T + 3600).is_err(), "skewed");
+        let q = "AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1175139620&Signature=NpgCjnDzrM%2BWFzoENXmpNDUsSn8%3D";
+        assert!(matches!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", q, &HeaderMap::new(), T), Ok(Some(_))));
+        assert!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", q, &HeaderMap::new(), 1175139621).is_err(), "expired");
     }
 
     #[tokio::test]
