@@ -7,6 +7,7 @@ mod import;
 mod lifecycle;
 mod metrics;
 mod notify;
+mod raft;
 mod s3;
 mod segment;
 mod policy;

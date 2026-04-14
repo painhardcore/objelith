@@ -1,0 +1,697 @@
+//! Raft consensus (Ongaro and Ousterhout, "In Search of an Understandable Consensus
+//! Algorithm"), as a pure state machine: no I/O, no clocks, no threads. Its driver feeds it
+//! ticks, messages and proposals, and takes [`Ready`] batches of work out:
+//!
+//! 1. persist `hard` and `entries` (an entry overwrites any stored entry at its index and
+//!    after it), then call [`Raft::persisted`];
+//! 2. send `messages`, which promise what step 1 made durable;
+//! 3. apply `committed` entries, in order.
+//!
+//! Cluster membership is fixed. Entries the state machine no longer needs can be dropped with
+//! [`Raft::compact`]; a follower that falls behind them is listed in `snapshots`, for the
+//! driver to copy the whole state to it.
+
+// Nothing drives this yet; the cluster driver that wires it into the store comes next.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::VecDeque;
+
+use bytes::Bytes;
+
+pub type Id = usize;
+
+/// Ticks between heartbeats.
+const HEARTBEAT: u32 = 2;
+/// A follower that hears from no leader for this many ticks (randomized up to twice as many)
+/// starts an election.
+const ELECTION: u32 = 10;
+/// Entries a leader sends a follower beyond what it has acknowledged.
+const WINDOW: u64 = 256;
+/// Bytes of entry data in one append message, unless a single entry is larger.
+const MAX_SEND: usize = 8 << 20;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub term: u64,
+    pub index: u64,
+    /// Empty for the entry a new leader appends to commit its predecessors' entries.
+    pub data: Bytes,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Vote { term: u64, last_index: u64, last_term: u64 },
+    VoteReply { term: u64, granted: bool },
+    Append { term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64 },
+    /// With `ok`, the follower's log matches the leader's through `index`; without, `index`
+    /// is where the leader should look for a match instead.
+    AppendReply { term: u64, ok: bool, index: u64 },
+}
+
+impl Msg {
+    fn term(&self) -> u64 {
+        match self {
+            Msg::Vote { term, .. } | Msg::VoteReply { term, .. } | Msg::Append { term, .. } | Msg::AppendReply { term, .. } => *term,
+        }
+    }
+}
+
+/// What must be durable before a node votes or acknowledges.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HardState {
+    pub term: u64,
+    pub vote: Option<Id>,
+}
+
+#[derive(Default)]
+pub struct Ready {
+    pub hard: Option<HardState>,
+    pub entries: Vec<Entry>,
+    pub messages: Vec<(Id, Msg)>,
+    pub committed: Vec<Entry>,
+    /// Followers that need the entries compacted away: send them a snapshot, then call
+    /// [`Raft::snapshot_sent`].
+    pub snapshots: Vec<Id>,
+}
+
+enum Role {
+    Follower,
+    Candidate { votes: Vec<bool> },
+    /// Per node: the next index to send, and the highest index known to match.
+    Leader { next: Vec<u64>, matched: Vec<u64> },
+}
+
+pub struct Raft {
+    pub id: Id,
+    n: usize,
+    hard: HardState,
+    hard_dirty: bool,
+    pub leader: Option<Id>,
+    role: Role,
+    /// Entries `first..`; those before were compacted, the last of them in term `first_term`.
+    log: VecDeque<Entry>,
+    first: u64,
+    first_term: u64,
+    commit: u64,
+    applied: u64,
+    /// The first entry storage has not been handed yet.
+    unstable: u64,
+    /// The last entry storage made durable.
+    durable: u64,
+    elapsed: u32,
+    timeout: u32,
+    rng: u64,
+    messages: Vec<(Id, Msg)>,
+    snapshots: Vec<Id>,
+}
+
+impl Raft {
+    /// A node of an `n`-node cluster, restarted from what it persisted: its hard state, and
+    /// the entries after `applied`, the last entry its state machine applied (in term
+    /// `applied_term`). `seed` randomizes election timeouts.
+    pub fn new(id: Id, n: usize, hard: HardState, applied: u64, applied_term: u64, entries: Vec<Entry>, seed: u64) -> Raft {
+        assert!(id < n);
+        assert!(entries.first().is_none_or(|e| e.index == applied + 1), "entries continue after the applied ones");
+        let last = applied + entries.len() as u64;
+        let mut r = Raft {
+            id,
+            n,
+            hard,
+            hard_dirty: false,
+            leader: None,
+            role: Role::Follower,
+            log: entries.into(),
+            first: applied + 1,
+            first_term: applied_term,
+            commit: applied,
+            applied,
+            unstable: last + 1,
+            durable: last,
+            elapsed: 0,
+            timeout: ELECTION,
+            rng: seed | 1,
+            messages: Vec::new(),
+            snapshots: Vec::new(),
+        };
+        r.reset_timeout();
+        r
+    }
+
+    pub fn term(&self) -> u64 {
+        self.hard.term
+    }
+
+    pub fn is_leader(&self) -> bool {
+        matches!(self.role, Role::Leader { .. })
+    }
+
+    pub fn last_index(&self) -> u64 {
+        self.first + self.log.len() as u64 - 1
+    }
+
+    fn last_term(&self) -> u64 {
+        self.log.back().map_or(self.first_term, |e| e.term)
+    }
+
+    /// The term of entry `index`, if the log still holds it (or it is the last compacted one).
+    fn term_at(&self, index: u64) -> Option<u64> {
+        if index + 1 == self.first {
+            return Some(self.first_term);
+        }
+        let i = index.checked_sub(self.first)?;
+        self.log.get(i as usize).map(|e| e.term)
+    }
+
+    fn peers(&self) -> impl Iterator<Item = Id> + use<> {
+        let id = self.id;
+        (0..self.n).filter(move |p| *p != id)
+    }
+
+    fn quorum(&self) -> usize {
+        self.n / 2 + 1
+    }
+
+    fn reset_timeout(&mut self) {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        self.elapsed = 0;
+        self.timeout = ELECTION + (self.rng % ELECTION as u64) as u32;
+    }
+
+    fn set_hard(&mut self, term: u64, vote: Option<Id>) {
+        if self.hard != (HardState { term, vote }) {
+            self.hard = HardState { term, vote };
+            self.hard_dirty = true;
+        }
+    }
+
+    fn become_follower(&mut self, term: u64, leader: Option<Id>) {
+        if term > self.hard.term {
+            self.set_hard(term, None);
+        }
+        self.role = Role::Follower;
+        self.leader = leader;
+        self.reset_timeout();
+    }
+
+    pub fn tick(&mut self) {
+        self.elapsed += 1;
+        if self.is_leader() {
+            if self.elapsed >= HEARTBEAT {
+                self.elapsed = 0;
+                for p in self.peers() {
+                    self.send_append(p, true);
+                }
+            }
+        } else if self.elapsed >= self.timeout {
+            self.campaign();
+        }
+    }
+
+    fn campaign(&mut self) {
+        let term = self.hard.term + 1;
+        self.set_hard(term, Some(self.id));
+        self.leader = None;
+        self.reset_timeout();
+        let mut votes = vec![false; self.n];
+        votes[self.id] = true;
+        self.role = Role::Candidate { votes };
+        if self.quorum() == 1 {
+            return self.become_leader();
+        }
+        let (last_index, last_term) = (self.last_index(), self.last_term());
+        for p in self.peers() {
+            self.messages.push((p, Msg::Vote { term, last_index, last_term }));
+        }
+    }
+
+    fn become_leader(&mut self) {
+        let last = self.last_index();
+        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n] };
+        self.leader = Some(self.id);
+        self.elapsed = 0;
+        // Entries of earlier terms commit only with one of the leader's own term.
+        self.append(Bytes::new());
+    }
+
+    /// Appends `data` to the log, if this node leads; returns its index.
+    pub fn propose(&mut self, data: Bytes) -> Option<u64> {
+        if !self.is_leader() {
+            return None;
+        }
+        Some(self.append(data))
+    }
+
+    fn append(&mut self, data: Bytes) -> u64 {
+        let index = self.last_index() + 1;
+        self.log.push_back(Entry { term: self.hard.term, index, data });
+        for p in self.peers() {
+            self.send_append(p, false);
+        }
+        self.maybe_commit(); // a single-node cluster commits on its own
+        index
+    }
+
+    /// Sends follower `p` the entries it lacks, within the window; `heartbeat` sends even when
+    /// there are none.
+    fn send_append(&mut self, p: Id, heartbeat: bool) {
+        let Role::Leader { next, matched } = &self.role else { return };
+        let (next_p, matched_p) = (next[p], matched[p]);
+        if next_p < self.first {
+            if !self.snapshots.contains(&p) {
+                self.snapshots.push(p);
+            }
+            return;
+        }
+        let prev_index = next_p - 1;
+        let prev_term = self.term_at(prev_index).expect("next is within the log");
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut i = next_p;
+        while i <= self.last_index() && i < matched_p + 1 + WINDOW && (entries.is_empty() || bytes < MAX_SEND) {
+            let e = &self.log[(i - self.first) as usize];
+            bytes += e.data.len();
+            entries.push(e.clone());
+            i += 1;
+        }
+        if entries.is_empty() && !heartbeat {
+            return;
+        }
+        if let Role::Leader { next, .. } = &mut self.role {
+            next[p] = i; // optimistic: a lost message shows up as a rejected heartbeat
+        }
+        self.messages.push((p, Msg::Append { term: self.hard.term, prev_index, prev_term, entries, commit: self.commit }));
+    }
+
+    /// Storage made entries through `index` durable.
+    pub fn persisted(&mut self, index: u64) {
+        self.durable = self.durable.max(index).min(self.last_index());
+        self.maybe_commit();
+    }
+
+    fn maybe_commit(&mut self) {
+        let Role::Leader { matched, .. } = &mut self.role else { return };
+        matched[self.id] = self.durable;
+        let mut sorted = matched.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        let n = sorted[self.quorum() - 1];
+        if n > self.commit && self.term_at(n) == Some(self.hard.term) {
+            self.commit = n;
+        }
+    }
+
+    pub fn step(&mut self, from: Id, msg: Msg) {
+        let term = msg.term();
+        if term > self.hard.term {
+            // A follower that hears from its leader ignores candidates: a node that was cut
+            // off would otherwise depose a working leader when it returns.
+            if matches!(msg, Msg::Vote { .. }) && self.leader.is_some() && self.elapsed < ELECTION {
+                return;
+            }
+            let leader = matches!(msg, Msg::Append { .. }).then_some(from);
+            self.become_follower(term, leader);
+        }
+        match msg {
+            Msg::Vote { term, last_index, last_term } => {
+                let up_to_date = (last_term, last_index) >= (self.last_term(), self.last_index());
+                let free = self.hard.vote.is_none_or(|v| v == from);
+                let granted = term == self.hard.term && free && up_to_date;
+                if granted {
+                    self.set_hard(term, Some(from));
+                    self.reset_timeout();
+                }
+                self.messages.push((from, Msg::VoteReply { term: self.hard.term, granted }));
+            }
+            Msg::VoteReply { term, granted } => {
+                if term != self.hard.term {
+                    return;
+                }
+                let quorum = self.quorum();
+                if let Role::Candidate { votes } = &mut self.role {
+                    votes[from] |= granted;
+                    if votes.iter().filter(|v| **v).count() >= quorum {
+                        self.become_leader();
+                    }
+                }
+            }
+            Msg::Append { term, prev_index, prev_term, entries, commit } => {
+                if term < self.hard.term {
+                    self.messages.push((from, Msg::AppendReply { term: self.hard.term, ok: false, index: 0 }));
+                    return;
+                }
+                if !matches!(self.role, Role::Follower) || self.leader != Some(from) {
+                    self.become_follower(term, Some(from));
+                }
+                self.elapsed = 0;
+                self.handle_append(from, prev_index, prev_term, entries, commit);
+            }
+            Msg::AppendReply { term, ok, index } => {
+                if term != self.hard.term {
+                    return;
+                }
+                let Role::Leader { next, matched } = &mut self.role else { return };
+                if ok {
+                    matched[from] = matched[from].max(index);
+                    next[from] = next[from].max(index + 1);
+                    self.maybe_commit();
+                } else {
+                    // Retry from the follower's hint, but not before what it already matched, and
+                    // never forward: the hint may be from an older probe.
+                    next[from] = next[from].min((index + 1).max(matched[from] + 1));
+                }
+                self.send_append(from, false);
+            }
+        }
+    }
+
+    fn handle_append(&mut self, from: Id, prev_index: u64, prev_term: u64, mut entries: Vec<Entry>, commit: u64) {
+        let reply = |r: &mut Raft, ok, index| r.messages.push((from, Msg::AppendReply { term: r.hard.term, ok, index }));
+        // Entries before `first` are compacted: committed, so they match.
+        if prev_index + 1 < self.first {
+            let skip = (self.first - 1 - prev_index) as usize;
+            if skip > entries.len() {
+                return reply(self, true, self.first - 1);
+            }
+            entries.drain(..skip);
+            return self.handle_append(from, self.first - 1, self.first_term, entries, commit);
+        }
+        if prev_index > self.last_index() {
+            return reply(self, false, self.last_index());
+        }
+        if self.term_at(prev_index) != Some(prev_term) {
+            // Skip the whole conflicting term at once.
+            let conflict = self.term_at(prev_index);
+            let mut i = prev_index - 1;
+            while i >= self.first && self.term_at(i) == conflict {
+                i -= 1;
+            }
+            return reply(self, false, i.max(self.commit).min(prev_index - 1));
+        }
+        let last_new = prev_index + entries.len() as u64;
+        for e in entries {
+            match self.term_at(e.index) {
+                Some(t) if t == e.term => continue,
+                Some(_) => {
+                    assert!(e.index > self.commit, "a committed entry never changes");
+                    self.log.truncate((e.index - self.first) as usize);
+                    self.durable = self.durable.min(e.index - 1);
+                    self.unstable = self.unstable.min(e.index);
+                    self.log.push_back(e);
+                }
+                None => self.log.push_back(e),
+            }
+        }
+        self.commit = self.commit.max(commit.min(last_new));
+        reply(self, true, last_new);
+    }
+
+    /// The work the driver must do, in the order the module documentation gives.
+    pub fn ready(&mut self) -> Ready {
+        let entries = if self.unstable <= self.last_index() { self.log.range((self.unstable - self.first) as usize..).cloned().collect() } else { Vec::new() };
+        self.unstable = self.last_index() + 1;
+        let committed = (self.applied + 1..=self.commit).map(|i| self.log[(i - self.first) as usize].clone()).collect();
+        self.applied = self.commit;
+        Ready {
+            hard: std::mem::take(&mut self.hard_dirty).then_some(self.hard),
+            entries,
+            messages: std::mem::take(&mut self.messages),
+            committed,
+            snapshots: std::mem::take(&mut self.snapshots),
+        }
+    }
+
+    /// Drops entries through `index`, which the state machine applied.
+    pub fn compact(&mut self, index: u64) {
+        assert!(index <= self.applied);
+        while self.first <= index {
+            let e = self.log.pop_front().expect("compacted entries were in the log");
+            self.first_term = e.term;
+            self.first += 1;
+        }
+    }
+
+    /// The driver copied this leader's state, through entry `index`, to follower `p`.
+    pub fn snapshot_sent(&mut self, p: Id, index: u64) {
+        if let Role::Leader { next, matched } = &mut self.role {
+            matched[p] = matched[p].max(index);
+            next[p] = next[p].max(index + 1);
+        }
+    }
+
+    /// This follower's state was replaced by a snapshot through entry `index` (in `term`).
+    pub fn restore(&mut self, index: u64, term: u64) {
+        self.log.clear();
+        (self.first, self.first_term) = (index + 1, term);
+        (self.commit, self.applied, self.durable, self.unstable) = (index, index, index, index + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A simulated cluster: each node's durable state survives crashes, messages are
+    /// reordered, delayed, dropped and partitioned.
+    struct Sim {
+        nodes: Vec<Option<Raft>>,
+        disk: Vec<(HardState, Vec<Entry>)>,
+        applied: Vec<Vec<Entry>>,
+        net: Vec<(Id, Id, Msg)>,
+        /// Nodes on side `true` cannot talk to nodes on side `false`.
+        side: Vec<bool>,
+        rng: u64,
+        leaders: std::collections::BTreeMap<u64, Id>,
+        /// (leader, follower) snapshot requests.
+        snap_requests: Vec<(Id, Id)>,
+    }
+
+    impl Sim {
+        fn new(n: usize, seed: u64) -> Sim {
+            let nodes = (0..n).map(|i| Some(Raft::new(i, n, HardState::default(), 0, 0, Vec::new(), seed + i as u64))).collect();
+            Sim { nodes, disk: vec![(HardState::default(), Vec::new()); n], applied: vec![Vec::new(); n], net: Vec::new(), side: vec![false; n], rng: seed | 1, leaders: Default::default(), snap_requests: Vec::new() }
+        }
+
+        fn rand(&mut self, below: u64) -> u64 {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng % below
+        }
+
+        fn drive(&mut self, i: Id) {
+            let Some(r) = self.nodes[i].as_mut() else { return };
+            let rd = r.ready();
+            let (hard, log) = &mut self.disk[i];
+            if let Some(h) = rd.hard {
+                *hard = h;
+            }
+            if let Some(first) = rd.entries.first() {
+                log.truncate((first.index - 1) as usize);
+                log.extend(rd.entries.iter().cloned());
+                r.persisted(log.len() as u64);
+            }
+            for (to, m) in rd.messages {
+                self.net.push((i, to, m));
+            }
+            self.snap_requests.extend(rd.snapshots.iter().map(|p| (i, *p)));
+            let applied = &mut self.applied[i];
+            for e in rd.committed {
+                assert_eq!(e.index, applied.len() as u64 + 1, "entries apply in order");
+                applied.push(e);
+            }
+            if r.is_leader() {
+                let term = r.term();
+                assert_eq!(*self.leaders.entry(term).or_insert(i), i, "two leaders in term {term}");
+            }
+        }
+
+        fn crash_and_restart(&mut self, i: Id) {
+            let (hard, log) = self.disk[i].clone();
+            // The state machine is rebuilt from scratch, as if it had applied nothing.
+            self.applied[i].clear();
+            self.nodes[i] = Some(Raft::new(i, self.nodes.len(), hard, 0, 0, log, self.rng));
+            self.net.retain(|(_, to, _)| *to != i);
+        }
+
+        fn deliver_one(&mut self) {
+            if self.net.is_empty() {
+                return;
+            }
+            let k = self.rand(self.net.len() as u64) as usize;
+            let (from, to, m) = self.net.swap_remove(k);
+            if self.side[from] != self.side[to] || self.rand(20) == 0 {
+                return; // partitioned, or lost
+            }
+            if let Some(r) = self.nodes[to].as_mut() {
+                r.step(from, m);
+                self.drive(to);
+            }
+        }
+
+        fn propose(&mut self, data: u64) -> bool {
+            for i in 0..self.nodes.len() {
+                if let Some(r) = self.nodes[i].as_mut()
+                    && r.propose(Bytes::from(data.to_le_bytes().to_vec())).is_some()
+                {
+                    self.drive(i);
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn check_agreement(&self) {
+            let longest = self.applied.iter().max_by_key(|a| a.len()).unwrap();
+            for a in &self.applied {
+                assert_eq!(a[..], longest[..a.len()], "nodes applied different entries");
+            }
+        }
+    }
+
+    fn run(n: usize, seed: u64) {
+        let mut s = Sim::new(n, seed);
+        let mut proposed = 0;
+        for step in 0..20_000 {
+            match s.rand(100) {
+                0..=39 => s.deliver_one(),
+                40..=69 => {
+                    let i = s.rand(n as u64) as usize;
+                    if let Some(r) = s.nodes[i].as_mut() {
+                        r.tick();
+                        s.drive(i);
+                    }
+                }
+                70..=89 => {
+                    if s.propose(step) {
+                        proposed += 1;
+                    }
+                }
+                90..=92 if step < 15_000 => {
+                    let i = s.rand(n as u64) as usize;
+                    s.crash_and_restart(i);
+                    s.drive(i);
+                }
+                93 if step < 15_000 => {
+                    for i in 0..n {
+                        s.side[i] = s.rand(2) == 0;
+                    }
+                }
+                94 => s.side = vec![false; n],
+                _ => {}
+            }
+            if step % 50 == 0 {
+                s.check_agreement();
+            }
+        }
+        s.side = vec![false; n];
+        let mut done = false;
+        for _ in 0..20_000 {
+            for i in 0..n {
+                if let Some(r) = s.nodes[i].as_mut() {
+                    r.tick();
+                    s.drive(i);
+                }
+            }
+            for _ in 0..50 {
+                s.deliver_one();
+            }
+            if !done {
+                done = s.propose(u64::MAX);
+            }
+            let has_last = |a: &Vec<Entry>| a.iter().any(|e| e.data[..] == u64::MAX.to_le_bytes());
+            if done && s.applied.iter().all(has_last) {
+                s.check_agreement();
+                assert!(proposed > 0);
+                return;
+            }
+        }
+        for (i, r) in s.nodes.iter().enumerate() {
+            let r = r.as_ref().unwrap();
+            let role = match &r.role {
+                Role::Leader { next, matched } => format!("leader next={next:?} matched={matched:?}"),
+                Role::Candidate { .. } => "candidate".into(),
+                Role::Follower => "follower".into(),
+            };
+            eprintln!("node {i}: term {} vote {:?} leader {:?} {role} commit {} last {} durable {} applied {} elapsed {}/{}", r.hard.term, r.hard.vote, r.leader, r.commit, r.last_index(), r.durable, s.applied[i].len(), r.elapsed, r.timeout);
+        }
+        panic!("seed {seed}: the healed cluster did not commit a new entry on every node (proposed: {done})");
+    }
+
+    #[test]
+    fn agrees_under_faults() {
+        for seed in 1..40 {
+            run(3, seed);
+            run(5, seed * 7919);
+        }
+    }
+
+    #[test]
+    fn single_node_commits_alone() {
+        let mut r = Raft::new(0, 1, HardState::default(), 0, 0, Vec::new(), 1);
+        while !r.is_leader() {
+            r.tick();
+        }
+        let i = r.propose(Bytes::from_static(b"x")).unwrap();
+        let rd = r.ready();
+        assert!(rd.committed.is_empty(), "nothing commits before it is durable");
+        r.persisted(rd.entries.last().unwrap().index);
+        let rd = r.ready();
+        assert_eq!(rd.committed.last().map(|e| e.index), Some(i));
+    }
+
+    #[test]
+    fn lagging_follower_gets_a_snapshot() {
+        let mut s = Sim::new(3, 99);
+        let round = |s: &mut Sim| {
+            for i in 0..3 {
+                if let Some(r) = s.nodes[i].as_mut() {
+                    r.tick();
+                    s.drive(i);
+                }
+            }
+            for _ in 0..20 {
+                s.deliver_one();
+            }
+        };
+        s.side = vec![false, false, true]; // node 2 is cut off
+        for k in 0..200 {
+            round(&mut s);
+            s.propose(k);
+        }
+        for r in s.nodes[..2].iter_mut() {
+            let r = r.as_mut().unwrap();
+            assert!(r.applied > 50);
+            let applied = r.applied;
+            r.compact(applied);
+        }
+        s.side = vec![false; 3];
+        let mut leader = None;
+        for _ in 0..500 {
+            round(&mut s);
+            leader = s.snap_requests.iter().find(|(_, p)| *p == 2).map(|(l, _)| *l);
+            if leader.is_some() {
+                break;
+            }
+        }
+        let leader = leader.expect("a leader asks for a snapshot for node 2");
+        let (index, term) = {
+            let l = s.nodes[leader].as_ref().unwrap();
+            (l.first - 1, l.first_term)
+        };
+        s.nodes[2].as_mut().unwrap().restore(index, term);
+        s.applied[2] = s.applied[leader][..index as usize].to_vec();
+        s.nodes[leader].as_mut().unwrap().snapshot_sent(2, index);
+        for _ in 0..200 {
+            round(&mut s);
+        }
+        while !s.propose(u64::MAX) {
+            round(&mut s);
+        }
+        for _ in 0..300 {
+            round(&mut s);
+        }
+        s.check_agreement();
+        assert!(s.applied[2].iter().any(|e| e.data[..] == u64::MAX.to_le_bytes()), "the restored follower caught up");
+    }
+}
