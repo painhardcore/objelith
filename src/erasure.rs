@@ -398,24 +398,30 @@ impl ShardReader {
     }
 
     fn shard(&mut self, d: usize, b: u64, s: usize) -> Option<Vec<u8>> {
+        let mut buf = vec![0; s + 4];
+        self.shard_into(d, b, &mut buf).then(|| {
+            buf.truncate(s);
+            buf
+        })
+    }
+
+    /// Reads shard `d` of block `b` and its CRC into `buf` (shard length + 4 bytes); whether it
+    /// was readable and intact.
+    fn shard_into(&mut self, d: usize, b: u64, buf: &mut [u8]) -> bool {
         if !self.disks.is_online(d) {
-            return None;
+            return false;
         }
         let file = self.files[d].get_or_insert_with(|| File::open(self.disks.shard_path(d, self.id)).ok()).as_ref();
-        let mut buf = vec![0; s + 4];
-        let ok = file.is_some_and(|f| f.read_exact_at(&mut buf, self.disks.shard_offset(b)).is_ok()) && {
+        let s = buf.len() - 4;
+        let ok = file.is_some_and(|f| f.read_exact_at(buf, self.disks.shard_offset(b)).is_ok()) && {
             let mut crc = Crc32c::new();
             crc.update(&buf[..s]);
             crc.value().to_le_bytes() == buf[s..]
         };
-        if !ok {
-            if !self.bad.contains(&d) {
-                self.bad.push(d);
-            }
-            return None;
+        if !ok && !self.bad.contains(&d) {
+            self.bad.push(d);
         }
-        buf.truncate(s);
-        Some(buf)
+        ok
     }
 
     /// Reads every shard of block `b`, noting those missing or corrupt in `bad`. Reads of the
@@ -436,8 +442,11 @@ impl ShardReader {
             }
             let block_len = (self.len - start).min(BLOCK as u64) as usize;
             let (k, s) = (self.disks.data, self.disks.shard_len(block_len));
-            let mut data: Vec<Option<Vec<u8>>> = (0..k).map(|d| self.shard(d, b, s)).collect();
-            let missing = data.iter().filter(|x| x.is_none()).count();
+            // The data shards, in order, are the block: read each into its place. A shard's CRC
+            // lands where the next shard then goes.
+            let mut block = vec![0; k * s + 4];
+            let intact: Vec<bool> = (0..k).map(|d| self.shard_into(d, b, &mut block[d * s..(d + 1) * s + 4])).collect();
+            let missing = intact.iter().filter(|ok| !**ok).count();
             if missing > 0 {
                 let mut parity = Vec::new();
                 for p in 0..self.disks.parity {
@@ -451,14 +460,12 @@ impl ShardReader {
                 if parity.len() < missing {
                     return Err(io::Error::new(ErrorKind::InvalidData, format!("blob {:032x}: block {b} has only {} of the {k} intact shards it needs", self.id, k - missing + parity.len())));
                 }
-                let present = data.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?)));
+                let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block[d * s..(d + 1) * s]));
                 let restored = reed_solomon_simd::decode(k, self.disks.parity, present, parity.iter().map(|(p, x)| (*p, x))).map_err(io::Error::other)?;
-                for (i, shard) in restored {
-                    data[i] = Some(shard);
+                for (d, shard) in restored {
+                    block[d * s..(d + 1) * s].copy_from_slice(&shard);
                 }
             }
-            let mut data = data.into_iter().map(|x| x.expect("every data shard is present or restored"));
-            let mut block = if k == 1 { data.next().expect("one data shard") } else { data.collect::<Vec<_>>().concat() };
             block.truncate(block_len);
             self.cache = Some((b, block.into()));
         }
