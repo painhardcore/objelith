@@ -27,6 +27,7 @@ use tokio::{
 };
 
 use crate::{
+    compress::{self, Compressor, FRAME, Frames},
     erasure::{self, ShardReader, ShardWriter},
     metrics,
     notify::{self, Event, Origin},
@@ -1427,16 +1428,16 @@ enum Received {
 }
 
 /// Reads the body, keeping it in memory if it fits in `inline_max` bytes and otherwise streaming
-/// it into a new durable blob, sealed with `key` if given. Returns the data as stored, its MD5
-/// and its plaintext size.
-async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>) -> Result<(Received, [u8; 16], u64), S3Error> {
+/// it into a new durable blob, sealed with `key` if given, else compressed if `compress`. Returns
+/// the data as stored, its MD5 and its plaintext size.
+async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>, compress: bool) -> Result<(Received, [u8; 16], u64), S3Error> {
     let mut md5 = Md5::new();
     let mut buf = Vec::new();
     while let Some(chunk) = payload.next().await? {
         md5.update(&chunk);
         buf.extend_from_slice(&chunk);
         if buf.len() > inline_max {
-            let (blob, digest, _) = spill(store, md5, buf, Source::Payload(payload), want_md5, None, key).await?;
+            let (blob, digest, _) = spill(store, md5, buf, Source::Payload(payload), want_md5, None, Encoding::new(key, compress)).await?;
             return Ok((Received::Blob(blob), digest, blob.len));
         }
     }
@@ -1477,8 +1478,27 @@ impl Source<'_> {
     }
 }
 
-/// Writes `head` and the chunks of `rest` to a new blob, sealed with `key` if given, and makes
-/// it durable. Removes the blob on failure. `md5` must already cover `head`. Also computes the
+#[derive(Clone, Copy)]
+enum Encoding<'a> {
+    Plain,
+    Sealed(&'a DataKey),
+    Compressed,
+}
+
+impl<'a> Encoding<'a> {
+    /// Sealed with `key` if given, else compressed if `compress`: compressing before sealing
+    /// would leak how compressible the plaintext is.
+    fn new(key: Option<&'a DataKey>, compress: bool) -> Encoding<'a> {
+        match key {
+            Some(k) => Encoding::Sealed(k),
+            None if compress => Encoding::Compressed,
+            None => Encoding::Plain,
+        }
+    }
+}
+
+/// Writes `head` and the chunks of `rest` to a new blob, stored as `enc` says, and makes it
+/// durable. Removes the blob on failure. `md5` must already cover `head`. Also computes the
 /// `extra` checksum, if given. Checksums cover the plaintext.
 async fn spill(
     store: &Store,
@@ -1487,7 +1507,7 @@ async fn spill(
     mut rest: Source<'_>,
     want_md5: Option<[u8; 16]>,
     extra: Option<Algo>,
-    key: Option<&DataKey>,
+    enc: Encoding<'_>,
 ) -> Result<(Blob, [u8; 16], Option<Checksum>), S3Error> {
     let id = uuid::Uuid::new_v4().as_u128();
     let mut pipe = Pipeline { idle: None, busy: None, spare: None };
@@ -1495,7 +1515,11 @@ async fn spill(
         let disks = store.disks.clone();
         pipe.idle = Some(blocking(move || ShardWriter::create(disks, id)).await?);
         let mut sum = extra.map(|a| (a, a.hasher()));
-        let mut sealer = key.map(|k| sse::Sealer::new(k, id));
+        let mut sealer = match enc {
+            Encoding::Sealed(k) => Some(sse::Sealer::new(k, id)),
+            _ => None,
+        };
+        let mut packer = matches!(enc, Encoding::Compressed).then(Compressor::default);
         let (mut len, mut stored) = (0, 0);
         let mut block = Vec::with_capacity(erasure::BLOCK);
         async fn flush(pipe: &mut Pipeline, block: &mut Vec<u8>, all: bool) -> io::Result<()> {
@@ -1515,9 +1539,12 @@ async fn spill(
             }
             len += chunk.len() as u64;
             let before = block.len();
-            match &mut sealer {
-                None => block.extend_from_slice(&chunk),
-                Some(s) => s.push(&chunk).into_iter().for_each(|sealed| block.extend_from_slice(&sealed)),
+            if let Some(s) = &mut sealer {
+                s.push(&chunk).into_iter().for_each(|sealed| block.extend_from_slice(&sealed));
+            } else if let Some(c) = &mut packer {
+                c.push(&chunk, &mut block);
+            } else {
+                block.extend_from_slice(&chunk);
             }
             stored += (block.len() - before) as u64;
             flush(&mut pipe, &mut block, false).await?;
@@ -1533,13 +1560,19 @@ async fn spill(
             stored += last.len() as u64;
             block.extend_from_slice(&last);
         }
+        let compressed = packer.is_some();
+        if let Some(c) = packer {
+            let before = block.len();
+            c.finish(&mut block);
+            stored += (block.len() - before) as u64;
+        }
         flush(&mut pipe, &mut block, true).await?;
         let w = pipe.writer().await?;
         let digest: [u8; 16] = md5.finalize().into();
         check_md5(want_md5, digest)?;
         blocking(move || w.finish()).await?;
         let sum = sum.map(|(algo, h)| Checksum { algo, value: h.finalize(), parts: None });
-        Ok((Blob { id, len, stored }, digest, sum))
+        Ok((Blob { id, len, stored, compressed }, digest, sum))
     }
     .await;
     if res.is_err() {
@@ -1587,7 +1620,8 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
-    let (data, md5, size) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?, data_key.as_ref()).await?;
+    let compress = compress::wanted(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &key);
+    let (data, md5, size) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
     let etag = hex::encode(md5);
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
@@ -1755,7 +1789,7 @@ async fn reseal_blobs(store: &Store, blobs: &[Blob], from: Option<DataKey>, to: 
     let mut copies = Vec::new();
     for b in blobs {
         let chunks = blob_chunks(store.clone(), vec![*b], 0, b.len, from.clone());
-        match spill(store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, None, to).await {
+        match spill(store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, None, Encoding::new(to, b.compressed)).await {
             Ok((blob, _, _)) => copies.push(blob),
             Err(e) => {
                 store.remove_blobs(&copies);
@@ -2017,6 +2051,29 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 
     tokio::task::spawn_blocking(f).await.map_err(io::Error::other)?
 }
 
+/// The piece of blob `b` holding plaintext offset `pos`, and the offset it starts at: the rest of
+/// an erasure block, which the reader hands over without a copy, or a whole sealed chunk or
+/// compressed frame. `frames` caches a compressed blob's frame table.
+fn read_piece(reader: &mut ShardReader, frames: &mut Option<Frames>, b: &Blob, key: Option<&DataKey>, pos: u64) -> io::Result<(Bytes, u64)> {
+    if let Some(k) = key {
+        let (at, n, base, _) = sse::chunk_at(b.len, pos / sse::CHUNK as u64);
+        let mut sealed = reader.read_at(at, n)?.to_vec();
+        k.open(b.id, base / sse::CHUNK as u64, &mut sealed)?;
+        return Ok((sealed.into(), base));
+    }
+    if b.compressed {
+        let frames = match frames {
+            Some(f) => f,
+            None => frames.insert(Frames::load(b.stored, |at, n| reader.read_at(at, n))?),
+        };
+        let base = pos - pos % FRAME as u64;
+        let plain = (b.len - base).min(FRAME as u64) as usize;
+        return Ok((frames.frame((pos / FRAME as u64) as usize, plain, |at, n| reader.read_at(at, n))?, base));
+    }
+    let n = (erasure::BLOCK - (pos % erasure::BLOCK as u64) as usize).min((b.len - pos) as usize);
+    Ok((reader.read_at(pos, n)?, pos))
+}
+
 async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
     let mut offset = 0;
     for b in blobs {
@@ -2030,29 +2087,15 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
         // Every block is checked against its shards' CRCs before it is sent.
         let mut reader = ShardReader::new(store.disks.clone(), b.id, b.stored);
         let (mut pos, stop) = (from, end.min(be) - bs);
+        let mut frames = None;
         while pos < stop {
-            // Where to read and the plaintext offset it starts at: sealed blobs are read in
-            // whole chunks.
-            let (at, n, base) = match key {
-                // Up to the end of the block, which the reader then hands over without a copy.
-                None => (pos, (erasure::BLOCK - (pos % erasure::BLOCK as u64) as usize).min((stop - pos) as usize), pos),
-                Some(_) => {
-                    let (at, n, base, _) = sse::chunk_at(b.len, pos / sse::CHUNK as u64);
-                    (at, n, base)
-                }
-            };
-            let (k, id) = (key.cloned(), b.id);
-            let (r, buf) = blocking(move || {
-                let mut buf = reader.read_at(at, n)?;
-                if let Some(k) = &k {
-                    let mut sealed = buf.to_vec();
-                    k.open(id, base / sse::CHUNK as u64, &mut sealed)?;
-                    buf = sealed.into();
-                }
-                Ok((reader, buf))
+            let (k, blob) = (key.cloned(), *b);
+            let (r, f, buf, base) = blocking(move || {
+                let (buf, base) = read_piece(&mut reader, &mut frames, &blob, k.as_ref(), pos)?;
+                Ok((reader, frames, buf, base))
             })
             .await?;
-            reader = r;
+            (reader, frames) = (r, f);
             let next = (base + buf.len() as u64).min(stop);
             let buf = buf.slice((pos - base) as usize..(next - base) as usize);
             pos = next;
@@ -2104,6 +2147,10 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
     Ok(res.body(full(x))?)
 }
 
+fn upload_compressible(headers: &[(String, String)], key: &str) -> bool {
+    compress::wanted(headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.as_str()), key)
+}
+
 async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let n = part_number(q)?;
@@ -2114,7 +2161,8 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     }
     let sse_req = sse::customer(h, sse::CUSTOMER)?;
     let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
-    let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None, data_key.as_ref()).await?;
+    let compress = upload_compressible(&up.headers, &key);
+    let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None, Encoding::new(data_key.as_ref(), compress)).await?;
     let checksum = payload.checksum().cloned();
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };
     match st.store.put_part(&id, &bucket, &key, n, part).await {
@@ -2263,15 +2311,16 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
         }
     };
     let algo = up.checksum.map(|(a, _)| a);
+    let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, checksum) = match body {
         Some(body) => {
             let body = unseal(src_data_key.as_ref(), body)?;
             let slice = &body[start as usize..end as usize];
-            spill(&st.store, Md5::new_with_prefix(slice), slice.to_vec(), Source::Done, None, algo, data_key.as_ref()).await?
+            spill(&st.store, Md5::new_with_prefix(slice), slice.to_vec(), Source::Done, None, algo, Encoding::new(data_key.as_ref(), compress)).await?
         }
         None => {
             let chunks = blob_chunks(st.store.clone(), src.blobs().to_vec(), start, end, src_data_key);
-            spill(&st.store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, algo, data_key.as_ref()).await?
+            spill(&st.store, Md5::new(), Vec::new(), Source::Chunks(chunks), None, algo, Encoding::new(data_key.as_ref(), compress)).await?
         }
     };
     let part = Part { blob, md5, mtime: unix_ms(), checksum: checksum.clone() };

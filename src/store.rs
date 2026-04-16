@@ -62,7 +62,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 16;
+const FORMAT_VERSION: u64 = 17;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -296,8 +296,10 @@ pub struct Blob {
     pub id: u128,
     /// Plaintext bytes: the blob's share of the object.
     pub len: u64,
-    /// Bytes stored: more than `len` when sealed.
+    /// Bytes stored: more than `len` when sealed, usually fewer when compressed.
     pub stored: u64,
+    /// LZ4-compressed in frames; see `compress`. Never also sealed.
+    pub compressed: bool,
 }
 
 #[derive(Serialize, Deserialize)]

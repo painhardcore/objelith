@@ -1,6 +1,7 @@
 mod access;
 mod auth;
 mod checksum;
+mod compress;
 mod cors;
 mod erasure;
 mod import;
