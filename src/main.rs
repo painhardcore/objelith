@@ -15,12 +15,16 @@ mod policy;
 mod post;
 mod sse;
 mod store;
+mod tls;
 
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+};
 
 fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be set"))
@@ -52,8 +56,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users, keys, started, webhooks });
     tokio::spawn(lifecycle::run(state.store.clone()));
     notify::spawn(state.store.clone(), &state.webhooks);
+    let tls = tls::acceptor()?;
     let listener = TcpListener::bind(listen).await?;
-    eprintln!("objelith: serving {} disks ({} data + {} parity shards) on {listen}", disks.len(), disks.data, disks.parity);
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    eprintln!("objelith: serving {} disks ({} data + {} parity shards) on {scheme}://{listen}", disks.len(), disks.data, disks.parity);
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -65,19 +71,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         };
         let _ = stream.set_nodelay(true);
-        let state = state.clone();
+        let (state, tls) = (state.clone(), tls.clone());
         tokio::spawn(async move {
-            let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                // For aws:SourceIp in bucket policies.
-                req.extensions_mut().insert(peer);
-                s3::handle(state.clone(), req)
-            });
-            let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(stream), svc);
-            if let Err(e) = conn.await
-                && !e.is_incomplete_message()
-            {
-                eprintln!("objelith: connection from {peer}: {e}");
+            match tls {
+                None => serve(stream, peer, state).await,
+                // No handshake timeout; a client that stalls mid-handshake holds a task until it disconnects.
+                Some(tls) => match tls.accept(stream).await {
+                    Ok(stream) => serve(stream, peer, state).await,
+                    Err(e) => eprintln!("objelith: TLS handshake with {peer}: {e}"),
+                },
             }
         });
+    }
+}
+
+async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>) {
+    let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        // For aws:SourceIp in bucket policies.
+        req.extensions_mut().insert(peer);
+        s3::handle(state.clone(), req)
+    });
+    let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(io), svc);
+    if let Err(e) = conn.await
+        && !e.is_incomplete_message()
+    {
+        eprintln!("objelith: connection from {peer}: {e}");
     }
 }

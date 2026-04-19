@@ -21,11 +21,12 @@ use hyper_util::rt::TokioIo;
 use md5::{Digest, Md5};
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use sha2::Sha256;
-use tokio::{net::TcpStream, sync::Mutex};
+use tokio::sync::Mutex;
 
 use crate::{
     auth::{self, Credentials, PATH, STRICT},
     s3::{iso8601, parse_iso8601, unix_ms, xml_tags, xml_unescape},
+    tls,
 };
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -42,15 +43,21 @@ fn full(b: impl Into<Bytes>) -> Body {
 struct Server {
     /// `host:port`, also the Host header.
     host: String,
+    tls: bool,
     creds: Credentials,
     region: String,
 }
 
 impl Server {
     fn new(url: &str, creds: Credentials, region: &str) -> Res<Server> {
-        let host = url.strip_prefix("http://").ok_or("only http:// endpoints are supported")?.trim_end_matches('/');
-        let host = if host.contains(':') { host.to_owned() } else { format!("{host}:80") };
-        Ok(Server { host, creds, region: region.to_owned() })
+        let (tls, host) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+            (Some(h), _) => (true, h),
+            (_, Some(h)) => (false, h),
+            _ => return Err("endpoints must be http:// or https:// URLs".into()),
+        };
+        let host = host.trim_end_matches('/');
+        let host = if host.contains(':') { host.to_owned() } else { format!("{host}:{}", if tls { 443 } else { 80 }) };
+        Ok(Server { host, tls, creds, region: region.to_owned() })
     }
 
     /// A SigV4-signed request for `/bucket/key?query`, with an unsigned payload.
@@ -127,8 +134,8 @@ impl Conn {
             self.sender = None;
         }
         if self.sender.is_none() {
-            let stream = TcpStream::connect(&self.server.host).await?;
-            stream.set_nodelay(true)?;
+            let (name, port) = self.server.host.rsplit_once(':').expect("host:port, made in Server::new");
+            let stream = tls::connect(name, port.parse()?, self.server.tls).await?;
             let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
             // A broken connection also fails the request in flight, which reports it.
             tokio::spawn(async move { drop(conn.await) });

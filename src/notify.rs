@@ -16,11 +16,11 @@ use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::net::TcpStream;
 
 use crate::{
     s3::{S3Error, XMLNS, iso8601, tag, xml_tags, xml_unescape},
     store::Store,
+    tls,
 };
 
 const EVENTS: [&str; 6] = [
@@ -184,8 +184,8 @@ impl Targets {
         for (name, url) in std::env::vars() {
             let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") else { continue };
             let uri: Uri = url.parse().map_err(|e| format!("{name}: {e}"))?;
-            if uri.scheme_str() != Some("http") || uri.authority().is_none() {
-                return Err(format!("{name}: webhooks must be http://host[:port]/path URLs (https is not supported yet)"));
+            if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+                return Err(format!("{name}: webhooks must be http(s)://host[:port]/path URLs"));
             }
             let token = std::env::var(format!("OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_{id}")).ok();
             out.insert(format!("arn:objelith:sqs::{id}:webhook"), Webhook { uri, token });
@@ -256,8 +256,9 @@ async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Resul
         }
         let authority = hook.uri.authority().expect("checked at startup");
         if conn.is_none() {
-            let port = authority.port_u16().unwrap_or(80);
-            let stream = TcpStream::connect((authority.host(), port)).await.map_err(|e| e.to_string())?;
+            let tls = hook.uri.scheme_str() == Some("https");
+            let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
+            let stream = tls::connect(authority.host(), port, tls).await.map_err(|e| e.to_string())?;
             let (sender, c) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
             // A broken connection also fails the request in flight, which reports it.
             tokio::spawn(async move { drop(c.await) });
