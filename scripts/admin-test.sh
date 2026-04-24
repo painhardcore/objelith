@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# The admin API through `objelith admin`: users with IAM policies get exactly what the policies
+# allow, users without keep their own buckets, built-in and attached policies can't be deleted,
+# quotas refuse writes past them and usage follows writes and deletes. Everything survives a
+# restart; a deleted user's keys stop working.
+#   scripts/admin-test.sh
+set -uo pipefail
+BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
+PORT=${PORT:-9700}; EP=http://127.0.0.1:$PORT
+WORK=$(mktemp -d); SERVER=
+trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ENDPOINT=$EP
+fail() { echo "FAIL: $*"; tail -5 "$WORK/server.log"; exit 1; }
+as() { local ak=$1 sk=$2; shift 2; curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$ak:$sk" "$@"; }
+root() { as rootkey rootsecret123 "$@"; }
+alice() { as alicekey alicesecret1 "$@"; }
+bob() { as bobkey bobsecret12 "$@"; }
+admin() { "$BIN" admin "$@" 2> "$WORK/admin.err"; }
+expect() { # want got what
+  [ "$1" = "$2" ] || fail "$3: got $2, want $1"
+}
+printf '[{"id": "carol", "access_key": "carolkey", "secret_key": "carolsecret1"}]' > "$WORK/users.json"
+start() {
+  OBJELITH_USERS_FILE="$WORK/users.json" "$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!
+  for _ in $(seq 50); do curl -s -o /dev/null "$EP" && return; sleep 0.1; done
+  fail "server did not start"
+}
+start
+head -c 600000 /dev/urandom > "$WORK/body"
+expect 200 "$(root -X PUT "$EP/logs")" "create logs"
+expect 200 "$(root -X PUT "$EP/data")" "create data"
+expect 200 "$(root -T "$WORK/body" "$EP/logs/a")" "root PUT"
+
+cat > "$WORK/logs-read.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::logs", "arn:aws:s3:::logs/*"]}]}
+EOF
+admin policy-add logs-read "$WORK/logs-read.json" > /dev/null || fail "policy-add: $(cat "$WORK/admin.err")"
+admin user-add alice alicekey alicesecret1 logs-read > /dev/null || fail "user-add: $(cat "$WORK/admin.err")"
+admin user-add alice2 alicekey alicesecret1 > /dev/null && fail "accepted a repeated access key"
+admin user-add dave davekey davesecret1 nosuch > /dev/null && fail "accepted an unknown policy"
+admin users | grep -q '"id": "alice"' || fail "users does not list alice"
+admin users | grep -q secret && fail "users shows secrets"
+expect 200 "$(alice "$EP/logs/a")" "alice GET in logs"
+expect 403 "$(alice -T "$WORK/body" "$EP/logs/b")" "alice PUT in logs"
+expect 403 "$(alice "$EP/data?list-type=2")" "alice lists data"
+expect 403 "$(alice -X PUT "$EP/alices")" "alice creates a bucket"
+curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/" | grep -q "<Name>logs</Name>" || fail "alice's bucket list lacks logs"
+curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/" | grep -q "<Name>data</Name>" && fail "alice's bucket list shows data"
+expect 403 "$(alice "$EP/_admin/v1/users")" "alice uses the admin API"
+echo "ok: a user with an IAM policy gets what it allows and nothing else"
+
+admin user-policies alice readwrite > /dev/null || fail "user-policies: $(cat "$WORK/admin.err")"
+expect 200 "$(alice -T "$WORK/body" "$EP/data/x")" "alice PUT with readwrite"
+admin user-add bob bobkey bobsecret12 > /dev/null || fail "user-add bob"
+expect 200 "$(bob -X PUT "$EP/bobs")" "bob creates his bucket"
+expect 200 "$(bob -T "$WORK/body" "$EP/bobs/x")" "bob PUT in his bucket"
+expect 403 "$(bob "$EP/logs/a")" "bob GET in logs"
+echo "ok: policies change at once; a user without policies has its own buckets"
+
+admin policy-rm readwrite > /dev/null && fail "deleted a built-in policy"
+admin user-policies bob logs-read > /dev/null || fail "attach logs-read to bob"
+admin policy-rm logs-read > /dev/null && fail "deleted an attached policy"
+grep -q DeleteConflict "$WORK/admin.err" || fail "no DeleteConflict: $(cat "$WORK/admin.err")"
+admin user-rm carol > /dev/null && fail "deleted a user from the users file"
+grep -q Conflict "$WORK/admin.err" || fail "carol's deletion was refused for the wrong reason: $(cat "$WORK/admin.err")"
+echo "ok: built-in, attached and startup entries are protected"
+
+admin quota data 1000000 > /dev/null || fail "quota: $(cat "$WORK/admin.err")"
+# Clients send Expect: 100-continue, as AWS SDKs do, to learn of the refusal before sending the body.
+expect 400 "$(root -H "Expect: 100-continue" -T "$WORK/body" "$EP/data/y")" "PUT past the quota"
+admin usage | tr -d ' \n' | grep -q '"bucket":"data","bytes":600000,"objects":1,"quota":1000000' || fail "usage: $(admin usage)"
+expect 204 "$(root -X DELETE "$EP/data/x")" "DELETE"
+expect 200 "$(root -T "$WORK/body" "$EP/data/y")" "PUT after freeing space"
+admin quota data none > /dev/null
+expect 200 "$(root -T "$WORK/body" "$EP/data/z")" "PUT with the quota removed"
+echo "ok: quotas refuse writes past them; usage follows writes and deletes"
+
+kill -9 $SERVER; wait $SERVER 2>/dev/null; start
+expect 200 "$(alice -T "$WORK/body" "$EP/data/w")" "alice after a restart"
+expect 403 "$(bob -T "$WORK/body" "$EP/bobs/y")" "bob, now governed by logs-read, after a restart"
+admin usage | tr -d ' \n' | grep -q '"bucket":"data","bytes":1800000,"objects":3' || fail "usage after restart: $(admin usage)"
+admin user-rm alice > /dev/null || fail "user-rm"
+expect 403 "$(alice "$EP/data/w")" "deleted alice"
+echo "ok: users, policies and usage survive a restart; deleted users' keys stop working"

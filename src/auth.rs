@@ -8,9 +8,13 @@ use hyper::{HeaderMap, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 
+use std::collections::BTreeMap;
+
 use crate::{
     checksum::{Algo, Checksum, Hasher},
+    policy::{self, Policy},
     s3::{S3Error, days_from_civil},
+    store::IamUser,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -24,7 +28,7 @@ const MAX_SKEW_SECS: i64 = 15 * 60;
 const MAX_PRESIGN_SECS: i64 = 7 * 24 * 3600;
 const MAX_CHUNK: usize = 16 << 20;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone)]
 pub struct Credentials {
     pub access_key: String,
     pub secret_key: String,
@@ -34,7 +38,7 @@ pub struct Credentials {
 /// Root may do anything to any bucket.
 pub const ROOT: &str = "objelith";
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Clone)]
 pub struct User {
     /// Shown as the canonical user id and display name, and named in ACL grants and policies.
     pub id: String,
@@ -43,6 +47,12 @@ pub struct User {
     pub email: Option<String>,
     #[serde(flatten)]
     pub creds: Credentials,
+    /// Names of the IAM policies attached. With any, they decide what the user may do.
+    #[serde(default)]
+    pub policies: Vec<String>,
+    /// Added through the admin API, rather than at startup.
+    #[serde(skip)]
+    pub stored: bool,
 }
 
 impl User {
@@ -51,18 +61,37 @@ impl User {
     }
 }
 
-pub struct Users(Vec<User>);
+#[derive(Clone)]
+pub struct Users {
+    users: Vec<User>,
+    policies: BTreeMap<String, Policy>,
+}
 
 impl Users {
     /// The root user, then those of the users file, a JSON array of
-    /// `{"id": .., "access_key": .., "secret_key": .., "email": ..}` objects (email optional), if
-    /// `file` is given.
+    /// `{"id": .., "access_key": .., "secret_key": .., "email": .., "policies": [..]}` objects
+    /// (email and policies optional), if `file` is given.
     pub fn load(root: Credentials, file: Option<&str>) -> Result<Users, String> {
-        let mut users = vec![User { id: ROOT.into(), email: None, creds: root }];
+        let mut users = vec![User { id: ROOT.into(), email: None, creds: root, policies: Vec::new(), stored: false }];
         if let Some(path) = file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
             let more: Vec<User> = serde_json::from_str(&text).map_err(|e| format!("parsing {path}: {e}"))?;
             users.extend(more);
+        }
+        Users::new(users, Vec::new())
+    }
+
+    pub fn with_stored(&self, users: Vec<IamUser>, policies: Vec<(String, String)>) -> Result<Users, String> {
+        let mut all: Vec<User> = self.users.iter().filter(|u| !u.stored).cloned().collect();
+        all.extend(users.into_iter().map(|u| User { id: u.id, email: u.email, creds: Credentials { access_key: u.access_key, secret_key: u.secret_key }, policies: u.policies, stored: true }));
+        Users::new(all, policies)
+    }
+
+    fn new(users: Vec<User>, stored: Vec<(String, String)>) -> Result<Users, String> {
+        let mut policies = BTreeMap::new();
+        for (name, raw) in policy::BUILTIN.iter().map(|(n, r)| (n.to_string(), r.to_string())).chain(stored) {
+            let parsed = policy::parse_identity(&raw).map_err(|e| format!("policy {name}: {}", e.message))?;
+            policies.insert(name, parsed);
         }
         for (i, u) in users.iter().enumerate() {
             if u.id.is_empty() || u.creds.access_key.is_empty() || u.creds.secret_key.is_empty() {
@@ -71,20 +100,39 @@ impl Users {
             if users[..i].iter().any(|o| o.id == u.id || o.creds.access_key == u.creds.access_key) {
                 return Err(format!("user {} repeats an id or access key", u.id));
             }
+            if u.is_root() && !u.policies.is_empty() {
+                return Err(format!("user {ROOT} is root and takes no policies"));
+            }
+            if let Some(p) = u.policies.iter().find(|p| !policies.contains_key(*p)) {
+                return Err(format!("user {} has an unknown policy {p}", u.id));
+            }
         }
-        Ok(Users(users))
+        Ok(Users { users, policies })
+    }
+
+    pub fn all(&self) -> &[User] {
+        &self.users
+    }
+
+    pub fn policies(&self) -> &BTreeMap<String, Policy> {
+        &self.policies
+    }
+
+    pub fn identity(&self, id: &str) -> Option<Vec<&Policy>> {
+        let u = self.by_id(id).filter(|u| !u.policies.is_empty())?;
+        Some(u.policies.iter().filter_map(|p| self.policies.get(p)).collect())
     }
 
     pub fn get(&self, access_key: &str) -> Option<&User> {
-        self.0.iter().find(|u| u.creds.access_key == access_key)
+        self.users.iter().find(|u| u.creds.access_key == access_key)
     }
 
     pub fn by_id(&self, id: &str) -> Option<&User> {
-        self.0.iter().find(|u| u.id == id)
+        self.users.iter().find(|u| u.id == id)
     }
 
     pub fn by_email(&self, email: &str) -> Option<&User> {
-        self.0.iter().find(|u| u.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)))
+        self.users.iter().find(|u| u.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(email)))
     }
 }
 

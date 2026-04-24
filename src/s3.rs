@@ -32,7 +32,8 @@ use crate::{
     metrics,
     notify::{self, Event, Origin},
     access::{self, Perm},
-    policy::{self, Effect},
+    admin,
+    policy::{self, Effect, Policy},
     auth::{self, PATH, Payload},
     cors, lifecycle, post,
     checksum::{Algo, Checksum},
@@ -47,10 +48,25 @@ pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 pub struct State {
     pub store: Store,
-    pub users: auth::Users,
+    /// Swapped whole when the admin API changes users or policies.
+    pub users: std::sync::RwLock<Arc<auth::Users>>,
     pub keys: sse::Keys,
     pub started: u64,
     pub webhooks: notify::Targets,
+}
+
+impl State {
+    pub fn users(&self) -> Arc<auth::Users> {
+        self.users.read().expect("users lock poisoned").clone()
+    }
+
+    // Only the server that applied an admin change reloads; cluster nodes will need to reload when they apply one.
+    pub fn reload_users(&self) -> Result<(), S3Error> {
+        let (users, policies) = self.store.iam()?;
+        let next = self.users().with_stored(users, policies).map_err(S3Error::internal)?;
+        *self.users.write().expect("users lock poisoned") = Arc::new(next);
+        Ok(())
+    }
 }
 
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
@@ -294,7 +310,7 @@ pub(crate) fn xml_unescape(s: &str) -> Result<String, S3Error> {
     Ok(out)
 }
 
-fn full(b: impl Into<Bytes>) -> Body {
+pub(crate) fn full(b: impl Into<Bytes>) -> Body {
     Full::new(b.into()).map_err(|e| match e {}).boxed_unsync()
 }
 
@@ -422,6 +438,7 @@ fn api_name(req: &Request<Incoming>) -> &'static str {
     match () {
         _ if req.method() == Method::OPTIONS => "Preflight",
         _ if bucket.is_empty() => "ListBuckets",
+        _ if bucket == admin::PREFIX => "Admin",
         _ => action(req.method(), !key.is_empty(), &Query::parse(req.uri().query().unwrap_or(""))).map_or("Other", |a| a.trim_start_matches("s3:")),
     }
 }
@@ -459,6 +476,11 @@ async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S
     let queued = db(st, |s| s.queued_event_count()).await?;
     gauges.push(("events_queued", "Event records waiting for delivery to webhooks.", String::new(), queued as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
+    for (bucket, bytes, versions) in db(st, |s| s.usage()).await? {
+        let labels = format!("{{bucket=\"{}\"}}", metrics::label(&bucket));
+        gauges.push(("bucket_usage_bytes", "Bytes in a bucket's object versions, noncurrent ones included.", labels.clone(), bytes as f64));
+        gauges.push(("bucket_objects", "Object versions in a bucket, delete markers included.", labels, versions as f64));
+    }
     gauges.push(("uptime_seconds", "Seconds since the server started.", String::new(), (unix_ms() / 1000) as f64 - st.started as f64));
     // The second field of /proc/self/statm is the resident set, in pages (4 KiB on the platforms objelith targets).
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok()) {
@@ -501,7 +523,8 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             return post_object(st, bucket.into_owned(), &h, body, ip, origin(None)).await;
         }
     }
-    let (mode, user) = match auth::verify(&st.users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
+    let users = st.users();
+    let (mode, user) = match auth::verify(&users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
         Some((mode, user)) => (mode, Some(user)),
         None => (auth::Mode::Unsigned, None),
     };
@@ -515,6 +538,9 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     let path = path.strip_prefix('/').unwrap_or(&path);
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
+    if bucket == admin::PREFIX {
+        return admin::handle(st, &method, &key, payload, user).await;
+    }
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
@@ -556,7 +582,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
 
     if bucket.is_empty() {
         return match method {
-            Method::GET if q.0.is_empty() => list_buckets(st, user.expect("anonymous callers are answered above")).await,
+            Method::GET if q.0.is_empty() => list_buckets(st, &users, user.expect("anonymous callers are answered above"), &h).await,
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -592,7 +618,8 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q, &owner).await,
             Method::POST if q.has("delete") => {
                 let meta = st.store.bucket(&bucket)?;
-                let allowed = |key: &str, versioned: bool| verdict(Some(&meta), &request(if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" }, &bucket, key)) == Verdict::Allow;
+                let identity = who.and_then(|u| users.identity(u));
+                let allowed = |key: &str, versioned: bool| verdict(Some(&meta), &request(if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" }, &bucket, key), identity.as_deref()) == Verdict::Allow;
                 delete_objects(st, &bucket, &meta, &h, payload, allowed, &origin).await
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
@@ -796,10 +823,19 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
 }
 
 /// The caller's buckets; all of them for root.
-async fn list_buckets(st: &State, user: &auth::User) -> Result<Response<Body>, S3Error> {
+/// The buckets a user owns; for a user with IAM policies, those it may list.
+async fn list_buckets(st: &State, users: &auth::Users, user: &auth::User, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     let buckets = db(st, |s| s.list_buckets()).await?;
+    let identity = users.identity(&user.id);
+    let visible = |name: &str, owner: &str| match &identity {
+        None => user.is_root() || owner == user.id,
+        Some(policies) => {
+            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None };
+            policies.iter().any(|p| p.evaluate(&r) == Effect::Allow) && !policies.iter().any(|p| p.evaluate(&r) == Effect::Deny)
+        }
+    };
     let mut x = format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{}<Buckets>", owner_xml(&user.id));
-    for (name, created, _) in buckets.into_iter().filter(|(_, _, owner)| user.is_root() || *owner == user.id) {
+    for (name, created, _) in buckets.into_iter().filter(|(name, _, owner)| visible(name, owner)) {
         x += "<Bucket>";
         tag(&mut x, "Name", &name);
         tag(&mut x, "CreationDate", &iso8601(created));
@@ -828,7 +864,7 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, user: &auth::U
     }
     let location = format!("/{bucket}");
     let object_lock = h.get("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
-    let acl = access::from_headers(h, &user.id)?.map(|a| access::resolve(a, &st.users)).transpose()?;
+    let acl = access::from_headers(h, &user.id)?.map(|a| access::resolve(a, &st.users())).transpose()?;
     st.store.create_bucket(&bucket, object_lock, &user.id, acl).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
@@ -837,7 +873,7 @@ fn header_acl(st: &State, bucket: &str, h: &HeaderMap) -> Result<Option<access::
     if !h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
         return Ok(None);
     }
-    access::from_headers(h, &st.store.bucket(bucket)?.owner)?.map(|a| access::resolve(a, &st.users)).transpose()
+    access::from_headers(h, &st.store.bucket(bucket)?.owner)?.map(|a| access::resolve(a, &st.users())).transpose()
 }
 
 async fn read_acl(st: &State, h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
@@ -848,7 +884,7 @@ async fn read_acl(st: &State, h: &HeaderMap, mut payload: Payload, block_public:
     if block_public && access::is_public(Some(&acl)) {
         return Err(S3Error::access_denied());
     }
-    access::resolve(acl, &st.users)
+    access::resolve(acl, &st.users())
 }
 
 fn arn(bucket: &str, key: &str) -> String {
@@ -948,12 +984,23 @@ enum Verdict {
 /// Other users and anonymous callers need an Allow in the policy or a grant in the ACLs. The
 /// bucket's public access block can discount public grants, and public policies for anonymous
 /// callers. Creating a bucket is left to the handler, which knows who owns an existing one.
-fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request) -> Verdict {
+fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[&Policy]>) -> Verdict {
+    // A user with IAM policies may do what they allow, and owning a bucket grants it nothing.
+    let iam = identity.map(|policies| {
+        policies.iter().map(|p| p.evaluate(r)).fold(Effect::None, |a, e| match (a, e) {
+            (Effect::Deny, _) | (_, Effect::Deny) => Effect::Deny,
+            (Effect::Allow, _) | (_, Effect::Allow) => Effect::Allow,
+            _ => Effect::None,
+        })
+    });
     if r.action == "s3:CreateBucket" {
-        return if r.user.is_some() { Verdict::Allow } else { Verdict::Deny };
+        return if r.user.is_some() && iam.is_none_or(|e| e == Effect::Allow) { Verdict::Allow } else { Verdict::Deny };
+    }
+    if iam == Some(Effect::Deny) {
+        return Verdict::Deny;
     }
     let effect = bucket.and_then(|b| b.policy.as_ref()).map_or(Effect::None, |p| p.evaluate(r));
-    let owner = r.user.is_some_and(|u| u == auth::ROOT || bucket.is_some_and(|b| b.owner == u));
+    let owner = identity.is_none() && r.user.is_some_and(|u| u == auth::ROOT || bucket.is_some_and(|b| b.owner == u));
     if owner {
         let manages_policy = matches!(r.action, "s3:GetBucketPolicy" | "s3:PutBucketPolicy" | "s3:DeleteBucketPolicy");
         return if effect == Effect::Deny && !manages_policy { Verdict::Deny } else { Verdict::Allow };
@@ -963,6 +1010,7 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request) -> Verdict {
         (Effect::Deny, _) => Verdict::Deny,
         // All users belong to the bucket owner's account, which RestrictPublicBuckets spares.
         (Effect::Allow, _) if !(block.restrict_public_buckets && r.user.is_none()) => Verdict::Allow,
+        _ if iam == Some(Effect::Allow) => Verdict::Allow,
         (_, Some((perm, true))) => Verdict::ObjectAcl(perm),
         (_, Some((perm, false))) if access::granted(bucket.and_then(|b| b.acl.as_ref()), r.user, perm, !block.ignore_public_acls) => Verdict::Allow,
         _ => Verdict::Deny,
@@ -976,7 +1024,9 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
         Err(e) if e.code == "NoSuchBucket" && r.action == "s3:CreateBucket" => None,
         Err(e) => return Err(e),
     };
-    let perm = match verdict(meta.as_ref(), r) {
+    let users = st.users();
+    let identity = r.user.and_then(|u| users.identity(u));
+    let perm = match verdict(meta.as_ref(), r, identity.as_deref()) {
         Verdict::Allow => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
         Verdict::ObjectAcl(p) => p,
@@ -990,7 +1040,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
             let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip };
-            verdict(meta.as_ref(), &list) == Verdict::Allow
+            verdict(meta.as_ref(), &list, identity.as_deref()) == Verdict::Allow
         }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
@@ -1614,9 +1664,25 @@ impl Pipeline {
     }
 }
 
+fn declared_len(h: &HeaderMap) -> u64 {
+    h.get("x-amz-decoded-content-length").or_else(|| h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0)
+}
+
+/// Refuses a write of `size` more bytes that would take the bucket past its quota.
+// Concurrent writes are each checked against the usage before any of them, so together they can overshoot the quota.
+fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result<(), S3Error> {
+    let Some(quota) = meta.quota else { return Ok(()) };
+    let (used, _) = st.store.bucket_usage(bucket)?;
+    if used.saturating_add(size) > quota || used >= quota {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "QuotaExceeded", format!("The bucket's quota of {quota} bytes would be exceeded")));
+    }
+    Ok(())
+}
+
 async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
     let bm = db(st, move |s| s.bucket(&b)).await?; // fails before receiving the body
+    check_quota(st, &bucket, &bm, declared_len(h))?;
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
@@ -1674,7 +1740,8 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, 
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
     let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
-    let user = post::authorize(&form, &bucket, &st.users, unix_ms() / 1000)?;
+    let users = st.users();
+    let user = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
     let mut fields = HeaderMap::new();
     for (name, value) in form.fields() {
@@ -1859,6 +1926,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let b = bucket.clone();
     let dest_b = db(st, move |s| s.bucket(&b)).await?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    check_quota(st, &bucket, &dest_b, src.size)?;
     let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (sse, data_key, sse_req) = new_key(st, want_sse, dest_b.encryption.as_ref())?;
@@ -2156,6 +2224,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     let n = part_number(q)?;
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     let up = db(st, move |s| s.upload(&i, &b, &k)).await?; // fail before receiving the body
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, declared_len(h))?;
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
     }
@@ -2310,6 +2379,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
             (a, b + 1)
         }
     };
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, end - start)?;
     let algo = up.checksum.map(|(a, _)| a);
     let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, checksum) = match body {

@@ -62,7 +62,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 17;
+const FORMAT_VERSION: u64 = 18;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -94,6 +94,24 @@ const UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("uploads");
 const PARTS: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("parts");
 /// (webhook ARN, number) -> event record to deliver
 const EVENTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("events");
+/// user id -> IamUser added through the admin API
+const IAM_USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("iam_users");
+/// policy name -> IAM policy document, as sent
+const IAM_POLICIES: TableDefinition<&str, &str> = TableDefinition::new("iam_policies");
+/// bucket -> (bytes, object versions) its versions hold, delete markers included
+const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
+
+pub type Named = (String, String);
+
+/// A user added through the admin API.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IamUser {
+    pub id: String,
+    pub email: Option<String>,
+    pub access_key: String,
+    pub secret_key: String,
+    pub policies: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Versioning {
@@ -124,6 +142,8 @@ pub struct BucketMeta {
     /// The id of the user who created the bucket.
     pub owner: String,
     pub notification: Vec<notify::Rule>,
+    /// Writes that would take the bucket's usage past this many bytes are refused.
+    pub quota: Option<u64>,
 }
 
 impl BucketMeta {
@@ -197,6 +217,7 @@ pub enum BucketChange {
     PublicBlock(Option<PublicBlock>),
     /// Replaces the notification rules; none removes the configuration.
     Notification(Vec<notify::Rule>),
+    Quota(Option<u64>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -426,6 +447,9 @@ impl Replica {
             tx.open_table(UPLOADS)?;
             tx.open_table(PARTS)?;
             tx.open_table(EVENTS)?;
+            tx.open_table(IAM_USERS)?;
+            tx.open_table(IAM_POLICIES)?;
+            tx.open_table(USAGE)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -859,6 +883,42 @@ impl Store {
         self.run(Op::EventsSent { arn: arn.to_owned(), upto }, None).await.map(drop)
     }
 
+    pub async fn put_user(&self, user: IamUser) -> Result<(), S3Error> {
+        self.run(Op::PutUser { user }, None).await.map(drop)
+    }
+
+    pub async fn delete_user(&self, id: &str) -> Result<(), S3Error> {
+        self.run(Op::DeleteUser { id: id.to_owned() }, None).await.map(drop)
+    }
+
+    pub async fn put_policy(&self, name: &str, raw: &str) -> Result<(), S3Error> {
+        self.run(Op::PutPolicy { name: name.to_owned(), raw: raw.to_owned() }, None).await.map(drop)
+    }
+
+    /// Refuses to delete a policy attached to a user.
+    pub async fn delete_policy(&self, name: &str) -> Result<(), S3Error> {
+        self.run(Op::DeletePolicy { name: name.to_owned() }, None).await.map(drop)
+    }
+
+    /// The users and IAM policies (name, document) added through the admin API.
+    pub fn iam(&self) -> Result<(Vec<IamUser>, Vec<Named>), S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let users = tx.open_table(IAM_USERS)?.iter()?.map(|e| decode(e?.1.value())).collect::<Result<_, S3Error>>()?;
+        let policies = tx.open_table(IAM_POLICIES)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().to_owned())).map_err(S3Error::from)).collect::<Result<_, _>>()?;
+        Ok((users, policies))
+    }
+
+    /// Each bucket's (bytes, object versions), delete markers included.
+    pub fn usage(&self) -> Result<Vec<(String, u64, u64)>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        tx.open_table(USAGE)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().0, v.value().1)).map_err(S3Error::from)).collect()
+    }
+
+    pub fn bucket_usage(&self, bucket: &str) -> Result<(u64, u64), S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        Ok(tx.open_table(USAGE)?.get(bucket)?.map_or((0, 0), |g| g.value()))
+    }
+
     /// Returns the blobs of all uploaded parts.
     pub async fn abort_upload(&self, id: &str, bucket: &str, key: &str) -> Result<Vec<Blob>, S3Error> {
         let op = Op::AbortUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned() };
@@ -1178,6 +1238,10 @@ enum Op {
     QueueEvents { events: Vec<(String, Vec<u8>)> },
     /// A webhook received its records up to number `upto`.
     EventsSent { arn: String, upto: u64 },
+    PutUser { user: IamUser },
+    DeleteUser { id: String },
+    PutPolicy { name: String, raw: String },
+    DeletePolicy { name: String },
 }
 
 /// One key or version to delete; `seq` numbers the delete marker it may add.
@@ -1251,6 +1315,28 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             tx.open_table(EVENTS)?.retain_in((arn.as_str(), 0)..=(arn.as_str(), upto), |_, _| false)?;
             Outcome::Done
         }
+        Op::PutUser { user } => {
+            tx.open_table(IAM_USERS)?.insert(user.id.as_str(), encode(&user)?.as_slice())?;
+            Outcome::Done
+        }
+        Op::DeleteUser { id } => {
+            tx.open_table(IAM_USERS)?.remove(id.as_str())?.ok_or_else(|| no_such_entity("user", &id))?;
+            Outcome::Done
+        }
+        Op::PutPolicy { name, raw } => {
+            tx.open_table(IAM_POLICIES)?.insert(name.as_str(), raw.as_str())?;
+            Outcome::Done
+        }
+        Op::DeletePolicy { name } => {
+            for e in tx.open_table(IAM_USERS)?.iter()? {
+                let user: IamUser = decode(e?.1.value())?;
+                if user.policies.contains(&name) {
+                    return Err(S3Error::new(hyper::StatusCode::CONFLICT, "DeleteConflict", format!("Policy {name} is attached to user {}", user.id)));
+                }
+            }
+            tx.open_table(IAM_POLICIES)?.remove(name.as_str())?.ok_or_else(|| no_such_entity("policy", &name))?;
+            Outcome::Done
+        }
     })
 }
 
@@ -1301,9 +1387,23 @@ fn count_live(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta,
     Ok(())
 }
 
-/// Forgets a version's data: its segment bytes become garbage and its blobs are returned.
+fn no_such_entity(kind: &str, name: &str) -> S3Error {
+    S3Error::new(hyper::StatusCode::NOT_FOUND, "NoSuchEntity", format!("The {kind} {name} does not exist"))
+}
+
+fn count_usage(tx: &WriteTransaction, bucket: &str, meta: &ObjectMeta, add: bool) -> Result<(), S3Error> {
+    let mut t = tx.open_table(USAGE)?;
+    let (bytes, versions) = t.get(bucket)?.map_or((0, 0), |g| g.value());
+    let next = if add { (bytes + meta.size, versions + 1) } else { (bytes.saturating_sub(meta.size), versions.saturating_sub(1)) };
+    t.insert(bucket, next)?;
+    Ok(())
+}
+
+/// Forgets a version's data: its segment bytes become garbage, its blobs are returned and its
+/// bucket's usage drops.
 fn release(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta, garbage: &mut Vec<Blob>) -> Result<(), S3Error> {
     count_live(tx, bucket, key, meta, false)?;
+    count_usage(tx, bucket, meta, false)?;
     garbage.extend_from_slice(meta.blobs());
     Ok(())
 }
@@ -1323,6 +1423,7 @@ fn set_older(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) 
 fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
     let mut garbage = Vec::new();
     count_live(tx, bucket, key, meta, true)?;
+    count_usage(tx, bucket, meta, true)?;
     let mut m = tx.open_table(META)?;
     let highest = m.get("seq")?.map_or(0, |g| g.value());
     m.insert("seq", highest.max(meta.seq))?;
@@ -1419,6 +1520,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         public_block: None,
         owner,
         notification: Vec::new(),
+        quota: None,
     })?.as_slice())?;
     Ok(())
 }
@@ -1432,6 +1534,7 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
         return Err(S3Error::bucket_not_empty());
     }
     tx.open_table(BUCKETS)?.remove(bucket)?;
+    tx.open_table(USAGE)?.remove(bucket)?;
     Ok(())
 }
 
@@ -1454,6 +1557,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Policy(p) => meta.policy = p,
         BucketChange::PublicBlock(b) => meta.public_block = b,
         BucketChange::Notification(rules) => meta.notification = rules,
+        BucketChange::Quota(q) => meta.quota = q,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())

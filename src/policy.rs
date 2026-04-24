@@ -219,7 +219,26 @@ fn conditions(c: &Map<String, Value>) -> Result<Vec<Condition>, S3Error> {
     Ok(out)
 }
 
+/// IAM policies every server has, by name.
+pub const BUILTIN: &[(&str, &str)] = &[
+    ("readonly", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:Get*","s3:List*"],"Resource":["arn:aws:s3:::*"]}]}"#),
+    ("readwrite", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::*"]}]}"#),
+    ("writeonly", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],"Resource":["arn:aws:s3:::*"]}]}"#),
+];
+
+/// A bucket policy for `bucket`: its statements name principals and resources in the bucket.
 pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
+    parse_doc(raw, Some(bucket))
+}
+
+/// An IAM policy, attached to users: its statements name no principal, and any S3 resources.
+pub fn parse_identity(raw: &str) -> Result<Policy, S3Error> {
+    parse_doc(raw, None)
+}
+
+/// Parses and validates a policy for `bucket`. Elements objelith cannot enforce, such as
+/// NotPrincipal or unknown condition operators, are refused rather than ignored.
+fn parse_doc(raw: &str, bucket: Option<&str>) -> Result<Policy, S3Error> {
     if raw.len() > 20 << 10 {
         return Err(malformed("Policies must be smaller than 20 KB"));
     }
@@ -236,7 +255,7 @@ pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
     let mut out = Vec::new();
     for s in statements {
         let s = s.as_object().ok_or_else(|| malformed("Statements must be JSON objects"))?;
-        if let Some(k) = s.keys().find(|k| !["Sid", "Effect", "Principal", "Action", "Resource", "Condition"].contains(&k.as_str())) {
+        if let Some(k) = s.keys().find(|k| !["Sid", "Effect", "Principal", "Action", "Resource", "Condition"].contains(&k.as_str()) || (bucket.is_none() && *k == "Principal")) {
             return Err(malformed(&format!("Unsupported policy element {k}")));
         }
         let deny = match s.get("Effect").and_then(Value::as_str) {
@@ -245,6 +264,8 @@ pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
             _ => return Err(malformed("Effect must be Allow or Deny")),
         };
         let principals = match s.get("Principal") {
+            // An IAM policy applies to the users it is attached to.
+            None if bucket.is_none() => vec!["*".to_owned()],
             Some(Value::String(p)) if p == "*" => vec!["*".to_owned()],
             // Other kinds, such as Service, name no user.
             Some(Value::Object(p)) if !p.is_empty() => {
@@ -268,7 +289,7 @@ pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
             return Err(malformed("Policy has invalid action"));
         }
         let resources = strings(s.get("Resource"), "Resource")?;
-        let names_bucket = |r: &String| r.strip_prefix("arn:aws:s3:::").is_some_and(|r| glob(r.split('/').next().unwrap_or(""), bucket));
+        let names_bucket = |r: &String| r.strip_prefix("arn:aws:s3:::").is_some_and(|r| bucket.is_none_or(|b| glob(r.split('/').next().unwrap_or(""), b)));
         if !resources.iter().all(names_bucket) {
             return Err(malformed("Policy has invalid resource"));
         }
@@ -347,5 +368,21 @@ mod tests {
         }
         assert_eq!(as_user(Some("dave")), Effect::None);
         assert_eq!(as_user(None), Effect::None);
+    }
+
+    #[test]
+    fn identity_policies() {
+        let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::logs","arn:aws:s3:::logs/*"]}]}"#;
+        let p = parse_identity(raw).unwrap();
+        let h = HeaderMap::new();
+        let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None });
+        assert_eq!(req("s3:GetObject", "arn:aws:s3:::logs/a"), Effect::Allow, "applies to whoever it is attached to");
+        assert_eq!(req("s3:PutObject", "arn:aws:s3:::logs/a"), Effect::None);
+        assert_eq!(req("s3:GetObject", "arn:aws:s3:::other/a"), Effect::None);
+        assert!(parse_identity(&raw.replace(r#""Effect""#, r#""Principal":"*","Effect""#)).is_err(), "IAM policies name no principal");
+        assert!(parse(raw, "logs").is_err(), "bucket policies need a principal");
+        for (name, doc) in BUILTIN {
+            assert!(parse_identity(doc).is_ok(), "{name}");
+        }
     }
 }

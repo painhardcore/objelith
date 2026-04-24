@@ -1,0 +1,202 @@
+//! The admin API: users, IAM policies, bucket quotas and usage, as JSON under `/_admin/v1/`,
+//! for the root user only. `objelith admin ...` is its command-line client.
+
+use std::{error::Error, sync::Arc};
+
+use hyper::{HeaderMap, Method, Response, StatusCode, header};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    auth::{self, Credentials, Payload},
+    import::{self, Conn, Server},
+    policy,
+    s3::{Body, S3Error, State, full},
+    store::{BucketChange, IamUser},
+};
+
+/// The first path segment of admin requests: never a bucket name, since buckets have no `_`.
+pub const PREFIX: &str = "_admin";
+
+/// Changes to users and policies are checked against all the others before they are stored, one
+/// at a time, so a stored set never conflicts.
+static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payload, user: Option<&auth::User>) -> Result<Response<Body>, S3Error> {
+    if !user.is_some_and(auth::User::is_root) {
+        return Err(S3Error::access_denied());
+    }
+    let not_found = || S3Error::new(StatusCode::NOT_FOUND, "NotFound", "No such admin API");
+    let parts: Vec<&str> = path.strip_prefix("v1/").ok_or_else(not_found)?.split('/').collect();
+    match (method.clone(), parts.as_slice()) {
+        (Method::GET, ["users"]) => users(st),
+        (Method::PUT, ["users", id]) => put_user(st, id, &body(&mut payload).await?).await,
+        (Method::DELETE, ["users", id]) => change(st, async { st.store.delete_user(id).await }, |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
+        (Method::GET, ["policies"]) => policies(st),
+        (Method::PUT, ["policies", name]) => put_policy(st, name, &body(&mut payload).await?).await,
+        (Method::DELETE, ["policies", name]) => {
+            let builtin = policy::BUILTIN.iter().any(|(n, _)| n == name);
+            change(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
+        }
+        (Method::GET, ["usage"]) => usage(st),
+        (Method::PUT, ["buckets", bucket, "quota"]) => {
+            #[derive(Deserialize)]
+            struct Quota {
+                quota: Option<u64>,
+            }
+            let q: Quota = serde_json::from_str(&body(&mut payload).await?).map_err(|e| bad(&format!("Expected {{\"quota\": bytes or null}}: {e}")))?;
+            st.store.update_bucket(bucket, BucketChange::Quota(q.quota)).await?;
+            Ok(Response::new(full("")))
+        }
+        _ => Err(not_found()),
+    }
+}
+
+async fn body(payload: &mut Payload) -> Result<String, S3Error> {
+    String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| bad("The body must be UTF-8 JSON"))
+}
+
+fn bad(msg: &str) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", msg)
+}
+
+fn json(v: Value) -> Result<Response<Body>, S3Error> {
+    Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(v.to_string()))?)
+}
+
+fn users(st: &State) -> Result<Response<Body>, S3Error> {
+    let users = st.users();
+    // Secrets are never shown.
+    json(users.all().iter().map(|u| json!({"id": u.id, "email": u.email, "access_key": u.creds.access_key, "policies": u.policies, "from": if u.stored { "admin" } else { "startup" }})).collect())
+}
+
+#[derive(Deserialize)]
+struct UserBody {
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    email: Option<String>,
+    policies: Option<Vec<String>>,
+}
+
+/// Adds or changes a user. A change keeps the keys, email and policies it doesn't send.
+async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3Error> {
+    let b: UserBody = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"access_key\", \"secret_key\", \"email\", \"policies\"}}: {e}")))?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c)) {
+        return Err(bad("User ids are 1-64 letters, digits and . _ @ -"));
+    }
+    let _guard = CHANGES.lock().await;
+    let users = st.users();
+    let old = users.by_id(id);
+    if old.is_some_and(|u| !u.stored) {
+        return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("User {id} is defined at startup, not through the admin API")));
+    }
+    let user = IamUser {
+        id: id.to_owned(),
+        access_key: b.access_key.or_else(|| old.map(|u| u.creds.access_key.clone())).ok_or_else(|| bad("A new user needs an access_key"))?,
+        secret_key: b.secret_key.or_else(|| old.map(|u| u.creds.secret_key.clone())).ok_or_else(|| bad("A new user needs a secret_key"))?,
+        email: b.email.or_else(|| old.and_then(|u| u.email.clone())),
+        policies: b.policies.unwrap_or_else(|| old.map(|u| u.policies.clone()).unwrap_or_default()),
+    };
+    if user.access_key.len() < 3 || user.secret_key.len() < 8 {
+        return Err(bad("Access keys need at least 3 characters, secret keys at least 8"));
+    }
+    let (mut stored, policies) = st.store.iam()?;
+    stored.retain(|u| u.id != id);
+    stored.push(user.clone());
+    users.with_stored(stored, policies).map_err(|e| bad(&e))?;
+    st.store.put_user(user).await?;
+    st.reload_users()?;
+    Ok(Response::new(full("")))
+}
+
+fn policies(st: &State) -> Result<Response<Body>, S3Error> {
+    let users = st.users();
+    let list = users.policies().iter().map(|(name, p)| {
+        let doc: Value = serde_json::from_str(&p.raw).unwrap_or(Value::String(p.raw.clone()));
+        json!({"name": name, "builtin": policy::BUILTIN.iter().any(|(n, _)| n == name), "policy": doc})
+    });
+    json(list.collect())
+}
+
+async fn put_policy(st: &State, name: &str, raw: &str) -> Result<Response<Body>, S3Error> {
+    if name.is_empty() || name.len() > 128 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+        return Err(bad("Policy names are 1-128 letters, digits and . _ -"));
+    }
+    if policy::BUILTIN.iter().any(|(n, _)| *n == name) {
+        return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("{name} is a built-in policy")));
+    }
+    policy::parse_identity(raw)?;
+    let _guard = CHANGES.lock().await;
+    st.store.put_policy(name, raw).await?;
+    st.reload_users()?;
+    Ok(Response::new(full("")))
+}
+
+async fn change(st: &State, apply: impl Future<Output = Result<(), S3Error>>, allowed: impl Fn(&auth::Users) -> bool, what: &str) -> Result<Response<Body>, S3Error> {
+    let _guard = CHANGES.lock().await;
+    if !allowed(&st.users()) {
+        return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("The {what} can't be deleted through the admin API")));
+    }
+    apply.await?;
+    st.reload_users()?;
+    Ok(Response::new(full("")))
+}
+
+fn usage(st: &State) -> Result<Response<Body>, S3Error> {
+    let usage = st.store.usage()?;
+    let mut out = Vec::new();
+    for (name, ..) in st.store.list_buckets()? {
+        let (bytes, objects) = usage.iter().find(|(b, ..)| *b == name).map_or((0, 0), |(_, b, o)| (*b, *o));
+        out.push(json!({"bucket": name, "bytes": bytes, "objects": objects, "quota": st.store.bucket(&name)?.quota}));
+    }
+    json(Value::Array(out))
+}
+
+type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+const USAGE: &str = "usage: objelith admin <command>
+  users                                       list users (secrets are not shown)
+  user-add <id> <access-key> <secret-key> [policy...]
+  user-policies <id> [policy...]              replace a user's policies; none gives it its own buckets
+  user-rm <id>
+  policies                                    list IAM policies, built-in ones included
+  policy-add <name> <file>                    add or replace an IAM policy from a JSON file
+  policy-rm <name>
+  usage                                       bytes, object versions and quota per bucket
+  quota <bucket> <bytes|none>
+The server is OBJELITH_ENDPOINT (default http://127.0.0.1:9000); requests are signed with
+OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
+
+pub async fn run(args: &[String]) -> Res<()> {
+    let var = |n: &str| std::env::var(n).map_err(|_| format!("{n} must be set"));
+    let endpoint = std::env::var("OBJELITH_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (method, path, body) = match args.as_slice() {
+        ["users"] => (Method::GET, "users".to_owned(), None),
+        ["user-add", id, ak, sk, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"access_key": ak, "secret_key": sk, "policies": policies}))),
+        ["user-policies", id, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"policies": policies}))),
+        ["user-rm", id] => (Method::DELETE, format!("users/{id}"), None),
+        ["policies"] => (Method::GET, "policies".to_owned(), None),
+        ["policy-add", name, file] => {
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
+            (Method::PUT, format!("policies/{name}"), Some(doc))
+        }
+        ["policy-rm", name] => (Method::DELETE, format!("policies/{name}"), None),
+        ["usage"] => (Method::GET, "usage".to_owned(), None),
+        ["quota", bucket, q] => {
+            let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };
+            (Method::PUT, format!("buckets/{bucket}/quota"), Some(json!({"quota": quota})))
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
+    let body = body.map_or_else(import::empty, |b| import::full(b.to_string()));
+    let res = Conn::new(&server).send(method, PREFIX, &format!("v1/{path}"), &[], HeaderMap::new(), body).await?;
+    let text = import::body_text(res).await?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+        Err(_) => println!("ok"),
+    }
+    Ok(())
+}

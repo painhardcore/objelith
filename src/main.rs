@@ -1,4 +1,5 @@
 mod access;
+mod admin;
 mod auth;
 mod checksum;
 mod compress;
@@ -33,15 +34,25 @@ fn env(name: &str) -> Result<String, String> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("import") {
-        if let Err(e) = import::run(&args[2..]).await {
-            eprintln!("objelith import: {e}");
-            std::process::exit(1);
+    match args.get(1).map(String::as_str) {
+        Some("import") => {
+            if let Err(e) = import::run(&args[2..]).await {
+                eprintln!("objelith import: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
         }
-        return Ok(());
+        Some("admin") => {
+            if let Err(e) = admin::run(&args[2..]).await {
+                eprintln!("objelith admin: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        _ => {}
     }
     if args.len() < 2 {
-        return Err("usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...]".into());
+        return Err("usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command>".into());
     }
     let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
     let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
@@ -53,7 +64,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
     let webhooks = notify::Targets::from_env()?;
-    let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users, keys, started, webhooks });
+    let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users: std::sync::RwLock::new(Arc::new(users)), keys, started, webhooks });
+    state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.store.clone()));
     notify::spawn(state.store.clone(), &state.webhooks);
     let tls = tls::acceptor()?;

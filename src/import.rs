@@ -30,17 +30,17 @@ use crate::{
 };
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+pub(crate) type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
-fn empty() -> Body {
+pub(crate) fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed_unsync()
 }
 
-fn full(b: impl Into<Bytes>) -> Body {
+pub(crate) fn full(b: impl Into<Bytes>) -> Body {
     Full::new(b.into()).map_err(|never| match never {}).boxed_unsync()
 }
 
-struct Server {
+pub(crate) struct Server {
     /// `host:port`, also the Host header.
     host: String,
     tls: bool,
@@ -49,7 +49,7 @@ struct Server {
 }
 
 impl Server {
-    fn new(url: &str, creds: Credentials, region: &str) -> Res<Server> {
+    pub(crate) fn new(url: &str, creds: Credentials, region: &str) -> Res<Server> {
         let (tls, host) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(h), _) => (true, h),
             (_, Some(h)) => (false, h),
@@ -98,7 +98,7 @@ impl Server {
 }
 
 /// One HTTP/1 connection to a server, reopened when it closes.
-struct Conn {
+pub(crate) struct Conn {
     server: Arc<Server>,
     sender: Option<SendRequest<Body>>,
 }
@@ -120,12 +120,12 @@ impl std::fmt::Display for Failed {
 impl Error for Failed {}
 
 impl Conn {
-    fn new(server: &Arc<Server>) -> Conn {
+    pub(crate) fn new(server: &Arc<Server>) -> Conn {
         Conn { server: server.clone(), sender: None }
     }
 
     /// Sends a request; a response other than 2xx becomes a [`Failed`] error.
-    async fn send(&mut self, method: Method, bucket: &str, key: &str, query: &[(&str, String)], headers: HeaderMap, body: Body) -> Res<Response<Incoming>> {
+    pub(crate) async fn send(&mut self, method: Method, bucket: &str, key: &str, query: &[(&str, String)], headers: HeaderMap, body: Body) -> Res<Response<Incoming>> {
         let what = format!("{method} /{bucket}/{key}{}", query.iter().map(|(k, v)| format!(" {k}={v}")).collect::<String>());
         let req = self.server.request(method, bucket, key, query, headers, body)?;
         if let Some(s) = &mut self.sender
@@ -159,6 +159,10 @@ impl Conn {
         let res = self.send(method, bucket, key, query, headers, empty()).await?;
         Ok(String::from_utf8(res.into_body().collect().await?.to_bytes().to_vec())?)
     }
+}
+
+pub(crate) async fn body_text(res: Response<Incoming>) -> Res<String> {
+    Ok(String::from_utf8(res.into_body().collect().await?.to_bytes().to_vec())?)
 }
 
 fn status_of(e: &(dyn Error + Send + Sync + 'static)) -> Option<StatusCode> {
