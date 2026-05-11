@@ -183,6 +183,10 @@ fn malformed_auth(msg: &str) -> S3Error {
     S3Error::new(StatusCode::BAD_REQUEST, "AuthorizationHeaderMalformed", msg)
 }
 
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(msg);

@@ -67,6 +67,8 @@ pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
 const COMPACT_EVERY: Duration = Duration::from_secs(10);
+/// How often the healer looks for writes that missed a disk now back.
+const MISSED_EVERY: Duration = Duration::from_secs(5);
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
 /// How much logged work a crash can make startup replay.
@@ -614,25 +616,28 @@ fn walk(
 
 impl Store {
     /// Opens the store on a disk set, healing disks whose metadata is behind. `cache_bytes`
-    /// bounds each disk's metadata page cache.
+    /// bounds each disk's metadata page cache. Only this node's disks hold metadata.
+    // Until the cluster driver replicates the log through Raft, each node's metadata
+    // is its own; remote disks only hold shards.
     pub fn open(disks: Arc<Disks>, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
         // Every disk's log continues in a segment with the same id.
         let mut next = 1;
-        for d in disks.online().collect::<Vec<_>>() {
-            match Segments::open(disks.paths[d].join("segments")).and_then(|s| s.ids()) {
+        let local = |d: usize| disks.local(d).expect("only local disks hold metadata");
+        for d in disks.online().filter(|&d| disks.local(d).is_some()).collect::<Vec<_>>() {
+            match Segments::open(local(d).join("segments")).and_then(|s| s.ids()) {
                 Ok(ids) => next = next.max(ids.last().map_or(1, |id| id + 1)),
                 Err(e) => disks.fail(d, &e),
             }
         }
         let start = Loc { seg: next, offset: 0 };
-        let open = |d: usize| match Replica::open(&disks.paths[d], cache_bytes, start) {
+        let open = |d: usize| match Replica::open(local(d), cache_bytes, start) {
             Ok(r) => Some(r),
             Err(e) => {
                 disks.fail(d, &e);
                 None
             }
         };
-        let mut replicas: Vec<Option<(Replica, u64, Vec<Blob>)>> = (0..disks.len()).map(|d| if disks.is_online(d) { open(d) } else { None }).collect();
+        let mut replicas: Vec<Option<(Replica, u64, Vec<Blob>)>> = (0..disks.len()).map(|d| if disks.is_online(d) && disks.local(d).is_some() { open(d) } else { None }).collect();
         disks.check_quorum()?;
         // Logs are prefixes of one another: every disk gets the same records until it fails.
         let most = replicas.iter().flatten().map(|r| r.1).max().unwrap_or(0);
@@ -644,8 +649,8 @@ impl Store {
                 replicas[*d] = None; // closes the database
             }
             for &d in &behind {
-                eprintln!("objelith: disk {} missed writes; copying metadata from {}", disks.paths[d].display(), disks.paths[source].display());
-                if let Err(e) = copy_meta(&disks.paths[source], &disks.paths[d]) {
+                eprintln!("objelith: disk {} missed writes; copying metadata from {}", local(d).display(), local(source).display());
+                if let Err(e) = copy_meta(local(source), local(d)) {
                     disks.fail(d, &e);
                 }
             }
@@ -704,7 +709,10 @@ impl Store {
     }
 
     /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged,
-    /// and scrubs every `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
+    /// checks every blob again when writes missed a disk that came back, and scrubs every
+    /// `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
+    // A disk that comes back means a scan of every blob; keep a list of the missed
+    // blobs if that scan gets long.
     fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {
         if check_all && self.disks.len() > 1 {
             self.check_blobs(false);
@@ -713,10 +721,8 @@ impl Store {
         let every = (hours > 0.0).then(|| Duration::from_secs_f64(hours * 3600.0));
         let mut next = every.map(|e| Instant::now() + e);
         loop {
-            let got = match next {
-                Some(at) => damaged.recv_timeout(at.saturating_duration_since(Instant::now())),
-                None => damaged.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
+            let wake = next.map_or(MISSED_EVERY, |at| at.saturating_duration_since(Instant::now()).min(MISSED_EVERY));
+            let got = damaged.recv_timeout(wake);
             match got {
                 Ok((id, len)) => match self.disks.heal(id, len, true) {
                     Ok(n) if n > 0 => {
@@ -730,8 +736,12 @@ impl Store {
                     }
                 },
                 Err(RecvTimeoutError::Timeout) => {
-                    self.check_blobs(true);
-                    next = every.map(|e| Instant::now() + e);
+                    if next.is_some_and(|at| at <= Instant::now()) {
+                        self.check_blobs(true);
+                        next = every.map(|e| Instant::now() + e);
+                    } else if self.disks.take_missed() {
+                        self.check_blobs(false);
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }

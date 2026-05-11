@@ -1,0 +1,363 @@
+//! Disks on other nodes: endpoints given as `http(s)://host:port/path` URLs, MinIO-style
+//! `{1...4}` expansion, the client that reads and writes shards on another node's disks, and the
+//! `/_node/v1/` handler that serves this node's disks to the others.
+//!
+//! Every node runs with the same endpoint list; a URL whose host is one of this machine's
+//! addresses and whose port is the one this node listens on names a local disk. Nodes
+//! authenticate to each other with a key derived from the root secret key, and name the disk
+//! set in every request, so a node started with another endpoint list is refused.
+
+use std::{
+    fmt, io,
+    net::{SocketAddr, TcpListener, ToSocketAddrs},
+    path::PathBuf,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::{
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::{Frame, Incoming},
+    client::conn::http1::SendRequest,
+    header,
+};
+use hyper_util::rt::TokioIo;
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use tokio::{io::AsyncWriteExt, sync::mpsc};
+
+use crate::{auth, s3::Body, tls};
+
+pub enum Endpoint {
+    Local(PathBuf),
+    Remote { node: Arc<Peer>, path: String },
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Endpoint::Local(p) => write!(f, "{}", p.display()),
+            Endpoint::Remote { node, path } => write!(f, "{}{path}", node.base),
+        }
+    }
+}
+
+/// Expands every `{a...b}` range in `arg`, in order, as MinIO does; `{01...16}` keeps the
+/// zero padding.
+pub fn expand(arg: &str) -> Result<Vec<String>, String> {
+    let Some(open) = arg.find('{') else { return Ok(vec![arg.to_owned()]) };
+    let close = arg[open..].find('}').map(|c| open + c).ok_or_else(|| format!("{arg}: unclosed {{"))?;
+    let (a, b) = arg[open + 1..close].split_once("...").ok_or_else(|| format!("{arg}: ranges are written {{1...4}}"))?;
+    let (lo, hi): (u64, u64) = (a.parse().map_err(|_| format!("{arg}: {a} is not a number"))?, b.parse().map_err(|_| format!("{arg}: {b} is not a number"))?);
+    if lo > hi {
+        return Err(format!("{arg}: empty range"));
+    }
+    let width = if a.starts_with('0') { a.len() } else { 0 };
+    let mut out = Vec::new();
+    for i in lo..=hi {
+        for rest in expand(&arg[close + 1..])? {
+            out.push(format!("{}{i:0width$}{rest}", &arg[..open]));
+        }
+    }
+    Ok(out)
+}
+
+/// The endpoints of `args`, expanded: local paths, or URLs that are local when their host is
+/// this machine's and their port is `listen`'s. `secret` derives the key nodes sign with.
+pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str) -> Result<Vec<Endpoint>, String> {
+    let mut all = Vec::new();
+    for arg in args {
+        all.extend(expand(arg)?);
+    }
+    // Every node derives the same set id and key from the same endpoint list and root secret.
+    let set = hex::encode(&auth::hmac(b"objelith disk set", all.join("\n").as_bytes())[..16]);
+    let key = hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()));
+    let mut nodes: Vec<Arc<Peer>> = Vec::new();
+    let mut out = Vec::new();
+    for e in all {
+        let (tls, rest) = match (e.strip_prefix("https://"), e.strip_prefix("http://")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => {
+                out.push(Endpoint::Local(PathBuf::from(e)));
+                continue;
+            }
+        };
+        let slash = rest.find('/').ok_or_else(|| format!("{e}: a disk URL needs a path"))?;
+        let (authority, path) = (&rest[..slash], &rest[slash..]);
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("{e}: bad port"))?),
+            None => (authority, if tls { 443 } else { 80 }),
+        };
+        if port == listen.port() && is_local(host)? {
+            out.push(Endpoint::Local(PathBuf::from(path)));
+            continue;
+        }
+        let base = format!("{}://{authority}", if tls { "https" } else { "http" });
+        let node = match nodes.iter().find(|n| n.base == base) {
+            Some(n) => n.clone(),
+            None => {
+                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()) });
+                nodes.push(n.clone());
+                n
+            }
+        };
+        out.push(Endpoint::Remote { node, path: path.to_owned() });
+    }
+    if !nodes.is_empty() && !out.iter().any(|e| matches!(e, Endpoint::Local(_))) {
+        return Err(format!("no endpoint is on this node (port {}); check the URLs and OBJELITH_LISTEN", listen.port()));
+    }
+    Ok(out)
+}
+
+/// This node's side of the set: the disks it serves to the others and what they must present.
+pub struct Node {
+    local: Vec<PathBuf>,
+    key: String,
+    /// The set id every node derives from the same endpoint list; `None` with no remote disks.
+    pub set: Option<String>,
+}
+
+impl Node {
+    pub fn new(endpoints: &[Endpoint]) -> Node {
+        let local = endpoints.iter().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
+        let remote = endpoints.iter().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
+        Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set: remote.map(|n| n.set.clone()) }
+    }
+}
+
+/// Whether `host` resolves to an address of this machine: binding to it succeeds only then.
+fn is_local(host: &str) -> Result<bool, String> {
+    let addrs = (host, 0).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?;
+    Ok(addrs.into_iter().any(|a| TcpListener::bind(a).is_ok()))
+}
+
+
+pub struct Peer {
+    pub base: String,
+    host: String,
+    port: u16,
+    tls: bool,
+    key: String,
+    set: String,
+    /// Idle connections.
+    pool: Mutex<Vec<SendRequest<Body>>>,
+}
+
+/// A request body fed by a channel, for streaming a shard as it is written. An empty chunk ends
+/// it; a channel closed without one fails the request, so the node keeps no partial shard.
+struct ChannelBody(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        self.0.poll_recv(cx).map(|c| match c {
+            Some(b) if b.is_empty() => None,
+            Some(b) => Some(Ok(Frame::data(b))),
+            None => Some(Err(io::Error::other("the shard upload was abandoned"))),
+        })
+    }
+}
+
+fn not_found(res: &Response<Incoming>) -> bool {
+    res.status() == StatusCode::NOT_FOUND
+}
+
+impl Peer {
+    async fn send(&self, method: Method, path: &str, id: u128, extra: &str, headers: HeaderMap, body: Body) -> io::Result<Response<Incoming>> {
+        let read = matches!(method, Method::GET | Method::HEAD);
+        let uri = format!("/_node/v1/shard?disk={}&id={id:032x}{extra}", utf8_percent_encode(path, NON_ALPHANUMERIC));
+        let mut req = Request::builder().method(method).uri(uri).body(body).map_err(io::Error::other)?;
+        *req.headers_mut() = headers;
+        let h = req.headers_mut();
+        h.insert(header::HOST, self.base.split("://").nth(1).unwrap_or_default().parse().map_err(io::Error::other)?);
+        h.insert(header::AUTHORIZATION, format!("Node {}", self.key).parse().map_err(io::Error::other)?);
+        h.insert("x-objelith-set", self.set.parse().map_err(io::Error::other)?);
+        // An idle connection the node has closed fails before the request goes out; the request
+        // comes back and goes on a new connection.
+        let mut idle = self.pool.lock().expect("pool lock").pop().filter(|s| !s.is_closed());
+        let (res, sender) = loop {
+            let reused = idle.is_some();
+            let mut sender = match idle.take() {
+                Some(s) => s,
+                None => self.connect().await?,
+            };
+            match sender.try_send_request(req).await {
+                Ok(res) => break (res, sender),
+                Err(mut e) => match e.take_message() {
+                    Some(r) if reused => req = r,
+                    _ => return Err(io::Error::other(format!("{}: {}", self.base, e.into_error()))),
+                },
+            }
+        };
+        if !res.status().is_success() && !(read && not_found(&res)) {
+            let status = res.status();
+            let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+            return Err(io::Error::other(format!("{}: {status} {}", self.base, String::from_utf8_lossy(&body).trim())));
+        }
+        self.pool.lock().expect("pool lock").push(sender);
+        Ok(res)
+    }
+
+    async fn connect(&self) -> io::Result<SendRequest<Body>> {
+        let io = tls::connect(&self.host, self.port, self.tls).await?;
+        let (s, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.map_err(io::Error::other)?;
+        tokio::spawn(async move { drop(conn.await) });
+        Ok(s)
+    }
+
+    /// Writes a whole shard file from the chunks `rx` delivers, replacing any old one, durably.
+    pub async fn put(&self, path: &str, id: u128, rx: mpsc::Receiver<Bytes>) -> io::Result<()> {
+        self.send(Method::PUT, path, id, "", HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await.map(drop)
+    }
+
+    pub async fn read(&self, path: &str, id: u128, at: u64, n: usize) -> io::Result<Option<Bytes>> {
+        let mut h = HeaderMap::new();
+        h.insert(header::RANGE, format!("bytes={at}-{}", at + n as u64 - 1).parse().map_err(io::Error::other)?);
+        let res = self.send(Method::GET, path, id, "", h, empty()).await?;
+        if not_found(&res) {
+            return Ok(None);
+        }
+        let b = res.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+        if b.len() != n {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{}: short shard read", self.base)));
+        }
+        Ok(Some(b))
+    }
+
+    pub async fn len(&self, path: &str, id: u128) -> io::Result<Option<u64>> {
+        let res = self.send(Method::HEAD, path, id, "", HeaderMap::new(), empty()).await?;
+        if not_found(&res) {
+            return Ok(None);
+        }
+        let len = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok());
+        len.map(Some).ok_or_else(|| io::Error::other(format!("{}: no shard length", self.base)))
+    }
+
+    pub async fn remove(&self, path: &str, id: u128) -> io::Result<()> {
+        self.send(Method::DELETE, path, id, "", HeaderMap::new(), empty()).await.map(drop)
+    }
+
+    /// Copies shard `from` to `to` durably; a missing `from` copies nothing.
+    pub async fn copy(&self, path: &str, from: u128, to: u128) -> io::Result<()> {
+        self.send(Method::POST, path, to, &format!("&copy-from={from:032x}"), HeaderMap::new(), empty()).await.map(drop)
+    }
+}
+
+fn empty() -> Body {
+    Empty::new().map_err(|e| match e {}).boxed_unsync()
+}
+
+fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
+    let mut res = Response::new(Full::new(body.into()).map_err(|e| match e {}).boxed_unsync());
+    *res.status_mut() = status;
+    res
+}
+
+/// Serves this node's disks to the other nodes of the set: `GET`/`HEAD`/`PUT`/`DELETE`
+/// `/_node/v1/shard?disk=<path>&id=<hex>`, and `POST` with `&copy-from=<hex>` to copy.
+pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
+    let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
+    let Some(set) = node.set.as_ref().filter(|_| authorized) else { return reply(StatusCode::FORBIDDEN, "not a node of this set") };
+    if req.headers().get("x-objelith-set").is_none_or(|s| s.as_bytes() != set.as_bytes()) {
+        return reply(StatusCode::CONFLICT, "this node runs with another endpoint list");
+    }
+    match serve(req, &node.local).await {
+        Ok(res) => res,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
+        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response<Body>> {
+    let q: Vec<(String, String)> = req
+        .uri()
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.to_owned(), percent_decode_str(v).decode_utf8_lossy().into_owned()))
+        .collect();
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
+    let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such disk"))?;
+    let id = u128::from_str_radix(get("id").unwrap_or_default(), 16).map_err(|_| bad("bad shard id"))?;
+    let path = crate::erasure::shard_path(disk, id);
+    match *req.method() {
+        Method::GET => {
+            let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok())));
+            let Some((Some(a), Some(b))) = range else { return Err(bad("reads need a byte range")) };
+            let n = (b + 1).checked_sub(a).ok_or_else(|| bad("empty range"))? as usize;
+            let buf = tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::FileExt;
+                let mut buf = vec![0; n];
+                std::fs::File::open(&path)?.read_exact_at(&mut buf, a)?;
+                Ok::<_, io::Error>(buf)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            Ok(reply(StatusCode::PARTIAL_CONTENT, buf))
+        }
+        Method::HEAD => {
+            let len = tokio::fs::metadata(&path).await?.len();
+            let mut res = reply(StatusCode::OK, "");
+            res.headers_mut().insert(header::CONTENT_LENGTH, len.into());
+            Ok(res)
+        }
+        Method::PUT => {
+            let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
+            let mut f = tokio::fs::File::create(&tmp).await?;
+            let mut body = req.into_body();
+            let res: io::Result<()> = async {
+                while let Some(frame) = body.frame().await {
+                    if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
+                        f.write_all(&data).await?;
+                    }
+                }
+                f.sync_data().await?;
+                tokio::fs::rename(&tmp, &path).await?;
+                sync_dir(&path).await
+            }
+            .await;
+            if res.is_err() {
+                let _ = tokio::fs::remove_file(&tmp).await; // the error at hand is the one to report
+            }
+            res.map(|()| reply(StatusCode::OK, ""))
+        }
+        Method::DELETE => match tokio::fs::remove_file(&path).await {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(reply(StatusCode::NO_CONTENT, "")),
+        },
+        Method::POST => {
+            let from = u128::from_str_radix(get("copy-from").unwrap_or_default(), 16).map_err(|_| bad("bad copy-from id"))?;
+            match tokio::fs::copy(crate::erasure::shard_path(disk, from), &path).await {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(reply(StatusCode::OK, "")),
+                res => res?,
+            };
+            tokio::fs::File::open(&path).await?.sync_data().await?;
+            sync_dir(&path).await?;
+            Ok(reply(StatusCode::OK, ""))
+        }
+        _ => Err(bad("unsupported method")),
+    }
+}
+
+async fn sync_dir(path: &std::path::Path) -> io::Result<()> {
+    tokio::fs::File::open(path.parent().expect("shard paths have a parent")).await?.sync_all().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_ranges() {
+        assert_eq!(expand("/d").unwrap(), ["/d"]);
+        assert_eq!(expand("http://n{1...2}:9000/d{01...02}").unwrap(), ["http://n1:9000/d01", "http://n1:9000/d02", "http://n2:9000/d01", "http://n2:9000/d02"]);
+        assert!(expand("/d{2...1}").is_err() && expand("/d{1..2}").is_err() && expand("/d{1...2").is_err());
+    }
+}

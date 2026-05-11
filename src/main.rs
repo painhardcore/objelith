@@ -2,6 +2,7 @@ mod access;
 mod admin;
 mod auth;
 mod checksum;
+mod cluster;
 mod compress;
 mod cors;
 mod erasure;
@@ -18,7 +19,7 @@ mod sse;
 mod store;
 mod tls;
 
-use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{error::Error, net::SocketAddr, sync::Arc};
 
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -54,11 +55,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args.len() < 2 {
         return Err("usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command>".into());
     }
-    let paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
     let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
-    let disks = Arc::new(erasure::Disks::open(paths, parity)?);
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
+    let endpoints = cluster::endpoints(&args[1..], listen, &root.secret_key)?;
+    let node = Arc::new(cluster::Node::new(&endpoints));
+    let disks = Arc::new(erasure::Disks::open_set(endpoints, parity, node.set.clone())?);
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
@@ -83,13 +85,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         };
         let _ = stream.set_nodelay(true);
-        let (state, tls) = (state.clone(), tls.clone());
+        let (state, node, tls) = (state.clone(), node.clone(), tls.clone());
         tokio::spawn(async move {
             match tls {
-                None => serve(stream, peer, state).await,
+                None => serve(stream, peer, state, node).await,
                 // No handshake timeout; a client that stalls mid-handshake holds a task until it disconnects.
                 Some(tls) => match tls.accept(stream).await {
-                    Ok(stream) => serve(stream, peer, state).await,
+                    Ok(stream) => serve(stream, peer, state, node).await,
                     Err(e) => eprintln!("objelith: TLS handshake with {peer}: {e}"),
                 },
             }
@@ -97,11 +99,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>) {
+async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>) {
     let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-        // For aws:SourceIp in bucket policies.
-        req.extensions_mut().insert(peer);
-        s3::handle(state.clone(), req)
+        let (state, node) = (state.clone(), node.clone());
+        async move {
+            // The nodes' own endpoint; `_node` is not a valid bucket name, so it shadows none.
+            if req.uri().path().starts_with("/_node/") {
+                return Ok(cluster::handle(&node, req).await);
+            }
+            // For aws:SourceIp in bucket policies.
+            req.extensions_mut().insert(peer);
+            s3::handle(state, req).await
+        }
     });
     let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(io), svc);
     if let Err(e) = conn.await

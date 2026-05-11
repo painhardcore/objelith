@@ -18,19 +18,25 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    time::Instant,
 };
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::checksum::Crc32c;
+use crate::{
+    checksum::Crc32c,
+    cluster::{Endpoint, Peer},
+};
 
 /// Bytes of blob per block. Shards of a block are read and written whole.
 pub const BLOCK: usize = 1 << 20;
+
+const REMOTE_RETRY_MS: u64 = 10_000;
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Format {
@@ -41,18 +47,29 @@ struct Format {
 }
 
 pub struct Disks {
-    pub paths: Vec<PathBuf>,
-    online: Vec<AtomicBool>,
+    pub endpoints: Vec<Endpoint>,
+    /// Milliseconds since `START` until which each disk is offline: 0 for an online disk,
+    /// `u64::MAX` for a local disk that failed.
+    down_until: Vec<AtomicU64>,
     /// K: data shards per block.
     pub data: usize,
     /// M: parity shards per block.
     pub parity: usize,
     /// Blobs a read found damaged, for the healer: (id, len).
     heal: Mutex<Option<mpsc::Sender<(u128, u64)>>>,
+    rt: Option<tokio::runtime::Handle>,
+    /// Whether a write may have missed a disk since the last check.
+    missed: AtomicBool,
+}
+
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64
 }
 
 /// MinIO's default parity for a set of `n` disks.
-fn default_parity(n: usize) -> usize {
+pub fn default_parity(n: usize) -> usize {
     match n {
         1 => 0,
         2..=3 => 1,
@@ -60,6 +77,10 @@ fn default_parity(n: usize) -> usize {
         6..=7 => 3,
         _ => 4,
     }
+}
+
+pub fn shard_path(disk: &Path, id: u128) -> PathBuf {
+    disk.join("blobs").join(format!("{:02x}", id as u8)).join(format!("{id:032x}"))
 }
 
 fn read_format(dir: &Path) -> io::Result<Option<Format>> {
@@ -78,16 +99,42 @@ fn write_format(dir: &Path, f: &Format) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+fn sync_parent(path: &Path) -> io::Result<()> {
+    File::open(path.parent().expect("shard paths have a parent"))?.sync_all()
+}
+
+pub enum Sink {
+    /// With `rename`, the file is a temporary one, renamed over (tmp, final) when finished.
+    Local { file: File, pos: u64, rename: Option<(PathBuf, PathBuf)> },
+    Remote { tx: tokio::sync::mpsc::Sender<Bytes>, task: tokio::task::JoinHandle<io::Result<()>> },
+}
+
+enum Source {
+    Local(File),
+    Remote(Arc<Peer>, String),
+}
+
 impl Disks {
-    /// Opens the set, formatting fresh disks. A disk that cannot be read stays offline; fresh
-    /// disks in a formatted set are replacements, healed by the store. `parity`: for a new set.
+    /// Opens a set of local disks; see [`Disks::open_set`].
+    #[cfg(test)]
     pub fn open(paths: Vec<PathBuf>, parity: Option<usize>) -> Result<Disks, String> {
-        let n = paths.len();
+        Disks::open_set(paths.into_iter().map(Endpoint::Local).collect(), parity, None)
+    }
+
+    /// Opens the set, formatting this node's fresh disks. A local disk that cannot be read stays
+    /// offline; fresh disks in a formatted set are replacements, healed by the store. Remote
+    /// disks are their nodes' to format. `parity`: for a new set. `set`: the id every node
+    /// derives for a set with remote disks.
+    pub fn open_set(endpoints: Vec<Endpoint>, parity: Option<usize>, set: Option<String>) -> Result<Disks, String> {
+        let n = endpoints.len();
         let mut formats = Vec::new();
-        for p in &paths {
-            let f = fs::create_dir_all(p).and_then(|_| read_format(p));
-            if let Err(e) = &f {
-                eprintln!("objelith: disk {} is offline: {e}", p.display());
+        for e in &endpoints {
+            let f = match e {
+                Endpoint::Local(p) => fs::create_dir_all(p).and_then(|_| read_format(p)),
+                Endpoint::Remote { .. } => Ok(None),
+            };
+            if let Err(err) = &f {
+                eprintln!("objelith: disk {e} is offline: {err}");
             }
             formats.push(f);
         }
@@ -103,55 +150,92 @@ impl Disks {
                 if parity.is_some_and(|p| p != f.parity) {
                     return Err(format!("the set was created with parity {}; it cannot change", f.parity));
                 }
+                if set.as_ref().is_some_and(|s| *s != f.set) {
+                    return Err("this node's disks belong to another set: every node needs the same endpoint list".into());
+                }
                 Format { set: f.set.clone(), disks: n, parity: f.parity, index: 0 }
             }
-            None => Format { set: uuid::Uuid::new_v4().to_string(), disks: n, parity: parity.unwrap_or_else(|| default_parity(n)), index: 0 },
+            None => Format { set: set.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()), disks: n, parity: parity.unwrap_or_else(|| default_parity(n)), index: 0 },
         };
         if set.parity > n / 2 {
             return Err(format!("parity {} is more than half of {n} disks", set.parity));
         }
-        let mut online = Vec::new();
-        for (i, (p, f)) in paths.iter().zip(formats).enumerate() {
-            let up = match f {
-                Ok(Some(f)) if f.index != i => return Err(format!("disk {} is disk {} of the set; give the disks in their original order", p.display(), f.index + 1)),
-                Ok(Some(_)) => true,
-                Ok(None) => match write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i }) {
+        // Losing a node must not lose more shards of a block than parity covers.
+        let mut per_node: Vec<(String, usize)> = Vec::new();
+        for e in &endpoints {
+            let node = match e {
+                Endpoint::Local(_) => String::new(),
+                Endpoint::Remote { node, .. } => node.base.clone(),
+            };
+            match per_node.iter_mut().find(|(b, _)| *b == node) {
+                Some((_, c)) => *c += 1,
+                None => per_node.push((node, 1)),
+            }
+        }
+        if let Some((node, c)) = per_node.iter().find(|(_, c)| *c > set.parity).filter(|_| per_node.len() > 1) {
+            let node = if node.is_empty() { "this node" } else { node };
+            return Err(format!("{node} holds {c} disks, more than the parity of {}: losing it would lose data; raise OBJELITH_PARITY or spread the disks", set.parity));
+        }
+        let mut down_until = Vec::new();
+        for (i, (e, f)) in endpoints.iter().zip(formats).enumerate() {
+            let up = match (e, f) {
+                (Endpoint::Remote { .. }, _) => true,
+                (Endpoint::Local(p), Ok(Some(f))) if f.index != i => return Err(format!("disk {} is disk {} of the set; give the disks in their original order", p.display(), f.index + 1)),
+                (Endpoint::Local(_), Ok(Some(_))) => true,
+                (Endpoint::Local(p), Ok(None)) => match write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i }) {
                     Ok(()) => true,
-                    Err(e) => {
-                        eprintln!("objelith: disk {} is offline: {e}", p.display());
+                    Err(err) => {
+                        eprintln!("objelith: disk {e} is offline: {err}");
                         false
                     }
                 },
-                Err(_) => false,
+                (Endpoint::Local(_), Err(_)) => false,
             };
-            if up {
+            if let (true, Endpoint::Local(p)) = (up, e) {
                 for x in 0..=255u8 {
-                    fs::create_dir_all(p.join("blobs").join(format!("{x:02x}"))).map_err(|e| format!("{}: {e}", p.display()))?;
+                    fs::create_dir_all(p.join("blobs").join(format!("{x:02x}"))).map_err(|err| format!("{}: {err}", p.display()))?;
                 }
             }
-            online.push(AtomicBool::new(up));
+            down_until.push(AtomicU64::new(if up { 0 } else { u64::MAX }));
         }
-        let disks = Disks { paths, online, data: n - set.parity, parity: set.parity, heal: Mutex::new(None) };
+        let rt = tokio::runtime::Handle::try_current().ok();
+        if rt.is_none() && endpoints.iter().any(|e| matches!(e, Endpoint::Remote { .. })) {
+            return Err("remote disks need the async runtime".into());
+        }
+        let disks = Disks { endpoints, down_until, data: n - set.parity, parity: set.parity, heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
 
     pub fn len(&self) -> usize {
-        self.paths.len()
+        self.endpoints.len()
+    }
+
+    pub fn local(&self, d: usize) -> Option<&Path> {
+        match &self.endpoints[d] {
+            Endpoint::Local(p) => Some(p),
+            Endpoint::Remote { .. } => None,
+        }
     }
 
     pub fn is_online(&self, disk: usize) -> bool {
-        self.online[disk].load(Ordering::Acquire)
+        now_ms() >= self.down_until[disk].load(Ordering::Acquire)
     }
 
     pub fn online(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.len()).filter(|&d| self.is_online(d))
     }
 
-    /// Takes a disk offline until restart, after an error that leaves it out of date.
+    /// Takes a local disk offline until restart, after an error that leaves it out of date, or
+    /// a remote disk for a while.
     pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
-        if self.online[disk].swap(false, Ordering::AcqRel) {
-            eprintln!("objelith: disk {} is offline until restart: {e}", self.paths[disk].display());
+        self.missed.store(true, Ordering::Release);
+        let (until, how) = match &self.endpoints[disk] {
+            Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned()),
+            Endpoint::Remote { .. } => (now_ms() + REMOTE_RETRY_MS, format!("unreachable; retrying in {} s", REMOTE_RETRY_MS / 1000)),
+        };
+        if self.down_until[disk].swap(until, Ordering::AcqRel) <= now_ms() {
+            eprintln!("objelith: disk {} is {how}: {e}", self.endpoints[disk]);
         }
     }
 
@@ -169,8 +253,106 @@ impl Disks {
         Ok(())
     }
 
-    pub fn shard_path(&self, disk: usize, id: u128) -> PathBuf {
-        self.paths[disk].join("blobs").join(format!("{:02x}", id as u8)).join(format!("{id:032x}"))
+    fn block_on<T>(&self, f: impl Future<Output = T>) -> T {
+        self.rt.as_ref().expect("remote disks have the runtime").block_on(f)
+    }
+
+    /// A new shard file for blob `id` on disk `d`, written in order. With `replace` it replaces
+    /// any old one when finished; without, there must be none.
+    fn sink(&self, d: usize, id: u128, replace: bool) -> io::Result<Sink> {
+        match &self.endpoints[d] {
+            Endpoint::Local(dir) => {
+                let path = shard_path(dir, id);
+                if replace {
+                    let tmp = path.with_extension("heal");
+                    let file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+                    Ok(Sink::Local { file, pos: 0, rename: Some((tmp, path)) })
+                } else {
+                    Ok(Sink::Local { file: OpenOptions::new().write(true).create_new(true).open(path)?, pos: 0, rename: None })
+                }
+            }
+            Endpoint::Remote { node, path } => {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let (node, path) = (node.clone(), path.clone());
+                let task = self.rt.as_ref().expect("remote disks have the runtime").spawn(async move { node.put(&path, id, rx).await });
+                Ok(Sink::Remote { tx, task })
+            }
+        }
+    }
+
+    fn write(&self, sink: &mut Sink, data: &[u8]) -> io::Result<()> {
+        match sink {
+            Sink::Local { file, pos, .. } => {
+                file.write_all_at(data, *pos)?;
+                *pos += data.len() as u64;
+                Ok(())
+            }
+            Sink::Remote { tx, task } => match tx.blocking_send(Bytes::copy_from_slice(data)) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(self.block_on(task).map_err(io::Error::other)?.err().unwrap_or_else(|| io::Error::other("the shard upload ended early"))),
+            },
+        }
+    }
+
+    fn write_chunk(&self, sink: &mut Sink, shard: &[u8]) -> io::Result<()> {
+        let mut crc = Crc32c::new();
+        crc.update(shard);
+        self.write(sink, shard)?;
+        self.write(sink, &crc.value().to_le_bytes())
+    }
+
+    /// Makes a shard file durable.
+    fn finish(&self, sink: Sink) -> io::Result<()> {
+        match sink {
+            Sink::Local { file, rename, .. } => {
+                file.sync_data()?;
+                let path = match rename {
+                    Some((tmp, path)) => {
+                        fs::rename(tmp, &path)?;
+                        path
+                    }
+                    None => return Ok(()),
+                };
+                sync_parent(&path)
+            }
+            Sink::Remote { tx, task } => {
+                // The empty chunk ends the upload; without it the node discards the shard. If the
+                // upload already ended, the task's result says why.
+                tx.blocking_send(Bytes::new()).ok();
+                self.block_on(task).map_err(io::Error::other)?
+            }
+        }
+    }
+
+    /// Shard file `id` on disk `d`, to read; `None` if a local one is missing. Remote ones are
+    /// found missing when read.
+    fn source(&self, d: usize, id: u128) -> Option<Source> {
+        match &self.endpoints[d] {
+            Endpoint::Local(dir) => File::open(shard_path(dir, id)).ok().map(Source::Local),
+            Endpoint::Remote { node, path } => Some(Source::Remote(node.clone(), path.clone())),
+        }
+    }
+
+    fn read_exact_at(&self, src: &Source, id: u128, buf: &mut [u8], at: u64) -> io::Result<()> {
+        match src {
+            Source::Local(f) => f.read_exact_at(buf, at),
+            Source::Remote(node, path) => {
+                let b = self.block_on(node.read(path, id, at, buf.len()))?.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing shard"))?;
+                buf.copy_from_slice(&b);
+                Ok(())
+            }
+        }
+    }
+
+    fn shard_file_len_on(&self, d: usize, id: u128) -> io::Result<Option<u64>> {
+        match &self.endpoints[d] {
+            Endpoint::Local(dir) => match fs::metadata(shard_path(dir, id)) {
+                Ok(m) => Ok(Some(m.len())),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            },
+            Endpoint::Remote { node, path } => self.block_on(node.len(path, id)),
+        }
     }
 
     /// Bytes of each shard of a block of `block_len` bytes, rounded up to a multiple of 64.
@@ -212,6 +394,12 @@ impl Disks {
         Ok(shards)
     }
 
+    /// Whether writes missed a disk that is back online: their blobs need checking. Clears the
+    /// flag; it stays set while any disk is offline.
+    pub fn take_missed(&self) -> bool {
+        self.online().count() == self.len() && self.missed.swap(false, Ordering::AcqRel)
+    }
+
     pub fn report_damage(&self, id: u128, len: u64) {
         if let Some(tx) = self.heal.lock().expect("heal queue lock").as_ref() {
             let _ = tx.send((id, len));
@@ -226,7 +414,11 @@ impl Disks {
     /// quorum of disks remain.
     pub fn each<T>(&self, mut f: impl FnMut(usize) -> io::Result<T>) -> io::Result<Vec<(usize, T)>> {
         let mut out = Vec::new();
-        for d in self.online().collect::<Vec<_>>() {
+        let online: Vec<usize> = self.online().collect();
+        if online.len() < self.len() {
+            self.missed.store(true, Ordering::Release);
+        }
+        for d in online {
             match f(d) {
                 Ok(v) => out.push((d, v)),
                 Err(e) => self.fail(d, &e),
@@ -236,30 +428,46 @@ impl Disks {
         Ok(out)
     }
 
-    /// Removes a blob's shards. Best effort: a shard left behind is only wasted space.
+    /// Removes a blob's shards. Best effort: a shard left behind is only wasted space. Doesn't
+    /// wait for remote disks, so it can run on async threads.
     // Shards on offline disks and those orphaned by crashes stay; sweep when it matters.
     pub fn remove(&self, id: u128) {
         for d in self.online() {
-            let path = self.shard_path(d, id);
-            if let Err(e) = fs::remove_file(&path)
-                && e.kind() != ErrorKind::NotFound
-            {
-                eprintln!("objelith: cannot remove {}: {e}", path.display());
+            match &self.endpoints[d] {
+                Endpoint::Local(dir) => {
+                    let path = shard_path(dir, id);
+                    if let Err(e) = fs::remove_file(&path)
+                        && e.kind() != ErrorKind::NotFound
+                    {
+                        eprintln!("objelith: cannot remove {}: {e}", path.display());
+                    }
+                }
+                Endpoint::Remote { node, path } => {
+                    let (node, path) = (node.clone(), path.clone());
+                    self.rt.as_ref().expect("remote disks have the runtime").spawn(async move {
+                        if let Err(e) = node.remove(&path, id).await {
+                            eprintln!("objelith: cannot remove shard {id:032x} from {}{path}: {e}", node.base);
+                        }
+                    });
+                }
             }
         }
     }
 
     /// Copies a blob's shards to a new id on each disk, durably. The kernel moves the bytes.
     pub fn copy(&self, from: u128, to: u128) -> io::Result<()> {
-        let res = self.each(|d| {
-            let path = self.shard_path(d, to);
-            match fs::copy(self.shard_path(d, from), &path) {
-                // A missing source shard is rebuilt later, if the source has enough others.
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-                res => res?,
-            };
-            File::open(&path)?.sync_data()?;
-            File::open(path.parent().expect("shard paths have a parent"))?.sync_all()
+        let res = self.each(|d| match &self.endpoints[d] {
+            Endpoint::Local(dir) => {
+                let path = shard_path(dir, to);
+                match fs::copy(shard_path(dir, from), &path) {
+                    // A missing source shard is rebuilt later, if the source has enough others.
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    res => res?,
+                };
+                File::open(&path)?.sync_data()?;
+                sync_parent(&path)
+            }
+            Endpoint::Remote { node, path } => self.block_on(node.copy(path, from, to)),
         });
         if res.is_err() {
             self.remove(to);
@@ -272,84 +480,61 @@ impl Disks {
     /// many shards it rebuilt.
     pub fn heal(self: &Arc<Self>, id: u128, len: u64, deep: bool) -> io::Result<usize> {
         let want = self.shard_file_len(len);
-        let mut bad: Vec<usize> = self.online().filter(|&d| fs::metadata(self.shard_path(d, id)).map_or(true, |m| m.len() != want)).collect();
+        let mut bad = Vec::new();
+        for d in self.online().collect::<Vec<_>>() {
+            match self.shard_file_len_on(d, id) {
+                Ok(Some(l)) if l == want => {}
+                Ok(_) => bad.push(d),
+                Err(e) => self.fail(d, &e),
+            }
+        }
         let mut r = ShardReader::new(self.clone(), id, len);
         if deep {
             for b in 0..len.div_ceil(BLOCK as u64) {
                 r.check_block(b);
             }
-            let more: Vec<usize> = r.bad.iter().copied().filter(|d| !bad.contains(d)).collect();
+            let more: Vec<usize> = r.bad.iter().copied().filter(|d| !bad.contains(d) && self.is_online(*d)).collect();
             bad.extend(more);
         }
         if bad.is_empty() {
             return Ok(0);
         }
-        // Rebuild into temporary files, then rename them over the bad shards.
-        let tmp = |d: usize| self.shard_path(d, id).with_extension("heal");
-        let mut files = Vec::new();
+        // Rebuilt shards replace the bad ones only once complete.
+        let mut sinks = Vec::new();
         for &d in &bad {
-            files.push(OpenOptions::new().write(true).create(true).truncate(true).open(tmp(d))?);
+            sinks.push(self.sink(d, id, true)?);
         }
         for b in 0..len.div_ceil(BLOCK as u64) {
             let block = r.block(b)?;
             let shards = self.encode(&block)?;
-            for (&d, f) in bad.iter().zip(&files) {
-                write_chunk(f, &shards[d], self.shard_offset(b))?;
+            for (&d, sink) in bad.iter().zip(&mut sinks) {
+                self.write_chunk(sink, &shards[d])?;
             }
         }
-        for (&d, f) in bad.iter().zip(&files) {
-            f.sync_data()?;
-            fs::rename(tmp(d), self.shard_path(d, id))?;
-            File::open(self.shard_path(d, id).parent().expect("shard paths have a parent"))?.sync_all()?;
+        for sink in sinks {
+            self.finish(sink)?;
         }
         Ok(bad.len())
     }
 }
 
-/// Writes a shard's bytes and their CRC32C at `offset`.
-fn write_chunk(f: &File, shard: &[u8], offset: u64) -> io::Result<()> {
-    let mut crc = Crc32c::new();
-    crc.update(shard);
-    f.write_all_at(shard, offset)?;
-    f.write_all_at(&crc.value().to_le_bytes(), offset + shard.len() as u64)
-}
-
 /// Writes a new blob a block at a time. Blocking.
 pub struct ShardWriter {
     disks: Arc<Disks>,
-    pub id: u128,
-    files: Vec<(usize, File)>,
-    blocks: u64,
+    sinks: Vec<(usize, Sink)>,
 }
 
 impl ShardWriter {
     pub fn create(disks: Arc<Disks>, id: u128) -> io::Result<ShardWriter> {
-        let files = disks.each(|d| OpenOptions::new().write(true).create_new(true).open(disks.shard_path(d, id)))?;
-        Ok(ShardWriter { disks, id, files, blocks: 0 })
+        let sinks = disks.each(|d| disks.sink(d, id, false))?;
+        Ok(ShardWriter { disks, sinks })
     }
 
     /// Writes the next block: `BLOCK` bytes, or fewer for the last one.
     pub fn write_block(&mut self, block: &[u8]) -> io::Result<()> {
-        let shards = self.disks.encode(block)?;
-        let offset = self.disks.shard_offset(self.blocks);
-        self.retain(|d, f| write_chunk(f, &shards[d], offset))?;
-        self.blocks += 1;
-        Ok(())
-    }
-
-    /// Makes the shards durable.
-    pub fn finish(mut self) -> io::Result<()> {
-        let (disks, id) = (self.disks.clone(), self.id);
-        self.retain(|d, f| {
-            f.sync_data()?;
-            File::open(disks.shard_path(d, id).parent().expect("shard paths have a parent"))?.sync_all()
-        })
-    }
-
-    /// Runs `f` on each shard file, dropping those of disks it fails on.
-    fn retain(&mut self, mut f: impl FnMut(usize, &File) -> io::Result<()>) -> io::Result<()> {
-        let disks = &self.disks;
-        self.files.retain(|(d, file)| match f(*d, file) {
+        let disks = self.disks.clone();
+        let shards = disks.encode(block)?;
+        self.sinks.retain_mut(|(d, sink)| match disks.write_chunk(sink, &shards[*d]) {
             Ok(()) => true,
             Err(e) => {
                 disks.fail(*d, &e);
@@ -357,6 +542,16 @@ impl ShardWriter {
             }
         });
         disks.check_quorum()
+    }
+
+    /// Makes the shards durable.
+    pub fn finish(self) -> io::Result<()> {
+        for (d, sink) in self.sinks {
+            if let Err(e) = self.disks.finish(sink) {
+                self.disks.fail(d, &e);
+            }
+        }
+        self.disks.check_quorum()
     }
 }
 
@@ -366,7 +561,7 @@ pub struct ShardReader {
     id: u128,
     len: u64,
     /// Opened on first use; `None` once a disk's shard proved missing.
-    files: Vec<Option<Option<File>>>,
+    files: Vec<Option<Option<Source>>>,
     cache: Option<(u64, Bytes)>,
     pub bad: Vec<usize>,
 }
@@ -411,9 +606,17 @@ impl ShardReader {
         if !self.disks.is_online(d) {
             return false;
         }
-        let file = self.files[d].get_or_insert_with(|| File::open(self.disks.shard_path(d, self.id)).ok()).as_ref();
+        let (disks, id) = (self.disks.clone(), self.id);
+        let src = self.files[d].get_or_insert_with(|| disks.source(d, id)).as_ref();
         let s = buf.len() - 4;
-        let ok = file.is_some_and(|f| f.read_exact_at(buf, self.disks.shard_offset(b)).is_ok()) && {
+        let read = src.map(|src| disks.read_exact_at(src, id, buf, disks.shard_offset(b)));
+        if let Some(Err(e)) = &read
+            && matches!(src, Some(Source::Remote(..)))
+            && e.kind() != ErrorKind::NotFound
+        {
+            disks.fail(d, e);
+        }
+        let ok = read.is_some_and(|r| r.is_ok()) && {
             let mut crc = Crc32c::new();
             crc.update(&buf[..s]);
             crc.value().to_le_bytes() == buf[s..]
@@ -497,27 +700,27 @@ mod tests {
         assert_eq!((disks.data, disks.parity), (3, 3));
         let body: Vec<u8> = (0..BLOCK * 2 + 12345).map(|i| (i * 7 % 251) as u8).collect();
         write(&disks, 1, &body);
-        assert_eq!(fs::metadata(disks.shard_path(0, 1)).unwrap().len(), disks.shard_file_len(body.len() as u64));
+        assert_eq!(fs::metadata(shard_path(disks.local(0).unwrap(), 1)).unwrap().len(), disks.shard_file_len(body.len() as u64));
         let read = |at, n| ShardReader::new(disks.clone(), 1, body.len() as u64).read_at(at, n).unwrap();
         assert_eq!(read(0, body.len()), body);
 
-        fs::remove_file(disks.shard_path(0, 1)).unwrap();
-        fs::remove_file(disks.shard_path(4, 1)).unwrap();
-        File::options().write(true).open(disks.shard_path(1, 1)).unwrap().write_all_at(b"X", disks.shard_offset(1) + 5).unwrap();
+        fs::remove_file(shard_path(disks.local(0).unwrap(), 1)).unwrap();
+        fs::remove_file(shard_path(disks.local(4).unwrap(), 1)).unwrap();
+        File::options().write(true).open(shard_path(disks.local(1).unwrap(), 1)).unwrap().write_all_at(b"X", disks.shard_offset(1) + 5).unwrap();
         assert_eq!(read(BLOCK as u64 - 10, 20), body[BLOCK - 10..BLOCK + 10]);
         let mut r = ShardReader::new(disks.clone(), 1, body.len() as u64);
         r.read_at(0, body.len()).unwrap();
         r.bad.sort();
         assert_eq!(r.bad, [0, 1, 4]);
-        fs::remove_file(disks.shard_path(5, 1)).unwrap();
+        fs::remove_file(shard_path(disks.local(5).unwrap(), 1)).unwrap();
         assert!(ShardReader::new(disks.clone(), 1, body.len() as u64).read_at(BLOCK as u64, 10).is_err());
 
         assert_eq!(disks.heal(1, body.len() as u64, true).unwrap_err().kind(), ErrorKind::InvalidData, "too damaged to heal");
         write(&disks, 2, &body);
-        fs::remove_file(disks.shard_path(2, 2)).unwrap();
+        fs::remove_file(shard_path(disks.local(2).unwrap(), 2)).unwrap();
         assert_eq!(disks.heal(2, body.len() as u64, false).unwrap(), 1);
         assert_eq!(disks.heal(2, body.len() as u64, true).unwrap(), 0);
-        File::options().write(true).open(disks.shard_path(5, 2)).unwrap().write_all_at(b"X", 7).unwrap();
+        File::options().write(true).open(shard_path(disks.local(5).unwrap(), 2)).unwrap().write_all_at(b"X", 7).unwrap();
         assert_eq!(disks.heal(2, body.len() as u64, false).unwrap(), 0, "a quick check sees sizes only");
         assert_eq!(disks.heal(2, body.len() as u64, true).unwrap(), 1, "corrupt parity");
         let mut r = ShardReader::new(disks.clone(), 2, body.len() as u64);
@@ -535,7 +738,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
 
         let (root, disks) = set(4, None);
-        let paths = disks.paths.clone();
+        let paths: Vec<PathBuf> = (0..disks.len()).map(|d| disks.local(d).unwrap().to_owned()).collect();
         assert_eq!((disks.data, disks.parity, disks.write_quorum()), (2, 2, 3));
         drop(disks);
         assert!(Disks::open(paths.iter().rev().cloned().collect(), None).err().unwrap().contains("original order"));

@@ -458,17 +458,15 @@ fn method_name(m: &Method) -> &'static str {
 async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
         let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-        // Constant time, so the comparison does not reveal how much of the token matched.
-        let same = sent.len() == token.len() && sent.bytes().zip(token.bytes()).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0;
-        if !same {
+        if !auth::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
             return Err(S3Error::access_denied());
         }
     }
     let disks = &st.store.disks;
     let mut gauges = Vec::new();
-    for (d, path) in disks.paths.iter().enumerate() {
-        let labels = format!("{{disk=\"{}\"}}", metrics::label(&path.display().to_string()));
-        gauges.push(("disk_online", "Whether a disk is online (1) or offline until restart (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
+    for (d, e) in disks.endpoints.iter().enumerate() {
+        let labels = format!("{{disk=\"{}\"}}", metrics::label(&e.to_string()));
+        gauges.push(("disk_online", "Whether a disk is online (1) or offline (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
     }
     gauges.push(("data_shards", "Data shards per block (K).", String::new(), disks.data as f64));
     gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
