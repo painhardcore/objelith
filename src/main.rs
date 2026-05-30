@@ -4,6 +4,7 @@ mod auth;
 mod checksum;
 mod cluster;
 mod compress;
+mod consensus;
 mod cors;
 mod erasure;
 mod import;
@@ -66,7 +67,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
     let webhooks = notify::Targets::from_env()?;
-    let state = Arc::new(s3::State { store: store::Store::open(disks.clone(), cache_mib << 20)?, users: std::sync::RwLock::new(Arc::new(users)), keys, started, webhooks });
+    let cluster = (node.peers.len() > 1).then(|| node.clone());
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, webhooks });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.store.clone()));
     notify::spawn(state.store.clone(), &state.webhooks);

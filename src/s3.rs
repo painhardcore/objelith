@@ -49,22 +49,35 @@ pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub struct State {
     pub store: Store,
     /// Swapped whole when the admin API changes users or policies.
-    pub users: std::sync::RwLock<Arc<auth::Users>>,
+    /// With the IAM generation they were loaded at.
+    pub users: std::sync::RwLock<(u64, Arc<auth::Users>)>,
     pub keys: sse::Keys,
     pub started: u64,
     pub webhooks: notify::Targets,
 }
 
 impl State {
+    /// The users, reloaded first if an admin change applied since, on this node or another.
     pub fn users(&self) -> Arc<auth::Users> {
-        self.users.read().expect("users lock poisoned").clone()
+        let (generation, users) = self.users.read().expect("users lock poisoned").clone();
+        if generation == self.store.iam_generation() {
+            return users;
+        }
+        match self.reload_users() {
+            Ok(()) => self.users.read().expect("users lock poisoned").1.clone(),
+            Err(e) => {
+                eprintln!("objelith: cannot reload users: {}", e.message);
+                users
+            }
+        }
     }
 
-    // Only the server that applied an admin change reloads; cluster nodes will need to reload when they apply one.
     pub fn reload_users(&self) -> Result<(), S3Error> {
+        let generation = self.store.iam_generation();
         let (users, policies) = self.store.iam()?;
-        let next = self.users().with_stored(users, policies).map_err(S3Error::internal)?;
-        *self.users.write().expect("users lock poisoned") = Arc::new(next);
+        let current = self.users.read().expect("users lock poisoned").1.clone();
+        let next = current.with_stored(users, policies).map_err(S3Error::internal)?;
+        *self.users.write().expect("users lock poisoned") = (generation, Arc::new(next));
         Ok(())
     }
 }
@@ -94,11 +107,13 @@ pub struct S3Error {
     pub(crate) code: &'static str,
     pub(crate) message: String,
     headers: Vec<(&'static str, String)>,
+    /// The write may still have happened: its blobs must stay.
+    pub(crate) outcome_unknown: bool,
 }
 
 impl S3Error {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
-        S3Error { status, code, message: message.into(), headers: Vec::new() }
+        S3Error { status, code, message: message.into(), headers: Vec::new(), outcome_unknown: false }
     }
     pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
@@ -106,6 +121,10 @@ impl S3Error {
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", message)
+    }
+    pub fn unknown_outcome(mut self) -> Self {
+        self.outcome_unknown = true;
+        self
     }
     pub fn is_internal(&self) -> bool {
         self.status == StatusCode::INTERNAL_SERVER_ERROR
@@ -331,6 +350,12 @@ async fn db<T: Send + 'static>(st: &State, f: impl FnOnce(&Store) -> Result<T, S
     tokio::task::spawn_blocking(move || f(&store)).await?
 }
 
+fn discard_failed(st: &State, blobs: Vec<Blob>, e: &S3Error) {
+    if !e.outcome_unknown {
+        discard(st, blobs);
+    }
+}
+
 fn discard(st: &State, blobs: Vec<Blob>) {
     if !blobs.is_empty() {
         let store = st.store.clone();
@@ -403,7 +428,10 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
-    let mut res = if req.method() == Method::OPTIONS {
+    // In a cluster, a node first catches up with every write committed so far.
+    let mut res = if let Err(e) = st.store.barrier().await {
+        Err(e)
+    } else if req.method() == Method::OPTIONS {
         preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
     } else {
         // A cross-origin request gets the headers of the rule allowing its method, errors included.
@@ -468,6 +496,7 @@ async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S
         let labels = format!("{{disk=\"{}\"}}", metrics::label(&e.to_string()));
         gauges.push(("disk_online", "Whether a disk is online (1) or offline (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
     }
+    gauges.push(("leader", "Whether this node leads the cluster: runs lifecycle rules, webhook delivery and scrubs (always 1 alone).", String::new(), if st.store.leads() { 1.0 } else { 0.0 }));
     gauges.push(("data_shards", "Data shards per block (K).", String::new(), disks.data as f64));
     gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
     let buckets = db(st, |s| s.list_buckets()).await?.len();
@@ -1695,7 +1724,7 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
         Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
         Received::Blob(blob) => {
             let meta = ObjectMeta { data: store::Data::Blobs(vec![blob]), ..meta };
-            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|_| discard(st, vec![blob]))?
+            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|e| discard_failed(st, vec![blob], e))?
         }
     };
     discard(st, old);
@@ -1948,7 +1977,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
                 _ => reseal_blobs(&st.store, src.blobs(), src_data_key, data_key.as_ref()).await?,
             };
             let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
-            st.store.put(&bucket, &key, meta, None, Expect::default()).await.inspect_err(|_| discard(st, blobs))?
+            st.store.put(&bucket, &key, meta, None, Expect::default()).await.inspect_err(|e| discard_failed(st, blobs, e))?
         }
     };
     discard(st, old);
@@ -2235,7 +2264,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     match st.store.put_part(&id, &bucket, &key, n, part).await {
         Ok(old) => discard(st, old),
         Err(e) => {
-            discard(st, vec![blob]);
+            discard_failed(st, vec![blob], &e);
             return Err(e);
         }
     }
@@ -2396,7 +2425,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     match st.store.put_part(&id, &bucket, &key, n, part).await {
         Ok(old) => discard(st, old),
         Err(e) => {
-            discard(st, vec![blob]);
+            discard_failed(st, vec![blob], &e);
             return Err(e);
         }
     }

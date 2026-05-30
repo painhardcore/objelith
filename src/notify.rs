@@ -206,6 +206,11 @@ async fn deliver(store: Store, targets: Targets, arn: String) {
     let mut conn = None;
     let mut backoff = Duration::from_millis(100);
     loop {
+        // In a cluster the leader delivers; a change of leader may deliver a batch twice.
+        if !store.leads() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
         let a = arn.clone();
         let s = store.clone();
         let batch = match tokio::task::spawn_blocking(move || s.queued_events(&a, 64)).await.expect("event read panicked") {

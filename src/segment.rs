@@ -183,6 +183,7 @@ pub struct Writer {
     file: Arc<File>,
     seg: u64,
     len: u64,
+    unsynced: bool,
 }
 
 impl Writer {
@@ -191,17 +192,19 @@ impl Writer {
         File::open(&segments.dir)?.sync_all()?;
         segments.files.write().expect("segment map lock").insert(seg, file.clone());
         segments.active.store(seg, Ordering::Release);
-        Ok(Writer { segments, file, seg, len: 0 })
+        Ok(Writer { segments, file, seg, len: 0, unsynced: false })
     }
 
     pub fn position(&self) -> Loc {
         Loc { seg: self.seg, offset: self.len }
     }
 
-    /// Appends the records and makes them durable with a single fsync.
-    pub fn append(&mut self, records: &[&[u8]]) -> io::Result<Vec<Loc>> {
+    /// Appends the records; with `sync`, makes them and any appended before durable with a
+    /// single fsync.
+    pub fn append(&mut self, records: &[&[u8]], sync: bool) -> io::Result<Vec<Loc>> {
         let total: u64 = records.iter().map(|r| r.len() as u64).sum();
         if self.len > 0 && self.len + total > SEGMENT_MAX {
+            self.sync()?;
             *self = Writer::create(self.segments.clone(), self.seg + 1)?;
         }
         let mut buf = Vec::with_capacity(total as usize);
@@ -212,9 +215,20 @@ impl Writer {
         }
         // A failed write leaves `len` unchanged, so the next append overwrites the partial bytes.
         self.file.write_all_at(&buf, self.len)?;
-        self.file.sync_data()?;
+        self.unsynced = true;
+        if sync {
+            self.sync()?;
+        }
         self.len += total;
         Ok(locs)
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        if self.unsynced {
+            self.file.sync_data()?;
+            self.unsynced = false;
+        }
+        Ok(())
     }
 }
 
@@ -228,7 +242,7 @@ mod tests {
         let segs = Arc::new(Segments::open(dir.clone()).unwrap());
         let mut w = segs.writer_at(1).unwrap();
         let (a, b) = (encode("b", "k1", 0, b"hello", b"op1"), encode("b", "key/2", 7, b"", b""));
-        let locs = w.append(&[&a, &b]).unwrap();
+        let locs = w.append(&[&a, &b], true).unwrap();
         assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
 
         // A torn tail (crash mid-append) ends the scan without an error.

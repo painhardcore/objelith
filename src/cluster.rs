@@ -112,19 +112,40 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str) -> Result<Ve
     Ok(out)
 }
 
-/// This node's side of the set: the disks it serves to the others and what they must present.
 pub struct Node {
     local: Vec<PathBuf>,
     key: String,
     /// The set id every node derives from the same endpoint list; `None` with no remote disks.
     pub set: Option<String>,
+    /// Every node, in the order the endpoint list first names them: `None` for this one.
+    pub peers: Vec<Option<Arc<Peer>>>,
+    /// This node's place in `peers`.
+    pub id: usize,
+    pub raft: std::sync::OnceLock<std::sync::mpsc::Sender<crate::consensus::Input>>,
 }
 
 impl Node {
     pub fn new(endpoints: &[Endpoint]) -> Node {
         let local = endpoints.iter().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
         let remote = endpoints.iter().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
-        Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set: remote.map(|n| n.set.clone()) }
+        let mut peers: Vec<Option<Arc<Peer>>> = Vec::new();
+        let mut id = None;
+        for e in endpoints {
+            match e {
+                Endpoint::Local(_) if id.is_none() => {
+                    id = Some(peers.len());
+                    peers.push(None);
+                }
+                Endpoint::Local(_) => {}
+                Endpoint::Remote { node, .. } => {
+                    if !peers.iter().flatten().any(|p| Arc::ptr_eq(p, node)) {
+                        peers.push(Some(node.clone()));
+                    }
+                }
+            }
+        }
+        let set = remote.map(|n| n.set.clone());
+        Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set, peers, id: id.unwrap_or(0), raft: Default::default() }
     }
 }
 
@@ -171,6 +192,14 @@ impl Peer {
     async fn send(&self, method: Method, path: &str, id: u128, extra: &str, headers: HeaderMap, body: Body) -> io::Result<Response<Incoming>> {
         let read = matches!(method, Method::GET | Method::HEAD);
         let uri = format!("/_node/v1/shard?disk={}&id={id:032x}{extra}", utf8_percent_encode(path, NON_ALPHANUMERIC));
+        let res = self.request(method, &uri, headers, body).await?;
+        if !res.status().is_success() && !(read && not_found(&res)) {
+            return Err(status_error(&self.base, res).await);
+        }
+        Ok(res)
+    }
+
+    pub async fn request(&self, method: Method, uri: &str, headers: HeaderMap, body: Body) -> io::Result<Response<Incoming>> {
         let mut req = Request::builder().method(method).uri(uri).body(body).map_err(io::Error::other)?;
         *req.headers_mut() = headers;
         let h = req.headers_mut();
@@ -194,12 +223,15 @@ impl Peer {
                 },
             }
         };
-        if !res.status().is_success() && !(read && not_found(&res)) {
-            let status = res.status();
-            let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-            return Err(io::Error::other(format!("{}: {status} {}", self.base, String::from_utf8_lossy(&body).trim())));
-        }
         self.pool.lock().expect("pool lock").push(sender);
+        Ok(res)
+    }
+
+    pub async fn post(&self, uri: &str, headers: HeaderMap, body: Vec<u8>) -> io::Result<Response<Incoming>> {
+        let res = self.request(Method::POST, uri, headers, Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed_unsync()).await?;
+        if !res.status().is_success() {
+            return Err(status_error(&self.base, res).await);
+        }
         Ok(res)
     }
 
@@ -248,25 +280,38 @@ impl Peer {
     }
 }
 
+/// An error for an unwanted answer, with its status and body.
+async fn status_error(base: &str, res: Response<Incoming>) -> io::Error {
+    let status = res.status();
+    let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let kind = if status == StatusCode::SERVICE_UNAVAILABLE { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+    io::Error::new(kind, format!("{base}: {status} {}", String::from_utf8_lossy(&body).trim()))
+}
+
 fn empty() -> Body {
     Empty::new().map_err(|e| match e {}).boxed_unsync()
 }
 
-fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
+pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
     let mut res = Response::new(Full::new(body.into()).map_err(|e| match e {}).boxed_unsync());
     *res.status_mut() = status;
     res
 }
 
-/// Serves this node's disks to the other nodes of the set: `GET`/`HEAD`/`PUT`/`DELETE`
-/// `/_node/v1/shard?disk=<path>&id=<hex>`, and `POST` with `&copy-from=<hex>` to copy.
+/// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
+/// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
+/// and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
     let Some(set) = node.set.as_ref().filter(|_| authorized) else { return reply(StatusCode::FORBIDDEN, "not a node of this set") };
     if req.headers().get("x-objelith-set").is_none_or(|s| s.as_bytes() != set.as_bytes()) {
         return reply(StatusCode::CONFLICT, "this node runs with another endpoint list");
     }
-    match serve(req, &node.local).await {
+    let res = match req.uri().path() {
+        "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" => crate::consensus::handle(node, req).await,
+        _ => serve(req, &node.local).await,
+    };
+    match res {
         Ok(res) => res,
         Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
         Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

@@ -36,7 +36,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -46,6 +46,8 @@ use md5::{Digest, Md5};
 use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
+
+use crate::consensus::Input;
 
 use crate::{
     access::Acl,
@@ -491,9 +493,16 @@ pub struct Store {
     /// By disk; `None` for disks offline since startup.
     replicas: Arc<Vec<Option<Replica>>>,
     pub disks: Arc<Disks>,
-    jobs: mpsc::Sender<Pending>,
+    jobs: mpsc::Sender<Input>,
     compacting: Arc<Mutex<()>>,
     seq: Arc<AtomicU64>,
+    /// Counts applied changes to users and policies, so every node reloads them.
+    iam: Arc<AtomicU64>,
+    /// (this node's place, the node count): version sequence numbers are unique per node.
+    node: (u64, u64),
+    /// Whether this node runs the cluster's background work: lifecycle rules, webhook
+    /// delivery, scrubbing. Always, with one node.
+    leads: Arc<AtomicBool>,
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, S3Error> {
@@ -616,10 +625,16 @@ fn walk(
 
 impl Store {
     /// Opens the store on a disk set, healing disks whose metadata is behind. `cache_bytes`
-    /// bounds each disk's metadata page cache. Only this node's disks hold metadata.
-    // Until the cluster driver replicates the log through Raft, each node's metadata
-    // is its own; remote disks only hold shards.
+    /// bounds each disk's metadata page cache. Only this node's disks hold metadata; in a
+    /// cluster, every node holds all of it, through Raft.
+    #[cfg(test)]
     pub fn open(disks: Arc<Disks>, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
+        Store::open_in(disks, cache_bytes, None)
+    }
+
+    /// Opens the store, as one node of `cluster` if given: its metadata log then goes through
+    /// Raft, and writes on any node reach every node.
+    pub fn open_in(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>) -> Result<Store, Box<dyn Error>> {
         // Every disk's log continues in a segment with the same id.
         let mut next = 1;
         let local = |d: usize| disks.local(d).expect("only local disks hold metadata");
@@ -675,9 +690,21 @@ impl Store {
         let replicas = Arc::new(replicas);
         let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();
-        let (committer_replicas, committer_disks) = (replicas.clone(), disks.clone());
-        std::thread::Builder::new().name("committer".into()).spawn(move || committer(&committer_replicas, &committer_disks, writers, queue))?;
-        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq: Arc::new(AtomicU64::new(seq)) };
+        let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), seq: seq.clone() };
+        let leads = Arc::new(AtomicBool::new(cluster.is_none()));
+        let node = match cluster {
+            Some(c) => {
+                let node = (c.id as u64, c.peers.len() as u64);
+                crate::consensus::start(c, ap, jobs.clone(), queue, leads.clone())?;
+                node
+            }
+            None => {
+                std::thread::Builder::new().name("committer".into()).spawn(move || committer(ap, queue))?;
+                (0, 1)
+            }
+        };
+        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq, iam, node, leads };
         store.remove_blobs(&garbage);
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
@@ -737,7 +764,10 @@ impl Store {
                 },
                 Err(RecvTimeoutError::Timeout) => {
                     if next.is_some_and(|at| at <= Instant::now()) {
-                        self.check_blobs(true);
+                        // Shards are shared: in a cluster, the leader scrubs them all.
+                        if self.leads() {
+                            self.check_blobs(true);
+                        }
                         next = every.map(|e| Instant::now() + e);
                     } else if self.disks.take_missed() {
                         self.check_blobs(false);
@@ -793,7 +823,29 @@ impl Store {
 
     /// A sequence number for a new version. Each write persists the highest one it used.
     pub fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::Relaxed) + 1
+        let (id, n) = self.node;
+        let next = |s: u64| (s / n + 1) * n + id;
+        next(self.seq.try_update(Ordering::Relaxed, Ordering::Relaxed, |s| Some(next(s))).expect("the update always succeeds"))
+    }
+
+    /// Bumped each time users or policies change, on any node.
+    pub fn iam_generation(&self) -> u64 {
+        self.iam.load(Ordering::Acquire)
+    }
+
+    /// Waits until this node has applied every write the cluster committed before the call, so
+    /// reads see them: a no-op on one node.
+    pub async fn barrier(&self) -> Result<(), S3Error> {
+        if self.node.1 == 1 {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.jobs.send(Input::ReadIndex(tx)).map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub fn leads(&self) -> bool {
+        self.leads.load(Ordering::Relaxed)
     }
 
     /// Queues `op` for the committer, with the body its record carries, if any. The reply comes
@@ -803,8 +855,8 @@ impl Store {
         let op_bytes = encode(&op)?;
         let record = segment::encode(bucket, key, version, body, &op_bytes);
         let (reply, result) = oneshot::channel();
-        let pending = Pending { record, op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), result: None, reply };
-        self.jobs.send(pending).map_err(|_| stopped())?;
+        let pending = Pending { record, op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), local: matches!(op, Op::Retire { .. } | Op::Relocate { .. }), reply };
+        self.jobs.send(Input::Job(pending)).map_err(|_| stopped())?;
         Ok(result)
     }
 
@@ -1252,6 +1304,8 @@ enum Op {
     DeleteUser { id: String },
     PutPolicy { name: String, raw: String },
     DeletePolicy { name: String },
+    /// Ends the records of the Raft entries a node applied, through entry `index` of `term`.
+    Applied { index: u64, term: u64 },
 }
 
 /// One key or version to delete; `seq` numbers the delete marker it may add.
@@ -1265,7 +1319,7 @@ pub struct DeleteTarget {
     pub bypass_governance: bool,
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Done,
     Put(Vec<Blob>, Option<String>),
     Deleted(Vec<Result<Deleted, S3Error>>),
@@ -1320,6 +1374,12 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
         Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
+        Op::Applied { index, term } => {
+            let mut meta = tx.open_table(META)?;
+            meta.insert("raft_index", index)?;
+            meta.insert("raft_term", term)?;
+            Outcome::Done
+        }
         Op::QueueEvents { events } => queue_events(tx, events).map(|()| Outcome::Done)?,
         Op::EventsSent { arn, upto } => {
             tx.open_table(EVENTS)?.retain_in((arn.as_str(), 0)..=(arn.as_str(), upto), |_, _| false)?;
@@ -1800,49 +1860,160 @@ fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Res
 }
 
 /// An op queued for the committer, with its encoded record, which ends with the op.
-struct Pending {
-    record: Vec<u8>,
-    op_len: usize,
-    retire: bool,
-    result: Option<Result<Outcome, S3Error>>,
+pub(crate) struct Pending {
+    pub(crate) record: Vec<u8>,
+    pub(crate) op_len: usize,
+    /// Must be durable before the reply: a retired segment's file is deleted next.
+    pub(crate) retire: bool,
+    /// Compaction's ops: about this node's own log, so they never go through Raft.
+    pub(crate) local: bool,
     reply: oneshot::Sender<Result<Outcome, S3Error>>,
 }
 
 impl Pending {
-    /// Delivers the result once the batch has committed or failed.
-    fn finish(self, batch: &Result<(), S3Error>) {
-        let result = match (batch, self.result) {
-            (Ok(()), Some(r)) => r,
-            (_, Some(Err(own))) if own.is_internal() => Err(own),
-            (Err(e), _) => Err(e.clone()),
-            (Ok(()), None) => unreachable!("a committed batch ran every op"),
-        };
+    pub(crate) fn op(&self) -> &[u8] {
+        &self.record[self.record.len() - self.op_len..]
+    }
+
+    pub(crate) fn reply(self, result: Result<Outcome, S3Error>) {
         let _ = self.reply.send(result);
     }
 }
 
-/// `writers`: the online disks and their log writers.
-fn committer(replicas: &[Option<Replica>], disks: &Disks, mut writers: Vec<(usize, Writer)>, queue: mpsc::Receiver<Pending>) {
-    let db = |d: usize| &replicas[d].as_ref().expect("disks with writers have replicas").db;
-    let mut last_checkpoint = Instant::now();
-    let mut dirty = false;
+/// Replies to a batch's jobs; returns the batch's error, after which writes must stop.
+pub(crate) fn deliver(batch: Vec<Pending>, outcome: Result<Results, S3Error>) -> Option<S3Error> {
+    match outcome {
+        Ok(results) => {
+            for (job, r) in batch.into_iter().zip(results) {
+                job.reply(r);
+            }
+            None
+        }
+        Err(e) => {
+            // The logs may hold the batch, for replay at the next start.
+            let e = e.unknown_outcome();
+            for job in batch {
+                job.reply(Err(e.clone()));
+            }
+            Some(e)
+        }
+    }
+}
+
+/// What the committer and the Raft driver share: logs batches of records on every online
+/// disk, applies their ops, and makes them durable at checkpoints.
+pub(crate) struct Applier {
+    replicas: Arc<Vec<Option<Replica>>>,
+    pub(crate) disks: Arc<Disks>,
+    /// The online disks and their log writers.
+    writers: Vec<(usize, Writer)>,
+    last_checkpoint: Instant,
+    dirty: bool,
+    iam: Arc<AtomicU64>,
+    seq: Arc<AtomicU64>,
+}
+
+impl Applier {
+    /// Logs `records` (each ending in the op of the same place in `ops`) and applies them. With
+    /// `sync`, the logged records are durable on return; without, the caller keeps them
+    /// elsewhere until [`Applier::sync_logs`]. With `durable`, or once a checkpoint is due, the
+    /// metadata is made durable too. An error means the logs may hold ops the metadata did not
+    /// apply: writes must stop, so nothing builds on that state, and replay at the next start
+    /// applies them.
+    pub(crate) fn apply(&mut self, records: &[&[u8]], ops: &[&[u8]], durable: bool, sync: bool) -> Result<Results, S3Error> {
+        let durable = durable || self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
+        let replicas = &self.replicas;
+        let run = |d: usize, w: &mut Writer| apply_on(&replicas[d].as_ref().expect("disks with writers have replicas").db, w, records, ops, durable, sync);
+        let results: Vec<(usize, Result<DiskApply, S3Error>)> = match self.writers.as_mut_slice() {
+            [(d, w)] => vec![(*d, run(*d, w))],
+            // A thread per disk per batch; keep threads per disk if spawning shows in profiles.
+            many => std::thread::scope(|s| {
+                let run = &run;
+                let handles: Vec<_> = many.iter_mut().map(|(d, w)| (*d, s.spawn(move || run(*d, w)))).collect();
+                handles.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))).collect()
+            }),
+        };
+        let (mut outcomes, mut failure) = (None, None);
+        for (d, r) in results {
+            match r {
+                Ok(o) => {
+                    outcomes.get_or_insert(o);
+                }
+                Err(e) => {
+                    self.disks.fail(d, &format!("{e:?}"));
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        if let Err(e) = self.disks.check_quorum() {
+            return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
+        }
+        let (outcomes, iam, seq) = outcomes.expect("a quorum of disks applied the batch");
+        if iam {
+            self.iam.fetch_add(1, Ordering::Release);
+        }
+        // Versions other nodes created raise this node's sequence too.
+        self.seq.fetch_max(seq, Ordering::Relaxed);
+        METRICS.commit_batches.fetch_add(1, Ordering::Relaxed);
+        METRICS.commit_ops.fetch_add(ops.len() as u64, Ordering::Relaxed);
+        if durable {
+            (self.last_checkpoint, self.dirty) = (Instant::now(), false);
+        } else {
+            self.dirty = true;
+        }
+        Ok(outcomes)
+    }
+
+    /// Makes what was applied durable, when there is nothing else to do. An error means writes
+    /// must stop.
+    pub(crate) fn idle(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        for (d, w) in &mut self.writers {
+            if let Err(err) = checkpoint(&self.replicas[*d].as_ref().expect("disks with writers have replicas").db, w) {
+                self.disks.fail(*d, &format!("checkpoint failed: {err:?}"));
+            }
+        }
+        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        self.disks.check_quorum().map_err(|e| e.to_string())?;
+        (self.last_checkpoint, self.dirty) = (Instant::now(), false);
+        Ok(())
+    }
+
+    /// Makes every record logged so far durable. An error means writes must stop.
+    pub(crate) fn sync_logs(&mut self) -> Result<(), String> {
+        for (d, w) in &mut self.writers {
+            if let Err(e) = w.sync() {
+                self.disks.fail(*d, &format!("log sync failed: {e}"));
+            }
+        }
+        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        self.disks.check_quorum().map_err(|e| e.to_string())
+    }
+
+    /// The Raft entry applied last, and its term, from the first online disk's metadata.
+    pub(crate) fn raft_applied(&self) -> Result<(u64, u64), S3Error> {
+        let tx = Store::primary_of(&self.replicas, &self.disks).db.begin_read()?;
+        let meta = tx.open_table(META)?;
+        let get = |k: &str| -> Result<u64, S3Error> { Ok(meta.get(k)?.map_or(0, |g| g.value())) };
+        Ok((get("raft_index")?, get("raft_term")?))
+    }
+}
+
+/// Applies the jobs `queue` delivers, in batches, on a single node.
+fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
     loop {
         let first = match queue.recv_timeout(CHECKPOINT_EVERY) {
-            Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) if !dirty => continue,
+            Ok(Input::Job(job)) => job,
+            Ok(_) => continue, // only the Raft driver takes other inputs
             Err(e) => {
                 // Idle (or shutting down) with commits that are not durable yet.
-                for (d, w) in &writers {
-                    if let Err(err) = checkpoint(db(*d), w) {
-                        disks.fail(*d, &format!("checkpoint failed: {err:?}"));
-                    }
-                }
-                writers.retain(|(d, _)| disks.is_online(*d));
-                if let Err(err) = disks.check_quorum() {
+                if let Err(err) = ap.idle() {
                     eprintln!("objelith: writes stop until restart: {err}");
                     return;
                 }
-                (last_checkpoint, dirty) = (Instant::now(), false);
                 match e {
                     RecvTimeoutError::Timeout => continue,
                     RecvTimeoutError::Disconnected => return,
@@ -1851,84 +2022,42 @@ fn committer(replicas: &[Option<Replica>], disks: &Disks, mut writers: Vec<(usiz
         };
         let mut batch = vec![first];
         while batch.len() < MAX_BATCH
-            && let Ok(job) = queue.try_recv()
+            && let Ok(Input::Job(job)) = queue.try_recv()
         {
             batch.push(job);
         }
-        let durable = last_checkpoint.elapsed() >= CHECKPOINT_EVERY || batch.iter().any(|j| j.retire);
-        let outcome = apply(replicas, disks, &mut writers, &mut batch, durable);
-        let failed = outcome.as_ref().err().cloned();
-        for job in batch {
-            job.finish(&outcome);
-        }
-        if let Some(e) = failed {
-            // The logs may hold ops redb did not apply. Stop, so nothing builds on that state;
-            // replay at the next start applies them.
+        let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
+        let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
+        let outcome = ap.apply(&records, &ops, batch.iter().any(|j| j.retire), true);
+        if let Some(e) = deliver(batch, outcome) {
             eprintln!("objelith: write failed, writes stop until restart: {e:?}");
             return;
         }
-        if durable {
-            (last_checkpoint, dirty) = (Instant::now(), false);
-        } else {
-            dirty = true;
-        }
     }
 }
 
-/// Logs and applies the batch on every disk with a writer, in parallel. Disks that fail go
-/// offline; the batch fails if fewer than a write quorum remain.
-fn apply(replicas: &[Option<Replica>], disks: &Disks, writers: &mut Vec<(usize, Writer)>, batch: &mut [Pending], durable: bool) -> Result<(), S3Error> {
-    let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
-    let ops: Vec<&[u8]> = batch.iter().map(|j| &j.record[j.record.len() - j.op_len..]).collect();
-    let run = |d: usize, w: &mut Writer| apply_on(&replicas[d].as_ref().expect("disks with writers have replicas").db, w, &records, &ops, durable);
-    let results: Vec<(usize, Result<Results, S3Error>)> = match writers.as_mut_slice() {
-        [(d, w)] => vec![(*d, run(*d, w))],
-        // A thread per disk per batch; keep threads per disk if spawning shows in profiles.
-        many => std::thread::scope(|s| {
-            let run = &run;
-            let handles: Vec<_> = many.iter_mut().map(|(d, w)| (*d, s.spawn(move || run(*d, w)))).collect();
-            handles.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))).collect()
-        }),
-    };
-    let (mut outcomes, mut failure) = (None, None);
-    for (d, r) in results {
-        match r {
-            Ok(o) => {
-                outcomes.get_or_insert(o);
-            }
-            Err(e) => {
-                disks.fail(d, &format!("{e:?}"));
-                failure.get_or_insert(e);
-            }
-        }
-    }
-    writers.retain(|(d, _)| disks.is_online(*d));
-    if let Err(e) = disks.check_quorum() {
-        return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
-    }
-    let outcomes = outcomes.expect("a quorum of disks applied the batch");
-    METRICS.commit_batches.fetch_add(1, Ordering::Relaxed);
-    METRICS.commit_ops.fetch_add(batch.len() as u64, Ordering::Relaxed);
-    for (job, result) in batch.iter_mut().zip(outcomes) {
-        job.result = Some(result);
-    }
-    Ok(())
+pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
+type DiskApply = (Results, bool, u64);
+
+/// The log record that ends a node's apply of Raft entries through `index` (of `term`), and
+/// the length of its op.
+pub(crate) fn applied_record(index: u64, term: u64) -> (Vec<u8>, usize) {
+    let op = encode(&Op::Applied { index, term }).expect("ops encode");
+    (segment::encode("", "", 0, &[], &op), op.len())
 }
 
-/// Logs the ops with one fsync, then applies them in one transaction. Unless `durable`, the
-/// commit skips its fsync: the log already holds the ops.
-/// Each op's result, in order.
-type Results = Vec<Result<Outcome, S3Error>>;
-
-fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]], durable: bool) -> Result<Results, S3Error> {
-    let locs = writer.append(records)?;
+fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]], durable: bool, sync: bool) -> Result<DiskApply, S3Error> {
+    let locs = writer.append(records, sync || durable)?;
     let mut tx = db.begin_write()?;
     if !durable {
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
     let mut out = Vec::with_capacity(ops.len());
+    let mut iam = false;
     for (op, loc) in ops.iter().zip(locs) {
-        let result = apply_op(&tx, decode(op)?, loc);
+        let op: Op = decode(op)?;
+        iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. });
+        let result = apply_op(&tx, op, loc);
         if let Err(e) = &result
             && e.is_internal()
         {
@@ -1940,8 +2069,9 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     if durable {
         set_checkpoint(&tx, writer.position())?;
     }
+    let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok(out)
+    Ok((out, iam, seq))
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {
@@ -1959,7 +2089,9 @@ fn set_checkpoint(tx: &WriteTransaction, at: Loc) -> Result<(), S3Error> {
 }
 
 /// Makes every applied op durable in redb, so replay can start after them.
-fn checkpoint(db: &Database, writer: &Writer) -> Result<(), S3Error> {
+fn checkpoint(db: &Database, writer: &mut Writer) -> Result<(), S3Error> {
+    // Replay starts at the checkpoint: the records before it must be durable.
+    writer.sync()?;
     let tx = db.begin_write()?;
     set_checkpoint(&tx, writer.position())?;
     tx.commit()?;

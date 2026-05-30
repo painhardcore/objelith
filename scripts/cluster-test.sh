@@ -1,54 +1,76 @@
 #!/usr/bin/env bash
-# Remote disks: three nodes with two disks each, started with the same endpoint list. Node 1
-# serves S3 and spreads shards over all six disks. Objects read back while a node is down,
-# writes go on without it, and reads heal the shards it missed once it's back. Requests
-# without the node key are refused.
+# A three-node cluster, two disks per node, every node started with the same endpoint list.
+# Shards spread over every node; writes through any node show on every node; a user created on
+# one node works on the others. With the leader killed, the others elect a new one and go on
+# taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
+# Requests without the node key are refused.
 #   scripts/cluster-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
-BASE=${PORT:-9800}; EP=http://127.0.0.1:$((BASE + 1))
+BASE=${PORT:-9800}
 WORK=$(mktemp -d); PIDS=()
 trap 'kill -9 "${PIDS[@]}" 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
 export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123
 LIST="http://127.0.0.1:$((BASE + 1))$WORK/n1/d{1...2} http://127.0.0.1:$((BASE + 2))$WORK/n2/d{1...2} http://127.0.0.1:$((BASE + 3))$WORK/n3/d{1...2}"
-fail() { echo "FAIL: $*"; tail -n 5 "$WORK"/n*.log; exit 1; }
-s3() { curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$@"; }
+ep() { echo "http://127.0.0.1:$((BASE + $1))"; }
+fail() { echo "FAIL: $*"; tail -n 8 "$WORK"/n*.log; exit 1; }
+as() { local who=$1; shift; curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$who" "$@"; }
+s3() { as rootkey:rootsecret123 "$@"; }
 expect() { [ "$1" = "$2" ] || fail "$3: got $2, want $1"; }
 start() { # node
   # shellcheck disable=SC2086 # the list is split into endpoints on purpose
   OBJELITH_LISTEN=127.0.0.1:$((BASE + $1)) "$BIN" $LIST >> "$WORK/n$1.log" 2>&1 & PIDS[$1]=$!
-  for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$((BASE + $1))" && return; sleep 0.1; done
+  for _ in $(seq 50); do curl -s -o /dev/null "$(ep "$1")" && return; sleep 0.1; done
   fail "node $1 did not start"
 }
-same() { # key file
-  curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -o "$WORK/got" "$EP/bkt/$1" && cmp -s "$WORK/got" "$2"
+same() { # node key file
+  curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -o "$WORK/got" "$(ep "$1")/bkt/$2" && cmp -s "$WORK/got" "$3"
 }
 shards() { # node: shard files on its disks
   fd -t f . "$WORK/n$1/d1/blobs" "$WORK/n$1/d2/blobs" | wc -l
 }
+leader() { # among the given nodes, the one whose /metrics says it leads
+  for _ in $(seq 100); do
+    for n in "$@"; do curl -s -m 1 "$(ep "$n")/_metrics" | rg -q '^objelith_leader 1' && { echo "$n"; return; }; done
+    sleep 0.1
+  done
+}
 for n in 1 2 3; do start $n; done
+L=$(leader 1 2 3); [ -n "$L" ] || fail "no leader elected"
+echo "ok: node $L leads"
 head -c 5000000 /dev/urandom > "$WORK/big"; head -c 3000 /dev/urandom > "$WORK/small"
 
-expect 200 "$(s3 -X PUT "$EP/bkt")" "create bucket"
-expect 200 "$(s3 -T "$WORK/big" "$EP/bkt/big")" "PUT big"
-expect 200 "$(s3 -T "$WORK/small" "$EP/bkt/small")" "PUT small"
-same big "$WORK/big" || fail "big reads back wrong"
-[ "$(shards 2)" = 2 ] && [ "$(shards 3)" = 2 ] || fail "remote disks hold $(shards 2) and $(shards 3) shards, want 2 each (small is inline)"
-echo "ok: shards spread over all three nodes"
+expect 200 "$(s3 -X PUT "$(ep 2)/bkt")" "create bucket through node 2"
+expect 200 "$(s3 -T "$WORK/big" "$(ep 3)/bkt/big")" "PUT big through node 3"
+expect 200 "$(s3 -T "$WORK/small" "$(ep 1)/bkt/small")" "PUT small through node 1"
+for n in 1 2 3; do
+  same $n big "$WORK/big" && same $n small "$WORK/small" || fail "node $n reads back wrong"
+done
+[ "$(shards 1)" = 2 ] && [ "$(shards 2)" = 2 ] && [ "$(shards 3)" = 2 ] || fail "nodes hold $(shards 1), $(shards 2), $(shards 3) shards, want 2 each (small is inline)"
+echo "ok: writes through any node read back on every node; shards on all three"
 
-code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((BASE + 2))/_node/v1/shard?disk=$WORK/n2/d1&id=1" -H "Authorization: Node bad")
+OBJELITH_ENDPOINT=$(ep 1) "$BIN" admin user-add alice alicekey alicesecret1 readonly > /dev/null || fail "user-add"
+expect 200 "$(as alicekey:alicesecret1 "$(ep 3)/bkt/small")" "alice reads through node 3"
+expect 403 "$(as alicekey:alicesecret1 -T "$WORK/small" "$(ep 2)/bkt/alice")" "alice writes through node 2"
+echo "ok: a user added on node 1 works on nodes 2 and 3"
+
+code=$(curl -s -o /dev/null -w '%{http_code}' "$(ep 2)/_node/v1/shard?disk=$WORK/n2/d1&id=1" -H "Authorization: Node bad")
 expect 403 "$code" "a request with a wrong node key"
 echo "ok: a wrong node key is refused"
 
-kill -9 "${PIDS[3]}"; wait "${PIDS[3]}" 2>/dev/null
-same big "$WORK/big" || fail "big reads back wrong with node 3 down"
-expect 200 "$(s3 -T "$WORK/big" "$EP/bkt/later")" "PUT with node 3 down"
-same later "$WORK/big" || fail "later reads back wrong"
-echo "ok: reads and writes go on with a node down"
+kill -9 "${PIDS[$L]}"; wait "${PIDS[$L]}" 2>/dev/null
+mapfile -t REST < <(printf '%s\n' 1 2 3 | rg -v "^$L$")
+N=$(leader "${REST[@]}"); [ -n "$N" ] || fail "no new leader after node $L died"
+same "${REST[0]}" big "$WORK/big" || fail "big reads back wrong with node $L down"
+expect 200 "$(s3 -T "$WORK/big" "$(ep "${REST[0]}")/bkt/later")" "PUT through node ${REST[0]} with node $L down"
+expect 200 "$(s3 -T "$WORK/small" "$(ep "${REST[1]}")/bkt/later-small")" "PUT through node ${REST[1]} with node $L down"
+same "${REST[1]}" later "$WORK/big" || fail "later reads back wrong"
+echo "ok: node $N leads after node $L died; reads and writes go on"
 
-start 3
-sleep 11 # node 1 retries an unreachable disk after 10 s
-same later "$WORK/big" || fail "later reads back wrong after node 3 returned"
-for _ in $(seq 50); do [ "$(shards 3)" = 4 ] && break; sleep 0.2; done
-[ "$(shards 3)" = 4 ] || fail "node 3 holds $(shards 3) shards after healing, want 4"
-echo "ok: reads heal the shards a node missed"
+start "$L"
+for _ in $(seq 50); do same "$L" later-small "$WORK/small" && break; sleep 0.2; done
+same "$L" later-small "$WORK/small" || fail "node $L did not catch up"
+same "$L" later "$WORK/big" || fail "later reads back wrong on node $L"
+for _ in $(seq 100); do [ "$(shards "$L")" = 4 ] && break; sleep 0.2; done
+[ "$(shards "$L")" = 4 ] || fail "node $L holds $(shards "$L") shards after healing, want 4"
+echo "ok: node $L caught up and its missed shards were rebuilt"

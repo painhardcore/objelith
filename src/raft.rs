@@ -11,12 +11,10 @@
 //! [`Raft::compact`]; a follower that falls behind them is listed in `snapshots`, for the
 //! driver to copy the whole state to it.
 
-// Nothing drives this yet; the cluster driver that wires it into the store comes next.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 
 pub type Id = usize;
 
@@ -30,7 +28,7 @@ const WINDOW: u64 = 256;
 /// Bytes of entry data in one append message, unless a single entry is larger.
 const MAX_SEND: usize = 8 << 20;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub term: u64,
     pub index: u64,
@@ -38,7 +36,7 @@ pub struct Entry {
     pub data: Bytes,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
     Vote { term: u64, last_index: u64, last_term: u64 },
     VoteReply { term: u64, granted: bool },
@@ -57,7 +55,7 @@ impl Msg {
 }
 
 /// What must be durable before a node votes or acknowledges.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HardState {
     pub term: u64,
     pub vote: Option<Id>,
@@ -137,6 +135,7 @@ impl Raft {
         r
     }
 
+    #[cfg(test)]
     pub fn term(&self) -> u64 {
         self.hard.term
     }
@@ -154,6 +153,12 @@ impl Raft {
     }
 
     /// The term of entry `index`, if the log still holds it (or it is the last compacted one).
+    /// What a read must wait for, on the leader: its commit index, once it has committed an
+    /// entry of its own term, so it knows every committed entry. `None` on other nodes.
+    pub fn read_index(&self) -> Option<u64> {
+        (self.is_leader() && self.term_at(self.commit) == Some(self.hard.term)).then_some(self.commit)
+    }
+
     fn term_at(&self, index: u64) -> Option<u64> {
         if index + 1 == self.first {
             return Some(self.first_term);
@@ -298,6 +303,10 @@ impl Raft {
         let n = sorted[self.quorum() - 1];
         if n > self.commit && self.term_at(n) == Some(self.hard.term) {
             self.commit = n;
+            // Followers apply, and answer reads, as soon as they hear of it.
+            for p in self.peers() {
+                self.send_append(p, true);
+            }
         }
     }
 
@@ -432,6 +441,7 @@ impl Raft {
     }
 
     /// The driver copied this leader's state, through entry `index`, to follower `p`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the driver doesn't transfer snapshots yet"))]
     pub fn snapshot_sent(&mut self, p: Id, index: u64) {
         if let Role::Leader { next, matched } = &mut self.role {
             matched[p] = matched[p].max(index);
@@ -440,6 +450,7 @@ impl Raft {
     }
 
     /// This follower's state was replaced by a snapshot through entry `index` (in `term`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the driver doesn't transfer snapshots yet"))]
     pub fn restore(&mut self, index: u64, term: u64) {
         self.log.clear();
         (self.first, self.first_term) = (index + 1, term);

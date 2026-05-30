@@ -224,7 +224,9 @@ pub async fn run(store: Store) {
     let every = Duration::from_millis((*DAY / 10).clamp(1000, 3_600_000) as u64);
     loop {
         tokio::time::sleep(every).await;
-        if let Err(e) = apply_all(&store).await {
+        if store.leads()
+            && let Err(e) = apply_all(&store).await
+        {
             eprintln!("objelith: lifecycle: {e:?}");
         }
     }

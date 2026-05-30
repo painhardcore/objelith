@@ -1,0 +1,592 @@
+//! The cluster driver: runs a node's Raft core (`raft.rs`) so that every node applies the same
+//! metadata log. A Raft entry carries one batch of the store's log records (ops, and the bodies
+//! of small objects), with the node that proposed it. Every node applies committed entries
+//! through the store's [`Applier`], which is deterministic, so the proposing node takes its
+//! results from its own apply. A node that does not lead forwards its batches to the leader.
+//!
+//! The Raft log and hard state live in `<first local disk>/raft/`. The store's own log records
+//! which entry it applied last (`Op::Applied`), so a restarted node continues after it.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::{Duration, Instant},
+};
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Request, Response, StatusCode, body::Incoming};
+use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+
+use crate::{
+    checksum::Crc32c,
+    cluster::{Node, reply},
+    raft::{Entry, HardState, Id, Msg, Raft},
+    s3::{Body, S3Error},
+    store::{self, Applier, Pending},
+};
+
+const TICK: Duration = Duration::from_millis(100);
+/// How long a batch may wait for its entry to commit before the writes fail with an unknown
+/// outcome.
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_OPS: usize = 1024;
+const MAX_BYTES: usize = 16 << 20;
+/// Bytes of applied entries kept for followers that fall behind; compaction keeps half.
+const KEEP_BYTES: usize = 64 << 20;
+/// How often a node with nothing to do makes what it applied durable.
+const IDLE: Duration = Duration::from_secs(1);
+
+pub enum Input {
+    Job(Pending),
+    Tick,
+    Msg(Id, Msg),
+    /// A follower's batch, for the leader to propose; the reply says whether it did.
+    Propose(Vec<u8>, oneshot::Sender<bool>),
+    /// The leader refused a forwarded batch, or could not be reached: it will never commit.
+    Refused(u64),
+    /// A read, to answer once this node has applied what the leader had committed.
+    ReadIndex(oneshot::Sender<Result<(), S3Error>>),
+    /// The leader's answer to this node's read index request.
+    LeaderIndex(Option<u64>),
+    /// Another node asks this one, as leader, for its read index.
+    AskIndex(oneshot::Sender<Option<u64>>),
+}
+
+/// A Raft entry's data: a batch of log records, each with the length of the op it ends in.
+#[derive(Serialize, Deserialize)]
+struct Batch {
+    origin: u32,
+    id: u64,
+    records: Vec<(u32, Vec<u8>)>,
+}
+
+fn no_leader() -> S3Error {
+    S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "the cluster has no leader at the moment; retry")
+}
+
+/// Starts the driver of `node`, which takes the store's jobs from `queue` and its messages from
+/// the other nodes; `tx` feeds `queue`. Sets `leads` while this node leads.
+pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc::Receiver<Input>, leads: Arc<AtomicBool>) -> io::Result<()> {
+    let dir = (0..ap.disks.len()).find_map(|d| ap.disks.local(d)).expect("a node has a local disk").join("raft");
+    fs::create_dir_all(&dir)?;
+    let (log, hard, entries) = Log::open(&dir)?;
+    let (applied, applied_term) = ap.raft_applied().map_err(|e| io::Error::other(e.message))?;
+    let entries: Vec<Entry> = entries.into_iter().filter(|e| e.index > applied).collect();
+    if entries.first().is_some_and(|e| e.index != applied + 1) {
+        return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
+    }
+    let seed = uuid::Uuid::new_v4().as_u128() as u64;
+    let raft = Raft::new(node.id, node.peers.len(), hard, applied, applied_term, entries, seed);
+    let rt = tokio::runtime::Handle::current();
+    let mut outboxes = Vec::new();
+    for (id, peer) in node.peers.iter().enumerate() {
+        outboxes.push(peer.as_ref().map(|p| {
+            let (out, rx) = tokio::sync::mpsc::channel(1024);
+            rt.spawn(send_loop(p.clone(), node.id, id, rx));
+            out
+        }));
+    }
+    node.raft.set(tx.clone()).map_err(|_| io::Error::other("the Raft driver started twice"))?;
+    let ticker = tx.clone();
+    std::thread::Builder::new().name("raft-tick".into()).spawn(move || {
+        while ticker.send(Input::Tick).is_ok() {
+            std::thread::sleep(TICK);
+        }
+    })?;
+    let driver = Driver { raft, log, ap, node, outboxes, inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), behind: HashSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
+    Ok(())
+}
+
+/// Sends a peer this node's messages, in order, as many per request as are waiting. A message
+/// that cannot be sent is dropped: Raft sends again what matters.
+async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, to: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>) {
+    let mut down = false;
+    while let Some(first) = rx.recv().await {
+        let mut msgs = vec![first];
+        while msgs.len() < 64
+            && let Ok(m) = rx.try_recv()
+        {
+            msgs.push(m);
+        }
+        let body = postcard::to_allocvec(&msgs).expect("messages serialize");
+        let mut h = HeaderMap::new();
+        h.insert("x-objelith-node", from.into());
+        let res = tokio::time::timeout(Duration::from_secs(2), peer.post("/_node/v1/raft", h, body)).await;
+        let err = match res {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("timed out".to_owned()),
+        };
+        match err {
+            Some(e) if !down => {
+                eprintln!("objelith: node {to} ({}) is unreachable: {e}", peer.base);
+                down = true;
+            }
+            None if down => {
+                eprintln!("objelith: node {to} ({}) is back", peer.base);
+                down = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Answers the other nodes' Raft requests: `/_node/v1/raft` delivers messages, with the sender
+/// in `x-objelith-node`; `/_node/v1/propose` asks the leader to propose a batch, and
+/// `/_node/v1/read-index` for its read index (as decimal text).
+pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<Body>> {
+    let Some(raft) = node.raft.get().cloned() else { return Ok(reply(StatusCode::SERVICE_UNAVAILABLE, "the Raft driver is not running")) };
+    let path = req.uri().path().to_owned();
+    let from = req.headers().get("x-objelith-node").and_then(|v| v.to_str().ok()?.parse::<Id>().ok());
+    let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    let stopped = || io::Error::other("the Raft driver stopped");
+    if path == "/_node/v1/raft" {
+        let from = from.filter(|&f| f < node.peers.len() && f != node.id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad x-objelith-node"))?;
+        let msgs: Vec<Msg> = postcard::from_bytes(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        for m in msgs {
+            raft.send(Input::Msg(from, m)).map_err(|_| stopped())?;
+        }
+        return Ok(reply(StatusCode::NO_CONTENT, ""));
+    }
+    if path == "/_node/v1/read-index" {
+        let (tx, rx) = oneshot::channel();
+        raft.send(Input::AskIndex(tx)).map_err(|_| stopped())?;
+        return Ok(match rx.await {
+            Ok(Some(i)) => reply(StatusCode::OK, i.to_string()),
+            _ => reply(StatusCode::SERVICE_UNAVAILABLE, "not the leader"),
+        });
+    }
+    let (tx, rx) = oneshot::channel();
+    raft.send(Input::Propose(body.to_vec(), tx)).map_err(|_| stopped())?;
+    Ok(match rx.await {
+        Ok(true) => reply(StatusCode::OK, ""),
+        _ => reply(StatusCode::SERVICE_UNAVAILABLE, "not the leader"),
+    })
+}
+
+struct Driver {
+    raft: Raft,
+    log: Log,
+    ap: Applier,
+    node: Arc<Node>,
+    /// Per node, the queue of its outgoing messages; `None` for this one.
+    outboxes: Vec<Option<tokio::sync::mpsc::Sender<Msg>>>,
+    /// This node's batches, proposed or forwarded, waiting for their entry: by batch id.
+    inflight: HashMap<u64, (Instant, Vec<Pending>)>,
+    next_batch: u64,
+    /// Applied entries still in the log, oldest first, with their sizes.
+    kept: VecDeque<(u64, usize)>,
+    /// Followers reported as behind the log, so the report isn't repeated.
+    behind: HashSet<Id>,
+    applied: u64,
+    /// Reads waiting for a read index request to start, and those whose request is out.
+    reads: Vec<oneshot::Sender<Result<(), S3Error>>>,
+    asked: Option<Vec<oneshot::Sender<Result<(), S3Error>>>>,
+    /// Reads waiting for this node to apply through an index.
+    catching_up: Vec<(u64, oneshot::Sender<Result<(), S3Error>>)>,
+    tx: mpsc::Sender<Input>,
+    rt: tokio::runtime::Handle,
+    leads: Arc<AtomicBool>,
+}
+
+impl Driver {
+    fn run(mut self, queue: mpsc::Receiver<Input>) {
+        loop {
+            let first = match queue.recv_timeout(IDLE) {
+                Ok(i) => i,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(e) = self.ap.idle() {
+                        return eprintln!("objelith: writes stop until restart: {e}");
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            let (mut jobs, mut local) = (Vec::new(), Vec::new());
+            let mut input = Some(first);
+            while let Some(i) = input.take() {
+                match i {
+                    Input::Tick => {
+                        self.raft.tick();
+                        self.expire();
+                    }
+                    Input::Msg(from, m) => self.raft.step(from, m),
+                    Input::Job(j) if j.local => local.push(j),
+                    Input::Job(j) => jobs.push(j),
+                    Input::Propose(data, reply) => {
+                        let _ = reply.send(self.raft.propose(Bytes::from(data)).is_some());
+                    }
+                    Input::Refused(id) => {
+                        if let Some((_, jobs)) = self.inflight.remove(&id) {
+                            jobs.into_iter().for_each(|j| j.reply(Err(no_leader())));
+                        }
+                    }
+                    Input::ReadIndex(r) => self.reads.push(r),
+                    Input::AskIndex(r) => {
+                        let _ = r.send(self.raft.read_index()); // the asker may be gone
+                    }
+                    Input::LeaderIndex(index) => {
+                        let asked = self.asked.take().unwrap_or_default();
+                        match index {
+                            Some(i) => self.catching_up.extend(asked.into_iter().map(|r| (i, r))),
+                            None => asked.into_iter().for_each(|r| drop(r.send(Err(no_leader())))),
+                        }
+                    }
+                }
+                if jobs.len() + local.len() < MAX_OPS {
+                    input = queue.try_recv().ok();
+                }
+            }
+            if !local.is_empty() {
+                let records: Vec<&[u8]> = local.iter().map(|j| j.record.as_slice()).collect();
+                let ops: Vec<&[u8]> = local.iter().map(Pending::op).collect();
+                // Not in the Raft log, so durable before the reply.
+                let outcome = self.ap.apply(&records, &ops, local.iter().any(|j| j.retire), true);
+                if let Some(e) = store::deliver(local, outcome) {
+                    return eprintln!("objelith: write failed, writes stop until restart: {e:?}");
+                }
+            }
+            if !jobs.is_empty() {
+                self.propose(jobs);
+            }
+            if let Err(e) = self.ready() {
+                return eprintln!("objelith: the metadata log failed, writes stop until restart: {e}");
+            }
+            self.serve_reads();
+        }
+    }
+
+    /// Answers reads this node has caught up for, and asks the leader for a read index for
+    /// those that wait, one request at a time.
+    // The leader answers without confirming it still leads, so a leader cut off from
+    // the others can serve stale reads until it notices; confirm with a heartbeat round if that
+    // matters.
+    fn serve_reads(&mut self) {
+        let applied = self.applied;
+        let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|(i, _)| *i <= applied);
+        self.catching_up = wait;
+        done.into_iter().for_each(|(_, r)| drop(r.send(Ok(()))));
+        if self.reads.is_empty() || self.asked.is_some() {
+            return;
+        }
+        if let Some(i) = self.raft.read_index() {
+            // The leader has applied all it committed: its reads go ahead.
+            self.catching_up.extend(std::mem::take(&mut self.reads).into_iter().map(|r| (i, r)));
+            return self.serve_reads();
+        }
+        let Some(peer) = self.raft.leader.and_then(|l| self.node.peers[l].clone()) else {
+            return std::mem::take(&mut self.reads).into_iter().for_each(|r| drop(r.send(Err(no_leader()))));
+        };
+        self.asked = Some(std::mem::take(&mut self.reads));
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let ask = async {
+                let res = peer.post("/_node/v1/read-index", HeaderMap::new(), Vec::new()).await.ok()?;
+                let body = res.into_body().collect().await.ok()?.to_bytes();
+                std::str::from_utf8(&body).ok()?.parse().ok()
+            };
+            let index = tokio::time::timeout(Duration::from_secs(2), ask).await.ok().flatten();
+            let _ = tx.send(Input::LeaderIndex(index));
+        });
+    }
+
+    /// Proposes `jobs`, or forwards them to the leader, in entries of bounded size.
+    fn propose(&mut self, mut jobs: Vec<Pending>) {
+        while !jobs.is_empty() {
+            let mut bytes = 0;
+            let n = jobs.iter().take_while(|j| {
+                bytes += j.record.len();
+                bytes <= MAX_BYTES
+            });
+            let n = n.count().clamp(1, MAX_OPS);
+            let batch: Vec<Pending> = jobs.drain(..n).collect();
+            let id = self.next_batch;
+            self.next_batch += 1;
+            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, j.record.clone())).collect() };
+            let data = postcard::to_allocvec(&data).expect("batches serialize");
+            match self.raft.leader {
+                Some(l) if l == self.node.id => {
+                    self.raft.propose(Bytes::from(data)).expect("the leader proposes");
+                }
+                Some(l) => {
+                    let (peer, tx) = (self.node.peers[l].clone().expect("the leader is another node"), self.tx.clone());
+                    self.rt.spawn(async move {
+                        // Unless the leader answered, the batch may still commit: it waits.
+                        let res = tokio::time::timeout(Duration::from_secs(5), peer.post("/_node/v1/propose", HeaderMap::new(), data)).await;
+                        let refused = match res {
+                            Ok(Err(e)) => matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::ConnectionRefused),
+                            _ => false,
+                        };
+                        if refused {
+                            let _ = tx.send(Input::Refused(id));
+                        }
+                    });
+                }
+                None => {
+                    batch.into_iter().for_each(|j| j.reply(Err(no_leader())));
+                    continue;
+                }
+            }
+            self.inflight.insert(id, (Instant::now(), batch));
+        }
+    }
+
+    /// Fails batches whose entry did not commit in time: they may still, so their outcome is
+    /// unknown.
+    fn expire(&mut self) {
+        let late: Vec<u64> = self.inflight.iter().filter(|(_, (at, _))| at.elapsed() > COMMIT_TIMEOUT).map(|(id, _)| *id).collect();
+        for id in late {
+            let (_, jobs) = self.inflight.remove(&id).expect("listed");
+            let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "the write did not commit in time; it may still").unknown_outcome();
+            jobs.into_iter().for_each(|j| j.reply(Err(e.clone())));
+        }
+    }
+
+    /// Does the Raft core's work until it has none: persist, send, apply.
+    fn ready(&mut self) -> io::Result<()> {
+        loop {
+            let rd = self.raft.ready();
+            if rd.hard.is_none() && rd.entries.is_empty() && rd.messages.is_empty() && rd.committed.is_empty() && rd.snapshots.is_empty() {
+                break;
+            }
+            // A leader's appends go out while it writes the same entries: it counts itself
+            // towards a quorum only once they are durable. Votes and replies wait.
+            let (appends, rest): (Vec<_>, Vec<_>) = rd.messages.into_iter().partition(|(_, m)| matches!(m, Msg::Append { .. }));
+            self.send(appends);
+            if let Some(h) = rd.hard {
+                self.log.save_hard(h)?;
+            }
+            if let Some(last) = rd.entries.last().map(|e| e.index) {
+                self.log.append(&rd.entries)?;
+                self.raft.persisted(last);
+            }
+            self.send(rest);
+            if !rd.committed.is_empty() {
+                self.apply(rd.committed)?;
+            }
+            for p in rd.snapshots {
+                // No snapshot transfer yet; copy a disk's metadata to the node by hand.
+                if self.behind.insert(p) {
+                    eprintln!("objelith: node {p} is behind the compacted Raft log and needs a copy of the metadata; snapshots are not supported yet");
+                }
+            }
+        }
+        self.leads.store(self.raft.is_leader(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn send(&self, msgs: Vec<(Id, Msg)>) {
+        for (to, m) in msgs {
+            // A full queue drops the message; Raft sends again what matters.
+            let _ = self.outboxes[to].as_ref().expect("messages go to other nodes").try_send(m);
+        }
+    }
+
+    /// Applies committed entries, and answers this node's batches among them.
+    fn apply(&mut self, committed: Vec<Entry>) -> io::Result<()> {
+        let mut batches = Vec::new();
+        for e in &committed {
+            if !e.data.is_empty() {
+                let b: Batch = postcard::from_bytes(&e.data).map_err(|err| io::Error::other(format!("entry {}: {err}", e.index)))?;
+                batches.push(b);
+            }
+        }
+        let last = committed.last().expect("entries to apply");
+        let (applied, applied_op) = store::applied_record(last.index, last.term);
+        let mut records: Vec<&[u8]> = Vec::new();
+        let mut ops: Vec<&[u8]> = Vec::new();
+        for b in &batches {
+            for (op_len, r) in &b.records {
+                records.push(r);
+                ops.push(&r[r.len() - *op_len as usize..]);
+            }
+        }
+        records.push(&applied);
+        ops.push(&applied[applied.len() - applied_op..]);
+        // The Raft log holds the entries until the store's log is synced.
+        let mut results = self.ap.apply(&records, &ops, false, false).map_err(|e| io::Error::other(e.message))?.into_iter();
+        for b in batches {
+            let mine: Vec<_> = results.by_ref().take(b.records.len()).collect();
+            if b.origin as usize == self.node.id
+                && let Some((_, jobs)) = self.inflight.remove(&b.id)
+            {
+                for (job, r) in jobs.into_iter().zip(mine) {
+                    job.reply(r);
+                }
+            }
+        }
+        for e in &committed {
+            self.kept.push_back((e.index, e.data.len()));
+        }
+        self.applied = last.index;
+        self.compact()
+    }
+
+    /// Drops the oldest applied entries once they pass `KEEP_BYTES`.
+    // A follower that falls further behind needs a snapshot, which isn't implemented.
+    fn compact(&mut self) -> io::Result<()> {
+        let total: usize = self.kept.iter().map(|k| k.1).sum();
+        if total <= KEEP_BYTES {
+            return Ok(());
+        }
+        let (mut dropped, mut through) = (0, 0);
+        while total - dropped > KEEP_BYTES / 2
+            && let Some((index, len)) = self.kept.pop_front()
+        {
+            (dropped, through) = (dropped + len, index);
+        }
+        // A restart replays the store's log, then re-applies the entries it lost.
+        self.ap.sync_logs().map_err(io::Error::other)?;
+        self.raft.compact(through);
+        self.log.compact(through)
+    }
+}
+
+/// The Raft log on disk: `log` holds entries as records of length (u32), CRC32C (u32) and the
+/// postcard-encoded entry, all little-endian; `hard` holds the hard state.
+struct Log {
+    dir: PathBuf,
+    file: File,
+    /// Where each entry starts, from the entry with index `first`.
+    starts: Vec<u64>,
+    first: u64,
+    end: u64,
+}
+
+fn crc(b: &[u8]) -> u32 {
+    let mut c = Crc32c::new();
+    c.update(b);
+    c.value()
+}
+
+impl Log {
+    /// Opens the log, dropping a torn or corrupt tail.
+    fn open(dir: &Path) -> io::Result<(Log, HardState, Vec<Entry>)> {
+        let hard = match fs::read(dir.join("hard")) {
+            Ok(b) => postcard::from_bytes(&b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}/hard: {e}", dir.display())))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => HardState::default(),
+            Err(e) => return Err(e),
+        };
+        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("log"))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        let (mut entries, mut starts, mut at) = (Vec::<Entry>::new(), Vec::new(), 0);
+        while let Some(head) = buf.get(at..at + 8) {
+            let len = u32::from_le_bytes(head[..4].try_into().expect("4 bytes")) as usize;
+            let Some(body) = buf.get(at + 8..at + 8 + len) else { break };
+            if crc(body) != u32::from_le_bytes(head[4..].try_into().expect("4 bytes")) {
+                break;
+            }
+            let Ok(e) = postcard::from_bytes::<Entry>(body) else { break };
+            if entries.last().is_some_and(|l| l.index + 1 != e.index) {
+                break;
+            }
+            starts.push(at as u64);
+            entries.push(e);
+            at += 8 + len;
+        }
+        if at < buf.len() {
+            eprintln!("objelith: {}/log: dropping {} bytes of torn or corrupt tail", dir.display(), buf.len() - at);
+            file.set_len(at as u64)?;
+            file.sync_all()?;
+        }
+        let first = entries.first().map_or(1, |e| e.index);
+        Ok((Log { dir: dir.to_owned(), file, starts, first, end: at as u64 }, hard, entries))
+    }
+
+    fn save_hard(&self, h: HardState) -> io::Result<()> {
+        let tmp = self.dir.join("hard.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(&postcard::to_allocvec(&h).expect("hard state serializes"))?;
+        f.sync_all()?;
+        fs::rename(&tmp, self.dir.join("hard"))?;
+        File::open(&self.dir)?.sync_all()
+    }
+
+    /// Appends entries durably; one at an index the log holds replaces it and all after it.
+    fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
+        let from = entries[0].index;
+        if self.starts.is_empty() {
+            self.first = from;
+        }
+        let keep = from.saturating_sub(self.first) as usize;
+        if keep < self.starts.len() {
+            self.end = self.starts[keep];
+            self.starts.truncate(keep);
+            self.file.set_len(self.end)?;
+        }
+        let mut buf = Vec::new();
+        for e in entries {
+            let body = postcard::to_allocvec(e).expect("entries serialize");
+            self.starts.push(self.end + buf.len() as u64);
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&crc(&body).to_le_bytes());
+            buf.extend_from_slice(&body);
+        }
+        std::os::unix::fs::FileExt::write_all_at(&self.file, &buf, self.end)?;
+        self.end += buf.len() as u64;
+        self.file.sync_data()
+    }
+
+    /// Drops entries through `index`, rewriting the file.
+    fn compact(&mut self, index: u64) -> io::Result<()> {
+        let drop = (index + 1).saturating_sub(self.first).min(self.starts.len() as u64) as usize;
+        if drop == 0 {
+            return Ok(());
+        }
+        let cut = self.starts.get(drop).copied().unwrap_or(self.end);
+        let mut rest = vec![0; (self.end - cut) as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut rest, cut)?;
+        let tmp = self.dir.join("log.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(&rest)?;
+        f.sync_all()?;
+        fs::rename(&tmp, self.dir.join("log"))?;
+        File::open(&self.dir)?.sync_all()?;
+        self.file = OpenOptions::new().read(true).write(true).open(self.dir.join("log"))?;
+        self.starts = self.starts[drop..].iter().map(|s| s - cut).collect();
+        self.first += drop as u64;
+        self.end -= cut;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_survives_reopen_overwrite_and_compaction() {
+        let dir = std::env::temp_dir().join(format!("objelith-raftlog-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let e = |index: u64, term: u64| Entry { term, index, data: Bytes::from(vec![index as u8; 100]) };
+        let (mut log, hard, entries) = Log::open(&dir).unwrap();
+        assert_eq!((hard, entries.len()), (HardState::default(), 0));
+        log.append(&[e(1, 1), e(2, 1), e(3, 1)]).unwrap();
+        log.append(&[e(3, 2), e(4, 2)]).unwrap();
+        log.save_hard(HardState { term: 2, vote: Some(1) }).unwrap();
+        drop(log);
+        let (mut log, hard, entries) = Log::open(&dir).unwrap();
+        assert_eq!(hard, HardState { term: 2, vote: Some(1) });
+        assert_eq!(entries, vec![e(1, 1), e(2, 1), e(3, 2), e(4, 2)]);
+        log.compact(2).unwrap();
+        log.append(&[e(5, 2)]).unwrap();
+        drop(log);
+        // A torn tail is dropped.
+        let mut f = OpenOptions::new().append(true).open(dir.join("log")).unwrap();
+        f.write_all(&[9, 0, 0, 0, 1]).unwrap();
+        let (_, _, entries) = Log::open(&dir).unwrap();
+        assert_eq!(entries, vec![e(3, 2), e(4, 2), e(5, 2)]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
