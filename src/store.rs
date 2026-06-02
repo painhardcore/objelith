@@ -465,7 +465,7 @@ impl Replica {
 
 /// Replaces `to`'s metadata with a copy of `from`'s. Neither may be open. The database goes
 /// last, so a crash midway leaves `to` looking empty, and it is copied again.
-fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
     match fs::remove_file(to.join("meta.redb")) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -635,6 +635,9 @@ impl Store {
     /// Opens the store, as one node of `cluster` if given: its metadata log then goes through
     /// Raft, and writes on any node reach every node.
     pub fn open_in(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>) -> Result<Store, Box<dyn Error>> {
+        if cluster.is_some() {
+            crate::consensus::install_snapshot(&disks)?;
+        }
         // Every disk's log continues in a segment with the same id.
         let mut next = 1;
         let local = |d: usize| disks.local(d).expect("only local disks hold metadata");
@@ -1980,6 +1983,13 @@ impl Applier {
         self.disks.check_quorum().map_err(|e| e.to_string())?;
         (self.last_checkpoint, self.dirty) = (Instant::now(), false);
         Ok(())
+    }
+
+    /// Makes everything applied so far durable, metadata included. An error means writes must
+    /// stop.
+    pub(crate) fn checkpoint(&mut self) -> Result<(), String> {
+        self.dirty = true;
+        self.idle()
     }
 
     /// Makes every record logged so far durable. An error means writes must stop.

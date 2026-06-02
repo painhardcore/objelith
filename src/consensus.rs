@@ -6,9 +6,13 @@
 //!
 //! The Raft log and hard state live in `<first local disk>/raft/`. The store's own log records
 //! which entry it applied last (`Op::Applied`), so a restarted node continues after it.
+//!
+//! A follower that falls behind the log the leader keeps gets a snapshot: a copy of the
+//! leader's metadata (`meta.redb` and `segments/`). It saves it as `raft/snapshot/` and restarts
+//! itself; at startup, [`install_snapshot`] puts it on every local disk.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -40,8 +44,10 @@ const TICK: Duration = Duration::from_millis(100);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPS: usize = 1024;
 const MAX_BYTES: usize = 16 << 20;
-/// Bytes of applied entries kept for followers that fall behind; compaction keeps half.
-const KEEP_BYTES: usize = 64 << 20;
+/// Default MiB of applied entries kept for followers that fall behind
+/// (`OBJELITH_RAFT_KEEP_MIB`); compaction keeps half.
+const KEEP_MIB: usize = 64;
+const SNAPSHOT_RETRY: Duration = Duration::from_secs(10);
 /// How often a node with nothing to do makes what it applied durable.
 const IDLE: Duration = Duration::from_secs(1);
 
@@ -59,6 +65,8 @@ pub enum Input {
     LeaderIndex(Option<u64>),
     /// Another node asks this one, as leader, for its read index.
     AskIndex(oneshot::Sender<Option<u64>>),
+    /// A snapshot transfer to a node ended: through which entry, if it succeeded.
+    SnapshotSent(Id, Option<u64>),
 }
 
 /// A Raft entry's data: a batch of log records, each with the length of the op it ends in.
@@ -84,17 +92,21 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     if entries.first().is_some_and(|e| e.index != applied + 1) {
         return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
     }
+    let keep = std::env::var("OBJELITH_RAFT_KEEP_MIB").ok().map(|v| v.parse::<usize>()).transpose().map_err(|e| io::Error::other(format!("OBJELITH_RAFT_KEEP_MIB: {e}")))?.unwrap_or(KEEP_MIB) << 20;
     let seed = uuid::Uuid::new_v4().as_u128() as u64;
     let raft = Raft::new(node.id, node.peers.len(), hard, applied, applied_term, entries, seed);
     let rt = tokio::runtime::Handle::current();
-    let mut outboxes = Vec::new();
-    for (id, peer) in node.peers.iter().enumerate() {
-        outboxes.push(peer.as_ref().map(|p| {
-            let (out, rx) = tokio::sync::mpsc::channel(1024);
-            rt.spawn(send_loop(p.clone(), node.id, id, rx));
-            out
-        }));
-    }
+    let outboxes = node
+        .peers
+        .iter()
+        .map(|peer| {
+            peer.as_ref().map(|p| {
+                let (out, rx) = tokio::sync::mpsc::channel(1024);
+                rt.spawn(send_loop(p.clone(), node.id, rx));
+                out
+            })
+        })
+        .collect();
     node.raft.set(tx.clone()).map_err(|_| io::Error::other("the Raft driver started twice"))?;
     let ticker = tx.clone();
     std::thread::Builder::new().name("raft-tick".into()).spawn(move || {
@@ -102,14 +114,14 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             std::thread::sleep(TICK);
         }
     })?;
-    let driver = Driver { raft, log, ap, node, outboxes, inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), behind: HashSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    let driver = Driver { raft, log, ap, node, outboxes, inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
 
 /// Sends a peer this node's messages, in order, as many per request as are waiting. A message
 /// that cannot be sent is dropped: Raft sends again what matters.
-async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, to: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>) {
+async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>) {
     let mut down = false;
     while let Some(first) = rx.recv().await {
         let mut msgs = vec![first];
@@ -127,13 +139,14 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, to: Id, mut rx: to
             Ok(Err(e)) => Some(e.to_string()),
             Err(_) => Some("timed out".to_owned()),
         };
+        peer.reachable.store(err.is_none(), Ordering::Relaxed);
         match err {
             Some(e) if !down => {
-                eprintln!("objelith: node {to} ({}) is unreachable: {e}", peer.base);
+                eprintln!("objelith: node {} is unreachable: {e}", peer.base);
                 down = true;
             }
             None if down => {
-                eprintln!("objelith: node {to} ({}) is back", peer.base);
+                eprintln!("objelith: node {} is back", peer.base);
                 down = false;
             }
             _ => {}
@@ -148,8 +161,23 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
     let Some(raft) = node.raft.get().cloned() else { return Ok(reply(StatusCode::SERVICE_UNAVAILABLE, "the Raft driver is not running")) };
     let path = req.uri().path().to_owned();
     let from = req.headers().get("x-objelith-node").and_then(|v| v.to_str().ok()?.parse::<Id>().ok());
-    let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
     let stopped = || io::Error::other("the Raft driver stopped");
+    if path == "/_node/v1/snapshot" {
+        let dir = node.local.first().expect("a node has a local disk").join("raft");
+        receive_snapshot(&dir, req.into_body()).await?;
+        eprintln!("objelith: received a metadata snapshot; restarting to install it");
+        // Restart in place once the leader has the answer: the same program and arguments.
+        tokio::spawn(async {
+            use std::os::unix::process::CommandExt;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let exe = std::env::current_exe();
+            let err = exe.map_or_else(|e| e, |exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec());
+            eprintln!("objelith: cannot restart: {err}");
+            std::process::exit(1);
+        });
+        return Ok(reply(StatusCode::OK, ""));
+    }
+    let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
     if path == "/_node/v1/raft" {
         let from = from.filter(|&f| f < node.peers.len() && f != node.id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad x-objelith-node"))?;
         let msgs: Vec<Msg> = postcard::from_bytes(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -174,6 +202,116 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
     })
 }
 
+/// Sends a snapshot directory's files as records of name length (u16), name, data length (u64)
+/// and data, little-endian, then an empty chunk to end the stream.
+async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Bytes>) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let gone = || io::Error::other("the snapshot upload ended early");
+    let mut names = vec!["meta.redb".to_owned()];
+    for e in fs::read_dir(dir.join("segments"))? {
+        names.push(format!("segments/{}", e?.file_name().to_string_lossy()));
+    }
+    for name in names {
+        let mut f = tokio::fs::File::open(dir.join(&name)).await?;
+        let len = f.metadata().await?.len();
+        let mut head = Vec::new();
+        head.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        head.extend_from_slice(name.as_bytes());
+        head.extend_from_slice(&len.to_le_bytes());
+        out.send(Bytes::from(head)).await.map_err(|_| gone())?;
+        let mut left = len;
+        while left > 0 {
+            let mut buf = vec![0; left.min(1 << 20) as usize];
+            f.read_exact(&mut buf).await?;
+            left -= buf.len() as u64;
+            out.send(Bytes::from(buf)).await.map_err(|_| gone())?;
+        }
+    }
+    out.send(Bytes::new()).await.map_err(|_| gone())
+}
+
+/// Receives a snapshot `stream_dir` sent into `<raft dir>/snapshot/`, durably.
+async fn receive_snapshot(raft: &Path, body: Incoming) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let tmp = raft.join("snapshot.tmp");
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+    tokio::fs::create_dir_all(tmp.join("segments")).await?;
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, format!("snapshot: {m}"));
+    let (mut body, mut buf) = (body, Vec::<u8>::new());
+    // The file being written and the bytes it still needs.
+    let mut file: Option<(tokio::fs::File, u64)> = None;
+    let mut done = false;
+    while !done {
+        match body.frame().await {
+            Some(f) => {
+                if let Ok(d) = f.map_err(io::Error::other)?.into_data() {
+                    buf.extend_from_slice(&d);
+                }
+            }
+            None => done = true,
+        }
+        loop {
+            match &mut file {
+                Some((f, left)) => {
+                    let n = (*left).min(buf.len() as u64) as usize;
+                    f.write_all(&buf[..n]).await?;
+                    buf.drain(..n);
+                    *left -= n as u64;
+                    if *left > 0 {
+                        break;
+                    }
+                    f.sync_all().await?;
+                    file = None;
+                }
+                None => {
+                    let Some(name_len) = buf.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize) else { break };
+                    let Some(len) = buf.get(2 + name_len..10 + name_len).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes"))) else { break };
+                    let name = std::str::from_utf8(&buf[2..2 + name_len]).map_err(|_| bad("bad file name"))?.to_owned();
+                    let ok = name == "meta.redb" || name.strip_prefix("segments/").is_some_and(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.'));
+                    if !ok {
+                        return Err(bad(&format!("unexpected file {name}")));
+                    }
+                    buf.drain(..10 + name_len);
+                    file = Some((tokio::fs::File::create(tmp.join(&name)).await?, len));
+                }
+            }
+        }
+    }
+    if file.is_some() || !buf.is_empty() || tokio::fs::metadata(tmp.join("meta.redb")).await.is_err() {
+        return Err(bad("incomplete"));
+    }
+    tokio::fs::File::open(tmp.join("segments")).await?.sync_all().await?;
+    let dest = raft.join("snapshot");
+    let _ = tokio::fs::remove_dir_all(&dest).await;
+    tokio::fs::rename(&tmp, &dest).await?;
+    tokio::fs::File::open(raft).await?.sync_all().await
+}
+
+/// Installs a snapshot this node received before it restarted: copies it to every local disk,
+/// then drops the Raft log, which the snapshot replaces.
+pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
+    let Some(first) = (0..disks.len()).find_map(|d| disks.local(d)) else { return Ok(()) };
+    let raft = first.join("raft");
+    let snap = raft.join("snapshot");
+    if !snap.exists() {
+        return Ok(());
+    }
+    for d in (0..disks.len()).filter(|&d| disks.is_online(d)) {
+        if let Some(dir) = disks.local(d) {
+            store::copy_meta(&snap, dir)?;
+        }
+    }
+    match fs::remove_file(raft.join("log")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    // Only now: a crash before this point installs the snapshot again at the next start.
+    fs::remove_dir_all(&snap)?;
+    File::open(&raft)?.sync_all()?;
+    eprintln!("objelith: installed the metadata snapshot from the leader");
+    Ok(())
+}
+
 struct Driver {
     raft: Raft,
     log: Log,
@@ -186,8 +324,11 @@ struct Driver {
     next_batch: u64,
     /// Applied entries still in the log, oldest first, with their sizes.
     kept: VecDeque<(u64, usize)>,
-    /// Followers reported as behind the log, so the report isn't repeated.
-    behind: HashSet<Id>,
+    /// Bytes of applied entries to keep.
+    keep: usize,
+    dir: PathBuf,
+    /// Snapshot transfers per follower: `None` while one runs, else when the last one failed.
+    snapshots: HashMap<Id, Option<Instant>>,
     applied: u64,
     /// Reads waiting for a read index request to start, and those whose request is out.
     reads: Vec<oneshot::Sender<Result<(), S3Error>>>,
@@ -235,6 +376,16 @@ impl Driver {
                     Input::AskIndex(r) => {
                         let _ = r.send(self.raft.read_index()); // the asker may be gone
                     }
+                    Input::SnapshotSent(p, through) => match through {
+                        Some(index) => {
+                            eprintln!("objelith: sent node {} a metadata snapshot through entry {index}", self.base(p));
+                            self.raft.snapshot_sent(p, index);
+                            self.snapshots.remove(&p);
+                        }
+                        None => {
+                            self.snapshots.insert(p, Some(Instant::now()));
+                        }
+                    },
                     Input::LeaderIndex(index) => {
                         let asked = self.asked.take().unwrap_or_default();
                         match index {
@@ -375,14 +526,51 @@ impl Driver {
                 self.apply(rd.committed)?;
             }
             for p in rd.snapshots {
-                // No snapshot transfer yet; copy a disk's metadata to the node by hand.
-                if self.behind.insert(p) {
-                    eprintln!("objelith: node {p} is behind the compacted Raft log and needs a copy of the metadata; snapshots are not supported yet");
+                let reachable = self.node.peers[p].as_ref().is_some_and(|n| n.reachable.load(Ordering::Relaxed));
+                match self.snapshots.get(&p) {
+                    _ if !reachable => {}
+                    Some(None) => {}
+                    Some(Some(failed)) if failed.elapsed() < SNAPSHOT_RETRY => {}
+                    _ => self.send_snapshot(p)?,
                 }
             }
         }
         self.leads.store(self.raft.is_leader(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Copies this node's metadata, as of the last applied entry, and sends it to node `p`.
+    // Writes wait while the metadata is copied locally; copy in the background with
+    // redb's savepoints if that pause gets long.
+    fn send_snapshot(&mut self, p: Id) -> io::Result<()> {
+        self.ap.checkpoint().map_err(io::Error::other)?;
+        let (index, _) = self.ap.raft_applied().map_err(|e| io::Error::other(e.message))?;
+        let disks = &self.ap.disks;
+        let src = (0..disks.len()).filter(|&d| disks.is_online(d)).find_map(|d| disks.local(d)).ok_or_else(|| io::Error::other("no local disk is online"))?;
+        let dir = self.dir.join(format!("snapshot-{p}"));
+        let _ = fs::remove_dir_all(&dir); // a leftover from an earlier transfer, if any
+        store::copy_meta(src, &dir)?;
+        eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot through entry {index}", self.base(p));
+        self.snapshots.insert(p, None);
+        let (peer, tx) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone());
+        self.rt.spawn(async move {
+            let (chunks, rx) = tokio::sync::mpsc::channel(4);
+            let (read, sent) = tokio::join!(stream_dir(&dir, chunks), peer.post_stream("/_node/v1/snapshot", rx));
+            let ok = match read.and(sent) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("objelith: cannot send node {} a snapshot: {e}", peer.base);
+                    false
+                }
+            };
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            let _ = tx.send(Input::SnapshotSent(p, ok.then_some(index))); // the driver may have stopped
+        });
+        Ok(())
+    }
+
+    fn base(&self, p: Id) -> &str {
+        self.node.peers[p].as_ref().map_or("(this node)", |n| n.base.as_str())
     }
 
     fn send(&self, msgs: Vec<(Id, Msg)>) {
@@ -432,15 +620,13 @@ impl Driver {
         self.compact()
     }
 
-    /// Drops the oldest applied entries once they pass `KEEP_BYTES`.
-    // A follower that falls further behind needs a snapshot, which isn't implemented.
     fn compact(&mut self) -> io::Result<()> {
         let total: usize = self.kept.iter().map(|k| k.1).sum();
-        if total <= KEEP_BYTES {
+        if total <= self.keep {
             return Ok(());
         }
         let (mut dropped, mut through) = (0, 0);
-        while total - dropped > KEEP_BYTES / 2
+        while total - dropped > self.keep / 2
             && let Some((index, len)) = self.kept.pop_front()
         {
             (dropped, through) = (dropped + len, index);
@@ -516,8 +702,11 @@ impl Log {
     /// Appends entries durably; one at an index the log holds replaces it and all after it.
     fn append(&mut self, entries: &[Entry]) -> io::Result<()> {
         let from = entries[0].index;
-        if self.starts.is_empty() {
-            self.first = from;
+        if self.starts.is_empty() || from > self.first + self.starts.len() as u64 {
+            // Nothing to continue: a fresh log, or one a snapshot left behind.
+            self.file.set_len(0)?;
+            (self.first, self.end) = (from, 0);
+            self.starts.clear();
         }
         let keep = from.saturating_sub(self.first) as usize;
         if keep < self.starts.len() {

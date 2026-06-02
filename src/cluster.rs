@@ -99,7 +99,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str) -> Result<Ve
         let node = match nodes.iter().find(|n| n.base == base) {
             Some(n) => n.clone(),
             None => {
-                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()) });
+                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()), reachable: true.into() });
                 nodes.push(n.clone());
                 n
             }
@@ -113,7 +113,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str) -> Result<Ve
 }
 
 pub struct Node {
-    local: Vec<PathBuf>,
+    pub local: Vec<PathBuf>,
     key: String,
     /// The set id every node derives from the same endpoint list; `None` with no remote disks.
     pub set: Option<String>,
@@ -165,6 +165,8 @@ pub struct Peer {
     set: String,
     /// Idle connections.
     pool: Mutex<Vec<SendRequest<Body>>>,
+    /// Whether the last Raft message to the node got through.
+    pub reachable: std::sync::atomic::AtomicBool,
 }
 
 /// A request body fed by a channel, for streaming a shard as it is written. An empty chunk ends
@@ -225,6 +227,14 @@ impl Peer {
         };
         self.pool.lock().expect("pool lock").push(sender);
         Ok(res)
+    }
+
+    pub async fn post_stream(&self, uri: &str, rx: mpsc::Receiver<Bytes>) -> io::Result<()> {
+        let res = self.request(Method::POST, uri, HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await?;
+        if !res.status().is_success() {
+            return Err(status_error(&self.base, res).await);
+        }
+        Ok(())
     }
 
     pub async fn post(&self, uri: &str, headers: HeaderMap, body: Vec<u8>) -> io::Result<Response<Incoming>> {
@@ -308,7 +318,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         return reply(StatusCode::CONFLICT, "this node runs with another endpoint list");
     }
     let res = match req.uri().path() {
-        "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" => crate::consensus::handle(node, req).await,
+        "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         _ => serve(req, &node.local).await,
     };
     match res {

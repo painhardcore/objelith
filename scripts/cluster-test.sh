@@ -3,6 +3,7 @@
 # Shards spread over every node; writes through any node show on every node; a user created on
 # one node works on the others. With the leader killed, the others elect a new one and go on
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
+# A follower that misses more than the log the leader keeps catches up through a snapshot.
 # Requests without the node key are refused.
 #   scripts/cluster-test.sh
 set -uo pipefail
@@ -10,7 +11,8 @@ BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 BASE=${PORT:-9800}
 WORK=$(mktemp -d); PIDS=()
 trap 'kill -9 "${PIDS[@]}" 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
-export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123
+# Keep 1 MiB of applied Raft log, so missing a few MB of writes takes a snapshot.
+export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123 OBJELITH_RAFT_KEEP_MIB=1
 LIST="http://127.0.0.1:$((BASE + 1))$WORK/n1/d{1...2} http://127.0.0.1:$((BASE + 2))$WORK/n2/d{1...2} http://127.0.0.1:$((BASE + 3))$WORK/n3/d{1...2}"
 ep() { echo "http://127.0.0.1:$((BASE + $1))"; }
 fail() { echo "FAIL: $*"; tail -n 8 "$WORK"/n*.log; exit 1; }
@@ -74,3 +76,16 @@ same "$L" later "$WORK/big" || fail "later reads back wrong on node $L"
 for _ in $(seq 100); do [ "$(shards "$L")" = 4 ] && break; sleep 0.2; done
 [ "$(shards "$L")" = 4 ] || fail "node $L holds $(shards "$L") shards after healing, want 4"
 echo "ok: node $L caught up and its missed shards were rebuilt"
+
+N=$(leader 1 2 3); F=$(printf '%s\n' 1 2 3 | rg -v "^$N$" | head -n 1)
+kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null
+head -c 100000 /dev/urandom > "$WORK/inline"
+expect 204 "$(s3 -X DELETE "$(ep "$N")/bkt/small")" "DELETE small with node $F down"
+for i in $(seq 30); do expect 200 "$(s3 -T "$WORK/inline" "$(ep "$N")/bkt/many/$i")" "PUT many/$i"; done
+start "$F"
+for _ in $(seq 100); do same "$F" many/30 "$WORK/inline" && break; sleep 0.2; done
+same "$F" many/30 "$WORK/inline" || fail "node $F did not catch up after missing 3 MB of writes"
+rg -q "installed the metadata snapshot" "$WORK/n$F.log" || fail "node $F caught up without a snapshot"
+expect 404 "$(s3 "$(ep "$F")/bkt/small")" "small, deleted while node $F was down, on node $F"
+same "$F" big "$WORK/big" || fail "big reads back wrong on node $F after the snapshot"
+echo "ok: node $F caught up through a snapshot after missing 3 MB of writes"

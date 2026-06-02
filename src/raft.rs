@@ -441,7 +441,6 @@ impl Raft {
     }
 
     /// The driver copied this leader's state, through entry `index`, to follower `p`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the driver doesn't transfer snapshots yet"))]
     pub fn snapshot_sent(&mut self, p: Id, index: u64) {
         if let Role::Leader { next, matched } = &mut self.role {
             matched[p] = matched[p].max(index);
@@ -450,7 +449,8 @@ impl Raft {
     }
 
     /// This follower's state was replaced by a snapshot through entry `index` (in `term`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "the driver doesn't transfer snapshots yet"))]
+    /// objelith's driver restarts the node on the snapshot instead, which needs no restore.
+    #[cfg(test)]
     pub fn restore(&mut self, index: u64, term: u64) {
         self.log.clear();
         (self.first, self.first_term) = (index + 1, term);
