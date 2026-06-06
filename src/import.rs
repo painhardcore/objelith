@@ -14,8 +14,7 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
+use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Incoming, client::conn::http1::SendRequest, header};
 use hyper_util::rt::TokioIo;
 use md5::{Digest, Md5};
@@ -30,15 +29,7 @@ use crate::{
 };
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
-pub(crate) type Body = UnsyncBoxBody<Bytes, hyper::Error>;
-
-pub(crate) fn empty() -> Body {
-    Empty::new().map_err(|never| match never {}).boxed_unsync()
-}
-
-pub(crate) fn full(b: impl Into<Bytes>) -> Body {
-    Full::new(b.into()).map_err(|never| match never {}).boxed_unsync()
-}
+pub(crate) use crate::s3::{Body, empty, full};
 
 pub(crate) struct Server {
     /// `host:port`, also the Host header.
@@ -318,7 +309,7 @@ impl Worker {
             _ => {
                 let len = first.headers().get(header::CONTENT_LENGTH).cloned().ok_or("GET response without Content-Length")?;
                 headers.insert(header::CONTENT_LENGTH, len.clone());
-                self.dst.send(Method::PUT, bucket, key, &[], headers, first.into_body().boxed_unsync()).await?;
+                self.dst.send(Method::PUT, bucket, key, &[], headers, first.into_body().map_err(std::io::Error::other).boxed_unsync()).await?;
                 len.to_str()?.parse()?
             }
         };
@@ -355,7 +346,7 @@ impl Worker {
             size += len.to_str()?.parse::<u64>()?;
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_LENGTH, len);
-            let up = self.dst.send(Method::PUT, bucket, key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, part.into_body().boxed_unsync()).await?;
+            let up = self.dst.send(Method::PUT, bucket, key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, part.into_body().map_err(std::io::Error::other).boxed_unsync()).await?;
             let etag = up.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart returned no ETag")?.to_owned();
             done += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
         }

@@ -7,7 +7,7 @@
 //! with an optional `OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_<ID>` sent as a bearer token. A bucket's
 //! configuration names one by its ARN, `arn:objelith:sqs::<ID>:webhook`.
 
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, net::IpAddr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -169,6 +169,7 @@ pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event
         .collect()
 }
 
+#[derive(Clone)]
 pub struct Webhook {
     uri: Uri,
     token: Option<String>,
@@ -196,14 +197,33 @@ impl Targets {
 
 /// Delivers each webhook's queued records, in order, for as long as the server runs.
 pub fn spawn(store: Store, targets: &Targets) {
-    for arn in targets.0.keys() {
-        tokio::spawn(deliver(store.clone(), targets.clone(), arn.clone()));
+    for (arn, hook) in targets.0.iter() {
+        tokio::spawn(deliver(store.clone(), arn.clone(), Hook { hook: hook.clone(), conn: None }));
     }
 }
 
-async fn deliver(store: Store, targets: Targets, arn: String) {
-    let hook = &targets.0[&arn];
-    let mut conn = None;
+pub trait Sink: Send + 'static {
+    /// Delivers one record; an error retries it later.
+    fn send(&mut self, record: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
+}
+
+struct Hook {
+    hook: Webhook,
+    conn: Option<Sender>,
+}
+
+impl Sink for Hook {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+        let r = post(&mut self.conn, &self.hook, record).await;
+        if r.is_err() {
+            self.conn = None;
+        }
+        r
+    }
+}
+
+/// Sends the records queued under `arn` to `sink`, in order, for as long as the server runs.
+pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
     let mut backoff = Duration::from_millis(100);
     loop {
         // In a cluster the leader delivers; a change of leader may deliver a batch twice.
@@ -228,11 +248,10 @@ async fn deliver(store: Store, targets: Targets, arn: String) {
         }
         let mut sent = None;
         for (n, body) in batch {
-            match post(&mut conn, hook, body).await {
+            match sink.send(body).await {
                 Ok(()) => sent = Some(n),
                 Err(e) => {
-                    conn = None;
-                    eprintln!("objelith: webhook {arn}: {e}; retrying in {backoff:?}");
+                    eprintln!("objelith: {arn}: {e}; retrying in {backoff:?}");
                     break;
                 }
             }

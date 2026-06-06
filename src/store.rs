@@ -56,7 +56,7 @@ use crate::{
     erasure::Disks,
     lifecycle,
     metrics::METRICS,
-    notify,
+    notify, replicate,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     sse::{self, Sse},
@@ -64,7 +64,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 18;
+const FORMAT_VERSION: u64 = 19;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -146,6 +146,7 @@ pub struct BucketMeta {
     /// The id of the user who created the bucket.
     pub owner: String,
     pub notification: Vec<notify::Rule>,
+    pub replication: Vec<replicate::Rule>,
     /// Writes that would take the bucket's usage past this many bytes are refused.
     pub quota: Option<u64>,
 }
@@ -154,6 +155,11 @@ impl BucketMeta {
     /// Whether versioning was ever enabled: version ids are reported then.
     pub fn versioned(&self) -> bool {
         self.versioning != Versioning::Unversioned
+    }
+
+    /// Whether writes queue event records or replication jobs.
+    pub fn queues_events(&self) -> bool {
+        !self.notification.is_empty() || !self.replication.is_empty()
     }
 }
 
@@ -221,6 +227,8 @@ pub enum BucketChange {
     PublicBlock(Option<PublicBlock>),
     /// Replaces the notification rules; none removes the configuration.
     Notification(Vec<notify::Rule>),
+    /// Replaces the replication rules; none removes the configuration.
+    Replication(Vec<replicate::Rule>),
     Quota(Option<u64>),
 }
 
@@ -1593,6 +1601,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         public_block: None,
         owner,
         notification: Vec::new(),
+        replication: Vec::new(),
         quota: None,
     })?.as_slice())?;
     Ok(())
@@ -1617,6 +1626,9 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Versioning(v) if v != Versioning::Enabled && meta.object_lock => {
             return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended on a bucket with object lock"));
         }
+        BucketChange::Versioning(v) if v != Versioning::Enabled && !meta.replication.is_empty() => {
+            return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended on a bucket with replication"));
+        }
         BucketChange::Versioning(v) => meta.versioning = v,
         BucketChange::Tags(t) => meta.tags = t,
         BucketChange::ObjectLock(_) if meta.versioning != Versioning::Enabled => {
@@ -1630,6 +1642,10 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Policy(p) => meta.policy = p,
         BucketChange::PublicBlock(b) => meta.public_block = b,
         BucketChange::Notification(rules) => meta.notification = rules,
+        BucketChange::Replication(rules) if !rules.is_empty() && meta.versioning != Versioning::Enabled => {
+            return Err(S3Error::invalid_request("Versioning must be 'Enabled' on the bucket to apply a replication configuration"));
+        }
+        BucketChange::Replication(rules) => meta.replication = rules,
         BucketChange::Quota(q) => meta.quota = q,
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;

@@ -1,0 +1,219 @@
+//! Bucket replication. A versioned bucket's replication configuration copies its new object
+//! versions, and optionally its delete markers, to a bucket on another S3 server. Like event
+//! records, replication jobs are queued in the metadata before the write is acknowledged and
+//! sent in order until the remote takes them: replication is asynchronous and survives restarts
+//! and remote outages.
+//!
+//! Remotes are configured at startup: `OBJELITH_REPLICATION_REMOTE_<ID>=https://host[:port]`,
+//! with `OBJELITH_REPLICATION_ACCESS_KEY_<ID>` and `OBJELITH_REPLICATION_SECRET_KEY_<ID>`. A
+//! rule's destination names a remote's bucket: `arn:objelith:s3::<ID>:<bucket>`.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use hyper::{
+    HeaderMap, Method, header,
+    header::{HeaderName, HeaderValue},
+};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    auth::Credentials,
+    import::{self, Conn, Server},
+    notify::{self, Event, Sink},
+    s3::{self, S3Error, State, XMLNS, tag, xml_tags, xml_unescape},
+    sse,
+    store::VersionRef,
+};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub id: String,
+    pub enabled: bool,
+    pub prefix: String,
+    pub remote: String,
+    pub bucket: String,
+    pub delete_markers: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Job {
+    bucket: String,
+    key: String,
+    /// Copy this version, or, with none, delete the key, which leaves a delete marker there.
+    version: Option<String>,
+    dest: String,
+}
+
+/// Configured remotes, by id.
+#[derive(Clone, Default)]
+pub struct Remotes(pub Arc<BTreeMap<String, Arc<Server>>>);
+
+impl Remotes {
+    pub fn from_env() -> Result<Remotes, String> {
+        let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
+        let mut out = BTreeMap::new();
+        for (name, url) in std::env::vars() {
+            let Some(id) = name.strip_prefix("OBJELITH_REPLICATION_REMOTE_") else { continue };
+            let var = |n: String| std::env::var(&n).map_err(|_| format!("{n} must be set for {name}"));
+            let creds = Credentials { access_key: var(format!("OBJELITH_REPLICATION_ACCESS_KEY_{id}"))?, secret_key: var(format!("OBJELITH_REPLICATION_SECRET_KEY_{id}"))? };
+            out.insert(id.to_owned(), Arc::new(Server::new(&url, creds, &region).map_err(|e| format!("{name}: {e}"))?));
+        }
+        Ok(Remotes(Arc::new(out)))
+    }
+}
+
+/// The event queue a remote's jobs wait in.
+fn queue(remote: &str) -> String {
+    format!("arn:objelith:s3::{remote}")
+}
+
+/// Parses a ReplicationConfiguration; every destination must name a configured remote.
+pub fn parse(xml: &str, remotes: &Remotes) -> Result<Vec<Rule>, S3Error> {
+    let mut rules = Vec::new();
+    for r in xml_tags(xml, "Rule") {
+        let field = |x: &str, name| xml_tags(x, name).first().map(|v| xml_unescape(v.trim())).transpose();
+        if !xml_tags(r, "Tag").is_empty() {
+            return Err(S3Error::invalid_argument("Replication rules can filter by prefix only"));
+        }
+        let enabled = match field(r, "Status")?.as_deref() {
+            Some("Enabled") => true,
+            Some("Disabled") => false,
+            _ => return Err(S3Error::malformed_xml()),
+        };
+        let dest = xml_tags(r, "Destination").first().map(|d| field(d, "Bucket")).transpose()?.flatten().ok_or_else(S3Error::malformed_xml)?;
+        let (remote, bucket) = dest
+            .strip_prefix("arn:objelith:s3::")
+            .and_then(|d| d.split_once(':'))
+            .filter(|(id, _)| remotes.0.contains_key(*id))
+            .ok_or_else(|| S3Error::invalid_argument(&format!("The destination {dest} is not arn:objelith:s3::<remote>:<bucket> with a configured remote")))?;
+        let delete_markers = xml_tags(r, "DeleteMarkerReplication").first().map(|d| field(d, "Status")).transpose()?.flatten().as_deref() == Some("Enabled");
+        // The prefix is in Filter, or, in the older form, in the rule itself.
+        let prefix = match xml_tags(r, "Filter").first() {
+            Some(f) => field(f, "Prefix")?,
+            None => field(r, "Prefix")?,
+        };
+        let id = field(r, "ID")?.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        rules.push(Rule { id, enabled, prefix: prefix.unwrap_or_default(), remote: remote.to_owned(), bucket: bucket.to_owned(), delete_markers });
+    }
+    if rules.is_empty() {
+        return Err(S3Error::malformed_xml());
+    }
+    Ok(rules)
+}
+
+pub fn render(rules: &[Rule]) -> String {
+    let mut x = format!("<ReplicationConfiguration{XMLNS}>");
+    for r in rules {
+        x += "<Rule>";
+        tag(&mut x, "ID", &r.id);
+        tag(&mut x, "Status", if r.enabled { "Enabled" } else { "Disabled" });
+        x += "<Filter>";
+        tag(&mut x, "Prefix", &r.prefix);
+        x += "</Filter><DeleteMarkerReplication>";
+        tag(&mut x, "Status", if r.delete_markers { "Enabled" } else { "Disabled" });
+        x += "</DeleteMarkerReplication><Destination>";
+        tag(&mut x, "Bucket", &format!("arn:objelith:s3::{}:{}", r.remote, r.bucket));
+        x += "</Destination></Rule>";
+    }
+    x + "</ReplicationConfiguration>"
+}
+
+/// The jobs `event` queues: new versions, and delete markers where a rule asks for them. The
+/// first enabled rule whose prefix matches the key decides. Deleting a version is not replicated.
+pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, Vec<u8>)> {
+    let rule = rules.iter().find(|r| r.enabled && event.key.starts_with(&r.prefix))?;
+    let version = match event.name {
+        "s3:ObjectRemoved:DeleteMarkerCreated" if rule.delete_markers => None,
+        n if n.starts_with("s3:ObjectCreated:") => Some(event.version_id?.to_owned()),
+        _ => return None,
+    };
+    let job = Job { bucket: bucket.to_owned(), key: event.key.to_owned(), version, dest: rule.bucket.clone() };
+    Some((queue(&rule.remote), postcard::to_allocvec(&job).expect("a job encodes")))
+}
+
+pub fn spawn(state: &Arc<State>) {
+    for (id, server) in state.remotes.0.iter() {
+        tokio::spawn(notify::deliver(state.store.clone(), queue(id), Replica { state: state.clone(), conn: Conn::new(server) }));
+    }
+}
+
+struct Replica {
+    state: Arc<State>,
+    conn: Conn,
+}
+
+impl Sink for Replica {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+        let job: Job = postcard::from_bytes(&record).map_err(|e| format!("unreadable replication job: {e}"))?;
+        self.run(&job).await.map_err(|e| format!("replicating {}/{} to {}: {e}", job.bucket, job.key, job.dest))
+    }
+}
+
+impl Replica {
+    async fn run(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(v) = &job.version else {
+            let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], HeaderMap::new(), import::empty()).await?;
+            import::body_text(res).await?;
+            return Ok(());
+        };
+        let version = VersionRef::parse(v).ok_or("bad version id")?;
+        let (b, k, store) = (job.bucket.clone(), job.key.clone(), self.state.store.clone());
+        let (meta, small, _) = match tokio::task::spawn_blocking(move || store.get(&b, &k, Some(version), true)).await? {
+            Ok(got) => got,
+            // Deleted since: nothing left to copy.
+            Err(e) if matches!(e.code, "NoSuchBucket" | "NoSuchKey" | "NoSuchVersion") => return Ok(()),
+            Err(e) => return Err(e.message.into()),
+        };
+        if meta.sse.as_ref().is_some_and(|s| s.mode == sse::Mode::Customer) {
+            eprintln!("objelith: not replicating {}/{} version {v}: it is encrypted with a customer key", job.bucket, job.key);
+            return Ok(());
+        }
+        let data_key = self.state.keys.open(meta.sse.as_ref(), None).map_err(|e| e.message)?;
+        let mut headers = HeaderMap::new();
+        for (k, v) in &meta.headers {
+            headers.insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_bytes(v.as_bytes())?);
+        }
+        if !meta.tags.is_empty() {
+            let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+            headers.insert("x-amz-tagging", meta.tags.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&").parse()?);
+        }
+        headers.insert(header::CONTENT_LENGTH, meta.size.into());
+        // One PUT per version, so objects over the remote's single-PUT limit (5 GiB on S3) fail; copy those as multipart uploads if needed.
+        let body = match small {
+            Some(data) => import::full(s3::unseal(data_key.as_ref(), data).map_err(|e| e.message)?),
+            None => s3::stream_blobs(self.state.store.clone(), meta.blobs().to_vec(), 0, meta.size, data_key),
+        };
+        let res = self.conn.send(Method::PUT, &job.dest, &job.key, &[], headers, body).await?;
+        import::body_text(res).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_renders_and_queues() {
+        let server = Arc::new(Server::new("http://h:1", Credentials { access_key: "a".into(), secret_key: "s".into() }, "r").unwrap());
+        let remotes = Remotes(Arc::new(BTreeMap::from([("R1".to_owned(), server)])));
+        let xml = "<ReplicationConfiguration><Role>x</Role><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>img/</Prefix></Filter>\
+                   <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>\
+                   <Destination><Bucket>arn:objelith:s3::R1:dst</Bucket></Destination></Rule></ReplicationConfiguration>";
+        let rules = parse(xml, &remotes).unwrap();
+        assert_eq!(rules, vec![Rule { id: "r".into(), enabled: true, prefix: "img/".into(), remote: "R1".into(), bucket: "dst".into(), delete_markers: true }]);
+        assert_eq!(parse(&render(&rules), &remotes).unwrap(), rules);
+        assert!(parse(&xml.replace("::R1:", "::R2:"), &remotes).is_err());
+
+        let ev = |name, key| Event { name, key, created: None, version_id: Some("v1"), seq: 1 };
+        let (q, rec) = records(&rules, "src", &ev("s3:ObjectCreated:Put", "img/a")).unwrap();
+        assert_eq!(q, "arn:objelith:s3::R1");
+        let job: Job = postcard::from_bytes(&rec).unwrap();
+        assert_eq!(job, Job { bucket: "src".into(), key: "img/a".into(), version: Some("v1".into()), dest: "dst".into() });
+        let (_, rec) = records(&rules, "src", &ev("s3:ObjectRemoved:DeleteMarkerCreated", "img/a")).unwrap();
+        assert_eq!(postcard::from_bytes::<Job>(&rec).unwrap().version, None);
+        assert!(records(&rules, "src", &ev("s3:ObjectRemoved:Delete", "img/a")).is_none());
+        assert!(records(&rules, "src", &ev("s3:ObjectCreated:Put", "doc/a")).is_none());
+    }
+}

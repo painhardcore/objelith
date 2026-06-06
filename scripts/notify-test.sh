@@ -74,7 +74,7 @@ echo "ok: 6 records for puts, copies, multipart uploads and deletes under img/; 
 kill -9 $HOOK; wait $HOOK 2>/dev/null; : > "$WORK/got"
 for i in 1 2 3; do s3 -T "$WORK/small" "$EP/bkt/img/during-$i" > /dev/null || fail "PUT while the webhook is down"; done
 sleep 1
-grep -q "webhook $ARN: .*retrying" "$WORK/server.log" || fail "no retry logged"
+grep -q "$ARN: .*retrying" "$WORK/server.log" || fail "no retry logged"
 kill -9 $SERVER; wait $SERVER 2>/dev/null
 start
 hook

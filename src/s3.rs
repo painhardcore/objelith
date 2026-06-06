@@ -31,6 +31,7 @@ use crate::{
     erasure::{self, ShardReader, ShardWriter},
     metrics,
     notify::{self, Event, Origin},
+    replicate,
     access::{self, Perm},
     admin,
     policy::{self, Effect, Policy},
@@ -54,6 +55,7 @@ pub struct State {
     pub keys: sse::Keys,
     pub started: u64,
     pub webhooks: notify::Targets,
+    pub remotes: replicate::Remotes,
 }
 
 impl State {
@@ -333,7 +335,7 @@ pub(crate) fn full(b: impl Into<Bytes>) -> Body {
     Full::new(b.into()).map_err(|e| match e {}).boxed_unsync()
 }
 
-fn empty() -> Body {
+pub(crate) fn empty() -> Body {
     Empty::new().map_err(|e| match e {}).boxed_unsync()
 }
 
@@ -501,7 +503,7 @@ async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S
     gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
     let buckets = db(st, |s| s.list_buckets()).await?.len();
     let queued = db(st, |s| s.queued_event_count()).await?;
-    gauges.push(("events_queued", "Event records waiting for delivery to webhooks.", String::new(), queued as f64));
+    gauges.push(("events_queued", "Event records and replication jobs waiting for delivery.", String::new(), queued as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
     for (bucket, bytes, versions) in db(st, |s| s.usage()).await? {
         let labels = format!("{{bucket=\"{}\"}}", metrics::label(&bucket));
@@ -571,7 +573,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
-        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "replication", "requestPayment", "website",
+        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "requestPayment", "website",
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
@@ -724,6 +726,19 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
                 st.store.update_bucket(&bucket, BucketChange::Notification(rules)).await?;
                 status(StatusCode::OK)
             }
+            Method::GET if q.has("replication") => {
+                let rules = db(st, move |s| s.bucket(&bucket)).await?.replication;
+                if rules.is_empty() {
+                    return Err(S3Error::new(StatusCode::NOT_FOUND, "ReplicationConfigurationNotFoundError", "The replication configuration was not found"));
+                }
+                xml(format!("{XML_DECL}{}", replicate::render(&rules)))
+            }
+            Method::PUT if q.has("replication") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                st.store.update_bucket(&bucket, BucketChange::Replication(replicate::parse(&body, &st.remotes)?)).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("replication") => st.store.update_bucket(&bucket, BucketChange::Replication(Vec::new())).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("cors") => {
                 let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
                 if rules.is_empty() {
@@ -930,6 +945,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("publicAccessBlock", "s3:GetBucketPublicAccessBlock"),
             ("cors", "s3:GetBucketCORS"),
             ("notification", "s3:GetBucketNotification"),
+            ("replication", "s3:GetReplicationConfiguration"),
             ("encryption", "s3:GetEncryptionConfiguration"),
             ("lifecycle", "s3:GetLifecycleConfiguration"),
             ("versioning", "s3:GetBucketVersioning"),
@@ -946,6 +962,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
             ("notification", "s3:PutBucketNotification"),
+            ("replication", "s3:PutReplicationConfiguration"),
             ("encryption", "s3:PutEncryptionConfiguration"),
             ("lifecycle", "s3:PutLifecycleConfiguration"),
             ("versioning", "s3:PutBucketVersioning"),
@@ -955,6 +972,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
         .or(q.0.is_empty().then_some("s3:CreateBucket"))?,
         (&Method::DELETE, false) => pick(&[
             ("policy", "s3:DeleteBucketPolicy"),
+            ("replication", "s3:PutReplicationConfiguration"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
             ("encryption", "s3:PutEncryptionConfiguration"),
@@ -1532,7 +1550,7 @@ fn seal(key: Option<&DataKey>, plain: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn unseal(key: Option<&DataKey>, stored: Vec<u8>) -> Result<Vec<u8>, S3Error> {
+pub(crate) fn unseal(key: Option<&DataKey>, stored: Vec<u8>) -> Result<Vec<u8>, S3Error> {
     match key {
         Some(k) => Ok(k.open_all(0, &stored)?),
         None => Ok(stored),
@@ -1743,11 +1761,12 @@ async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut 
 /// Queues the event records a bucket's notification rules ask for, before the write is
 /// acknowledged: a crash loses no records of acknowledged writes.
 async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, events: &[Event<'_>]) -> Result<(), S3Error> {
-    if bm.notification.is_empty() {
+    if !bm.queues_events() {
         return Ok(());
     }
     let now = unix_ms();
-    let records: Vec<_> = events.iter().flat_map(|e| notify::records(&bm.notification, bucket, &bm.owner, origin, e, now)).collect();
+    let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&bm.notification, bucket, &bm.owner, origin, e, now)).collect();
+    records.extend(events.iter().filter_map(|e| replicate::records(&bm.replication, bucket, e)));
     if records.is_empty() {
         return Ok(());
     }
@@ -2124,7 +2143,7 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
-fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
+pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
     BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end, key)))
 }
 
@@ -2301,7 +2320,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     discard(st, done.garbage);
     let b = bucket.clone();
     let bm = db(st, move |s| s.bucket(&b)).await?;
-    if !bm.notification.is_empty() {
+    if bm.queues_events() {
         let (k, b) = (key.clone(), bucket.clone());
         let (meta, _, _) = db(st, move |s| s.get(&b, &k, None, false)).await?;
         let event = Event { name: "s3:ObjectCreated:CompleteMultipartUpload", key: &key, created: Some((meta.size, &etag)), version_id: version_id.as_deref(), seq: meta.seq };
