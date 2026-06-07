@@ -64,7 +64,7 @@ use crate::{
 };
 
 /// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 19;
+const FORMAT_VERSION: u64 = 20;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -274,6 +274,19 @@ pub enum Data {
     Segment(Loc),
     /// Concatenated in order to form the body.
     Blobs(Vec<Blob>),
+    /// Moved to a remote tier by a lifecycle transition.
+    Remote(Box<Tiered>),
+}
+
+/// Where a tiered version's body went: the plaintext, as one object on a remote S3 server.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Tiered {
+    pub class: String,
+    pub remote: String,
+    pub bucket: String,
+    pub key: String,
+    /// The lengths of the parts of a multipart upload.
+    pub parts: Vec<u64>,
 }
 
 impl ObjectMeta {
@@ -290,8 +303,29 @@ impl ObjectMeta {
     pub fn blobs(&self) -> &[Blob] {
         match &self.data {
             Data::Blobs(b) => b,
-            Data::Segment(_) => &[],
+            Data::Segment(_) | Data::Remote(_) => &[],
         }
+    }
+
+    pub fn part_lens(&self) -> Vec<u64> {
+        match &self.data {
+            Data::Remote(t) => t.parts.clone(),
+            _ => self.blobs().iter().map(|b| b.len).collect(),
+        }
+    }
+
+    pub fn storage_class(&self) -> &str {
+        match &self.data {
+            Data::Remote(t) => &t.class,
+            _ => "STANDARD",
+        }
+    }
+
+    /// Whether a lifecycle transition can move the body to a remote tier. Small bodies stay in
+    /// segments, as S3 keeps objects under 128 KiB, and encrypted ones stay local, since the
+    /// tier gets plaintext.
+    pub fn tierable(&self) -> bool {
+        matches!(self.data, Data::Blobs(_)) && self.sse.is_none() && !self.delete_marker
     }
 
     pub fn version_id(&self) -> String {
@@ -999,6 +1033,11 @@ impl Store {
         Ok(garbage)
     }
 
+    /// Points version `seq` at its copy on a remote tier; returns the blobs to remove.
+    pub async fn transition(&self, bucket: &str, key: &str, seq: u64, tiered: Tiered) -> Result<Vec<Blob>, S3Error> {
+        self.run(Op::Transition { bucket: bucket.to_owned(), key: key.to_owned(), seq, tiered }, None).await.map(Outcome::garbage)
+    }
+
     pub fn remove_blobs(&self, blobs: &[Blob]) {
         for b in blobs {
             self.disks.remove(b.id);
@@ -1315,6 +1354,8 @@ enum Op {
     DeleteUser { id: String },
     PutPolicy { name: String, raw: String },
     DeletePolicy { name: String },
+    /// A lifecycle transition copied the body of version `seq` to a remote tier.
+    Transition { bucket: String, key: String, seq: u64, tiered: Tiered },
     /// Ends the records of the Raft entries a node applied, through entry `index` of `term`.
     Applied { index: u64, term: u64 },
 }
@@ -1385,6 +1426,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
         Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
+        Op::Transition { bucket, key, seq, tiered } => Outcome::Garbage(transition(tx, &bucket, &key, seq, tiered)?),
         Op::Applied { index, term } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
@@ -1480,13 +1522,33 @@ fn count_usage(tx: &WriteTransaction, bucket: &str, meta: &ObjectMeta, add: bool
     Ok(())
 }
 
-/// Forgets a version's data: its segment bytes become garbage, its blobs are returned and its
-/// bucket's usage drops.
+/// Forgets a version's data: its segment bytes become garbage, its blobs are returned, its
+/// remote copy is queued for deletion and its bucket's usage drops.
 fn release(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta, garbage: &mut Vec<Blob>) -> Result<(), S3Error> {
     count_live(tx, bucket, key, meta, false)?;
     count_usage(tx, bucket, meta, false)?;
     garbage.extend_from_slice(meta.blobs());
+    if let Data::Remote(t) = &meta.data {
+        queue_events(tx, vec![replicate::delete_job(&t.remote, &t.bucket, &t.key)])?;
+    }
     Ok(())
+}
+
+/// Points version `seq` at its copy on a remote tier and returns the blobs it no longer needs.
+/// If the version was deleted or moved meanwhile, the copy is queued for deletion instead.
+fn transition(tx: &WriteTransaction, bucket: &str, key: &str, seq: u64, tiered: Tiered) -> Result<Vec<Blob>, S3Error> {
+    let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+    let latest = latest_in(&objs, bucket, key)?.is_some_and(|l| l.seq == seq);
+    let current = find_seq(&objs, &versions, bucket, key, seq)?;
+    drop((objs, versions));
+    let Some(current) = current.filter(ObjectMeta::tierable) else {
+        queue_events(tx, vec![replicate::delete_job(&tiered.remote, &tiered.bucket, &tiered.key)])?;
+        return Ok(Vec::new());
+    };
+    let garbage = current.blobs().to_vec();
+    let moved = ObjectMeta { data: Data::Remote(Box::new(tiered)), ..current };
+    if latest { set_latest(tx, bucket, key, &moved)? } else { set_older(tx, bucket, key, &moved)? }
+    Ok(garbage)
 }
 
 fn set_latest(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {

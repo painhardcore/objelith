@@ -15,7 +15,7 @@ fail() { echo "FAIL: $*"; tail -5 "$WORK/src.log"; exit 1; }
 up() { for _ in $(seq 50); do curl -s -o /dev/null "$1" && return; sleep 0.1; done; fail "server $1 did not start"; }
 start_src() {
   OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ACCESS_KEY=srckey OBJELITH_SECRET_KEY=srcsecret123 \
-    OBJELITH_REPLICATION_REMOTE_R1=$DST OBJELITH_REPLICATION_ACCESS_KEY_R1=dstkey OBJELITH_REPLICATION_SECRET_KEY_R1=dstsecret123 \
+    OBJELITH_REMOTE_ENDPOINT_R1=$DST OBJELITH_REMOTE_ACCESS_KEY_R1=dstkey OBJELITH_REMOTE_SECRET_KEY_R1=dstsecret123 \
     "$BIN" "$WORK/src" >> "$WORK/src.log" 2>&1 & SERVER=$!
   up "$EP"
 }

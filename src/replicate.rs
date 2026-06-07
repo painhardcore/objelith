@@ -4,9 +4,11 @@
 //! sent in order until the remote takes them: replication is asynchronous and survives restarts
 //! and remote outages.
 //!
-//! Remotes are configured at startup: `OBJELITH_REPLICATION_REMOTE_<ID>=https://host[:port]`,
-//! with `OBJELITH_REPLICATION_ACCESS_KEY_<ID>` and `OBJELITH_REPLICATION_SECRET_KEY_<ID>`. A
-//! rule's destination names a remote's bucket: `arn:objelith:s3::<ID>:<bucket>`.
+//! Remote S3 servers, for replication and tiering, are configured at startup:
+//! `OBJELITH_REMOTE_ENDPOINT_<ID>=https://host[:port]`, with `OBJELITH_REMOTE_ACCESS_KEY_<ID>`
+//! and `OBJELITH_REMOTE_SECRET_KEY_<ID>`. A rule's destination names a remote's bucket:
+//! `arn:objelith:s3::<ID>:<bucket>`. `OBJELITH_TIER_<CLASS>=arn:objelith:s3::<ID>:<bucket>`
+//! makes a bucket a storage class that lifecycle rules can transition versions to.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -45,21 +47,34 @@ struct Job {
     dest: String,
 }
 
-/// Configured remotes, by id.
+/// Configured remote servers, by id, and tiers: storage classes, each a remote's bucket.
 #[derive(Clone, Default)]
-pub struct Remotes(pub Arc<BTreeMap<String, Arc<Server>>>);
+pub struct Remotes {
+    pub servers: Arc<BTreeMap<String, Arc<Server>>>,
+    pub tiers: Arc<BTreeMap<String, (String, String)>>,
+}
 
 impl Remotes {
     pub fn from_env() -> Result<Remotes, String> {
         let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
-        let mut out = BTreeMap::new();
+        let mut servers = BTreeMap::new();
         for (name, url) in std::env::vars() {
-            let Some(id) = name.strip_prefix("OBJELITH_REPLICATION_REMOTE_") else { continue };
+            let Some(id) = name.strip_prefix("OBJELITH_REMOTE_ENDPOINT_") else { continue };
             let var = |n: String| std::env::var(&n).map_err(|_| format!("{n} must be set for {name}"));
-            let creds = Credentials { access_key: var(format!("OBJELITH_REPLICATION_ACCESS_KEY_{id}"))?, secret_key: var(format!("OBJELITH_REPLICATION_SECRET_KEY_{id}"))? };
-            out.insert(id.to_owned(), Arc::new(Server::new(&url, creds, &region).map_err(|e| format!("{name}: {e}"))?));
+            let creds = Credentials { access_key: var(format!("OBJELITH_REMOTE_ACCESS_KEY_{id}"))?, secret_key: var(format!("OBJELITH_REMOTE_SECRET_KEY_{id}"))? };
+            servers.insert(id.to_owned(), Arc::new(Server::new(&url, creds, &region).map_err(|e| format!("{name}: {e}"))?));
         }
-        Ok(Remotes(Arc::new(out)))
+        let mut tiers = BTreeMap::new();
+        for (name, arn) in std::env::vars() {
+            let Some(class) = name.strip_prefix("OBJELITH_TIER_") else { continue };
+            let dest = arn.strip_prefix("arn:objelith:s3::").and_then(|d| d.split_once(':')).filter(|(id, b)| servers.contains_key(*id) && !b.is_empty());
+            let Some((remote, bucket)) = dest else { return Err(format!("{name} must be arn:objelith:s3::<remote>:<bucket>, with OBJELITH_REMOTE_ENDPOINT_<remote> set")) };
+            if class == "STANDARD" {
+                return Err(format!("{name}: STANDARD is the local storage class"));
+            }
+            tiers.insert(class.to_owned(), (remote.to_owned(), bucket.to_owned()));
+        }
+        Ok(Remotes { servers: Arc::new(servers), tiers: Arc::new(tiers) })
     }
 }
 
@@ -85,7 +100,7 @@ pub fn parse(xml: &str, remotes: &Remotes) -> Result<Vec<Rule>, S3Error> {
         let (remote, bucket) = dest
             .strip_prefix("arn:objelith:s3::")
             .and_then(|d| d.split_once(':'))
-            .filter(|(id, _)| remotes.0.contains_key(*id))
+            .filter(|(id, _)| remotes.servers.contains_key(*id))
             .ok_or_else(|| S3Error::invalid_argument(&format!("The destination {dest} is not arn:objelith:s3::<remote>:<bucket> with a configured remote")))?;
         let delete_markers = xml_tags(r, "DeleteMarkerReplication").first().map(|d| field(d, "Status")).transpose()?.flatten().as_deref() == Some("Enabled");
         // The prefix is in Filter, or, in the older form, in the rule itself.
@@ -132,8 +147,14 @@ pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, V
     Some((queue(&rule.remote), postcard::to_allocvec(&job).expect("a job encodes")))
 }
 
+/// A job that deletes `key` from a remote's `bucket`: a tiered copy no version needs anymore.
+pub fn delete_job(remote: &str, bucket: &str, key: &str) -> (String, Vec<u8>) {
+    let job = Job { bucket: String::new(), key: key.to_owned(), version: None, dest: bucket.to_owned() };
+    (queue(remote), postcard::to_allocvec(&job).expect("a job encodes"))
+}
+
 pub fn spawn(state: &Arc<State>) {
-    for (id, server) in state.remotes.0.iter() {
+    for (id, server) in state.remotes.servers.iter() {
         tokio::spawn(notify::deliver(state.store.clone(), queue(id), Replica { state: state.clone(), conn: Conn::new(server) }));
     }
 }
@@ -146,7 +167,8 @@ struct Replica {
 impl Sink for Replica {
     async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
         let job: Job = postcard::from_bytes(&record).map_err(|e| format!("unreadable replication job: {e}"))?;
-        self.run(&job).await.map_err(|e| format!("replicating {}/{} to {}: {e}", job.bucket, job.key, job.dest))
+        let what = if job.version.is_some() { "copying to" } else { "deleting" };
+        self.run(&job).await.map_err(|e| format!("{what} {}/{}: {e}", job.dest, job.key))
     }
 }
 
@@ -180,10 +202,7 @@ impl Replica {
         }
         headers.insert(header::CONTENT_LENGTH, meta.size.into());
         // One PUT per version, so objects over the remote's single-PUT limit (5 GiB on S3) fail; copy those as multipart uploads if needed.
-        let body = match small {
-            Some(data) => import::full(s3::unseal(data_key.as_ref(), data).map_err(|e| e.message)?),
-            None => s3::stream_blobs(self.state.store.clone(), meta.blobs().to_vec(), 0, meta.size, data_key),
-        };
+        let body = s3::object_body(&self.state, &meta, small, 0, meta.size, data_key).await.map_err(|e| e.message)?;
         let res = self.conn.send(Method::PUT, &job.dest, &job.key, &[], headers, body).await?;
         import::body_text(res).await?;
         Ok(())
@@ -197,7 +216,7 @@ mod tests {
     #[test]
     fn parses_renders_and_queues() {
         let server = Arc::new(Server::new("http://h:1", Credentials { access_key: "a".into(), secret_key: "s".into() }, "r").unwrap());
-        let remotes = Remotes(Arc::new(BTreeMap::from([("R1".to_owned(), server)])));
+        let remotes = Remotes { servers: Arc::new(BTreeMap::from([("R1".to_owned(), server)])), tiers: Arc::default() };
         let xml = "<ReplicationConfiguration><Role>x</Role><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>img/</Prefix></Filter>\
                    <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>\
                    <Destination><Bucket>arn:objelith:s3::R1:dst</Bucket></Destination></Rule></ReplicationConfiguration>";

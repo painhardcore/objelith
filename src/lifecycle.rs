@@ -1,14 +1,21 @@
 //! Bucket lifecycle rules: expiring current versions, noncurrent versions and delete markers,
-//! and aborting stale multipart uploads. A background task applies them through the store's
-//! ordinary logged deletes, so object lock and conditional logic apply unchanged.
+//! transitioning versions to remote tiers, and aborting stale multipart uploads. A background
+//! task applies them through the store's ordinary logged deletes, so object lock and conditional
+//! logic apply unchanged.
 
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
+use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    s3::{S3Error, iso8601, parse_iso8601, tag, unix_ms, xml_tags, xml_unescape},
+    s3::{S3Error, State, iso8601, parse_iso8601, tag, unix_ms, xml_tags, xml_unescape},
     store::{DeleteTarget, Expect, ObjectMeta, Store, Tags, VersionEntry, VersionRef},
+    tier,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -41,6 +48,24 @@ pub struct Rule {
     /// Noncurrent versions to keep however old they are.
     pub newer_noncurrent: Option<u32>,
     pub abort_upload_days: Option<u32>,
+    pub transition: Option<Transition>,
+    /// `days` counts from when the version became noncurrent.
+    pub noncurrent_transition: Option<Transition>,
+}
+
+/// Moves versions to the tier `class`, `days` after they were written or on `date`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Transition {
+    pub days: Option<u32>,
+    /// Unix milliseconds.
+    pub date: Option<i64>,
+    pub class: String,
+}
+
+impl Transition {
+    fn due(&self, since: i64, now: i64, day: i64) -> bool {
+        self.days.map(|d| after_days(since, d, day)).or(self.date).is_some_and(|t| t <= now)
+    }
 }
 
 impl Rule {
@@ -84,8 +109,9 @@ fn first<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     xml_tags(xml, name).first().copied()
 }
 
-/// Parses a LifecycleConfiguration. Rules without an ID get `new_id()`.
-pub fn parse(xml: &str, mut new_id: impl FnMut() -> String) -> Result<Vec<Rule>, S3Error> {
+/// Parses a LifecycleConfiguration. Rules without an ID get `new_id()`; transitions must name
+/// one of `tiers`.
+pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<String, (String, String)>) -> Result<Vec<Rule>, S3Error> {
     let mut rules: Vec<Rule> = Vec::new();
     for r in xml_tags(xml, "Rule") {
         let id = first(r, "ID").map(xml_unescape).transpose()?.unwrap_or_else(&mut new_id);
@@ -119,10 +145,22 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String) -> Result<Vec<Rule>,
         // S3 only takes dates at midnight UTC.
         let date = |s: &str| parse_iso8601(s).map(|t| t * 1000).filter(|t| t % DAY_MS == 0).ok_or_else(|| invalid("Invalid date in lifecycle configuration"));
         let days = |s: &str| number::<u32>(s).and_then(|d| if d == 0 { Err(invalid("Days must be a positive integer")) } else { Ok(d) });
-        if let Some(t) = xml_tags(r, "Transition").into_iter().chain(xml_tags(r, "NoncurrentVersionTransition")).next() {
-            first(t, "Date").map(date).transpose()?;
-            return Err(S3Error::not_implemented()); // there is a single storage class
-        }
+        let transition = |name, days_tag| -> Result<Option<Transition>, S3Error> {
+            let all = xml_tags(r, name);
+            let Some(t) = all.first() else { return Ok(None) };
+            if all.len() > 1 {
+                return Err(invalid("Only one transition of each kind per rule is supported"));
+            }
+            let class = first(t, "StorageClass").map(|c| xml_unescape(c.trim())).transpose()?.ok_or_else(S3Error::malformed_xml)?;
+            if !tiers.contains_key(&class) {
+                return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidStorageClass", "The storage class you specified is not valid"));
+            }
+            let t = Transition { days: first(t, days_tag).map(number).transpose()?, date: first(t, "Date").map(date).transpose()?, class };
+            if t.days.is_some() == t.date.is_some() {
+                return Err(S3Error::malformed_xml());
+            }
+            Ok(Some(t))
+        };
         let expiration = first(r, "Expiration").unwrap_or("");
         let noncurrent = first(r, "NoncurrentVersionExpiration");
         let rule = Rule {
@@ -136,7 +174,12 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String) -> Result<Vec<Rule>,
             noncurrent_days: noncurrent.and_then(|n| first(n, "NoncurrentDays")).map(days).transpose()?,
             newer_noncurrent: noncurrent.and_then(|n| first(n, "NewerNoncurrentVersions")).map(number).transpose()?,
             abort_upload_days: first(r, "AbortIncompleteMultipartUpload").and_then(|a| first(a, "DaysAfterInitiation")).map(days).transpose()?,
+            transition: transition("Transition", "Days")?,
+            noncurrent_transition: transition("NoncurrentVersionTransition", "NoncurrentDays")?,
         };
+        if rule.noncurrent_transition.as_ref().is_some_and(|t| t.date.is_some()) {
+            return Err(S3Error::malformed_xml());
+        }
         if rule.expire_days.is_some() && rule.expire_date.is_some() {
             return Err(S3Error::malformed_xml());
         }
@@ -204,6 +247,18 @@ pub fn render(rules: &[Rule]) -> String {
             }
             x += "</NoncurrentVersionExpiration>";
         }
+        for (name, days_tag, t) in [("Transition", "Days", &r.transition), ("NoncurrentVersionTransition", "NoncurrentDays", &r.noncurrent_transition)] {
+            let Some(t) = t else { continue };
+            x += &format!("<{name}>");
+            if let Some(d) = t.days {
+                tag(&mut x, days_tag, &d.to_string());
+            }
+            if let Some(d) = t.date {
+                tag(&mut x, "Date", &iso8601(d));
+            }
+            tag(&mut x, "StorageClass", &t.class);
+            x += &format!("</{name}>");
+        }
         if let Some(d) = r.abort_upload_days {
             x += &format!("<AbortIncompleteMultipartUpload><DaysAfterInitiation>{d}</DaysAfterInitiation></AbortIncompleteMultipartUpload>");
         }
@@ -217,32 +272,43 @@ enum Action {
     /// Expire the current version: a delete marker in versioned buckets.
     Current(String),
     Version(String, VersionRef),
+    Transition(String, VersionRef, String),
     Abort(String, String),
 }
 
-pub async fn run(store: Store) {
+pub async fn run(state: Arc<State>) {
     let every = Duration::from_millis((*DAY / 10).clamp(1000, 3_600_000) as u64);
     loop {
         tokio::time::sleep(every).await;
-        if store.leads()
-            && let Err(e) = apply_all(&store).await
+        if state.store.leads()
+            && let Err(e) = apply_all(&state).await
         {
             eprintln!("objelith: lifecycle: {e:?}");
         }
     }
 }
 
-async fn apply_all(store: &Store) -> Result<(), S3Error> {
+async fn apply_all(state: &State) -> Result<(), S3Error> {
+    let store = &state.store;
     let s = store.clone();
     let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
     for (bucket, _, _) in buckets {
         let (s, b) = (store.clone(), bucket.clone());
         let actions = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
         let mut targets = Vec::new();
+        let mut tier_down = false;
         for a in actions {
             let (key, version) = match a {
                 Action::Current(key) => (key, None),
                 Action::Version(key, v) => (key, Some(v)),
+                Action::Transition(key, v, class) => {
+                    // One failure, such as the tier being down, ends this bucket's transitions until the next scan.
+                    if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, v, &class).await {
+                        eprintln!("objelith: lifecycle: transitioning {bucket}/{key} to {class}: {e}");
+                        tier_down = true;
+                    }
+                    continue;
+                }
                 Action::Abort(id, key) => {
                     match store.abort_upload(&id, &bucket, &key).await {
                         Ok(garbage) => store.remove_blobs(&garbage),
@@ -295,8 +361,12 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S
                     if rules.iter().any(|r| r.enabled && key.starts_with(&r.filter.prefix) && expired(r)) {
                         lone_marker = Some((key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id")));
                     }
-                } else if rule_hits.filter_map(|r| r.expiry(meta, day)).any(|t| t <= now) {
+                } else if rule_hits.clone().filter_map(|r| r.expiry(meta, day)).any(|t| t <= now) {
                     out.push(Action::Current(key.clone()));
+                } else if meta.tierable()
+                    && let Some(t) = rule_hits.filter_map(|r| r.transition.as_ref()).find(|t| t.due(meta.mtime, now, day))
+                {
+                    out.push(Action::Transition(key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id"), t.class.clone()));
                 }
             } else {
                 noncurrent_index += 1;
@@ -304,8 +374,13 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S
                 let expired = rules.iter().filter(|r| r.matches(key, meta)).any(|r| {
                     r.noncurrent_days.is_some_and(|d| after_days(since, d, day) <= now) && noncurrent_index > r.newer_noncurrent.unwrap_or(0)
                 });
+                let version = || VersionRef::parse(&meta.version_id()).expect("own version id");
                 if expired {
-                    out.push(Action::Version(key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id")));
+                    out.push(Action::Version(key.clone(), version()));
+                } else if meta.tierable()
+                    && let Some(t) = rules.iter().filter(|r| r.matches(key, meta)).filter_map(|r| r.noncurrent_transition.as_ref()).find(|t| t.due(since, now, day))
+                {
+                    out.push(Action::Transition(key.clone(), version(), t.class.clone()));
                 }
             }
         }
@@ -336,14 +411,22 @@ mod tests {
         let xml = "<LifecycleConfiguration><Rule><ID>a</ID><Prefix>logs/</Prefix><Status>Enabled</Status><Expiration><Days>3</Days></Expiration></Rule>\
                    <Rule><Filter><And><Prefix>p/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter><Status>Disabled</Status>\
                    <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
-        let rules = parse(xml, || "generated".into()).unwrap();
+        let tiers = BTreeMap::from([("COLD".to_owned(), ("R1".to_owned(), "cold".to_owned()))]);
+        let rules = parse(xml, || "generated".into(), &tiers).unwrap();
         assert_eq!(rules[0].filter.prefix, "logs/");
         assert!(rules[0].legacy_prefix);
         assert_eq!(rules[1].id, "generated");
         assert_eq!(rules[1].filter.tags, [("k".into(), "v".into())]);
-        assert_eq!(parse(&render(&rules), || unreachable!()).unwrap(), rules);
+        assert_eq!(parse(&render(&rules), || unreachable!(), &tiers).unwrap(), rules);
+        let xml = "<LifecycleConfiguration><Rule><ID>t</ID><Filter></Filter><Status>Enabled</Status><Transition><Days>0</Days><StorageClass>COLD</StorageClass></Transition>\
+                   <NoncurrentVersionTransition><NoncurrentDays>2</NoncurrentDays><StorageClass>COLD</StorageClass></NoncurrentVersionTransition></Rule></LifecycleConfiguration>";
+        let rules = parse(xml, String::new, &tiers).unwrap();
+        assert_eq!(rules[0].transition, Some(Transition { days: Some(0), date: None, class: "COLD".into() }));
+        assert_eq!(rules[0].noncurrent_transition, Some(Transition { days: Some(2), date: None, class: "COLD".into() }));
+        assert_eq!(parse(&render(&rules), String::new, &tiers).unwrap(), rules);
 
-        let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new).unwrap_err().code;
+        let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new, &tiers).unwrap_err().code;
+        assert_eq!(bad("<Status>Enabled</Status><Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition>"), "InvalidStorageClass");
         assert_eq!(bad("<ID>x</ID><Status>On</Status>"), "MalformedXML");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Days>0</Days></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>20200101</Date></Expiration>"), "InvalidArgument");
@@ -370,7 +453,7 @@ mod tests {
         let xml = "<LifecycleConfiguration><Rule><ID>r</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>\
                    <Expiration><Days>2</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays>\
                    <NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
-        store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new).unwrap())).await.unwrap();
+        store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new, &BTreeMap::new()).unwrap())).await.unwrap();
 
         let day = 1000;
         let at = |days: i64| due(&store, "b", unix_ms() + days * day, day).unwrap();

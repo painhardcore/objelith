@@ -19,6 +19,7 @@ mod policy;
 mod post;
 mod sse;
 mod store;
+mod tier;
 mod tls;
 
 use std::{error::Error, net::SocketAddr, sync::Arc};
@@ -72,7 +73,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cluster = (node.peers.len() > 1).then(|| node.clone());
     let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, webhooks, remotes });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
-    tokio::spawn(lifecycle::run(state.store.clone()));
+    tokio::spawn(lifecycle::run(state.clone()));
     notify::spawn(state.store.clone(), &state.webhooks);
     replicate::spawn(&state);
     let tls = tls::acceptor()?;

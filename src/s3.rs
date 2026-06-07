@@ -31,7 +31,7 @@ use crate::{
     erasure::{self, ShardReader, ShardWriter},
     metrics,
     notify::{self, Event, Origin},
-    replicate,
+    replicate, tier,
     access::{self, Perm},
     admin,
     policy::{self, Effect, Policy},
@@ -661,7 +661,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             }
             Method::PUT if q.has("lifecycle") => {
                 let body = String::from_utf8(payload.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
-                let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string())?;
+                let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string(), &st.remotes.tiers)?;
                 st.store.update_bucket(&bucket, BucketChange::Lifecycle(rules)).await?;
                 status(StatusCode::OK)
             }
@@ -1158,7 +1158,8 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
         if !v2 || q.get("fetch-owner") == Some("true") {
             x += &owner_xml(owner);
         }
-        x += "<StorageClass>STANDARD</StorageClass></Contents>";
+        tag(&mut x, "StorageClass", meta.storage_class());
+        x += "</Contents>";
     }
     for cp in &listing.prefixes {
         x += "<CommonPrefixes>";
@@ -1411,7 +1412,7 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query, owner: &str
                 if !meta.delete_marker {
                     tag(&mut x, "ETag", &format!("\"{}\"", meta.etag));
                     tag(&mut x, "Size", &meta.size.to_string());
-                    x += "<StorageClass>STANDARD</StorageClass>";
+                    tag(&mut x, "StorageClass", meta.storage_class());
                 }
                 x += &owner_xml(owner);
                 x += &format!("</{element}>");
@@ -1972,6 +1973,9 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let b = bucket.clone();
     let dest_b = db(st, move |s| s.bucket(&b)).await?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    if matches!(src.data, store::Data::Remote(_)) {
+        return Err(S3Error::new(StatusCode::FORBIDDEN, "InvalidObjectState", "The operation is not valid for the object's storage class"));
+    }
     check_quota(st, &bucket, &dest_b, src.size)?;
     let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
@@ -2048,11 +2052,11 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let multipart = meta.etag.contains('-');
     let range = match (part, h.get(header::RANGE).map(|v| v.to_str())) {
         (Some(n), _) if multipart => {
-            let blobs = meta.blobs();
+            let lens = meta.part_lens();
             let i = n as usize - 1;
-            let b = blobs.get(i).ok_or_else(invalid_part_number)?;
-            let start: u64 = blobs[..i].iter().map(|b| b.len).sum();
-            Some((start, start + b.len))
+            let len = *lens.get(i).ok_or_else(invalid_part_number)?;
+            let start: u64 = lens[..i].iter().sum();
+            Some((start, start + len))
         }
         (Some(1), _) => None,
         (Some(_), _) => return Err(invalid_part_number()),
@@ -2071,7 +2075,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{}/{}", end - 1, meta.size));
     }
     if let Some(n) = part.filter(|_| multipart) {
-        res = res.header("x-amz-mp-parts-count", meta.blobs().len());
+        res = res.header("x-amz-mp-parts-count", meta.part_lens().len());
         // The part's own checksum, labeled with the object's checksum type.
         if let (Some(sum), Some(value)) = (&meta.checksum, meta.part_checksums.get(n as usize - 1)) {
             let part_sum = Checksum { value: value.clone(), parts: None, ..sum.clone() };
@@ -2099,6 +2103,9 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     if !meta.tags.is_empty() {
         res = res.header("x-amz-tagging-count", meta.tags.len());
     }
+    if let store::Data::Remote(t) = &meta.data {
+        res = res.header("x-amz-storage-class", &t.class);
+    }
     if let Some(r) = &meta.retention {
         res = res.header("x-amz-object-lock-mode", lock_mode_name(r.mode)).header("x-amz-object-lock-retain-until-date", iso8601(r.until));
     }
@@ -2114,12 +2121,18 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
             headers.insert(name, value);
         }
     }
-    let body = match small {
-        _ if head => empty(),
-        Some(data) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
-        None => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end, data_key),
-    };
+    let body = if head { empty() } else { object_body(st, &meta, small, start, end, data_key).await? };
     Ok(res.body(body)?)
+}
+
+/// Bytes `start..end` of a version's body; `small` is its body if it is stored inline.
+pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Vec<u8>>, start: u64, end: u64, data_key: Option<DataKey>) -> Result<Body, S3Error> {
+    Ok(match (small, &meta.data) {
+        _ if start == end => empty(),
+        (Some(data), _) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
+        (None, store::Data::Remote(t)) => tier::read(st, t, start, end).await?,
+        (None, _) => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end, data_key),
+    })
 }
 
 fn with_checksum(res: hyper::http::response::Builder, sum: Option<&Checksum>) -> hyper::http::response::Builder {
@@ -2386,7 +2399,7 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
         x += "</ObjectParts>";
     }
     if has("StorageClass") {
-        tag(&mut x, "StorageClass", "STANDARD");
+        tag(&mut x, "StorageClass", meta.storage_class());
     }
     if has("ObjectSize") {
         tag(&mut x, "ObjectSize", &meta.size.to_string());
@@ -2409,6 +2422,9 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
     let (src_bucket, src_key, src_version) = copy_source(h)?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
+    if matches!(src.data, store::Data::Remote(_)) {
+        return Err(S3Error::new(StatusCode::FORBIDDEN, "InvalidObjectState", "The operation is not valid for the object's storage class"));
+    }
     let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (start, end) = match h.get("x-amz-copy-source-range").map(|v| v.to_str().unwrap_or("")) {
