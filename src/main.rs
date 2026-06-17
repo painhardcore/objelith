@@ -15,6 +15,7 @@ mod raft;
 mod replicate;
 mod s3;
 mod segment;
+mod select;
 mod policy;
 mod post;
 mod sse;

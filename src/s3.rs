@@ -31,7 +31,7 @@ use crate::{
     erasure::{self, ShardReader, ShardWriter},
     metrics,
     notify::{self, Event, Origin},
-    replicate, tier,
+    replicate, select, tier,
     access::{self, Perm},
     admin,
     policy::{self, Effect, Policy},
@@ -860,6 +860,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
         }
         Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h).await,
         Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload, &origin).await,
+        Method::POST if q.has("select") => select_object(st, bucket, key, &h, payload).await,
         _ => Err(S3Error::not_implemented()),
     }
 }
@@ -997,6 +998,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
         ])
         .unwrap_or("s3:PutObject"),
         (&Method::POST, true) if q.has("uploads") || q.has("uploadId") => "s3:PutObject",
+        (&Method::POST, true) if q.has("select") => "s3:GetObject",
         (&Method::DELETE, true) => pick(&[("tagging", ver("s3:DeleteObjectTagging", "s3:DeleteObjectVersionTagging")), ("uploadId", "s3:AbortMultipartUpload")]).unwrap_or(ver("s3:DeleteObject", "s3:DeleteObjectVersion")),
         _ => return None,
     })
@@ -2123,6 +2125,16 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     }
     let body = if head { empty() } else { object_body(st, &meta, small, start, end, data_key).await? };
     Ok(res.body(body)?)
+}
+
+async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
+    let xml = String::from_utf8(payload.read_all(256 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    let req = select::parse_request(&xml)?;
+    let sse_req = sse::supplied(h)?;
+    let (meta, small, _) = db(st, move |s| s.get(&bucket, &key, None, true)).await?;
+    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
+    let body = object_body(st, &meta, small, 0, meta.size, data_key).await?;
+    Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run(req, body))))?)
 }
 
 /// Bytes `start..end` of a version's body; `small` is its body if it is stored inline.
