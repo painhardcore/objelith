@@ -109,6 +109,8 @@ pub enum Sink {
     Remote { tx: tokio::sync::mpsc::Sender<Bytes>, task: tokio::task::JoinHandle<io::Result<()>> },
 }
 
+type Fetch = tokio::task::JoinHandle<io::Result<Bytes>>;
+
 enum Source {
     Local(File),
     Remote(Arc<Peer>, String),
@@ -337,11 +339,20 @@ impl Disks {
         match src {
             Source::Local(f) => f.read_exact_at(buf, at),
             Source::Remote(node, path) => {
-                let b = self.block_on(node.read(path, id, at, buf.len()))?.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing shard"))?;
-                buf.copy_from_slice(&b);
+                buf.copy_from_slice(&self.wait(self.fetch(node, path, id, at, buf.len()))?);
                 Ok(())
             }
         }
+    }
+
+    fn fetch(&self, node: &Arc<Peer>, path: &str, id: u128, at: u64, n: usize) -> Fetch {
+        let (node, path) = (node.clone(), path.to_owned());
+        let rt = self.rt.as_ref().expect("remote disks have the runtime");
+        rt.spawn(async move { node.read(&path, id, at, n).await?.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing shard")) })
+    }
+
+    fn wait(&self, f: Fetch) -> io::Result<Bytes> {
+        self.block_on(f).map_err(io::Error::other)?
     }
 
     fn shard_file_len_on(&self, d: usize, id: u128) -> io::Result<Option<u64>> {
@@ -594,22 +605,37 @@ impl ShardReader {
 
     fn shard(&mut self, d: usize, b: u64, s: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0; s + 4];
-        self.shard_into(d, b, &mut buf).then(|| {
+        self.shard_into(d, b, &mut buf, None).then(|| {
             buf.truncate(s);
             buf
         })
     }
 
-    /// Reads shard `d` of block `b` and its CRC into `buf` (shard length + 4 bytes); whether it
-    /// was readable and intact.
-    fn shard_into(&mut self, d: usize, b: u64, buf: &mut [u8]) -> bool {
+    /// Starts reading shard `d` of block `b` and its CRC (`n` bytes) if it is remote.
+    fn fetch(&mut self, d: usize, b: u64, n: usize) -> Option<Fetch> {
+        if !self.disks.is_online(d) {
+            return None;
+        }
+        let (disks, id) = (self.disks.clone(), self.id);
+        match self.files[d].get_or_insert_with(|| disks.source(d, id)) {
+            Some(Source::Remote(node, path)) => Some(disks.fetch(node, path, id, disks.shard_offset(b), n)),
+            _ => None,
+        }
+    }
+
+    /// Reads shard `d` of block `b` and its CRC into `buf` (shard length + 4 bytes), from
+    /// `fetched` if it was started already; whether it was readable and intact.
+    fn shard_into(&mut self, d: usize, b: u64, buf: &mut [u8], fetched: Option<Fetch>) -> bool {
         if !self.disks.is_online(d) {
             return false;
         }
         let (disks, id) = (self.disks.clone(), self.id);
         let src = self.files[d].get_or_insert_with(|| disks.source(d, id)).as_ref();
         let s = buf.len() - 4;
-        let read = src.map(|src| disks.read_exact_at(src, id, buf, disks.shard_offset(b)));
+        let read = match fetched {
+            Some(f) => Some(disks.wait(f).map(|got| buf.copy_from_slice(&got))),
+            None => src.map(|src| disks.read_exact_at(src, id, buf, disks.shard_offset(b))),
+        };
         if let Some(Err(e)) = &read
             && matches!(src, Some(Source::Remote(..)))
             && e.kind() != ErrorKind::NotFound
@@ -646,9 +672,11 @@ impl ShardReader {
             let block_len = (self.len - start).min(BLOCK as u64) as usize;
             let (k, s) = (self.disks.data, self.disks.shard_len(block_len));
             // The data shards, in order, are the block: read each into its place. A shard's CRC
-            // lands where the next shard then goes.
+            // lands where the next shard then goes. Remote ones are fetched while the local ones
+            // are read.
             let mut block = vec![0; k * s + 4];
-            let intact: Vec<bool> = (0..k).map(|d| self.shard_into(d, b, &mut block[d * s..(d + 1) * s + 4])).collect();
+            let mut fetches: Vec<Option<Fetch>> = (0..k).map(|d| self.fetch(d, b, s + 4)).collect();
+            let intact: Vec<bool> = (0..k).map(|d| self.shard_into(d, b, &mut block[d * s..(d + 1) * s + 4], fetches[d].take())).collect();
             let missing = intact.iter().filter(|ok| !**ok).count();
             if missing > 0 {
                 let mut parity = Vec::new();
