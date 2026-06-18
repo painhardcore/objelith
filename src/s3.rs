@@ -1885,9 +1885,7 @@ async fn copy_blobs(store: &Store, blobs: Vec<Blob>) -> Result<Vec<Blob>, S3Erro
     tokio::task::spawn_blocking(move || {
         let mut copies = Vec::new();
         let res = blobs.iter().try_for_each(|b| -> io::Result<()> {
-            let copy = Blob { id: uuid::Uuid::new_v4().as_u128(), ..*b };
-            store.disks.copy(b.id, copy.id)?;
-            copies.push(copy);
+            copies.push(Blob { id: store.disks.copy(b.id)?, ..*b });
             Ok(())
         });
         match res {

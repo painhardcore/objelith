@@ -63,8 +63,9 @@ use crate::{
     segment::{self, Loc, Segments, Writer},
 };
 
-/// Bump when the encoding of any table changes; `open` refuses versions it does not know.
-const FORMAT_VERSION: u64 = 20;
+/// Bump when the encoding of any table, or where shards go on disks, changes; `open` refuses
+/// versions it does not know.
+const FORMAT_VERSION: u64 = 21;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;

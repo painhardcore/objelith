@@ -382,6 +382,16 @@ impl Disks {
         self.shard_offset(full) + if rest > 0 { (self.shard_len(rest) + 4) as u64 } else { 0 }
     }
 
+    /// The disk holding shard `i` of blob `id`. Placement rotates with the id, so every disk
+    /// holds data shards and serves reads, not only the first K.
+    pub fn disk_of(&self, id: u128, i: usize) -> usize {
+        (i + (id % self.len() as u128) as usize) % self.len()
+    }
+
+    fn shard_on(&self, id: u128, d: usize) -> usize {
+        (d + self.len() - self.disk_of(id, 0)) % self.len()
+    }
+
     /// The N shards of a block: K data shards, zero-padded, then M parity shards. Data shards
     /// that need no padding borrow from `block`.
     fn encode<'b>(&self, block: &'b [u8]) -> io::Result<Vec<Cow<'b, [u8]>>> {
@@ -465,8 +475,10 @@ impl Disks {
         }
     }
 
-    /// Copies a blob's shards to a new id on each disk, durably. The kernel moves the bytes.
-    pub fn copy(&self, from: u128, to: u128) -> io::Result<()> {
+    /// Copies a blob's shards to a new id on each disk, durably, and returns the id. The kernel
+    /// moves the bytes. The new id places its shards like the old one.
+    pub fn copy(&self, from: u128) -> io::Result<u128> {
+        let to = std::iter::repeat_with(|| uuid::Uuid::new_v4().as_u128()).find(|&to| self.disk_of(to, 0) == self.disk_of(from, 0)).expect("endless");
         let res = self.each(|d| match &self.endpoints[d] {
             Endpoint::Local(dir) => {
                 let path = shard_path(dir, to);
@@ -483,7 +495,7 @@ impl Disks {
         if res.is_err() {
             self.remove(to);
         }
-        res.map(drop)
+        res.map(|_| to)
     }
 
     /// Checks a blob's shard files exist with the right size and rebuilds those that do not.
@@ -519,7 +531,7 @@ impl Disks {
             let block = r.block(b)?;
             let shards = self.encode(&block)?;
             for (&d, sink) in bad.iter().zip(&mut sinks) {
-                self.write_chunk(sink, &shards[d])?;
+                self.write_chunk(sink, &shards[self.shard_on(id, d)])?;
             }
         }
         for sink in sinks {
@@ -532,20 +544,22 @@ impl Disks {
 /// Writes a new blob a block at a time. Blocking.
 pub struct ShardWriter {
     disks: Arc<Disks>,
+    id: u128,
     sinks: Vec<(usize, Sink)>,
 }
 
 impl ShardWriter {
     pub fn create(disks: Arc<Disks>, id: u128) -> io::Result<ShardWriter> {
         let sinks = disks.each(|d| disks.sink(d, id, false))?;
-        Ok(ShardWriter { disks, sinks })
+        Ok(ShardWriter { disks, id, sinks })
     }
 
     /// Writes the next block: `BLOCK` bytes, or fewer for the last one.
     pub fn write_block(&mut self, block: &[u8]) -> io::Result<()> {
         let disks = self.disks.clone();
         let shards = disks.encode(block)?;
-        self.sinks.retain_mut(|(d, sink)| match disks.write_chunk(sink, &shards[*d]) {
+        let id = self.id;
+        self.sinks.retain_mut(|(d, sink)| match disks.write_chunk(sink, &shards[disks.shard_on(id, *d)]) {
             Ok(()) => true,
             Err(e) => {
                 disks.fail(*d, &e);
@@ -675,8 +689,10 @@ impl ShardReader {
             // lands where the next shard then goes. Remote ones are fetched while the local ones
             // are read.
             let mut block = vec![0; k * s + 4];
-            let mut fetches: Vec<Option<Fetch>> = (0..k).map(|d| self.fetch(d, b, s + 4)).collect();
-            let intact: Vec<bool> = (0..k).map(|d| self.shard_into(d, b, &mut block[d * s..(d + 1) * s + 4], fetches[d].take())).collect();
+            let disk = |i| self.disks.disk_of(self.id, i);
+            let disks: Vec<usize> = (0..k + self.disks.parity).map(disk).collect();
+            let mut fetches: Vec<Option<Fetch>> = (0..k).map(|i| self.fetch(disks[i], b, s + 4)).collect();
+            let intact: Vec<bool> = (0..k).map(|i| self.shard_into(disks[i], b, &mut block[i * s..(i + 1) * s + 4], fetches[i].take())).collect();
             let missing = intact.iter().filter(|ok| !**ok).count();
             if missing > 0 {
                 let mut parity = Vec::new();
@@ -684,7 +700,7 @@ impl ShardReader {
                     if parity.len() == missing {
                         break;
                     }
-                    if let Some(shard) = self.shard(k + p, b, s) {
+                    if let Some(shard) = self.shard(disks[k + p], b, s) {
                         parity.push((p, shard));
                     }
                 }
@@ -727,23 +743,24 @@ mod tests {
         let (root, disks) = set(6, None);
         assert_eq!((disks.data, disks.parity), (3, 3));
         let body: Vec<u8> = (0..BLOCK * 2 + 12345).map(|i| (i * 7 % 251) as u8).collect();
-        write(&disks, 1, &body);
-        assert_eq!(fs::metadata(shard_path(disks.local(0).unwrap(), 1)).unwrap().len(), disks.shard_file_len(body.len() as u64));
-        let read = |at, n| ShardReader::new(disks.clone(), 1, body.len() as u64).read_at(at, n).unwrap();
+        // Blob 6 starts on disk 0 (6 mod 6): disks 0-2 hold its data shards.
+        write(&disks, 6, &body);
+        assert_eq!(fs::metadata(shard_path(disks.local(0).unwrap(), 6)).unwrap().len(), disks.shard_file_len(body.len() as u64));
+        let read = |at, n| ShardReader::new(disks.clone(), 6, body.len() as u64).read_at(at, n).unwrap();
         assert_eq!(read(0, body.len()), body);
 
-        fs::remove_file(shard_path(disks.local(0).unwrap(), 1)).unwrap();
-        fs::remove_file(shard_path(disks.local(4).unwrap(), 1)).unwrap();
-        File::options().write(true).open(shard_path(disks.local(1).unwrap(), 1)).unwrap().write_all_at(b"X", disks.shard_offset(1) + 5).unwrap();
+        fs::remove_file(shard_path(disks.local(0).unwrap(), 6)).unwrap();
+        fs::remove_file(shard_path(disks.local(4).unwrap(), 6)).unwrap();
+        File::options().write(true).open(shard_path(disks.local(1).unwrap(), 6)).unwrap().write_all_at(b"X", disks.shard_offset(1) + 5).unwrap();
         assert_eq!(read(BLOCK as u64 - 10, 20), body[BLOCK - 10..BLOCK + 10]);
-        let mut r = ShardReader::new(disks.clone(), 1, body.len() as u64);
+        let mut r = ShardReader::new(disks.clone(), 6, body.len() as u64);
         r.read_at(0, body.len()).unwrap();
         r.bad.sort();
         assert_eq!(r.bad, [0, 1, 4]);
-        fs::remove_file(shard_path(disks.local(5).unwrap(), 1)).unwrap();
-        assert!(ShardReader::new(disks.clone(), 1, body.len() as u64).read_at(BLOCK as u64, 10).is_err());
+        fs::remove_file(shard_path(disks.local(5).unwrap(), 6)).unwrap();
+        assert!(ShardReader::new(disks.clone(), 6, body.len() as u64).read_at(BLOCK as u64, 10).is_err());
 
-        assert_eq!(disks.heal(1, body.len() as u64, true).unwrap_err().kind(), ErrorKind::InvalidData, "too damaged to heal");
+        assert_eq!(disks.heal(6, body.len() as u64, true).unwrap_err().kind(), ErrorKind::InvalidData, "too damaged to heal");
         write(&disks, 2, &body);
         fs::remove_file(shard_path(disks.local(2).unwrap(), 2)).unwrap();
         assert_eq!(disks.heal(2, body.len() as u64, false).unwrap(), 1);
@@ -754,6 +771,15 @@ mod tests {
         let mut r = ShardReader::new(disks.clone(), 2, body.len() as u64);
         assert_eq!(r.read_at(0, body.len()).unwrap(), body);
         assert!(r.bad.is_empty());
+
+        // Blob 7 starts on disk 1, and a copy keeps that placement.
+        write(&disks, 7, &body);
+        let mut first = vec![0; disks.shard_len(BLOCK)];
+        File::open(shard_path(disks.local(1).unwrap(), 7)).unwrap().read_exact_at(&mut first, 0).unwrap();
+        assert_eq!(first, body[..first.len()]);
+        let copy = disks.copy(7).unwrap();
+        assert_eq!(disks.disk_of(copy, 0), 1);
+        assert_eq!(ShardReader::new(disks.clone(), copy, body.len() as u64).read_at(0, body.len()).unwrap(), body);
         fs::remove_dir_all(root).unwrap();
     }
 
