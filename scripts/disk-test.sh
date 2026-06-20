@@ -45,9 +45,10 @@ check "healthy"
 
 stop
 rm -rf "${DISKS[1]}"
-# Corrupt the middle of some shards on disk 0, which holds data shards: every read sees them.
+# Corrupt the middle of some shards on disk 0. Reads see those that are data shards; a scrub, run
+# early here, finds the parity ones.
 for f in $(fd -t f . "${DISKS[0]}/blobs" | head -10); do printf 'XXXX' | dd of="$f" bs=1 seek=100 conv=notrunc status=none; done
-start
+OBJELITH_SCRUB_HOURS=0.002 start
 wait_for "copying metadata"
 check "disk 1 wiped, 10 shards on disk 0 corrupt"
 wait_for "checked .* blobs, rebuilt"
@@ -55,6 +56,7 @@ wait_for "checked .* blobs, rebuilt"
 echo "ok: healing rebuilt disk 1 ($(shards "${DISKS[1]}") shards)"
 wait_for "rebuilt [0-9]* shards of blob"
 echo "ok: reads found corrupt shards and healed them ($(grep -c "shards of blob" "$WORK/server.log") blobs)"
+wait_for "scrubbed"
 stop; start
 check "after healing"
 grep -q "shards of blob" <(tail -n +"$(grep -n "serving" "$WORK/server.log" | tail -1 | cut -d: -f1)" "$WORK/server.log") && fail "reads still find damage after healing"
