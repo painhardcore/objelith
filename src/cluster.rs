@@ -65,14 +65,20 @@ pub fn expand(arg: &str) -> Result<Vec<String>, String> {
 }
 
 /// The endpoints of `args`, expanded: local paths, or URLs that are local when their host is
-/// this machine's and their port is `listen`'s. `secret` derives the key nodes sign with.
-pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str) -> Result<Vec<Endpoint>, String> {
+/// this machine's and their port is `listen`'s. `secret` derives the key nodes sign with;
+/// `voters`, if given, is part of the set's identity.
+pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Option<usize>) -> Result<Vec<Endpoint>, String> {
     let mut all = Vec::new();
     for arg in args {
         all.extend(expand(arg)?);
     }
-    // Every node derives the same set id and key from the same endpoint list and root secret.
-    let set = hex::encode(&auth::hmac(b"objelith disk set", all.join("\n").as_bytes())[..16]);
+    // Every node derives the same set id and key from the same endpoint list, voters and root
+    // secret.
+    let mut id = all.join("\n");
+    if let Some(v) = voters {
+        id.push_str(&format!("\nvoters {v}"));
+    }
+    let set = hex::encode(&auth::hmac(b"objelith disk set", id.as_bytes())[..16]);
     let key = hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()));
     let mut nodes: Vec<Arc<Peer>> = Vec::new();
     let mut out = Vec::new();
@@ -121,11 +127,14 @@ pub struct Node {
     pub peers: Vec<Option<Arc<Peer>>>,
     /// This node's place in `peers`.
     pub id: usize,
+    /// The nodes that vote in Raft: the first this many of `peers`.
+    pub voters: usize,
     pub raft: std::sync::OnceLock<std::sync::mpsc::Sender<crate::consensus::Input>>,
 }
 
 impl Node {
-    pub fn new(endpoints: &[Endpoint]) -> Node {
+    /// `voters` defaults to every node.
+    pub fn new(endpoints: &[Endpoint], voters: Option<usize>) -> Result<Node, String> {
         let local = endpoints.iter().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
         let remote = endpoints.iter().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
         let mut peers: Vec<Option<Arc<Peer>>> = Vec::new();
@@ -145,7 +154,11 @@ impl Node {
             }
         }
         let set = remote.map(|n| n.set.clone());
-        Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set, peers, id: id.unwrap_or(0), raft: Default::default() }
+        let voters = voters.unwrap_or(peers.len());
+        if !(1..=peers.len()).contains(&voters) {
+            return Err(format!("OBJELITH_VOTERS={voters}: there are {} nodes", peers.len()));
+        }
+        Ok(Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set, peers, id: id.unwrap_or(0), voters, raft: Default::default() })
     }
 }
 
@@ -315,7 +328,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
     let Some(set) = node.set.as_ref().filter(|_| authorized) else { return reply(StatusCode::FORBIDDEN, "not a node of this set") };
     if req.headers().get("x-objelith-set").is_none_or(|s| s.as_bytes() != set.as_bytes()) {
-        return reply(StatusCode::CONFLICT, "this node runs with another endpoint list");
+        return reply(StatusCode::CONFLICT, "this node runs with another endpoint list or OBJELITH_VOTERS");
     }
     let res = match req.uri().path() {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,

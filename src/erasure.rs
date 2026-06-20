@@ -153,7 +153,7 @@ impl Disks {
                     return Err(format!("the set was created with parity {}; it cannot change", f.parity));
                 }
                 if set.as_ref().is_some_and(|s| *s != f.set) {
-                    return Err("this node's disks belong to another set: every node needs the same endpoint list".into());
+                    return Err("this node's disks belong to another set: every node needs the same endpoint list and OBJELITH_VOTERS".into());
                 }
                 Format { set: f.set.clone(), disks: n, parity: f.parity, index: 0 }
             }

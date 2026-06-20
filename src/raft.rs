@@ -7,7 +7,8 @@
 //! 2. send `messages`, which promise what step 1 made durable;
 //! 3. apply `committed` entries, in order.
 //!
-//! Cluster membership is fixed. Entries the state machine no longer needs can be dropped with
+//! Cluster membership is fixed: nodes `0..voters` vote and count towards quorums; the others
+//! (learners) only follow the log. Entries the state machine no longer needs can be dropped with
 //! [`Raft::compact`]; a follower that falls behind them is listed in `snapshots`, for the
 //! driver to copy the whole state to it.
 
@@ -22,7 +23,7 @@ pub type Id = usize;
 const HEARTBEAT: u32 = 2;
 /// A follower that hears from no leader for this many ticks (randomized up to twice as many)
 /// starts an election.
-const ELECTION: u32 = 10;
+pub const ELECTION: u32 = 10;
 /// Entries a leader sends a follower beyond what it has acknowledged.
 const WINDOW: u64 = 256;
 /// Bytes of entry data in one append message, unless a single entry is larger.
@@ -40,10 +41,11 @@ pub struct Entry {
 pub enum Msg {
     Vote { term: u64, last_index: u64, last_term: u64 },
     VoteReply { term: u64, granted: bool },
-    Append { term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64 },
+    /// `seq` numbers the sender's appends; the reply echoes it.
+    Append { term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, seq: u64 },
     /// With `ok`, the follower's log matches the leader's through `index`; without, `index`
     /// is where the leader should look for a match instead.
-    AppendReply { term: u64, ok: bool, index: u64 },
+    AppendReply { term: u64, ok: bool, index: u64, seq: u64 },
 }
 
 impl Msg {
@@ -75,16 +77,21 @@ pub struct Ready {
 enum Role {
     Follower,
     Candidate { votes: Vec<bool> },
-    /// Per node: the next index to send, and the highest index known to match.
-    Leader { next: Vec<u64>, matched: Vec<u64> },
+    /// Per node: the next index to send, the highest index known to match, and the latest
+    /// append (by `seq`) it answered.
+    Leader { next: Vec<u64>, matched: Vec<u64>, acked: Vec<u64> },
 }
 
 pub struct Raft {
     pub id: Id,
     n: usize,
+    voters: usize,
     hard: HardState,
     hard_dirty: bool,
     pub leader: Option<Id>,
+    /// Set at start and while a leader is known: the node then refuses votes until it has
+    /// heard nothing for ELECTION ticks, which is what the leader's lease relies on.
+    loyal: bool,
     role: Role,
     /// Entries `first..`; those before were compacted, the last of them in term `first_term`.
     log: VecDeque<Entry>,
@@ -99,24 +106,28 @@ pub struct Raft {
     elapsed: u32,
     timeout: u32,
     rng: u64,
+    seq: u64,
     messages: Vec<(Id, Msg)>,
     snapshots: Vec<Id>,
 }
 
 impl Raft {
-    /// A node of an `n`-node cluster, restarted from what it persisted: its hard state, and
-    /// the entries after `applied`, the last entry its state machine applied (in term
-    /// `applied_term`). `seed` randomizes election timeouts.
-    pub fn new(id: Id, n: usize, hard: HardState, applied: u64, applied_term: u64, entries: Vec<Entry>, seed: u64) -> Raft {
-        assert!(id < n);
+    /// A node of an `n`-node cluster whose first `voters` nodes vote, restarted from what it
+    /// persisted: its hard state, and the entries after `applied`, the last entry its state
+    /// machine applied (in term `applied_term`). `seed` randomizes election timeouts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(id: Id, n: usize, voters: usize, hard: HardState, applied: u64, applied_term: u64, entries: Vec<Entry>, seed: u64) -> Raft {
+        assert!(id < n && (1..=n).contains(&voters));
         assert!(entries.first().is_none_or(|e| e.index == applied + 1), "entries continue after the applied ones");
         let last = applied + entries.len() as u64;
         let mut r = Raft {
             id,
             n,
+            voters,
             hard,
             hard_dirty: false,
             leader: None,
+            loyal: true,
             role: Role::Follower,
             log: entries.into(),
             first: applied + 1,
@@ -128,6 +139,7 @@ impl Raft {
             elapsed: 0,
             timeout: ELECTION,
             rng: seed | 1,
+            seq: 0,
             messages: Vec::new(),
             snapshots: Vec::new(),
         };
@@ -152,13 +164,23 @@ impl Raft {
         self.log.back().map_or(self.first_term, |e| e.term)
     }
 
-    /// The term of entry `index`, if the log still holds it (or it is the last compacted one).
     /// What a read must wait for, on the leader: its commit index, once it has committed an
-    /// entry of its own term, so it knows every committed entry. `None` on other nodes.
-    pub fn read_index(&self) -> Option<u64> {
-        (self.is_leader() && self.term_at(self.commit) == Some(self.hard.term)).then_some(self.commit)
+    /// entry of its own term, so it knows every committed entry. With it, the `seq` of the
+    /// latest append a quorum of voters has answered: for ELECTION ticks after they got it,
+    /// they vote for no one else, so while it is recent this node still leads. `None` on
+    /// other nodes.
+    pub fn read_index(&self) -> Option<(u64, u64)> {
+        let Role::Leader { acked, .. } = &self.role else { return None };
+        if self.term_at(self.commit) != Some(self.hard.term) {
+            return None;
+        }
+        let mut acked = acked[..self.voters].to_vec();
+        acked[self.id] = self.seq;
+        acked.sort_unstable_by(|a, b| b.cmp(a));
+        Some((self.commit, acked[self.quorum() - 1]))
     }
 
+    /// The term of entry `index`, if the log still holds it (or it is the last compacted one).
     fn term_at(&self, index: u64) -> Option<u64> {
         if index + 1 == self.first {
             return Some(self.first_term);
@@ -173,7 +195,7 @@ impl Raft {
     }
 
     fn quorum(&self) -> usize {
-        self.n / 2 + 1
+        self.voters / 2 + 1
     }
 
     fn reset_timeout(&mut self) {
@@ -197,6 +219,7 @@ impl Raft {
         }
         self.role = Role::Follower;
         self.leader = leader;
+        self.loyal = leader.is_some();
         self.reset_timeout();
     }
 
@@ -209,7 +232,7 @@ impl Raft {
                     self.send_append(p, true);
                 }
             }
-        } else if self.elapsed >= self.timeout {
+        } else if self.elapsed >= self.timeout && self.id < self.voters {
             self.campaign();
         }
     }
@@ -218,6 +241,7 @@ impl Raft {
         let term = self.hard.term + 1;
         self.set_hard(term, Some(self.id));
         self.leader = None;
+        self.loyal = false;
         self.reset_timeout();
         let mut votes = vec![false; self.n];
         votes[self.id] = true;
@@ -226,15 +250,16 @@ impl Raft {
             return self.become_leader();
         }
         let (last_index, last_term) = (self.last_index(), self.last_term());
-        for p in self.peers() {
+        for p in self.peers().filter(|&p| p < self.voters) {
             self.messages.push((p, Msg::Vote { term, last_index, last_term }));
         }
     }
 
     fn become_leader(&mut self) {
         let last = self.last_index();
-        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n] };
+        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n], acked: vec![0; self.n] };
         self.leader = Some(self.id);
+        self.loyal = true;
         self.elapsed = 0;
         // Entries of earlier terms commit only with one of the leader's own term.
         self.append(Bytes::new());
@@ -261,7 +286,7 @@ impl Raft {
     /// Sends follower `p` the entries it lacks, within the window; `heartbeat` sends even when
     /// there are none.
     fn send_append(&mut self, p: Id, heartbeat: bool) {
-        let Role::Leader { next, matched } = &self.role else { return };
+        let Role::Leader { next, matched, .. } = &self.role else { return };
         let (next_p, matched_p) = (next[p], matched[p]);
         if next_p < self.first {
             if !self.snapshots.contains(&p) {
@@ -286,7 +311,8 @@ impl Raft {
         if let Role::Leader { next, .. } = &mut self.role {
             next[p] = i; // optimistic: a lost message shows up as a rejected heartbeat
         }
-        self.messages.push((p, Msg::Append { term: self.hard.term, prev_index, prev_term, entries, commit: self.commit }));
+        self.seq += 1;
+        self.messages.push((p, Msg::Append { term: self.hard.term, prev_index, prev_term, entries, commit: self.commit, seq: self.seq }));
     }
 
     /// Storage made entries through `index` durable.
@@ -298,7 +324,7 @@ impl Raft {
     fn maybe_commit(&mut self) {
         let Role::Leader { matched, .. } = &mut self.role else { return };
         matched[self.id] = self.durable;
-        let mut sorted = matched.clone();
+        let mut sorted = matched[..self.voters].to_vec();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
         let n = sorted[self.quorum() - 1];
         if n > self.commit && self.term_at(n) == Some(self.hard.term) {
@@ -315,7 +341,7 @@ impl Raft {
         if term > self.hard.term {
             // A follower that hears from its leader ignores candidates: a node that was cut
             // off would otherwise depose a working leader when it returns.
-            if matches!(msg, Msg::Vote { .. }) && self.leader.is_some() && self.elapsed < ELECTION {
+            if matches!(msg, Msg::Vote { .. }) && self.loyal && self.elapsed < ELECTION {
                 return;
             }
             let leader = matches!(msg, Msg::Append { .. }).then_some(from);
@@ -339,27 +365,29 @@ impl Raft {
                 let quorum = self.quorum();
                 if let Role::Candidate { votes } = &mut self.role {
                     votes[from] |= granted;
-                    if votes.iter().filter(|v| **v).count() >= quorum {
+                    if votes[..self.voters].iter().filter(|v| **v).count() >= quorum {
                         self.become_leader();
                     }
                 }
             }
-            Msg::Append { term, prev_index, prev_term, entries, commit } => {
+            Msg::Append { term, prev_index, prev_term, entries, commit, seq } => {
                 if term < self.hard.term {
-                    self.messages.push((from, Msg::AppendReply { term: self.hard.term, ok: false, index: 0 }));
+                    self.messages.push((from, Msg::AppendReply { term: self.hard.term, ok: false, index: 0, seq }));
                     return;
                 }
                 if !matches!(self.role, Role::Follower) || self.leader != Some(from) {
                     self.become_follower(term, Some(from));
                 }
                 self.elapsed = 0;
-                self.handle_append(from, prev_index, prev_term, entries, commit);
+                self.handle_append(from, prev_index, prev_term, entries, commit, seq);
             }
-            Msg::AppendReply { term, ok, index } => {
+            Msg::AppendReply { term, ok, index, seq } => {
                 if term != self.hard.term {
                     return;
                 }
-                let Role::Leader { next, matched } = &mut self.role else { return };
+                let Role::Leader { next, matched, acked } = &mut self.role else { return };
+                // Either answer means the follower took this node for its leader.
+                acked[from] = acked[from].max(seq);
                 if ok {
                     matched[from] = matched[from].max(index);
                     next[from] = next[from].max(index + 1);
@@ -374,8 +402,8 @@ impl Raft {
         }
     }
 
-    fn handle_append(&mut self, from: Id, prev_index: u64, prev_term: u64, mut entries: Vec<Entry>, commit: u64) {
-        let reply = |r: &mut Raft, ok, index| r.messages.push((from, Msg::AppendReply { term: r.hard.term, ok, index }));
+    fn handle_append(&mut self, from: Id, prev_index: u64, prev_term: u64, mut entries: Vec<Entry>, commit: u64, seq: u64) {
+        let reply = |r: &mut Raft, ok, index| r.messages.push((from, Msg::AppendReply { term: r.hard.term, ok, index, seq }));
         // Entries before `first` are compacted: committed, so they match.
         if prev_index + 1 < self.first {
             let skip = (self.first - 1 - prev_index) as usize;
@@ -383,7 +411,7 @@ impl Raft {
                 return reply(self, true, self.first - 1);
             }
             entries.drain(..skip);
-            return self.handle_append(from, self.first - 1, self.first_term, entries, commit);
+            return self.handle_append(from, self.first - 1, self.first_term, entries, commit, seq);
         }
         if prev_index > self.last_index() {
             return reply(self, false, self.last_index());
@@ -442,7 +470,7 @@ impl Raft {
 
     /// The driver copied this leader's state, through entry `index`, to follower `p`.
     pub fn snapshot_sent(&mut self, p: Id, index: u64) {
-        if let Role::Leader { next, matched } = &mut self.role {
+        if let Role::Leader { next, matched, .. } = &mut self.role {
             matched[p] = matched[p].max(index);
             next[p] = next[p].max(index + 1);
         }
@@ -478,8 +506,8 @@ mod tests {
     }
 
     impl Sim {
-        fn new(n: usize, seed: u64) -> Sim {
-            let nodes = (0..n).map(|i| Some(Raft::new(i, n, HardState::default(), 0, 0, Vec::new(), seed + i as u64))).collect();
+        fn new(n: usize, voters: usize, seed: u64) -> Sim {
+            let nodes = (0..n).map(|i| Some(Raft::new(i, n, voters, HardState::default(), 0, 0, Vec::new(), seed + i as u64))).collect();
             Sim { nodes, disk: vec![(HardState::default(), Vec::new()); n], applied: vec![Vec::new(); n], net: Vec::new(), side: vec![false; n], rng: seed | 1, leaders: Default::default(), snap_requests: Vec::new() }
         }
 
@@ -512,6 +540,7 @@ mod tests {
                 applied.push(e);
             }
             if r.is_leader() {
+                assert!(i < r.voters, "learner {i} leads");
                 let term = r.term();
                 assert_eq!(*self.leaders.entry(term).or_insert(i), i, "two leaders in term {term}");
             }
@@ -521,7 +550,8 @@ mod tests {
             let (hard, log) = self.disk[i].clone();
             // The state machine is rebuilt from scratch, as if it had applied nothing.
             self.applied[i].clear();
-            self.nodes[i] = Some(Raft::new(i, self.nodes.len(), hard, 0, 0, log, self.rng));
+            let voters = self.nodes[i].as_ref().unwrap().voters;
+            self.nodes[i] = Some(Raft::new(i, self.nodes.len(), voters, hard, 0, 0, log, self.rng));
             self.net.retain(|(_, to, _)| *to != i);
         }
 
@@ -560,8 +590,8 @@ mod tests {
         }
     }
 
-    fn run(n: usize, seed: u64) {
-        let mut s = Sim::new(n, seed);
+    fn run(n: usize, voters: usize, seed: u64) {
+        let mut s = Sim::new(n, voters, seed);
         let mut proposed = 0;
         for step in 0..20_000 {
             match s.rand(100) {
@@ -620,7 +650,7 @@ mod tests {
         for (i, r) in s.nodes.iter().enumerate() {
             let r = r.as_ref().unwrap();
             let role = match &r.role {
-                Role::Leader { next, matched } => format!("leader next={next:?} matched={matched:?}"),
+                Role::Leader { next, matched, .. } => format!("leader next={next:?} matched={matched:?}"),
                 Role::Candidate { .. } => "candidate".into(),
                 Role::Follower => "follower".into(),
             };
@@ -632,14 +662,15 @@ mod tests {
     #[test]
     fn agrees_under_faults() {
         for seed in 1..40 {
-            run(3, seed);
-            run(5, seed * 7919);
+            run(3, 3, seed);
+            run(5, 5, seed * 7919);
+            run(5, 3, seed * 104_729); // two learners
         }
     }
 
     #[test]
     fn single_node_commits_alone() {
-        let mut r = Raft::new(0, 1, HardState::default(), 0, 0, Vec::new(), 1);
+        let mut r = Raft::new(0, 1, 1, HardState::default(), 0, 0, Vec::new(), 1);
         while !r.is_leader() {
             r.tick();
         }
@@ -653,7 +684,7 @@ mod tests {
 
     #[test]
     fn lagging_follower_gets_a_snapshot() {
-        let mut s = Sim::new(3, 99);
+        let mut s = Sim::new(3, 3, 99);
         let round = |s: &mut Sim| {
             for i in 0..3 {
                 if let Some(r) = s.nodes[i].as_mut() {
@@ -704,5 +735,73 @@ mod tests {
         }
         s.check_agreement();
         assert!(s.applied[2].iter().any(|e| e.data[..] == u64::MAX.to_le_bytes()), "the restored follower caught up");
+    }
+
+    fn pump(nodes: &mut [Raft], up: &[bool]) -> Vec<(Id, Id, bool)> {
+        let mut votes = Vec::new();
+        loop {
+            let mut net = Vec::new();
+            for r in nodes.iter_mut() {
+                let rd = r.ready();
+                if let Some(e) = rd.entries.last() {
+                    r.persisted(e.index);
+                }
+                net.extend(rd.messages.into_iter().map(|(to, m)| (r.id, to, m)));
+            }
+            if net.is_empty() {
+                return votes;
+            }
+            for (from, to, m) in net {
+                if let Msg::VoteReply { granted, .. } = m {
+                    votes.push((from, to, granted));
+                }
+                if up[from] && up[to] {
+                    nodes[to].step(from, m);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lease_needs_a_quorum_and_followers_wait_before_voting() {
+        let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
+        let l = loop {
+            for r in nodes.iter_mut() {
+                r.tick();
+            }
+            pump(&mut nodes, &[true; 3]);
+            if let Some(r) = nodes.iter().find(|r| r.is_leader()) {
+                break r.id;
+            }
+        };
+        let (a, b) = ((l + 1) % 3, (l + 2) % 3);
+        nodes[l].tick();
+        nodes[l].tick();
+        pump(&mut nodes, &[true; 3]);
+        let (_, held) = nodes[l].read_index().expect("the leader committed its entry");
+        assert!(held > 0, "a quorum answered");
+        // Cut off, the leader goes on sending, but its lease does not move.
+        let mut up = [true; 3];
+        up[l] = false;
+        for _ in 0..4 {
+            nodes[l].tick();
+        }
+        pump(&mut nodes, &up);
+        assert_eq!(nodes[l].read_index().map(|r| r.1), Some(held));
+        // A follower that heard from the leader lately votes for no one else...
+        let term = nodes[a].term() + 1;
+        let vote = || Msg::Vote { term, last_index: u64::MAX, last_term: u64::MAX };
+        nodes[b].step(a, vote());
+        assert!(nodes[b].term() < term && nodes[b].ready().messages.is_empty(), "the vote was ignored");
+        // ...nor does one that just restarted, which may have answered the leader before.
+        nodes[b] = Raft::new(b, 3, 3, nodes[b].hard, 0, 0, nodes[b].log.iter().cloned().collect(), 9);
+        nodes[b].step(a, vote());
+        assert!(nodes[b].ready().messages.is_empty(), "the restarted node ignored the vote");
+        for _ in 0..3 * ELECTION {
+            nodes[a].tick();
+            nodes[b].tick();
+            pump(&mut nodes, &up);
+        }
+        assert!(nodes[a].is_leader() || nodes[b].is_leader());
     }
 }

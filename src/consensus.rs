@@ -33,7 +33,7 @@ use tokio::sync::oneshot;
 use crate::{
     checksum::Crc32c,
     cluster::{Node, reply},
-    raft::{Entry, HardState, Id, Msg, Raft},
+    raft::{self, Entry, HardState, Id, Msg, Raft},
     s3::{Body, S3Error},
     store::{self, Applier, Pending},
 };
@@ -50,6 +50,10 @@ const KEEP_MIB: usize = 64;
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(10);
 /// How often a node with nothing to do makes what it applied durable.
 const IDLE: Duration = Duration::from_secs(1);
+/// How long after sending an append that a quorum answered the leader answers reads alone.
+/// A follower that got it votes for no one else for ELECTION of its ticks, which come at least
+/// TICK apart, though the first may come at once: (ELECTION - 1) × TICK, with a margin.
+const LEASE: Duration = TICK.saturating_mul(raft::ELECTION - 1).saturating_mul(2).checked_div(3).expect("nonzero");
 
 pub enum Input {
     Job(Pending),
@@ -94,7 +98,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     }
     let keep = std::env::var("OBJELITH_RAFT_KEEP_MIB").ok().map(|v| v.parse::<usize>()).transpose().map_err(|e| io::Error::other(format!("OBJELITH_RAFT_KEEP_MIB: {e}")))?.unwrap_or(KEEP_MIB) << 20;
     let seed = uuid::Uuid::new_v4().as_u128() as u64;
-    let raft = Raft::new(node.id, node.peers.len(), hard, applied, applied_term, entries, seed);
+    let raft = Raft::new(node.id, node.peers.len(), node.voters, hard, applied, applied_term, entries, seed);
     let rt = tokio::runtime::Handle::current();
     let outboxes = node
         .peers
@@ -114,7 +118,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             std::thread::sleep(TICK);
         }
     })?;
-    let driver = Driver { raft, log, ap, node, outboxes, inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
@@ -319,6 +323,8 @@ struct Driver {
     node: Arc<Node>,
     /// Per node, the queue of its outgoing messages; `None` for this one.
     outboxes: Vec<Option<tokio::sync::mpsc::Sender<Msg>>>,
+    /// The appends sent in the last LEASE, by `seq`, with when.
+    sent: VecDeque<(u64, Instant)>,
     /// This node's batches, proposed or forwarded, waiting for their entry: by batch id.
     inflight: HashMap<u64, (Instant, Vec<Pending>)>,
     next_batch: u64,
@@ -374,7 +380,7 @@ impl Driver {
                     }
                     Input::ReadIndex(r) => self.reads.push(r),
                     Input::AskIndex(r) => {
-                        let _ = r.send(self.raft.read_index()); // the asker may be gone
+                        let _ = r.send(self.leased_index());
                     }
                     Input::SnapshotSent(p, through) => match through {
                         Some(index) => {
@@ -417,11 +423,17 @@ impl Driver {
         }
     }
 
+    /// The read index, on a leader whose lease holds: a quorum answered an append it sent less
+    /// than LEASE ago, so no other node can lead yet.
+    fn leased_index(&mut self) -> Option<u64> {
+        let (index, seq) = self.raft.read_index()?;
+        let i = self.sent.partition_point(|(s, _)| *s < seq);
+        self.sent.drain(..i); // the lease only moves forward
+        self.sent.front().is_some_and(|(s, at)| *s == seq && at.elapsed() < LEASE).then_some(index)
+    }
+
     /// Answers reads this node has caught up for, and asks the leader for a read index for
-    /// those that wait, one request at a time.
-    // The leader answers without confirming it still leads, so a leader cut off from
-    // the others can serve stale reads until it notices; confirm with a heartbeat round if that
-    // matters.
+    /// those that wait, one request at a time. A leader without a lease fails them.
     fn serve_reads(&mut self) {
         let applied = self.applied;
         let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|(i, _)| *i <= applied);
@@ -430,7 +442,7 @@ impl Driver {
         if self.reads.is_empty() || self.asked.is_some() {
             return;
         }
-        if let Some(i) = self.raft.read_index() {
+        if let Some(i) = self.leased_index() {
             // The leader has applied all it committed: its reads go ahead.
             self.catching_up.extend(std::mem::take(&mut self.reads).into_iter().map(|r| (i, r)));
             return self.serve_reads();
@@ -573,8 +585,15 @@ impl Driver {
         self.node.peers[p].as_ref().map_or("(this node)", |n| n.base.as_str())
     }
 
-    fn send(&self, msgs: Vec<(Id, Msg)>) {
+    fn send(&mut self, msgs: Vec<(Id, Msg)>) {
+        let now = Instant::now();
+        while self.sent.front().is_some_and(|(_, at)| now.duration_since(*at) >= LEASE) {
+            self.sent.pop_front();
+        }
         for (to, m) in msgs {
+            if let Msg::Append { seq, .. } = m {
+                self.sent.push_back((seq, now));
+            }
             // A full queue drops the message; Raft sends again what matters.
             let _ = self.outboxes[to].as_ref().expect("messages go to other nodes").try_send(m);
         }

@@ -62,8 +62,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
-    let endpoints = cluster::endpoints(&args[1..], listen, &root.secret_key)?;
-    let node = Arc::new(cluster::Node::new(&endpoints));
+    let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose()?;
+    let endpoints = cluster::endpoints(&args[1..], listen, &root.secret_key, voters)?;
+    let node = Arc::new(cluster::Node::new(&endpoints, voters)?);
     let disks = Arc::new(erasure::Disks::open_set(endpoints, parity, node.set.clone())?);
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
