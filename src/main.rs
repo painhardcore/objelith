@@ -63,9 +63,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
     let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose()?;
-    let endpoints = cluster::endpoints(&args[1..], listen, &root.secret_key, voters)?;
-    let node = Arc::new(cluster::Node::new(&endpoints, voters)?);
-    let disks = Arc::new(erasure::Disks::open_set(endpoints, parity, node.set.clone())?);
+    let pools = cluster::endpoints(&args[1..], listen, &root.secret_key, voters)?;
+    let node = Arc::new(cluster::Node::new(&pools, voters)?);
+    let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
@@ -76,12 +76,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, webhooks, remotes });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
+    tokio::spawn(erasure::watch_free(disks.clone()));
+    tokio::spawn(state.store.clone().drain_loop());
     notify::spawn(state.store.clone(), &state.webhooks);
     replicate::spawn(&state);
     let tls = tls::acceptor()?;
     let listener = TcpListener::bind(listen).await?;
     let scheme = if tls.is_some() { "https" } else { "http" };
-    eprintln!("objelith: serving {} disks ({} data + {} parity shards) on {scheme}://{listen}", disks.len(), disks.data, disks.parity);
+    let pools: Vec<String> = disks.pools.iter().map(|p| format!("{} disks ({} data + {} parity shards)", p.len, p.data, p.parity)).collect();
+    eprintln!("objelith: serving {} on {scheme}://{listen}", pools.join(", "));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,

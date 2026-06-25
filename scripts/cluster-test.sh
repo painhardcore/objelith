@@ -13,7 +13,8 @@ WORK=$(mktemp -d); PIDS=()
 trap 'kill -9 "${PIDS[@]}" 2>/dev/null; [ -n "${KEEP:-}" ] || rm -rf "$WORK"' EXIT
 # Keep 1 MiB of applied Raft log, so missing a few MB of writes takes a snapshot.
 export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123 OBJELITH_RAFT_KEEP_MIB=1
-LIST="http://127.0.0.1:$((BASE + 1))$WORK/n1/d{1...2} http://127.0.0.1:$((BASE + 2))$WORK/n2/d{1...2} http://127.0.0.1:$((BASE + 3))$WORK/n3/d{1...2}"
+# One pool: plain endpoints, since each argument with a {a...b} range would be a pool of its own.
+LIST=$(for n in 1 2 3; do for d in 1 2; do printf 'http://127.0.0.1:%s%s/n%s/d%s ' $((BASE + n)) "$WORK" $n $d; done; done)
 ep() { echo "http://127.0.0.1:$((BASE + $1))"; }
 fail() { echo "FAIL: $*"; tail -n 8 "$WORK"/n*.log; exit 1; }
 as() { local who=$1; shift; curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$who" "$@"; }

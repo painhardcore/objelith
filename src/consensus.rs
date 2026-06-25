@@ -97,6 +97,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
     }
     let keep = std::env::var("OBJELITH_RAFT_KEEP_MIB").ok().map(|v| v.parse::<usize>()).transpose().map_err(|e| io::Error::other(format!("OBJELITH_RAFT_KEEP_MIB: {e}")))?.unwrap_or(KEEP_MIB) << 20;
+    check_voters(&dir, node.voters)?;
     let seed = uuid::Uuid::new_v4().as_u128() as u64;
     let raft = Raft::new(node.id, node.peers.len(), node.voters, hard, applied, applied_term, entries, seed);
     let rt = tokio::runtime::Handle::current();
@@ -121,6 +122,23 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
+}
+
+/// Refuses to start with another number of voters than the node had: a changed quorum could
+/// elect a leader that lacks committed entries.
+fn check_voters(dir: &Path, voters: usize) -> io::Result<()> {
+    let path = dir.join("voters");
+    match fs::read_to_string(&path) {
+        Ok(v) if v.trim() == voters.to_string() => Ok(()),
+        Ok(v) => Err(io::Error::other(format!("this node ran with {} voting nodes, now {voters} (OBJELITH_VOTERS, or the first pool's nodes); the voters cannot change", v.trim()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let mut f = File::create(&path)?;
+            f.write_all(voters.to_string().as_bytes())?;
+            f.sync_all()?;
+            File::open(dir)?.sync_all()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Sends a peer this node's messages, in order, as many per request as are waiting. A message

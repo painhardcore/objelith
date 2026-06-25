@@ -16,7 +16,8 @@ DATA=()
 if [ "$NODES" = 1 ]; then
   for d in $(seq "${DISKS:-1}"); do DATA+=("$WORK/data$d"); done
 else
-  for n in $(seq "$NODES"); do DATA+=("http://127.0.0.1:$((PORT + n - 1))$WORK/n$n/d{1...${DISKS:-2}}"); done
+  # One pool: a single argument listing every node's disks.
+  DATA=("$(for n in $(seq "$NODES"); do printf 'http://127.0.0.1:%s%s/n%s/d{1...%s} ' $((PORT + n - 1)) "$WORK" "$n" "${DISKS:-2}"; done)")
 fi
 export OBJELITH_ACCESS_KEY=crashkey OBJELITH_SECRET_KEY=crashsecret
 s3() { curl -sS --fail --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }

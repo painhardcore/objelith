@@ -64,21 +64,38 @@ pub fn expand(arg: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The endpoints of `args`, expanded: local paths, or URLs that are local when their host is
-/// this machine's and their port is `listen`'s. `secret` derives the key nodes sign with;
-/// `voters`, if given, is part of the set's identity.
-pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Option<usize>) -> Result<Vec<Endpoint>, String> {
-    let mut all = Vec::new();
+/// A pool's disks, and the id every node derives for it when the set has remote disks.
+pub type PoolSpec = (Vec<Endpoint>, Option<String>);
+
+/// The endpoints of `args`, expanded, in pools: as in MinIO, each argument is a pool when they
+/// use `{a...b}` ranges (or list several endpoints, separated by spaces), else all are one. An endpoint is a local path, or a URL that is local
+/// when its host is this machine's and its port is `listen`'s. `secret` derives the key nodes
+/// sign with; `voters`, if given, is part of the set's identity. A pool's id depends on its own
+/// endpoints alone, so it stays when other pools come or go.
+pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Option<usize>) -> Result<Vec<PoolSpec>, String> {
+    let mut groups = Vec::new();
     for arg in args {
-        all.extend(expand(arg)?);
+        let mut g = Vec::new();
+        for e in arg.split_whitespace() {
+            g.extend(expand(e)?);
+        }
+        groups.push(g);
     }
-    // Every node derives the same set id and key from the same endpoint list, voters and root
+    if !args.iter().any(|a| a.contains('{') || a.trim().contains(char::is_whitespace)) {
+        groups = vec![groups.concat()];
+    }
+    // Every node derives the same ids and key from the same endpoint list, voters and root
     // secret.
-    let mut id = all.join("\n");
-    if let Some(v) = voters {
-        id.push_str(&format!("\nvoters {v}"));
-    }
-    let set = hex::encode(&auth::hmac(b"objelith disk set", id.as_bytes())[..16]);
+    let id = |disks: &[String], with_voters: bool| {
+        let mut id = disks.join("\n");
+        if let Some(v) = voters.filter(|_| with_voters) {
+            id.push_str(&format!("\nvoters {v}"));
+        }
+        hex::encode(&auth::hmac(b"objelith disk set", id.as_bytes())[..16])
+    };
+    let all = groups.concat();
+    let set = id(&all, true);
+    let pool_ids: Vec<String> = groups.iter().map(|g| id(g, false)).collect();
     let key = hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()));
     let mut nodes: Vec<Arc<Peer>> = Vec::new();
     let mut out = Vec::new();
@@ -115,7 +132,9 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
     if !nodes.is_empty() && !out.iter().any(|e| matches!(e, Endpoint::Local(_))) {
         return Err(format!("no endpoint is on this node (port {}); check the URLs and OBJELITH_LISTEN", listen.port()));
     }
-    Ok(out)
+    let remote = !nodes.is_empty();
+    let mut out = out.into_iter();
+    Ok(groups.iter().zip(pool_ids).map(|(g, id)| (out.by_ref().take(g.len()).collect(), remote.then_some(id))).collect())
 }
 
 pub struct Node {
@@ -127,19 +146,24 @@ pub struct Node {
     pub peers: Vec<Option<Arc<Peer>>>,
     /// This node's place in `peers`.
     pub id: usize,
-    /// The nodes that vote in Raft: the first this many of `peers`.
+    /// The nodes that vote in Raft: the first this many of `peers`; by default, those of the
+    /// first pool.
     pub voters: usize,
     pub raft: std::sync::OnceLock<std::sync::mpsc::Sender<crate::consensus::Input>>,
 }
 
 impl Node {
-    /// `voters` defaults to every node.
-    pub fn new(endpoints: &[Endpoint], voters: Option<usize>) -> Result<Node, String> {
-        let local = endpoints.iter().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
-        let remote = endpoints.iter().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
+    pub fn new(pools: &[PoolSpec], voters: Option<usize>) -> Result<Node, String> {
+        let endpoints = || pools.iter().flat_map(|p| &p.0);
+        let local = endpoints().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
+        let remote = endpoints().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
         let mut peers: Vec<Option<Arc<Peer>>> = Vec::new();
         let mut id = None;
-        for e in endpoints {
+        let mut first_pool = 0;
+        for (i, e) in endpoints().enumerate() {
+            if i == pools[0].0.len() {
+                first_pool = peers.len();
+            }
             match e {
                 Endpoint::Local(_) if id.is_none() => {
                     id = Some(peers.len());
@@ -153,8 +177,11 @@ impl Node {
                 }
             }
         }
+        if first_pool == 0 {
+            first_pool = peers.len();
+        }
         let set = remote.map(|n| n.set.clone());
-        let voters = voters.unwrap_or(peers.len());
+        let voters = voters.unwrap_or(first_pool);
         if !(1..=peers.len()).contains(&voters) {
             return Err(format!("OBJELITH_VOTERS={voters}: there are {} nodes", peers.len()));
         }
@@ -293,6 +320,17 @@ impl Peer {
         len.map(Some).ok_or_else(|| io::Error::other(format!("{}: no shard length", self.base)))
     }
 
+    /// Bytes free on disk `path`.
+    pub async fn free(&self, path: &str) -> io::Result<u64> {
+        let uri = format!("/_node/v1/df?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC));
+        let res = self.request(Method::GET, &uri, HeaderMap::new(), empty()).await?;
+        if !res.status().is_success() {
+            return Err(status_error(&self.base, res).await);
+        }
+        let body = res.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+        std::str::from_utf8(&body).ok().and_then(|b| b.parse().ok()).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
+    }
+
     pub async fn remove(&self, path: &str, id: u128) -> io::Result<()> {
         self.send(Method::DELETE, path, id, "", HeaderMap::new(), empty()).await.map(drop)
     }
@@ -323,6 +361,7 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
+/// `GET /_node/v1/df?disk=<path>` for its free bytes,
 /// and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
@@ -353,6 +392,11 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
     let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such disk"))?;
+    if req.uri().path() == "/_node/v1/df" {
+        let dir = disk.clone();
+        let free = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
+        return Ok(reply(StatusCode::OK, free.to_string()));
+    }
     let id = u128::from_str_radix(get("id").unwrap_or_default(), 16).map_err(|_| bad("bad shard id"))?;
     let path = crate::erasure::shard_path(disk, id);
     match *req.method() {

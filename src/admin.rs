@@ -1,4 +1,4 @@
-//! The admin API: users, IAM policies, bucket quotas and usage, as JSON under `/_admin/v1/`,
+//! The admin API: users, IAM policies, bucket quotas, usage and pools, as JSON under `/_admin/v1/`,
 //! for the root user only. `objelith admin ...` is its command-line client.
 
 use std::{error::Error, sync::Arc};
@@ -39,6 +39,8 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             change(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
         }
         (Method::GET, ["usage"]) => usage(st),
+        (Method::GET, ["pools"]) => pools(st),
+        (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::PUT, ["buckets", bucket, "quota"]) => {
             #[derive(Deserialize)]
             struct Quota {
@@ -62,6 +64,45 @@ fn bad(msg: &str) -> S3Error {
 
 fn json(v: Value) -> Result<Response<Body>, S3Error> {
     Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(v.to_string()))?)
+}
+
+/// Each pool: its disks, shards, free space, whether it is being emptied, and what it holds.
+fn pools(st: &State) -> Result<Response<Body>, S3Error> {
+    let disks = &st.store.disks;
+    let draining = st.store.draining()?;
+    let refs = st.store.blob_refs()?;
+    json(
+        disks
+            .pools
+            .iter()
+            .map(|p| {
+                let held: Vec<_> = refs.iter().filter(|(_, b)| (b.id >> 112) as u16 == p.tag).collect();
+                json!({
+                    "pool": format!("{:04x}", p.tag),
+                    "disks": p.disks().map(|d| disks.endpoints[d].to_string()).collect::<Vec<_>>(),
+                    "online": p.disks().filter(|&d| disks.is_online(d)).count(),
+                    "data_shards": p.data,
+                    "parity_shards": p.parity,
+                    "free_bytes": disks.pool_free(p),
+                    "decommissioning": draining.contains(&p.tag),
+                    "blobs": held.len(),
+                    "blob_bytes": held.iter().map(|(_, b)| b.stored).sum::<u64>(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Starts or stops emptying a pool; one pool always takes new blobs.
+async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>, S3Error> {
+    let pools = &st.store.disks.pools;
+    let tag = u16::from_str_radix(tag, 16).ok().filter(|t| pools.iter().any(|p| p.tag == *t)).ok_or_else(|| bad(&format!("No pool {tag}; see GET pools")))?;
+    let draining = st.store.draining()?;
+    if on && pools.iter().all(|p| p.tag == tag || draining.contains(&p.tag)) {
+        return Err(bad("Every other pool is being decommissioned: one must take the blobs"));
+    }
+    st.store.drain(tag, on).await?;
+    Ok(Response::new(full("")))
 }
 
 fn users(st: &State) -> Result<Response<Body>, S3Error> {
@@ -164,6 +205,9 @@ const USAGE: &str = "usage: objelith admin <command>
   policy-rm <name>
   usage                                       bytes, object versions and quota per bucket
   quota <bucket> <bytes|none>
+  pools                                       each pool's disks, free space and contents
+  decommission <pool>                         move a pool's blobs to the others, so it can leave
+  decommission-cancel <pool>
 The server is OBJELITH_ENDPOINT (default http://127.0.0.1:9000); requests are signed with
 OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
 
@@ -188,6 +232,9 @@ pub async fn run(args: &[String]) -> Res<()> {
             let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };
             (Method::PUT, format!("buckets/{bucket}/quota"), Some(json!({"quota": quota})))
         }
+        ["pools"] => (Method::GET, "pools".to_owned(), None),
+        ["decommission", pool] => (Method::PUT, format!("pools/{pool}/decommission"), None),
+        ["decommission-cancel", pool] => (Method::DELETE, format!("pools/{pool}/decommission"), None),
         _ => return Err(USAGE.into()),
     };
     let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);

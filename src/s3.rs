@@ -499,8 +499,11 @@ async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S
         gauges.push(("disk_online", "Whether a disk is online (1) or offline (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
     }
     gauges.push(("leader", "Whether this node leads the cluster: runs lifecycle rules, webhook delivery and scrubs (always 1 alone).", String::new(), if st.store.leads() { 1.0 } else { 0.0 }));
-    gauges.push(("data_shards", "Data shards per block (K).", String::new(), disks.data as f64));
-    gauges.push(("parity_shards", "Parity shards per block (M): how many disks may fail.", String::new(), disks.parity as f64));
+    for p in &disks.pools {
+        let labels = format!("{{pool=\"{:04x}\"}}", p.tag);
+        gauges.push(("data_shards", "Data shards per block (K), per pool.", labels.clone(), p.data as f64));
+        gauges.push(("parity_shards", "Parity shards per block (M), per pool: how many of its disks may fail.", labels, p.parity as f64));
+    }
     let buckets = db(st, |s| s.list_buckets()).await?.len();
     let queued = db(st, |s| s.queued_event_count()).await?;
     gauges.push(("events_queued", "Event records and replication jobs waiting for delivery.", String::new(), queued as f64));
@@ -1607,7 +1610,7 @@ async fn spill(
     extra: Option<Algo>,
     enc: Encoding<'_>,
 ) -> Result<(Blob, [u8; 16], Option<Checksum>), S3Error> {
-    let id = uuid::Uuid::new_v4().as_u128();
+    let id = store.disks.new_id();
     let mut pipe = Pipeline { idle: None, busy: None, spare: None };
     let res: Result<_, S3Error> = async {
         let disks = store.disks.clone();

@@ -65,7 +65,7 @@ use crate::{
 
 /// Bump when the encoding of any table, or where shards go on disks, changes; `open` refuses
 /// versions it does not know.
-const FORMAT_VERSION: u64 = 21;
+const FORMAT_VERSION: u64 = 22;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -85,6 +85,8 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(3600);
 /// "checkpoint_seg"/"checkpoint_offset" -> where replay starts, "ops" -> ops applied ever,
 /// which tells how complete a disk's copy is, "events" -> event records ever queued
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// META keys of pools being emptied: this, then the pool's tag in hex.
+const DRAIN: &str = "drain-";
 /// bucket -> BucketMeta
 const BUCKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("buckets");
 /// (bucket, key) -> ObjectMeta of the newest version
@@ -851,6 +853,92 @@ impl Store {
         eprintln!("objelith: {what} {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
     }
 
+    /// Tags of the pools being emptied.
+    pub fn draining(&self) -> Result<Vec<u16>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let mut out = Vec::new();
+        for e in tx.open_table(META)?.range(DRAIN..)? {
+            let Some(tag) = e?.0.value().strip_prefix(DRAIN).map(|t| u16::from_str_radix(t, 16)) else { break };
+            out.push(tag.map_err(|e| S3Error::internal(format!("bad pool tag: {e}")))?);
+        }
+        Ok(out)
+    }
+
+    /// Starts or stops emptying the pool with `tag`.
+    pub async fn drain(&self, tag: u16, on: bool) -> Result<(), S3Error> {
+        self.run(Op::Drain { tag, on }, None).await.map(drop)
+    }
+
+    /// Every 10 s, takes up which pools are being emptied and, on the leader, moves their
+    /// blobs out.
+    pub async fn drain_loop(self) {
+        let mut busy = false;
+        loop {
+            match self.drain_pass().await {
+                Ok((0, 0)) if busy => {
+                    busy = false;
+                    eprintln!("objelith: the pools being decommissioned are empty; they can leave the endpoint list");
+                }
+                Ok((0, 0)) => {}
+                Ok((moved, failed)) => {
+                    busy = true;
+                    eprintln!("objelith: decommissioning: moved {moved} blobs, {failed} failed");
+                }
+                Err(e) => eprintln!("objelith: decommissioning: {e:?}"),
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+
+    /// Every blob the metadata references, with where.
+    // Collects them all in memory; page through the tables if that grows too big.
+    pub fn blob_refs(&self) -> Result<Vec<(BlobAt, Blob)>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let mut out = Vec::new();
+        for table in [tx.open_table(OBJECTS)?.iter()?.map(|e| e.map(|e| ((e.0.value().0.to_owned(), e.0.value().1.to_owned()), e.1.value().to_vec()))).collect::<Vec<_>>(), {
+            let v = tx.open_table(VERSIONS)?;
+            v.iter()?.map(|e| e.map(|e| ((e.0.value().0.to_owned(), e.0.value().1.to_owned()), e.1.value().to_vec()))).collect()
+        }] {
+            for e in table {
+                let ((bucket, key), value) = e?;
+                let meta: ObjectMeta = decode(&value)?;
+                out.extend(meta.blobs().iter().map(|b| (BlobAt::Version { bucket: bucket.clone(), key: key.clone(), seq: meta.seq }, *b)));
+            }
+        }
+        for e in tx.open_table(PARTS)?.iter()? {
+            let e = e?;
+            let (upload, number) = e.0.value();
+            out.push((BlobAt::Part { upload: upload.to_owned(), number }, decode::<Part>(e.1.value())?.blob));
+        }
+        Ok(out)
+    }
+
+    /// Moves every blob of the pools being emptied to other pools; returns how many it moved
+    /// and how many it could not.
+    pub async fn drain_pass(&self) -> Result<(usize, usize), S3Error> {
+        let draining = self.draining()?;
+        self.disks.set_draining(draining.clone());
+        if draining.is_empty() || !self.leads() {
+            return Ok((0, 0));
+        }
+        let (mut moved, mut failed) = (0, 0);
+        for (at, b) in self.blob_refs()?.into_iter().filter(|(_, b)| draining.contains(&((b.id >> 112) as u16))) {
+            let disks = self.disks.clone();
+            let to = match tokio::task::spawn_blocking(move || disks.move_blob(b.id, b.stored)).await? {
+                Ok(to) => to,
+                Err(e) => {
+                    eprintln!("objelith: cannot move blob {:032x} out of its pool: {e}", b.id);
+                    failed += 1;
+                    continue;
+                }
+            };
+            let garbage = self.run(Op::Rehome { at, from: b.id, to }, None).await?.garbage();
+            self.remove_blobs(&garbage);
+            moved += 1;
+        }
+        Ok((moved, failed))
+    }
+
     // Collects them all in memory (24 bytes each); page through the tables if that grows too big.
     fn all_blobs(&self) -> Result<Vec<Blob>, S3Error> {
         let tx = self.primary().db.begin_read()?;
@@ -1359,6 +1447,17 @@ enum Op {
     Transition { bucket: String, key: String, seq: u64, tiered: Tiered },
     /// Ends the records of the Raft entries a node applied, through entry `index` of `term`.
     Applied { index: u64, term: u64 },
+    /// Starts or stops emptying the pool with `tag`.
+    Drain { tag: u16, on: bool },
+    /// Points the reference to blob `from` at its copy `to` in another pool.
+    Rehome { at: BlobAt, from: u128, to: u128 },
+}
+
+/// Where the metadata references a blob.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum BlobAt {
+    Version { bucket: String, key: String, seq: u64 },
+    Part { upload: String, number: u32 },
 }
 
 /// One key or version to delete; `seq` numbers the delete marker it may add.
@@ -1428,6 +1527,17 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
         Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
         Op::Transition { bucket, key, seq, tiered } => Outcome::Garbage(transition(tx, &bucket, &key, seq, tiered)?),
+        Op::Drain { tag, on } => {
+            let mut meta = tx.open_table(META)?;
+            let key = format!("{DRAIN}{tag:04x}");
+            if on {
+                meta.insert(key.as_str(), 1)?;
+            } else {
+                meta.remove(key.as_str())?;
+            }
+            Outcome::Done
+        }
+        Op::Rehome { at, from, to } => Outcome::Garbage(rehome(tx, &at, from, to)?),
         Op::Applied { index, term } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
@@ -1550,6 +1660,42 @@ fn transition(tx: &WriteTransaction, bucket: &str, key: &str, seq: u64, tiered: 
     let moved = ObjectMeta { data: Data::Remote(Box::new(tiered)), ..current };
     if latest { set_latest(tx, bucket, key, &moved)? } else { set_older(tx, bucket, key, &moved)? }
     Ok(garbage)
+}
+
+fn rehome(tx: &WriteTransaction, at: &BlobAt, from: u128, to: u128) -> Result<Vec<Blob>, S3Error> {
+    let swap = |b: &mut Blob| {
+        (b.id == from).then(|| {
+            let old = *b;
+            b.id = to;
+            old
+        })
+    };
+    match at {
+        BlobAt::Version { bucket, key, seq } => {
+            let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+            let latest = latest_in(&objs, bucket, key)?.is_some_and(|l| l.seq == *seq);
+            let found = find_seq(&objs, &versions, bucket, key, *seq)?;
+            drop((objs, versions));
+            if let Some(mut meta) = found
+                && let Data::Blobs(blobs) = &mut meta.data
+                && let Some(old) = blobs.iter_mut().find_map(swap)
+            {
+                if latest { set_latest(tx, bucket, key, &meta)? } else { set_older(tx, bucket, key, &meta)? }
+                return Ok(vec![old]);
+            }
+        }
+        BlobAt::Part { upload, number } => {
+            let mut parts = tx.open_table(PARTS)?;
+            let found: Option<Part> = parts.get((upload.as_str(), *number))?.map(|g| decode(g.value())).transpose()?;
+            if let Some(mut part) = found
+                && let Some(old) = swap(&mut part.blob)
+            {
+                parts.insert((upload.as_str(), *number), encode(&part)?.as_slice())?;
+                return Ok(vec![old]);
+            }
+        }
+    }
+    Ok(vec![Blob { id: to, len: 0, stored: 0, compressed: false }])
 }
 
 fn set_latest(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
@@ -2028,7 +2174,7 @@ impl Applier {
             }
         }
         self.writers.retain(|(d, _)| self.disks.is_online(*d));
-        if let Err(e) = self.disks.check_quorum() {
+        if let Err(e) = self.disks.check_meta() {
             return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
         }
         let (outcomes, iam, seq) = outcomes.expect("a quorum of disks applied the batch");
@@ -2059,7 +2205,7 @@ impl Applier {
             }
         }
         self.writers.retain(|(d, _)| self.disks.is_online(*d));
-        self.disks.check_quorum().map_err(|e| e.to_string())?;
+        self.disks.check_meta().map_err(|e| e.to_string())?;
         (self.last_checkpoint, self.dirty) = (Instant::now(), false);
         Ok(())
     }
@@ -2079,7 +2225,7 @@ impl Applier {
             }
         }
         self.writers.retain(|(d, _)| self.disks.is_online(*d));
-        self.disks.check_quorum().map_err(|e| e.to_string())
+        self.disks.check_meta().map_err(|e| e.to_string())
     }
 
     /// The Raft entry applied last, and its term, from the first online disk's metadata.
@@ -2415,7 +2561,7 @@ mod tests {
         let paths: Vec<PathBuf> = (0..3).map(|i| root.join(format!("d{i}"))).collect();
         let open = |paths: &[PathBuf]| Store::open(Arc::new(Disks::open(paths.to_vec(), None).unwrap()), 1 << 20).unwrap();
         let store = open(&paths);
-        assert_eq!((store.disks.data, store.disks.parity), (2, 1));
+        assert_eq!((store.disks.pools[0].data, store.disks.pools[0].parity), (2, 1));
         store.create_bucket("b", false, "o", None).await.unwrap();
         put_small(&store, "b", "early".into(), b"1".to_vec()).await.unwrap();
         // A copy of disk 2 as it was now, as if it went away and came back.
