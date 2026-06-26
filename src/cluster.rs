@@ -14,6 +14,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -320,15 +321,29 @@ impl Peer {
         len.map(Some).ok_or_else(|| io::Error::other(format!("{}: no shard length", self.base)))
     }
 
-    /// Bytes free on disk `path`.
-    pub async fn free(&self, path: &str) -> io::Result<u64> {
-        let uri = format!("/_node/v1/df?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC));
-        let res = self.request(Method::GET, &uri, HeaderMap::new(), empty()).await?;
+    async fn get(&self, uri: &str) -> io::Result<Bytes> {
+        let res = self.request(Method::GET, uri, HeaderMap::new(), empty()).await?;
         if !res.status().is_success() {
             return Err(status_error(&self.base, res).await);
         }
-        let body = res.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+        Ok(res.into_body().collect().await.map_err(io::Error::other)?.to_bytes())
+    }
+
+    /// Bytes free on disk `path`.
+    pub async fn free(&self, path: &str) -> io::Result<u64> {
+        let body = self.get(&format!("/_node/v1/df?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
         std::str::from_utf8(&body).ok().and_then(|b| b.parse().ok()).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
+    }
+
+    /// Shard files on disk `path` last written over `age` ago: (id, bytes).
+    pub async fn old_shards(&self, path: &str, age: Duration) -> io::Result<Vec<(u128, u64)>> {
+        let body = self.get(&format!("/_node/v1/shards?disk={}&older={}", utf8_percent_encode(path, NON_ALPHANUMERIC), age.as_secs())).await?;
+        let bad = || io::Error::other(format!("{}: bad shard list", self.base));
+        let parse = |l: &str| {
+            let (id, len) = l.split_once(' ')?;
+            Some((u128::from_str_radix(id, 16).ok()?, len.parse().ok()?))
+        };
+        std::str::from_utf8(&body).map_err(|_| bad())?.lines().map(|l| parse(l).ok_or_else(bad)).collect()
     }
 
     pub async fn remove(&self, path: &str, id: u128) -> io::Result<()> {
@@ -361,7 +376,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
-/// `GET /_node/v1/df?disk=<path>` for its free bytes,
+/// `GET /_node/v1/df?disk=<path>` for its free bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
+/// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each,
 /// and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
@@ -396,6 +412,12 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         let dir = disk.clone();
         let free = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
         return Ok(reply(StatusCode::OK, free.to_string()));
+    }
+    if req.uri().path() == "/_node/v1/shards" {
+        let age = Duration::from_secs(get("older").and_then(|s| s.parse().ok()).ok_or_else(|| bad("bad age"))?);
+        let dir = disk.clone();
+        let shards = tokio::task::spawn_blocking(move || crate::erasure::old_shards(&dir, age)).await.map_err(io::Error::other)??;
+        return Ok(reply(StatusCode::OK, shards.iter().map(|(id, len)| format!("{id:032x} {len}\n")).collect::<String>()));
     }
     let id = u128::from_str_radix(get("id").unwrap_or_default(), 16).map_err(|_| bad("bad shard id"))?;
     let path = crate::erasure::shard_path(disk, id);

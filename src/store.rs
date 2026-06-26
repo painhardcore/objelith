@@ -26,7 +26,7 @@
 //! logged after the checkpoint are applied again; ops are deterministic, so this reproduces the
 //! state the crash lost. Blob files are made durable before the op that references them is
 //! logged, so committed metadata never points at missing data. A crash can leave unreferenced
-//! bytes behind: segment garbage is reclaimed by compaction, blob files are not.
+//! bytes behind: segment garbage is reclaimed by compaction, blob files by the healer.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -72,6 +72,14 @@ const MAX_BATCH: usize = 1024;
 const COMPACT_EVERY: Duration = Duration::from_secs(10);
 /// How often the healer looks for writes that missed a disk now back.
 const MISSED_EVERY: Duration = Duration::from_secs(5);
+
+/// How long a shard file no metadata references must have gone unwritten before the healer
+/// removes it. A write adds to its shard files block by block and makes them durable before it
+/// logs the record that references them, so an hour of silence means a deleted blob, one whose
+/// shards a disk missed removing while offline, or a write that died.
+// A local write whose client stalls over an hour between two blocks loses its shards;
+// write local shards under a temporary name and rename them when finished, as remote disks do.
+const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
 /// How much logged work a crash can make startup replay.
@@ -828,8 +836,12 @@ impl Store {
 
     /// Checks every blob's shard files and rebuilds the missing ones; with `deep` (a scrub),
     /// reads every shard and rebuilds corrupt ones too. With one disk, a scrub can only report.
+    /// On the leader, then removes shard files no blob references.
     // A scrub reads at full speed; pace it if it hurts foreground traffic.
     fn check_blobs(&self, deep: bool) {
+        // Listed before the metadata is read, so a blob written in between is not taken for an
+        // orphan. Only the leader's metadata is known to be current.
+        let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE));
         let blobs = match self.all_blobs() {
             Ok(b) => b,
             Err(e) => return eprintln!("objelith: cannot list blobs to check: {e:?}"),
@@ -851,6 +863,10 @@ impl Store {
         }
         let what = if deep { "scrubbed" } else { "checked" };
         eprintln!("objelith: {what} {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
+        if let Some(shards) = shards {
+            let (n, bytes) = self.disks.remove_orphans(shards, &blobs.iter().map(|b| b.id).collect());
+            eprintln!("objelith: removed {n} orphaned shards, {bytes} bytes");
+        }
     }
 
     /// Tags of the pools being emptied.

@@ -15,6 +15,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
     os::unix::fs::FileExt,
@@ -24,7 +25,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -194,6 +195,29 @@ pub async fn watch_free(disks: Arc<Disks>) {
 
 pub fn shard_path(disk: &Path, id: u128) -> PathBuf {
     disk.join("blobs").join(format!("{:02x}", id as u8)).join(format!("{id:032x}"))
+}
+
+/// Shard files on a local disk last written over `age` ago: (id, bytes). Temporary files of
+/// rebuilds and uploads under way are not shard files.
+// Crashed rebuilds and uploads leave their temporary files; sweep old ones too if they add up.
+pub fn old_shards(disk: &Path, age: Duration) -> io::Result<Vec<(u128, u64)>> {
+    let mut out = Vec::new();
+    for dir in fs::read_dir(disk.join("blobs"))? {
+        for f in fs::read_dir(dir?.path())? {
+            let f = f?;
+            let name = f.file_name();
+            let Some(id) = name.to_str().and_then(|n| u128::from_str_radix(n, 16).ok().filter(|id| format!("{id:032x}") == n)) else { continue };
+            let m = match f.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if m.modified()?.elapsed().is_ok_and(|e| e >= age) {
+                out.push((id, m.len()));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn read_format(dir: &Path) -> io::Result<Option<Format>> {
@@ -606,9 +630,9 @@ impl Disks {
         Ok(out)
     }
 
-    /// Removes a blob's shards. Best effort: a shard left behind is only wasted space. Doesn't
-    /// wait for remote disks, so it can run on async threads.
-    // Shards on offline disks and those orphaned by crashes stay; sweep when it matters.
+    /// Removes a blob's shards. Best effort: a shard left behind, such as one on an offline
+    /// disk, is only wasted space until [`Disks::remove_orphans`] finds it. Doesn't wait for
+    /// remote disks, so it can run on async threads.
     pub fn remove(&self, id: u128) {
         let pool = match self.pool(id) {
             Ok(p) => p,
@@ -634,6 +658,45 @@ impl Disks {
                 }
             }
         }
+    }
+
+    /// Every online disk's shard files last written over `age` ago: (disk, id, bytes). A disk
+    /// that cannot be listed is skipped.
+    // Holds the whole list in memory, one response per remote disk; page through the
+    // directories if that grows too big.
+    pub fn list_old_shards(&self, age: Duration) -> Vec<(usize, u128, u64)> {
+        let mut out = Vec::new();
+        for d in self.online() {
+            let listed = match &self.endpoints[d] {
+                Endpoint::Local(dir) => old_shards(dir, age),
+                // The node judges the age by its own clock.
+                Endpoint::Remote { node, path } => self.block_on(node.old_shards(path, age)),
+            };
+            match listed {
+                Ok(l) => out.extend(l.into_iter().map(|(id, len)| (d, id, len))),
+                Err(e) => eprintln!("objelith: cannot list the shards on disk {}: {e}", self.endpoints[d]),
+            }
+        }
+        out
+    }
+
+    /// Removes the shard files in `listed` whose blob is not in `referenced`; returns how many
+    /// it removed and their bytes.
+    pub fn remove_orphans(&self, listed: Vec<(usize, u128, u64)>, referenced: &HashSet<u128>) -> (usize, u64) {
+        let (mut n, mut bytes) = (0, 0);
+        for (d, id, len) in listed.into_iter().filter(|(_, id, _)| !referenced.contains(id)) {
+            let res = match &self.endpoints[d] {
+                Endpoint::Local(dir) => fs::remove_file(shard_path(dir, id)),
+                Endpoint::Remote { node, path } => self.block_on(node.remove(path, id)),
+            };
+            match res {
+                Ok(()) => (n, bytes) = (n + 1, bytes + len),
+                // A delete that committed after the listing removed it first.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => eprintln!("objelith: cannot remove orphaned shard {id:032x} from disk {}: {e}", self.endpoints[d]),
+            }
+        }
+        (n, bytes)
     }
 
     /// Copies a blob's shards to a new id on each disk, durably, and returns the id. The kernel
@@ -951,6 +1014,33 @@ mod tests {
         let copy = disks.copy(id(7)).unwrap();
         assert_eq!(pool.disk_of(copy, 0), 1);
         assert_eq!(ShardReader::new(disks.clone(), copy, body.len() as u64).read_at(0, body.len()).unwrap(), body);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn removes_only_old_unreferenced_shards() {
+        let (root, disks) = set(4, None);
+        let (kept, orphan, fresh) = (disks.new_id(), disks.new_id(), disks.new_id());
+        for id in [kept, orphan, fresh] {
+            write(&disks, id, b"body");
+        }
+        let age = Duration::from_secs(3600);
+        let old = |path: &Path| File::options().write(true).create(true).truncate(false).open(path).unwrap().set_modified(std::time::SystemTime::now() - 2 * age).unwrap();
+        for d in 0..disks.len() {
+            let dir = disks.local(d).unwrap();
+            old(&shard_path(dir, kept));
+            old(&shard_path(dir, orphan));
+            old(&shard_path(dir, orphan).with_extension("heal")); // not a shard file
+        }
+        let listed = disks.list_old_shards(age);
+        assert_eq!(listed.len(), 8, "the old shards of kept and orphan");
+        let shard_len = disks.pools[0].shard_file_len(4);
+        assert_eq!(disks.remove_orphans(listed, &HashSet::from([kept])), (4, 4 * shard_len));
+        for d in 0..disks.len() {
+            let dir = disks.local(d).unwrap();
+            assert!(shard_path(dir, kept).exists() && shard_path(dir, fresh).exists() && shard_path(dir, orphan).with_extension("heal").exists());
+            assert!(!shard_path(dir, orphan).exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
