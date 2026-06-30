@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Orphaned shards on a 4-disk set: objects deleted while a disk is offline leave their shards on
 # it. When the disk returns, the startup heal removes them, along with a planted old orphan, but
-# keeps a fresh one, which may belong to a write under way. A scrub removes orphans too. Shard
-# files are backdated with touch, as the healer only removes those an hour old.
+# keeps a fresh one, which may belong to a write under way. A scrub removes orphans too, and old
+# temporary files of writes, but not fresh ones. Files are backdated with touch, as the healer
+# only removes those an hour old.
 #   scripts/orphan-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -74,3 +75,13 @@ wait_for "removed 1 orphaned shards"
 [ -e "$LATE" ] && fail "a scrub left the old orphan"
 echo "ok: a scrub removed an old orphan"
 check "after scrubbing"
+
+# Temporary files of writes that died: an old one goes, a fresh one may be a write under way.
+STALE="$(fake "${DISKS[0]}" 0000000000000000000000000000dd04).put-00000000000000dd"
+LIVE="$(fake "${DISKS[1]}" 0000000000000000000000000000ee05).put-00000000000000ee"
+touch "$LIVE"; touch -d '2 hours ago' "$STALE"
+for _ in $(seq 100); do [ -e "$STALE" ] || break; sleep 0.1; done
+[ -e "$STALE" ] && fail "a scrub left an old temporary file"
+wait_for "removed 1 temporary shard files"
+[ -e "$LIVE" ] || fail "a scrub removed a fresh temporary file"
+echo "ok: a scrub removed an old temporary file and kept a fresh one"

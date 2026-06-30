@@ -74,11 +74,11 @@ const COMPACT_EVERY: Duration = Duration::from_secs(10);
 const MISSED_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a shard file no metadata references must have gone unwritten before the healer
-/// removes it. A write adds to its shard files block by block and makes them durable before it
-/// logs the record that references them, so an hour of silence means a deleted blob, one whose
-/// shards a disk missed removing while offline, or a write that died.
-// A local write whose client stalls over an hour between two blocks loses its shards;
-// write local shards under a temporary name and rename them when finished, as remote disks do.
+/// removes it, as well as a temporary one. A write adds to temporary files block by block, and
+/// makes them durable under their final names before it logs the record that references them.
+/// So an old shard file nothing references is of a deleted blob, one whose shards a disk missed
+/// removing while offline, or a write that died after its last rename; an old temporary file is
+/// of a write that died or stalled for an hour, which then fails.
 const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
@@ -792,8 +792,8 @@ impl Store {
     }
 
     /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged,
-    /// checks every blob again when writes missed a disk that came back, and scrubs every
-    /// `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
+    /// checks every blob again when writes missed a disk that came back or, on the leader, a
+    /// node came back, and scrubs every `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
     // A disk that comes back means a scan of every blob; keep a list of the missed
     // blobs if that scan gets long.
     fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {

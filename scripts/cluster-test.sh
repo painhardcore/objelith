@@ -65,8 +65,7 @@ kill -9 "${PIDS[$L]}"; wait "${PIDS[$L]}" 2>/dev/null
 mapfile -t REST < <(printf '%s\n' 1 2 3 | rg -v "^$L$")
 N=$(leader "${REST[@]}"); [ -n "$N" ] || fail "no new leader after node $L died"
 same "${REST[0]}" big "$WORK/big" || fail "big reads back wrong with node $L down"
-# Through the leader, so that it finds node $L's disks gone, and back, and sweeps them.
-expect 200 "$(s3 -T "$WORK/big" "$(ep "$N")/bkt/later")" "PUT through node $N with node $L down"
+expect 200 "$(s3 -T "$WORK/big" "$(ep "${REST[0]}")/bkt/later")" "PUT through node ${REST[0]} with node $L down"
 expect 200 "$(s3 -T "$WORK/small" "$(ep "${REST[1]}")/bkt/later-small")" "PUT through node ${REST[1]} with node $L down"
 same "${REST[1]}" later "$WORK/big" || fail "later reads back wrong"
 echo "ok: node $N leads after node $L died; reads and writes go on"
@@ -78,7 +77,7 @@ start "$L"
 for _ in $(seq 50); do same "$L" later-small "$WORK/small" && break; sleep 0.2; done
 same "$L" later-small "$WORK/small" || fail "node $L did not catch up"
 same "$L" later "$WORK/big" || fail "later reads back wrong on node $L"
-# The leader sweeps once it finds node $L's disks back, which may come after reads healed them.
+# The leader sweeps once it finds node $L back, which may come after reads healed its shards.
 for _ in $(seq 300); do [ -e "$ORPHAN" ] || break; sleep 0.2; done
 [ -e "$ORPHAN" ] && fail "the leader did not remove an orphaned shard on node $L"
 for _ in $(seq 100); do [ "$(shards "$L")" = 4 ] && break; sleep 0.2; done

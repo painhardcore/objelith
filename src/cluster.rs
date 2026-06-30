@@ -335,7 +335,8 @@ impl Peer {
         std::str::from_utf8(&body).ok().and_then(|b| b.parse().ok()).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
     }
 
-    /// Shard files on disk `path` last written over `age` ago: (id, bytes).
+    /// Shard files on disk `path` last written over `age` ago: (id, bytes). The node removes its
+    /// temporary files that old.
     pub async fn old_shards(&self, path: &str, age: Duration) -> io::Result<Vec<(u128, u64)>> {
         let body = self.get(&format!("/_node/v1/shards?disk={}&older={}", utf8_percent_encode(path, NON_ALPHANUMERIC), age.as_secs())).await?;
         let bad = || io::Error::other(format!("{}: bad shard list", self.base));
@@ -377,8 +378,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
 /// `GET /_node/v1/df?disk=<path>` for its free bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
-/// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each,
-/// and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
+/// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
+/// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
     let Some(set) = node.set.as_ref().filter(|_| authorized) else { return reply(StatusCode::FORBIDDEN, "not a node of this set") };

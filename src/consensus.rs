@@ -33,6 +33,7 @@ use tokio::sync::oneshot;
 use crate::{
     checksum::Crc32c,
     cluster::{Node, reply},
+    erasure::Disks,
     raft::{self, Entry, HardState, Id, Msg, Raft},
     s3::{Body, S3Error},
     store::{self, Applier, Pending},
@@ -107,7 +108,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         .map(|peer| {
             peer.as_ref().map(|p| {
                 let (out, rx) = tokio::sync::mpsc::channel(1024);
-                rt.spawn(send_loop(p.clone(), node.id, rx));
+                rt.spawn(send_loop(p.clone(), node.id, rx, ap.disks.clone(), leads.clone()));
                 out
             })
         })
@@ -142,8 +143,10 @@ fn check_voters(dir: &Path, voters: usize) -> io::Result<()> {
 }
 
 /// Sends a peer this node's messages, in order, as many per request as are waiting. A message
-/// that cannot be sent is dropped: Raft sends again what matters.
-async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>) {
+/// that cannot be sent is dropped: Raft sends again what matters. When the peer is back after
+/// being unreachable and this node leads, has the healer check every blob, which also sweeps
+/// the peer's disks for orphans: writes and deletes through other nodes may have missed them.
+async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>, disks: Arc<Disks>, leads: Arc<AtomicBool>) {
     let mut down = false;
     while let Some(first) = rx.recv().await {
         let mut msgs = vec![first];
@@ -170,6 +173,9 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
             None if down => {
                 eprintln!("objelith: node {} is back", peer.base);
                 down = false;
+                if leads.load(Ordering::Relaxed) {
+                    disks.recheck();
+                }
             }
             _ => {}
         }

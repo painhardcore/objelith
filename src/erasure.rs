@@ -197,25 +197,43 @@ pub fn shard_path(disk: &Path, id: u128) -> PathBuf {
     disk.join("blobs").join(format!("{:02x}", id as u8)).join(format!("{id:032x}"))
 }
 
-/// Shard files on a local disk last written over `age` ago: (id, bytes). Temporary files of
-/// rebuilds and uploads under way are not shard files.
-// Crashed rebuilds and uploads leave their temporary files; sweep old ones too if they add up.
+/// Shard files on a local disk last written over `age` ago: (id, bytes). Removes the temporary
+/// files of writes (`<id>.put-*`, and `<id>.heal` of older versions' rebuilds) last written
+/// over `age` ago: no metadata references them, so they belong to writes that died or stalled.
 pub fn old_shards(disk: &Path, age: Duration) -> io::Result<Vec<(u128, u64)>> {
-    let mut out = Vec::new();
+    let (mut out, mut temp_n, mut temp_bytes) = (Vec::new(), 0, 0);
     for dir in fs::read_dir(disk.join("blobs"))? {
         for f in fs::read_dir(dir?.path())? {
             let f = f?;
             let name = f.file_name();
-            let Some(id) = name.to_str().and_then(|n| u128::from_str_radix(n, 16).ok().filter(|id| format!("{id:032x}") == n)) else { continue };
+            let Some(name) = name.to_str() else { continue };
+            let (hex, temp) = match name.split_once('.') {
+                None => (name, false),
+                Some((hex, ext)) if ext == "heal" || ext.starts_with("put-") => (hex, true),
+                Some(_) => continue,
+            };
+            let Some(id) = u128::from_str_radix(hex, 16).ok().filter(|id| format!("{id:032x}") == hex) else { continue };
             let m = match f.metadata() {
                 Ok(m) => m,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            if m.modified()?.elapsed().is_ok_and(|e| e >= age) {
+            if !m.modified()?.elapsed().is_ok_and(|e| e >= age) {
+                continue;
+            }
+            if !temp {
                 out.push((id, m.len()));
+                continue;
+            }
+            match fs::remove_file(f.path()) {
+                Ok(()) => (temp_n, temp_bytes) = (temp_n + 1, temp_bytes + m.len()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => eprintln!("objelith: cannot remove {}: {e}", f.path().display()),
             }
         }
+    }
+    if temp_n > 0 {
+        eprintln!("objelith: removed {temp_n} temporary shard files, {temp_bytes} bytes, from {}", disk.display());
     }
     Ok(out)
 }
@@ -318,9 +336,29 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
 }
 
 pub enum Sink {
-    /// With `rename`, the file is a temporary one, renamed over (tmp, final) when finished.
-    Local { file: File, pos: u64, rename: Option<(PathBuf, PathBuf)> },
+    Local(LocalSink),
     Remote { tx: tokio::sync::mpsc::Sender<Bytes>, task: tokio::task::JoinHandle<io::Result<()>> },
+}
+
+/// A local shard file written as `tmp`, renamed to `path` when finished; removed if dropped
+/// before.
+pub struct LocalSink {
+    file: File,
+    pos: u64,
+    tmp: PathBuf,
+    path: PathBuf,
+    done: bool,
+}
+
+impl Drop for LocalSink {
+    fn drop(&mut self) {
+        if !self.done
+            && let Err(e) = fs::remove_file(&self.tmp)
+            && e.kind() != ErrorKind::NotFound
+        {
+            eprintln!("objelith: cannot remove {}: {e}", self.tmp.display());
+        }
+    }
 }
 
 type Fetch = tokio::task::JoinHandle<io::Result<Bytes>>;
@@ -489,19 +527,16 @@ impl Disks {
         self.rt.as_ref().expect("remote disks have the runtime").block_on(f)
     }
 
-    /// A new shard file for blob `id` on disk `d`, written in order. With `replace` it replaces
-    /// any old one when finished; without, there must be none.
-    fn sink(&self, d: usize, id: u128, replace: bool) -> io::Result<Sink> {
+    /// A new shard file for blob `id` on disk `d`, written in order, that replaces any old one
+    /// when finished. Until then it has a temporary name, on remote disks too, so the orphan
+    /// sweep cannot take it for a finished shard nothing references.
+    fn sink(&self, d: usize, id: u128) -> io::Result<Sink> {
         match &self.endpoints[d] {
             Endpoint::Local(dir) => {
                 let path = shard_path(dir, id);
-                if replace {
-                    let tmp = path.with_extension("heal");
-                    let file = OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-                    Ok(Sink::Local { file, pos: 0, rename: Some((tmp, path)) })
-                } else {
-                    Ok(Sink::Local { file: OpenOptions::new().write(true).create_new(true).open(path)?, pos: 0, rename: None })
-                }
+                let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
+                let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                Ok(Sink::Local(LocalSink { file, pos: 0, tmp, path, done: false }))
             }
             Endpoint::Remote { node, path } => {
                 let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -514,9 +549,9 @@ impl Disks {
 
     fn write(&self, sink: &mut Sink, data: &[u8]) -> io::Result<()> {
         match sink {
-            Sink::Local { file, pos, .. } => {
-                file.write_all_at(data, *pos)?;
-                *pos += data.len() as u64;
+            Sink::Local(l) => {
+                l.file.write_all_at(data, l.pos)?;
+                l.pos += data.len() as u64;
                 Ok(())
             }
             Sink::Remote { tx, task } => match tx.blocking_send(Bytes::copy_from_slice(data)) {
@@ -533,19 +568,14 @@ impl Disks {
         self.write(sink, &crc.value().to_le_bytes())
     }
 
-    /// Makes a shard file durable.
+    /// Makes a shard file durable under its final name.
     fn finish(&self, sink: Sink) -> io::Result<()> {
         match sink {
-            Sink::Local { file, rename, .. } => {
-                file.sync_data()?;
-                let path = match rename {
-                    Some((tmp, path)) => {
-                        fs::rename(tmp, &path)?;
-                        path
-                    }
-                    None => return Ok(()),
-                };
-                sync_parent(&path)
+            Sink::Local(mut l) => {
+                l.file.sync_data()?;
+                fs::rename(&l.tmp, &l.path)?;
+                l.done = true;
+                sync_parent(&l.path)
             }
             Sink::Remote { tx, task } => {
                 // The empty chunk ends the upload; without it the node discards the shard. If the
@@ -600,6 +630,12 @@ impl Disks {
     /// flag; it stays set while any disk is offline.
     pub fn take_missed(&self) -> bool {
         self.online().count() == self.len() && self.missed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Has the healer check every blob once every disk is online, as after writes that missed
+    /// a disk: for a node that is back after an outage.
+    pub fn recheck(&self) {
+        self.missed.store(true, Ordering::Release);
     }
 
     pub fn report_damage(&self, id: u128, len: u64) {
@@ -660,8 +696,8 @@ impl Disks {
         }
     }
 
-    /// Every online disk's shard files last written over `age` ago: (disk, id, bytes). A disk
-    /// that cannot be listed is skipped.
+    /// Every online disk's shard files last written over `age` ago: (disk, id, bytes). Each disk
+    /// removes its temporary files that old as it lists. A disk that cannot be listed is skipped.
     // Holds the whole list in memory, one response per remote disk; page through the
     // directories if that grows too big.
     pub fn list_old_shards(&self, age: Duration) -> Vec<(usize, u128, u64)> {
@@ -751,7 +787,7 @@ impl Disks {
         // Rebuilt shards replace the bad ones only once complete.
         let mut sinks = Vec::new();
         for &d in &bad {
-            sinks.push(self.sink(d, id, true)?);
+            sinks.push(self.sink(d, id)?);
         }
         for b in 0..len.div_ceil(BLOCK as u64) {
             let block = r.block(b)?;
@@ -777,7 +813,7 @@ pub struct ShardWriter {
 impl ShardWriter {
     pub fn create(disks: Arc<Disks>, id: u128) -> io::Result<ShardWriter> {
         let pool = disks.pool(id)?;
-        let sinks = disks.each(pool, |d| disks.sink(d, id, false))?;
+        let sinks = disks.each(pool, |d| disks.sink(d, id))?;
         Ok(ShardWriter { disks, id, sinks })
     }
 
@@ -797,11 +833,18 @@ impl ShardWriter {
         disks.check_pool(pool)
     }
 
-    /// Makes the shards durable.
+    /// Makes the shards durable under their final names, so the caller can then log the record
+    /// that references them. Dropped unfinished, the writer removes its temporary files.
     pub fn finish(self) -> io::Result<()> {
         for (d, sink) in self.sinks {
-            if let Err(e) = self.disks.finish(sink) {
-                self.disks.fail(d, &e);
+            match self.disks.finish(sink) {
+                Ok(()) => {}
+                // The orphan sweep removed the temporary file of a write idle for over an hour;
+                // the disk is fine.
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(io::Error::new(ErrorKind::NotFound, format!("the temporary shard file on disk {} is gone, as after an hour idle: {e}", self.disks.endpoints[d])));
+                }
+                Err(e) => self.disks.fail(d, &e),
             }
         }
         self.disks.check_pool(self.disks.pool(self.id)?)
@@ -1018,6 +1061,24 @@ mod tests {
     }
 
     #[test]
+    fn writes_shards_under_temporary_names() {
+        let (root, disks) = set(4, None);
+        let files = |d: usize| -> Vec<PathBuf> {
+            let blobs = disks.local(d).unwrap().join("blobs");
+            fs::read_dir(blobs).unwrap().flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap()).map(|f| f.unwrap().path()).collect()
+        };
+        let id = disks.new_id();
+        let mut w = ShardWriter::create(disks.clone(), id).unwrap();
+        w.write_block(b"body").unwrap();
+        assert!((0..4).all(|d| files(d).len() == 1 && !shard_path(disks.local(d).unwrap(), id).exists()), "one temporary file per disk");
+        drop(w);
+        assert!((0..4).all(|d| files(d).is_empty()), "an aborted write leaves nothing");
+        write(&disks, id, b"body");
+        assert!((0..4).all(|d| files(d) == [shard_path(disks.local(d).unwrap(), id)]), "a finished write leaves its shard files only");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn removes_only_old_unreferenced_shards() {
         let (root, disks) = set(4, None);
         let (kept, orphan, fresh) = (disks.new_id(), disks.new_id(), disks.new_id());
@@ -1030,7 +1091,9 @@ mod tests {
             let dir = disks.local(d).unwrap();
             old(&shard_path(dir, kept));
             old(&shard_path(dir, orphan));
-            old(&shard_path(dir, orphan).with_extension("heal")); // not a shard file
+            old(&shard_path(dir, kept).with_extension("heal"));
+            old(&shard_path(dir, kept).with_extension("put-0000000000000001"));
+            File::create(shard_path(dir, fresh).with_extension("put-0000000000000002")).unwrap();
         }
         let listed = disks.list_old_shards(age);
         assert_eq!(listed.len(), 8, "the old shards of kept and orphan");
@@ -1038,8 +1101,8 @@ mod tests {
         assert_eq!(disks.remove_orphans(listed, &HashSet::from([kept])), (4, 4 * shard_len));
         for d in 0..disks.len() {
             let dir = disks.local(d).unwrap();
-            assert!(shard_path(dir, kept).exists() && shard_path(dir, fresh).exists() && shard_path(dir, orphan).with_extension("heal").exists());
-            assert!(!shard_path(dir, orphan).exists());
+            assert!(shard_path(dir, kept).exists() && shard_path(dir, fresh).exists() && shard_path(dir, fresh).with_extension("put-0000000000000002").exists());
+            assert!(!shard_path(dir, orphan).exists() && !shard_path(dir, kept).with_extension("heal").exists() && !shard_path(dir, kept).with_extension("put-0000000000000001").exists());
         }
         fs::remove_dir_all(root).unwrap();
     }
