@@ -1,7 +1,12 @@
-//! The admin API: users, IAM policies, bucket quotas, usage and pools, as JSON under `/_admin/v1/`,
-//! for the root user only. `objelith admin ...` is its command-line client.
+//! The admin API: users, IAM policies, bucket quotas, usage, pools, the cluster's disks and the
+//! metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
+//! `objelith admin ...` is its command-line client.
 
-use std::{error::Error, sync::Arc};
+use std::{
+    error::Error,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use hyper::{HeaderMap, Method, Response, StatusCode, header};
 use serde::Deserialize;
@@ -9,6 +14,8 @@ use serde_json::{Value, json};
 
 use crate::{
     auth::{self, Credentials, Payload},
+    cluster::{Endpoint, Peer},
+    erasure,
     import::{self, Conn, Server},
     policy,
     s3::{Body, S3Error, State, full},
@@ -40,6 +47,15 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         }
         (Method::GET, ["usage"]) => usage(st),
         (Method::GET, ["pools"]) => pools(st),
+        (Method::GET, ["cluster"]) => cluster(st).await,
+        (Method::GET, ["metrics"]) => {
+            // The same text as /_metrics, which root may always read, token or not.
+            let mut h = HeaderMap::new();
+            if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
+                h.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().map_err(|_| bad("OBJELITH_METRICS_TOKEN is not a valid header value"))?);
+            }
+            crate::s3::metrics_response(st, &h).await
+        }
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::PUT, ["buckets", bucket, "quota"]) => {
             #[derive(Deserialize)]
@@ -91,6 +107,48 @@ fn pools(st: &State) -> Result<Response<Body>, S3Error> {
             })
             .collect(),
     )
+}
+
+/// This node's view of the set: whether it leads, the other nodes, and each disk's state and free
+/// bytes, asked of its node now.
+async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
+    let disks = &st.store.disks;
+    let mut peers: Vec<&Arc<Peer>> = Vec::new();
+    let mut out = Vec::new();
+    for (d, e) in disks.endpoints.iter().enumerate() {
+        let online = disks.is_online(d);
+        // One disk at a time, 2 s each at most; ask in parallel if large sets make this slow.
+        let free = match e {
+            _ if !online => None,
+            Endpoint::Local(dir) => {
+                let dir = dir.clone();
+                Some(tokio::task::spawn_blocking(move || erasure::free_bytes(&dir)).await.map_err(std::io::Error::other).and_then(|r| r))
+            }
+            Endpoint::Remote { node, path } => {
+                Some(tokio::time::timeout(Duration::from_secs(2), node.free(path)).await.unwrap_or_else(|_| Err(std::io::Error::other("no answer within 2 s"))))
+            }
+        };
+        let node = match e {
+            Endpoint::Local(_) => None,
+            Endpoint::Remote { node, .. } => {
+                if !peers.iter().any(|p| Arc::ptr_eq(p, node)) {
+                    peers.push(node);
+                }
+                Some(node.base.clone())
+            }
+        };
+        let pool = disks.pools.iter().find(|p| p.disks().contains(&d)).map(|p| format!("{:04x}", p.tag));
+        out.push(json!({
+            "disk": e.to_string(),
+            "node": node,
+            "pool": pool,
+            "online": online,
+            "free_bytes": free.as_ref().and_then(|f| f.as_ref().ok()),
+            "error": free.as_ref().and_then(|f| f.as_ref().err()).map(ToString::to_string),
+        }));
+    }
+    let nodes: Vec<_> = peers.iter().map(|p| json!({"node": p.base, "reachable": p.reachable.load(Ordering::Relaxed)})).collect();
+    json(json!({"leads": st.store.leads(), "nodes": nodes, "disks": out}))
 }
 
 /// Starts or stops emptying a pool; one pool always takes new blobs.

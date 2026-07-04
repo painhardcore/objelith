@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>objelith console</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<section id="login" class="login" hidden aria-labelledby="login-title">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="4" width="6" height="24" rx="1"/><rect x="13" y="4" width="6" height="24" rx="1"/><rect x="21" y="4" width="6" height="24" rx="1" class="parity"/></svg>
+    <h1 id="login-title">Sign in to objelith</h1>
+    <p class="quiet">Use an access key and secret key of this server. They stay in this browser tab and are cleared when you close it or sign out.</p>
+    <label>Access key<input name="accessKey" required autocomplete="username" spellcheck="false"></label>
+    <label>Secret key<input name="secretKey" type="password" required autocomplete="current-password"></label>
+    <details>
+      <summary>Region</summary>
+      <label>Region the server signs for<input name="region" value="us-east-1" required spellcheck="false"></label>
+    </details>
+    <p id="login-error" class="error" role="alert" hidden></p>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+</section>
+
+<div id="shell" class="shell" hidden>
+  <header class="top">
+    <a class="brand" href="#/overview" aria-label="objelith overview">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="4" width="6" height="24" rx="1"/><rect x="13" y="4" width="6" height="24" rx="1"/><rect x="21" y="4" width="6" height="24" rx="1" class="parity"/></svg>
+      objelith
+    </a>
+    <span id="host" class="host"></span>
+    <span id="who" class="who"></span>
+    <button id="logout" class="ghost" type="button">Sign out</button>
+  </header>
+  <nav class="rail" aria-label="Console">
+    <a href="#/overview" data-page="overview" data-admin>Overview</a>
+    <a href="#/buckets" data-page="buckets">Buckets</a>
+    <a href="#/pools" data-page="pools" data-admin>Pools</a>
+    <a href="#/access" data-page="access" data-admin>Access</a>
+  </nav>
+  <main id="main" tabindex="-1"></main>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<dialog id="confirm" class="confirm">
+  <p id="confirm-text"></p>
+  <div class="row end">
+    <button type="button" data-answer="" class="ghost">Keep it</button>
+    <button type="button" data-answer="ok" id="confirm-ok" class="danger">Delete</button>
+  </div>
+</dialog>
+</body>
+</html>

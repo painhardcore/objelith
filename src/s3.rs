@@ -420,6 +420,9 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     if req.uri().path() == "/_metrics" {
         return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "")));
     }
+    if let Some(res) = crate::console::serve(req.uri().path()) {
+        return Ok(res);
+    }
     let (began, api, method) = (Instant::now(), api_name(&req), method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -485,7 +488,7 @@ fn method_name(m: &Method) -> &'static str {
     }
 }
 
-async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+pub(crate) async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
     if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
         let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
         if !auth::constant_time_eq(sent.as_bytes(), token.as_bytes()) {

@@ -5,6 +5,7 @@ mod checksum;
 mod cluster;
 mod compress;
 mod consensus;
+mod console;
 mod cors;
 mod erasure;
 mod import;
