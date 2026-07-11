@@ -129,8 +129,15 @@ impl Pool {
 pub struct Disks {
     pub endpoints: Vec<Endpoint>,
     /// Milliseconds since `START` until which each disk is offline: 0 for an online disk,
-    /// `u64::MAX` for a local disk that failed.
+    /// `u64::MAX` for a local disk that failed, until it passes a [`Disks::probe`].
     down_until: Vec<AtomicU64>,
+    /// The `format.json` of each local disk that a probe may bring back, as read at startup, so
+    /// only the same disk comes back. `None` for remote disks, disks offline at startup, and
+    /// every disk of a single-disk server or of a cluster node: those wait for a restart.
+    formats: Vec<Option<Format>>,
+    /// Per disk, whether it holds current metadata: a local disk online at startup, until it
+    /// fails. A disk a probe brought back holds shards again; its metadata waits for a restart.
+    meta_current: Vec<AtomicBool>,
     pub pools: Vec<Pool>,
     /// Per disk, bytes free for blobs, as last seen; `u64::MAX` until known.
     free: Vec<AtomicU64>,
@@ -396,7 +403,21 @@ impl Disks {
             return Err("remote disks need the async runtime".into());
         }
         let free = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
-        let disks = Disks { endpoints, down_until, pools: opened, free, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
+        let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
+        // A single disk takes writes down with it. In a cluster, the Raft snapshot sender reads
+        // the metadata of any online local disk, so a disk with stale metadata must not return.
+        // Cluster nodes' disks wait for a restart; have consensus.rs's send_snapshot
+        // pick a disk with `meta_current` and probe in clusters too.
+        let probes = endpoints.len() > 1 && endpoints.iter().all(|e| matches!(e, Endpoint::Local(_)));
+        let formats = (0..endpoints.len())
+            .map(|d| match &endpoints[d] {
+                // Read moments ago by `open_pool`: a disk that cannot be read now is not probed.
+                Endpoint::Local(p) if probes && up(d) => read_format(p).ok().flatten(),
+                _ => None,
+            })
+            .collect();
+        let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
+        let disks = Disks { endpoints, down_until, formats, meta_current, pools: opened, free, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
@@ -420,16 +441,54 @@ impl Disks {
         (0..self.len()).filter(|&d| self.is_online(d))
     }
 
-    /// Takes a local disk offline until restart, after an error that leaves it out of date, or
-    /// a remote disk for a while.
+    pub fn meta_current(&self, d: usize) -> bool {
+        self.meta_current[d].load(Ordering::Acquire)
+    }
+
+    /// Takes a local disk offline until it passes a probe (or until restart), after an error
+    /// that leaves it out of date, or a remote disk for a while.
     pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
         self.missed.store(true, Ordering::Release);
+        self.meta_current[disk].store(false, Ordering::Release);
         let (until, how) = match &self.endpoints[disk] {
+            Endpoint::Local(_) if self.formats[disk].is_some() => (u64::MAX, "offline until it passes a probe".to_owned()),
             Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned()),
             Endpoint::Remote { .. } => (now_ms() + REMOTE_RETRY_MS, format!("unreachable; retrying in {} s", REMOTE_RETRY_MS / 1000)),
         };
         if self.down_until[disk].swap(until, Ordering::AcqRel) <= now_ms() {
             eprintln!("objelith: disk {} is {how}: {e}", self.endpoints[disk]);
+        }
+    }
+
+    /// Brings back the local disks that failed and now pass a probe: the disk still has the
+    /// `format.json` it had at startup, so it is the same disk, and takes a small file written,
+    /// synced and removed. A disk back holds shards again, and the healer rebuilds those it
+    /// missed; its metadata stays out of date until the next restart copies another disk's.
+    pub fn probe(&self) {
+        for (d, want) in self.formats.iter().enumerate() {
+            let (Some(want), Some(dir)) = (want, self.local(d)) else { continue };
+            if self.down_until[d].load(Ordering::Acquire) != u64::MAX {
+                continue;
+            }
+            // A disk that fails its probe stays offline quietly: it was reported when it failed.
+            let probe = || -> io::Result<bool> {
+                if read_format(dir)?.as_ref() != Some(want) {
+                    return Ok(false);
+                }
+                let f = dir.join("probe.tmp");
+                fs::write(&f, b"probe")?;
+                File::open(&f)?.sync_all()?;
+                fs::remove_file(&f)?;
+                Ok(true)
+            };
+            if !probe().unwrap_or(false) {
+                continue;
+            }
+            // Set first, so the healer's next look finds it with every disk online.
+            self.missed.store(true, Ordering::Release);
+            if self.down_until[d].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                eprintln!("objelith: disk {} is back online for shards; its metadata is refreshed at the next restart", self.endpoints[d]);
+            }
         }
     }
 
@@ -451,14 +510,21 @@ impl Disks {
         self.pools.iter().try_for_each(|p| self.check_pool(p))
     }
 
-    /// Whether enough disks hold the metadata for writes to go on. Alone, that is a write
+    /// Whether enough disks hold current metadata for writes to go on. Alone, that is a write
     /// quorum of every pool; in a cluster, where Raft keeps the metadata on the other nodes too,
     /// any local disk, so that other nodes' disks being unreachable for a while stops nothing.
+    /// Disks back from a failure do not count: their metadata waits for a restart.
     pub fn check_meta(&self) -> io::Result<()> {
         if self.endpoints.iter().all(|e| matches!(e, Endpoint::Local(_))) {
-            return self.check_quorum();
+            for p in &self.pools {
+                let up = p.disks().filter(|&d| self.meta_current(d)).count();
+                if up < p.write_quorum() {
+                    return Err(io::Error::other(format!("only {up} of {} disks hold current metadata; writes need {}", p.len, p.write_quorum())));
+                }
+            }
+            return Ok(());
         }
-        if (0..self.len()).any(|d| self.local(d).is_some() && self.is_online(d)) { Ok(()) } else { Err(io::Error::other("no local disk is online")) }
+        if (0..self.len()).any(|d| self.meta_current(d)) { Ok(()) } else { Err(io::Error::other("no local disk is online")) }
     }
 
     pub fn set_draining(&self, tags: Vec<u16>) {

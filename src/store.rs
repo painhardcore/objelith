@@ -8,10 +8,11 @@
 //!   blobs/<xx>/<id>      one shard of each large object or multipart part, `xx` = low byte of id
 //!
 //! Disks: every disk holds the same metadata and segments. The committer logs and applies each
-//! batch on every online disk, in parallel; a disk that fails goes offline until restart, and
-//! writes stop when fewer than a write quorum remain. At startup a disk whose log ends early
-//! (it missed writes while offline, or is new) gets a copy of the most complete disk's metadata,
-//! and the healer then checks every blob's shards.
+//! batch on every online disk, in parallel; a disk that fails drops out of the metadata until
+//! restart, and writes stop when fewer than a write quorum remain. A local disk that comes back
+//! (see `Disks::probe`) holds shards again, but not metadata. At startup a disk whose log ends
+//! early (it missed writes while offline, or is new) gets a copy of the most complete disk's
+//! metadata, and the healer then checks every blob's shards.
 //!
 //! Versions: every write gets a sequence number (`seq`) that orders versions and identifies them.
 //! The newest version of a key (possibly a delete marker) lives in OBJECTS, so plain reads and
@@ -70,7 +71,8 @@ pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
 const COMPACT_EVERY: Duration = Duration::from_secs(10);
-/// How often the healer looks for writes that missed a disk now back.
+/// How often the healer probes failed local disks and looks for writes that missed a disk now
+/// back.
 const MISSED_EVERY: Duration = Duration::from_secs(5);
 
 /// How long a shard file no metadata references must have gone unwritten before the healer
@@ -780,20 +782,21 @@ impl Store {
         Ok(store)
     }
 
-    /// The first online disk's metadata, which reads use.
+    /// The first metadata that is current, which reads use.
     fn primary(&self) -> &Replica {
         Store::primary_of(&self.replicas, &self.disks)
     }
 
     fn primary_of<'a>(replicas: &'a [Option<Replica>], disks: &Disks) -> &'a Replica {
-        let online = replicas.iter().enumerate().find_map(|(d, r)| r.as_ref().filter(|_| disks.is_online(d)));
+        let online = replicas.iter().enumerate().find_map(|(d, r)| r.as_ref().filter(|_| disks.meta_current(d)));
         // With every disk offline, writes have stopped; reads go on from the last state.
         online.or_else(|| replicas.iter().flatten().next()).expect("the store opened with a quorum of disks")
     }
 
     /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged,
-    /// checks every blob again when writes missed a disk that came back or, on the leader, a
-    /// node came back, and scrubs every `OBJELITH_SCRUB_HOURS` (default a week; 0 turns scrubbing off).
+    /// probes failed local disks, checks every blob again when writes missed a disk that came
+    /// back or, on the leader, a node came back, and scrubs every `OBJELITH_SCRUB_HOURS` (default
+    /// a week; 0 turns scrubbing off).
     // A disk that comes back means a scan of every blob; keep a list of the missed
     // blobs if that scan gets long.
     fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {
@@ -819,6 +822,7 @@ impl Store {
                     }
                 },
                 Err(RecvTimeoutError::Timeout) => {
+                    self.disks.probe();
                     if next.is_some_and(|at| at <= Instant::now()) {
                         // Shards are shared: in a cluster, the leader scrubs them all.
                         if self.leads() {
@@ -1192,7 +1196,7 @@ impl Store {
             // Every disk has the body; the first intact copy wins.
             let mut failure = None;
             for (d, r) in self.replicas.iter().enumerate() {
-                let Some(r) = r.as_ref().filter(|_| self.disks.is_online(d)) else { continue };
+                let Some(r) = r.as_ref().filter(|_| self.disks.meta_current(d)) else { continue };
                 match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
                     Ok(body) => match check_body(bucket, key, &meta, &body) {
                         Ok(()) => return Ok((meta, Some(body), b)),
@@ -2149,7 +2153,7 @@ pub(crate) fn deliver(batch: Vec<Pending>, outcome: Result<Results, S3Error>) ->
 pub(crate) struct Applier {
     replicas: Arc<Vec<Option<Replica>>>,
     pub(crate) disks: Arc<Disks>,
-    /// The online disks and their log writers.
+    /// The disks with current metadata and their log writers.
     writers: Vec<(usize, Writer)>,
     last_checkpoint: Instant,
     dirty: bool,
@@ -2189,7 +2193,7 @@ impl Applier {
                 }
             }
         }
-        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
         if let Err(e) = self.disks.check_meta() {
             return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
         }
@@ -2220,7 +2224,7 @@ impl Applier {
                 self.disks.fail(*d, &format!("checkpoint failed: {err:?}"));
             }
         }
-        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
         self.disks.check_meta().map_err(|e| e.to_string())?;
         (self.last_checkpoint, self.dirty) = (Instant::now(), false);
         Ok(())
@@ -2240,7 +2244,7 @@ impl Applier {
                 self.disks.fail(*d, &format!("log sync failed: {e}"));
             }
         }
-        self.writers.retain(|(d, _)| self.disks.is_online(*d));
+        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
         self.disks.check_meta().map_err(|e| e.to_string())
     }
 
