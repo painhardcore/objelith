@@ -56,7 +56,14 @@ for r in $(seq "$ROUNDS"); do
   total=0; bad=0
   while read -r key sum w; do
     total=$((total + 1))
-    [ "$(s3 "$(ep $((w + 1)))/crash/$key" 2>/dev/null | md5sum | cut -c1-32)" = "$sum" ] || { bad=$((bad + 1)); echo "LOST or WRONG: $key"; }
+    # A read the cluster can't serve yet (no leader, no lease) is retried, then reported by status,
+    # so a real loss (404, wrong bytes) stands apart from a node that is unavailable.
+    for _ in 1 2 3 4 5; do
+      code=$(s3 -o "$WORK/got" -w '%{http_code}' "$(ep $((w + 1)))/crash/$key" 2>/dev/null)
+      [ "$code" = 200 ] || [ "$code" = 404 ] && break
+      sleep 1
+    done
+    [ "$code" = 200 ] && [ "$(md5sum < "$WORK/got" | cut -c1-32)" = "$sum" ] || { bad=$((bad + 1)); echo "LOST or WRONG ($code): $key"; }
   done < <(cat "$WORK"/acked.*)
   echo "round $r: $total acknowledged writes checked, $bad lost or wrong"
   [ "$bad" -eq 0 ] || { tail -n 5 "$WORK/server.log"; exit 1; }
