@@ -3,7 +3,8 @@
 # Shards spread over every node; writes through any node show on every node; a user created on
 # one node works on the others. With the leader killed, the others elect a new one and go on
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
-# A follower that misses more than the log the leader keeps catches up through a snapshot.
+# A follower that misses more than the log the leader keeps catches up through a snapshot, while
+# writes go on.
 # Requests without the node key are refused.
 #   scripts/cluster-test.sh
 set -uo pipefail
@@ -89,10 +90,20 @@ kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null
 head -c 100000 /dev/urandom > "$WORK/inline"
 expect 204 "$(s3 -X DELETE "$(ep "$N")/bkt/small")" "DELETE small with node $F down"
 for i in $(seq 30); do expect 200 "$(s3 -T "$WORK/inline" "$(ep "$N")/bkt/many/$i")" "PUT many/$i"; done
+# Small writes through the leader go on while it snapshots for node $F; the acknowledged ones
+# are listed in acked.
+( i=0; while [ ! -e "$WORK/stop" ]; do
+    i=$((i + 1)); [ "$(s3 -T "$WORK/small" "$(ep "$N")/bkt/during/$i")" = 200 ] && echo "$i" >> "$WORK/acked"
+  done ) & PIDS[4]=$!
 start "$F"
 for _ in $(seq 100); do same "$F" many/30 "$WORK/inline" && break; sleep 0.2; done
 same "$F" many/30 "$WORK/inline" || fail "node $F did not catch up after missing 3 MB of writes"
 rg -q "installed the metadata snapshot" "$WORK/n$F.log" || fail "node $F caught up without a snapshot"
+sleep 1; touch "$WORK/stop"; wait "${PIDS[4]}"
+[ -s "$WORK/acked" ] || fail "no write was acknowledged while node $F caught up"
 expect 404 "$(s3 "$(ep "$F")/bkt/small")" "small, deleted while node $F was down, on node $F"
 same "$F" big "$WORK/big" || fail "big reads back wrong on node $F after the snapshot"
-echo "ok: node $F caught up through a snapshot after missing 3 MB of writes"
+while read -r i; do
+  for n in 1 2 3; do same "$n" "during/$i" "$WORK/small" || fail "during/$i, acknowledged while node $F caught up, reads back wrong on node $n"; done
+done < "$WORK/acked"
+echo "ok: node $F caught up through a snapshot after missing 3 MB of writes; $(wc -l < "$WORK/acked") writes made meanwhile read back on every node"

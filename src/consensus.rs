@@ -8,8 +8,9 @@
 //! which entry it applied last (`Op::Applied`), so a restarted node continues after it.
 //!
 //! A follower that falls behind the log the leader keeps gets a snapshot: a copy of the
-//! leader's metadata (`meta.redb` and `segments/`). It saves it as `raft/snapshot/` and restarts
-//! itself; at startup, [`install_snapshot`] puts it on every local disk.
+//! leader's metadata (`meta.redb` and `segments/`), taken from one read transaction while writes
+//! go on. It saves it as `raft/snapshot/` and restarts itself; at startup, [`install_snapshot`]
+//! puts it on every local disk.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -567,7 +568,7 @@ impl Driver {
                     _ if !reachable => {}
                     Some(None) => {}
                     Some(Some(failed)) if failed.elapsed() < SNAPSHOT_RETRY => {}
-                    _ => self.send_snapshot(p)?,
+                    _ => self.send_snapshot(p),
                 }
             }
         }
@@ -575,34 +576,26 @@ impl Driver {
         Ok(())
     }
 
-    /// Copies this node's metadata, as of the last applied entry, and sends it to node `p`.
-    // Writes wait while the metadata is copied locally; copy in the background with
-    // redb's savepoints if that pause gets long.
-    fn send_snapshot(&mut self, p: Id) -> io::Result<()> {
-        self.ap.checkpoint().map_err(io::Error::other)?;
-        let (index, _) = self.ap.raft_applied().map_err(|e| io::Error::other(e.message))?;
-        let disks = &self.ap.disks;
-        let src = (0..disks.len()).filter(|&d| disks.is_online(d)).find_map(|d| disks.local(d)).ok_or_else(|| io::Error::other("no local disk is online"))?;
-        let dir = self.dir.join(format!("snapshot-{p}"));
-        let _ = fs::remove_dir_all(&dir); // a leftover from an earlier transfer, if any
-        store::copy_meta(src, &dir)?;
-        eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot through entry {index}", self.base(p));
+    /// Copies this node's metadata, on another thread while writes go on, and sends it to node
+    /// `p`.
+    fn send_snapshot(&mut self, p: Id) {
+        eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot", self.base(p));
         self.snapshots.insert(p, None);
-        let (peer, tx) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone());
+        let dir = self.dir.join(format!("snapshot-{p}"));
+        let (peer, tx, build) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot());
         self.rt.spawn(async move {
-            let (chunks, rx) = tokio::sync::mpsc::channel(4);
-            let (read, sent) = tokio::join!(stream_dir(&dir, chunks), peer.post_stream("/_node/v1/snapshot", rx));
-            let ok = match read.and(sent) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("objelith: cannot send node {} a snapshot: {e}", peer.base);
-                    false
-                }
+            let send = async {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                let to = dir.clone();
+                let index = tokio::task::spawn_blocking(move || build(&to)).await?.map_err(|e| io::Error::other(e.message))?;
+                let (chunks, rx) = tokio::sync::mpsc::channel(4);
+                let (read, sent) = tokio::join!(stream_dir(&dir, chunks), peer.post_stream("/_node/v1/snapshot", rx));
+                read.and(sent).map(|()| index)
             };
+            let through = send.await.inspect_err(|e| eprintln!("objelith: cannot send node {} a snapshot: {e}", peer.base)).ok();
             let _ = tokio::fs::remove_dir_all(&dir).await;
-            let _ = tx.send(Input::SnapshotSent(p, ok.then_some(index))); // the driver may have stopped
+            let _ = tx.send(Input::SnapshotSent(p, through));
         });
-        Ok(())
     }
 
     fn base(&self, p: Id) -> &str {

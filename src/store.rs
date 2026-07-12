@@ -543,6 +543,64 @@ pub(crate) fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::File::open(to)?.sync_all()
 }
 
+/// Writes `r`'s metadata as of one read transaction into `to`, laid out like a disk (`meta.redb`,
+/// and the segments its rows reference), while writes go on. Returns the Raft entry the copy
+/// went through. `to` only stages the copy for sending: nothing in it is made durable but the
+/// database, which redb commits that way.
+fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
+    let src = r.db.begin_read()?;
+    // Open every segment the copy references now: compaction deletes a segment only after its
+    // rows moved, and an open file stays readable after that.
+    // One that goes between `begin_read` and here fails the snapshot, which the leader
+    // retries; hold off compaction for these few milliseconds if that ever shows.
+    let mut segs = Vec::new();
+    for e in src.open_table(SEGMENTS)?.iter()? {
+        let (seg, live) = e?;
+        if live.value() > 0 {
+            segs.push((seg.value(), fs::File::open(r.segments.path(seg.value()))?));
+        }
+    }
+    let to_segs = Segments::open(to.join("segments"))?;
+    let db = Database::create(to.join("meta.redb")).map_err(|e| S3Error::internal(e.to_string()))?;
+    let tx = db.begin_write()?;
+    copy_table(&src, &tx, META)?;
+    copy_table(&src, &tx, BUCKETS)?;
+    copy_table(&src, &tx, OBJECTS)?;
+    copy_table(&src, &tx, VERSIONS)?;
+    copy_table(&src, &tx, SEGMENTS)?;
+    copy_table(&src, &tx, UPLOADS)?;
+    copy_table(&src, &tx, PARTS)?;
+    copy_table(&src, &tx, EVENTS)?;
+    copy_table(&src, &tx, IAM_USERS)?;
+    copy_table(&src, &tx, IAM_POLICIES)?;
+    copy_table(&src, &tx, USAGE)?;
+    if src.list_tables()?.count() != tx.list_tables()?.count() {
+        return Err(S3Error::internal("snapshot: a table is missing from the copy"));
+    }
+    // The copy reflects every op logged before the read and none after it, though the segments
+    // may hold some of those: replay must start past them all.
+    set_checkpoint(&tx, Loc { seg: segs.last().map_or(0, |s| s.0 + 1), offset: 0 })?;
+    // The Raft entry whose `Op::Applied` the read saw, committed with the ops it ends.
+    let index = src.open_table(META)?.get("raft_index")?.map_or(0, |g| g.value());
+    tx.commit()?;
+    drop(src); // frees the pages writes since replaced
+    for (seg, mut f) in segs {
+        // The active segment may have grown past the read, even to a torn record: the checkpoint
+        // keeps replay off it.
+        std::io::copy(&mut f, &mut fs::File::create(to_segs.path(seg))?)?;
+    }
+    Ok(index)
+}
+
+fn copy_table<K: redb::Key + 'static, V: redb::Value + 'static>(from: &redb::ReadTransaction, to: &WriteTransaction, def: TableDefinition<K, V>) -> Result<(), S3Error> {
+    let mut t = to.open_table(def)?;
+    for e in from.open_table(def)?.iter()? {
+        let (k, v) = e?;
+        t.insert(k.value(), v.value())?;
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Store {
     /// By disk; `None` for disks offline since startup.
@@ -2230,13 +2288,6 @@ impl Applier {
         Ok(())
     }
 
-    /// Makes everything applied so far durable, metadata included. An error means writes must
-    /// stop.
-    pub(crate) fn checkpoint(&mut self) -> Result<(), String> {
-        self.dirty = true;
-        self.idle()
-    }
-
     /// Makes every record logged so far durable. An error means writes must stop.
     pub(crate) fn sync_logs(&mut self) -> Result<(), String> {
         for (d, w) in &mut self.writers {
@@ -2254,6 +2305,13 @@ impl Applier {
         let meta = tx.open_table(META)?;
         let get = |k: &str| -> Result<u64, S3Error> { Ok(meta.get(k)?.map_or(0, |g| g.value())) };
         Ok((get("raft_index")?, get("raft_term")?))
+    }
+
+    /// A job, for another thread, that writes a snapshot of this node's metadata into a
+    /// directory while writes go on, and returns the Raft entry it goes through.
+    pub(crate) fn snapshot(&self) -> impl FnOnce(&Path) -> Result<u64, S3Error> + Send + 'static {
+        let (replicas, disks) = (self.replicas.clone(), self.disks.clone());
+        move |to| write_snapshot(Store::primary_of(&replicas, &disks), to)
     }
 }
 
@@ -2642,5 +2700,42 @@ mod tests {
         assert!(recovered.next_seq() > VersionRef::parse(&v).map(|v| if let VersionRef::Seq(s) = v { s } else { 0 }).unwrap());
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(copy).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snapshot_holds_the_state_at_its_index() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        let key = |i: u64| format!("k{i:03}");
+        let data = |i: u64| vec![i as u8; 1000];
+        // As in a cluster: each write is followed by the Raft entry that carried it, so entry i
+        // means keys 1..=i, and key i + 1 too if the read fell between its write and its entry.
+        let writer = store.clone();
+        let writes = tokio::spawn(async move {
+            for i in 1..=400 {
+                put_small(&writer, "b", key(i), data(i)).await.unwrap();
+                writer.run(Op::Applied { index: i, term: 1 }, None).await.unwrap();
+            }
+        });
+        while store.list("b", "", None, "", 1000).unwrap().objects.len() < 100 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (s, snap) = (store.clone(), dir.join("snap"));
+        let to = snap.clone();
+        let index = tokio::task::spawn_blocking(move || write_snapshot(s.primary(), &to)).await.unwrap().unwrap();
+        writes.await.unwrap();
+
+        // Opening it replays nothing the read did not see.
+        let copy = Store::open(Arc::new(Disks::open(vec![snap], None).unwrap()), 1 << 20).unwrap();
+        let tx = copy.primary().db.begin_read().unwrap();
+        assert_eq!(tx.open_table(META).unwrap().get("raft_index").unwrap().unwrap().value(), index);
+        let listed: Vec<String> = copy.list("b", "", None, "", 1000).unwrap().objects.into_iter().map(|o| o.0).collect();
+        let n = listed.len() as u64;
+        assert!(n == index || n == index + 1, "{n} keys in a snapshot through entry {index}");
+        assert_eq!(listed, (1..=n).map(key).collect::<Vec<_>>());
+        for i in 1..=n {
+            assert_eq!(body(&copy, &key(i), None).unwrap(), data(i), "{}", key(i));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }
