@@ -357,11 +357,18 @@ impl Peer {
     }
 }
 
-/// An error for an unwanted answer, with its status and body.
+/// An error for an unwanted answer, with its status and body. A 404 is NotFound, as for a local
+/// file: a shard write's, when the node's orphan sweep removed its temporary file.
+// A node also answers 404 for a disk it doesn't have or a shard directory gone, which
+// a write then reports instead of failing the disk; answer those with another status if it bites.
 async fn status_error(base: &str, res: Response<Incoming>) -> io::Error {
     let status = res.status();
     let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-    let kind = if status == StatusCode::SERVICE_UNAVAILABLE { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+    let kind = match status {
+        StatusCode::SERVICE_UNAVAILABLE => io::ErrorKind::ResourceBusy,
+        StatusCode::NOT_FOUND => io::ErrorKind::NotFound,
+        _ => io::ErrorKind::Other,
+    };
     io::Error::new(kind, format!("{base}: {status} {}", String::from_utf8_lossy(&body).trim()))
 }
 
