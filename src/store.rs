@@ -859,7 +859,7 @@ impl Store {
     // blobs if that scan gets long.
     fn heal(&self, check_all: bool, damaged: mpsc::Receiver<(u128, u64)>) {
         if check_all && self.disks.len() > 1 {
-            self.check_blobs(false);
+            self.check_blobs(None);
         }
         let hours = std::env::var("OBJELITH_SCRUB_HOURS").ok().and_then(|h| h.parse::<f64>().ok()).unwrap_or(168.0);
         let every = (hours > 0.0).then(|| Duration::from_secs_f64(hours * 3600.0));
@@ -868,27 +868,17 @@ impl Store {
             let wake = next.map_or(MISSED_EVERY, |at| at.saturating_duration_since(Instant::now()).min(MISSED_EVERY));
             let got = damaged.recv_timeout(wake);
             match got {
-                Ok((id, len)) => match self.disks.heal(id, len, true) {
-                    Ok(n) if n > 0 => {
-                        METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
-                        eprintln!("objelith: rebuilt {n} shards of blob {id:032x}");
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        METRICS.blobs_beyond_repair.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("objelith: cannot heal blob {id:032x}: {e}");
-                    }
-                },
+                Ok((id, len)) => self.heal_reported(id, len),
                 Err(RecvTimeoutError::Timeout) => {
                     self.disks.probe();
                     if next.is_some_and(|at| at <= Instant::now()) {
                         // Shards are shared: in a cluster, the leader scrubs them all.
                         if self.leads() {
-                            self.check_blobs(true);
+                            self.check_blobs(Some(&damaged));
                         }
                         next = every.map(|e| Instant::now() + e);
                     } else if self.disks.take_missed() {
-                        self.check_blobs(false);
+                        self.check_blobs(None);
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -896,16 +886,34 @@ impl Store {
         }
     }
 
-    /// Checks every blob's shard files and rebuilds the missing ones; with `deep` (a scrub),
-    /// reads every shard and rebuilds corrupt ones too. With one disk, a scrub can only report.
-    /// On the leader, then removes shard files no blob references. A scrub reads at most
-    /// `OBJELITH_SCRUB_MIBPS` MiB/s of shards over all disks (default 64; 0 for no limit). At
-    /// 64 MiB/s, a week, the default schedule, scrubs about 38 TiB of shards, while the scrub
-    /// takes a fraction of one hard disk's bandwidth, spread over every disk.
-    // Paces between blobs, so a large blob is read at full speed, and the healer does
-    // nothing else meanwhile: reported damage waits and failed disks are not probed. Pace per
-    // block, and probe and heal reported blobs in the pauses, if scrubs get that long.
-    fn check_blobs(&self, deep: bool) {
+    fn heal_reported(&self, id: u128, len: u64) {
+        match self.disks.heal(id, len, true) {
+            Ok(n) if n > 0 => {
+                METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
+                eprintln!("objelith: rebuilt {n} shards of blob {id:032x}");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                METRICS.blobs_beyond_repair.fetch_add(1, Ordering::Relaxed);
+                eprintln!("objelith: cannot heal blob {id:032x}: {e}");
+            }
+        }
+    }
+
+    /// Checks every blob's shard files and rebuilds the missing ones; with `scrub`, the
+    /// healer's queue of damaged blobs, reads every shard and rebuilds corrupt ones too. With one
+    /// disk, a scrub can only report. On the leader, then removes shard files no blob references.
+    /// A scrub reads at most `OBJELITH_SCRUB_MIBPS` MiB/s of shards over all disks (default 64;
+    /// 0 for no limit). At 64 MiB/s, a week, the default schedule, scrubs about 38 TiB of
+    /// shards, while the scrub takes a fraction of one hard disk's bandwidth, spread over every
+    /// disk. Between blobs, until its reads fit the budget, it heals the blobs reads report
+    /// damaged, unpaced, and probes failed local disks. A disk that came back, or writes that
+    /// missed one, leave the flag `take_missed` reads: the healer checks every blob after the
+    /// scrub, since blobs scrubbed while the disk was offline are not checked on it.
+    // Paces between blobs, so a large blob is read at full speed; pace per block if
+    // that hurts foreground traffic.
+    fn check_blobs(&self, scrub: Option<&mpsc::Receiver<(u128, u64)>>) {
+        let deep = scrub.is_some();
         const MIB: f64 = (1 << 20) as f64;
         // Listed before the metadata is read, so a blob written in between is not taken for an
         // orphan. Only the leader's metadata is known to be current.
@@ -925,11 +933,15 @@ impl Store {
                     eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id);
                 }
             }
-            if deep {
+            if let Some(damaged) = scrub {
                 read += self.disks.pool(b.id).map_or(0, |p| p.shard_file_len(b.stored) * p.len as u64);
-                if mibps > 0.0 {
-                    // On the healer's own thread: sleeps until the reads so far fit the budget.
-                    std::thread::sleep(Duration::from_secs_f64(read as f64 / (mibps * MIB)).saturating_sub(start.elapsed()));
+                let due = start + Duration::from_secs_f64(if mibps > 0.0 { read as f64 / (mibps * MIB) } else { 0.0 });
+                while let Some(wait) = due.checked_duration_since(Instant::now()).filter(|w| !w.is_zero()) {
+                    match damaged.recv_timeout(wait.min(MISSED_EVERY)) {
+                        Ok((id, len)) => self.heal_reported(id, len),
+                        Err(RecvTimeoutError::Timeout) => self.disks.probe(),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             }
         }

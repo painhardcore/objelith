@@ -358,9 +358,8 @@ impl Peer {
 }
 
 /// An error for an unwanted answer, with its status and body. A 404 is NotFound, as for a local
-/// file: a shard write's, when the node's orphan sweep removed its temporary file.
-// A node also answers 404 for a disk it doesn't have or a shard directory gone, which
-// a write then reports instead of failing the disk; answer those with another status if it bites.
+/// file: a missing shard, or a shard write's temporary file the node's orphan sweep removed. A
+/// node answers a disk it doesn't have, or one it can't write, with a 500.
 async fn status_error(base: &str, res: Response<Incoming>) -> io::Error {
     let status = res.status();
     let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
@@ -415,7 +414,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         .collect();
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
-    let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such disk"))?;
+    let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::other("no such disk"))?;
     if req.uri().path() == "/_node/v1/df" {
         let dir = disk.clone();
         let free = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
@@ -452,7 +451,8 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         }
         Method::PUT => {
             let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
-            let mut f = tokio::fs::File::create(&tmp).await?;
+            // A shard directory gone (as on a disk that is unmounted) fails the disk, unlike a 404.
+            let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| io::Error::other(format!("cannot create {}: {e}", tmp.display())))?;
             let mut body = req.into_body();
             let res: io::Result<()> = async {
                 while let Some(frame) = body.frame().await {
