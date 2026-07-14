@@ -898,9 +898,15 @@ impl Store {
 
     /// Checks every blob's shard files and rebuilds the missing ones; with `deep` (a scrub),
     /// reads every shard and rebuilds corrupt ones too. With one disk, a scrub can only report.
-    /// On the leader, then removes shard files no blob references.
-    // A scrub reads at full speed; pace it if it hurts foreground traffic.
+    /// On the leader, then removes shard files no blob references. A scrub reads at most
+    /// `OBJELITH_SCRUB_MIBPS` MiB/s of shards over all disks (default 64; 0 for no limit). At
+    /// 64 MiB/s, a week, the default schedule, scrubs about 38 TiB of shards, while the scrub
+    /// takes a fraction of one hard disk's bandwidth, spread over every disk.
+    // Paces between blobs, so a large blob is read at full speed, and the healer does
+    // nothing else meanwhile: reported damage waits and failed disks are not probed. Pace per
+    // block, and probe and heal reported blobs in the pauses, if scrubs get that long.
     fn check_blobs(&self, deep: bool) {
+        const MIB: f64 = (1 << 20) as f64;
         // Listed before the metadata is read, so a blob written in between is not taken for an
         // orphan. Only the leader's metadata is known to be current.
         let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE));
@@ -908,7 +914,9 @@ impl Store {
             Ok(b) => b,
             Err(e) => return eprintln!("objelith: cannot list blobs to check: {e:?}"),
         };
-        let (mut rebuilt, mut failed) = (0, 0);
+        let mibps = std::env::var("OBJELITH_SCRUB_MIBPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
+        let (mut rebuilt, mut failed, mut read) = (0, 0, 0);
+        let start = Instant::now();
         for b in &blobs {
             match self.disks.heal(b.id, b.stored, deep) {
                 Ok(n) => rebuilt += n,
@@ -917,14 +925,23 @@ impl Store {
                     eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id);
                 }
             }
+            if deep {
+                read += self.disks.pool(b.id).map_or(0, |p| p.shard_file_len(b.stored) * p.len as u64);
+                if mibps > 0.0 {
+                    // On the healer's own thread: sleeps until the reads so far fit the budget.
+                    std::thread::sleep(Duration::from_secs_f64(read as f64 / (mibps * MIB)).saturating_sub(start.elapsed()));
+                }
+            }
         }
         METRICS.shards_rebuilt.fetch_add(rebuilt as u64, Ordering::Relaxed);
         METRICS.blobs_beyond_repair.fetch_add(failed, Ordering::Relaxed);
         if deep {
             METRICS.scrubs.fetch_add(1, Ordering::Relaxed);
+            let (mib, secs) = (read as f64 / MIB, start.elapsed().as_secs_f64());
+            eprintln!("objelith: scrubbed {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair, read {mib:.1} MiB in {secs:.1} s ({:.1} MiB/s)", blobs.len(), mib / secs.max(0.001));
+        } else {
+            eprintln!("objelith: checked {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
         }
-        let what = if deep { "scrubbed" } else { "checked" };
-        eprintln!("objelith: {what} {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
         if let Some(shards) = shards {
             let (n, bytes) = self.disks.remove_orphans(shards, &blobs.iter().map(|b| b.id).collect());
             eprintln!("objelith: removed {n} orphaned shards, {bytes} bytes");
