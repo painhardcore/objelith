@@ -82,7 +82,8 @@ fn json(v: Value) -> Result<Response<Body>, S3Error> {
     Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(v.to_string()))?)
 }
 
-/// Each pool: its disks, shards, free space, whether it is being emptied, and what it holds.
+/// Each pool: its disks, shards, free space and size (in blob bytes: the smallest of its online
+/// disks, times its data shards), whether it is being emptied, and what it holds.
 fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let draining = st.store.draining()?;
@@ -100,6 +101,7 @@ fn pools(st: &State) -> Result<Response<Body>, S3Error> {
                     "data_shards": p.data,
                     "parity_shards": p.parity,
                     "free_bytes": disks.pool_free(p),
+                    "total_bytes": disks.pool_total(p),
                     "decommissioning": draining.contains(&p.tag),
                     "blobs": held.len(),
                     "blob_bytes": held.iter().map(|(_, b)| b.stored).sum::<u64>(),
@@ -109,24 +111,26 @@ fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     )
 }
 
-/// This node's view of the set: whether it leads, the other nodes, and each disk's state and free
-/// bytes, asked of its node now.
+/// This node's view of the set: whether it leads, which node does, the other nodes, and each
+/// disk's state, free bytes and size, asked of all their nodes at once now.
 async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
+    let asks: Vec<_> = (0..disks.endpoints.len())
+        .map(|d| {
+            let disks = disks.clone();
+            disks.is_online(d).then(|| {
+                tokio::spawn(async move {
+                    tokio::time::timeout(Duration::from_secs(2), erasure::disk_space(&disks.endpoints[d])).await.unwrap_or_else(|_| Err(std::io::Error::other("no answer within 2 s")))
+                })
+            })
+        })
+        .collect();
     let mut peers: Vec<&Arc<Peer>> = Vec::new();
     let mut out = Vec::new();
-    for (d, e) in disks.endpoints.iter().enumerate() {
-        let online = disks.is_online(d);
-        // One disk at a time, 2 s each at most; ask in parallel if large sets make this slow.
-        let free = match e {
-            _ if !online => None,
-            Endpoint::Local(dir) => {
-                let dir = dir.clone();
-                Some(tokio::task::spawn_blocking(move || erasure::free_bytes(&dir)).await.map_err(std::io::Error::other).and_then(|r| r))
-            }
-            Endpoint::Remote { node, path } => {
-                Some(tokio::time::timeout(Duration::from_secs(2), node.free(path)).await.unwrap_or_else(|_| Err(std::io::Error::other("no answer within 2 s"))))
-            }
+    for ((d, e), ask) in disks.endpoints.iter().enumerate().zip(asks) {
+        let space = match ask {
+            Some(t) => Some(t.await.map_err(std::io::Error::other).and_then(|r| r)),
+            None => None,
         };
         let node = match e {
             Endpoint::Local(_) => None,
@@ -142,13 +146,16 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
             "disk": e.to_string(),
             "node": node,
             "pool": pool,
-            "online": online,
-            "free_bytes": free.as_ref().and_then(|f| f.as_ref().ok()),
-            "error": free.as_ref().and_then(|f| f.as_ref().err()).map(ToString::to_string),
+            "online": space.is_some(),
+            "free_bytes": space.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.0),
+            "total_bytes": space.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.1),
+            "error": space.as_ref().and_then(|s| s.as_ref().err()).map(ToString::to_string),
         }));
     }
-    let nodes: Vec<_> = peers.iter().map(|p| json!({"node": p.base, "reachable": p.reachable.load(Ordering::Relaxed)})).collect();
-    json(json!({"leads": st.store.leads(), "nodes": nodes, "disks": out}))
+    let nodes: Vec<_> = peers.iter().map(|p| json!({"node": p.base, "reachable": p.reachable.load(Ordering::Relaxed), "leader": p.leads.load(Ordering::Relaxed)})).collect();
+    // `null` when this node leads (see `leads`), or while no leader is known.
+    let leader = peers.iter().find(|p| p.leads.load(Ordering::Relaxed)).map(|p| &p.base);
+    json(json!({"leads": st.store.leads(), "leader": leader, "nodes": nodes, "disks": out}))
 }
 
 /// Starts or stops emptying a pool; one pool always takes new blobs.

@@ -141,6 +141,9 @@ pub struct Disks {
     pub pools: Vec<Pool>,
     /// Per disk, bytes free for blobs, as last seen; `u64::MAX` until known.
     free: Vec<AtomicU64>,
+    /// Per disk, the file system's size, as last seen; `u64::MAX` until known, and from nodes of
+    /// older versions, which don't tell it.
+    total: Vec<AtomicU64>,
     draining: Mutex<Vec<u16>>,
     /// Blobs a read found damaged, for the healer: (id, len).
     heal: Mutex<Option<mpsc::Sender<(u128, u64)>>>,
@@ -166,8 +169,9 @@ pub fn default_parity(n: usize) -> usize {
     }
 }
 
-/// Bytes free for an unprivileged user on the file system holding `dir`.
-pub fn free_bytes(dir: &Path) -> io::Result<u64> {
+/// Bytes free for an unprivileged user on the file system holding `dir`, and its size (as `df`
+/// counts it: blocks reserved for root included).
+pub fn free_bytes(dir: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: statvfs only writes to `st`, which zeroed is a valid value of.
@@ -176,21 +180,28 @@ pub fn free_bytes(dir: &Path) -> io::Result<u64> {
     if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+    Ok((st.f_bavail as u64 * st.f_frsize as u64, st.f_blocks as u64 * st.f_frsize as u64))
+}
+
+pub async fn disk_space(e: &Endpoint) -> io::Result<(u64, Option<u64>)> {
+    match e {
+        Endpoint::Local(dir) => {
+            let dir = dir.clone();
+            let (free, total) = tokio::task::spawn_blocking(move || free_bytes(&dir)).await.map_err(io::Error::other)??;
+            Ok((free, Some(total)))
+        }
+        Endpoint::Remote { node, path } => node.free(path).await,
+    }
 }
 
 pub async fn watch_free(disks: Arc<Disks>) {
     loop {
         for d in 0..disks.len() {
-            let free = match &disks.endpoints[d] {
-                Endpoint::Local(dir) => {
-                    let dir = dir.clone();
-                    tokio::task::spawn_blocking(move || free_bytes(&dir)).await.map_err(io::Error::other).and_then(|r| r)
+            match disk_space(&disks.endpoints[d]).await {
+                Ok((free, total)) => {
+                    disks.free[d].store(free, Ordering::Relaxed);
+                    disks.total[d].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
                 }
-                Endpoint::Remote { node, path } => node.free(path).await,
-            };
-            match free {
-                Ok(bytes) => disks.free[d].store(bytes, Ordering::Relaxed),
                 // An unreachable node is reported where its disks are used.
                 Err(e) if disks.local(d).is_some() => eprintln!("objelith: free space of disk {}: {e}", disks.endpoints[d]),
                 Err(_) => {}
@@ -403,6 +414,7 @@ impl Disks {
             return Err("remote disks need the async runtime".into());
         }
         let free = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
+        let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
         // A single disk takes writes down with it. In a cluster, the Raft snapshot sender reads
         // the metadata of any online local disk, so a disk with stale metadata must not return.
@@ -417,7 +429,7 @@ impl Disks {
             })
             .collect();
         let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
-        let disks = Disks { endpoints, down_until, formats, meta_current, pools: opened, free, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
+        let disks = Disks { endpoints, down_until, formats, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
@@ -532,8 +544,16 @@ impl Disks {
     }
 
     pub fn pool_free(&self, p: &Pool) -> Option<u64> {
-        let least = p.disks().filter(|&d| self.is_online(d)).map(|d| self.free[d].load(Ordering::Relaxed)).min()?;
-        (least != u64::MAX).then(|| least.saturating_mul(p.data as u64))
+        self.least(p, &self.free)
+    }
+
+    pub fn pool_total(&self, p: &Pool) -> Option<u64> {
+        self.least(p, &self.total)
+    }
+
+    fn least(&self, p: &Pool, of: &[AtomicU64]) -> Option<u64> {
+        let least = p.disks().filter(|&d| self.is_online(d)).map(|d| of[d].load(Ordering::Relaxed)).filter(|&b| b != u64::MAX).min()?;
+        Some(least.saturating_mul(p.data as u64))
     }
 
     /// Copies blob `id` of `len` stored bytes into a pool that takes new blobs, and returns

@@ -167,7 +167,7 @@ function bays(pool, disks) {
       const cls = d.online ? 'bay' : 'bay down';
       parts.push(
         s('g', { class: cls },
-          s('title', {}, `${d.disk}: ${d.online ? 'online' : 'offline'}${d.free_bytes != null ? `, ${bytes(d.free_bytes)} free` : ''}`),
+          s('title', {}, `${d.disk}: ${d.online ? 'online' : 'offline'}${d.free_bytes != null ? `, ${space(d)}` : ''}`),
           s('rect', { x, y: 0, width: W, height: H, rx: 3, fill: d.online ? null : `url(#${hatch})` }),
           d.online ? s('circle', { class: 'led', cx: x + W / 2, cy: 9, r: 3 }) : s('path', { class: 'cross', d: `M${x + 6} 6l10 10m0 -10l-10 10` }),
           s('line', { class: 'slot', x1: x + 5, x2: x + W - 5, y1: H - 12, y2: H - 12 }),
@@ -186,19 +186,28 @@ function bays(pool, disks) {
   );
 }
 
-/** A bar of what a pool holds against what still fits in it. */
+const space = (d) => `${bytes(d.free_bytes)} free${d.total_bytes != null ? ` of ${bytes(d.total_bytes)}` : ''}`;
+
+/**
+ * A bar of the pool's used space against its size, or, from a node that does not tell sizes, of
+ * what the pool holds against what still fits in it.
+ */
 function capacity(p) {
-  const total = p.blob_bytes + (p.free_bytes ?? 0);
-  const held = total ? p.blob_bytes / total : 0;
-  const bar = h('div', { class: 'meter', role: 'img', 'aria-label': `${bytes(p.blob_bytes)} held, ${p.free_bytes == null ? 'free space not measured yet' : bytes(p.free_bytes) + ' more fits'}` }, h('span'));
-  bar.firstChild.style.width = `${(held * 100).toFixed(2)}%`;
+  const total = p.total_bytes ?? p.blob_bytes + (p.free_bytes ?? 0);
+  const used = p.total_bytes != null ? Math.max(p.total_bytes - (p.free_bytes ?? p.total_bytes), 0) : p.blob_bytes;
+  const share = total ? used / total : 0;
+  const label = p.free_bytes == null ? 'free space not measured yet' : p.total_bytes != null ? `${bytes(used)} of ${bytes(p.total_bytes)} used` : `${bytes(p.free_bytes)} more fits`;
+  const bar = h('div', { class: 'meter', role: 'img', 'aria-label': `${bytes(p.blob_bytes)} held, ${label}` }, h('span'));
+  bar.firstChild.style.width = `${(share * 100).toFixed(2)}%`;
   return h('div', { class: 'capacity' }, bar,
-    h('p', { class: 'quiet' }, `${bytes(p.blob_bytes)} held in ${plural(p.blobs, 'blob')}. `, p.free_bytes == null ? 'Free space is measured every 30 s.' : `${bytes(p.free_bytes)} more fits.`));
+    h('p', { class: 'quiet' },
+      p.total_bytes != null && p.free_bytes != null ? `${bytes(used)} of ${bytes(p.total_bytes)} used (${Math.round(share * 100)}%). ` : '',
+      `${bytes(p.blob_bytes)} held in ${plural(p.blobs, 'blob')}. `,
+      p.free_bytes == null ? 'Free space is measured every 30 s.' : `${bytes(p.free_bytes)} more fits.`));
 }
 
 /**
- * Decommission progress. The server says only how many blobs are left, so the start is the most
- * the tab has seen since it started watching.
+ * Decommission progress. The server says how many blobs are left, not how many there were, so the count starts from the most the tab has seen since it started watching.
  */
 function drainProgress(p) {
   const key = `objelith.console.drain.${p.pool}`;
@@ -242,12 +251,13 @@ function poolView(p, diskInfo, { detail = false, actions = null } = {}) {
 function diskTable(disks) {
   return h('table', { class: 'grid' },
     h('caption', { class: 'sr' }, 'Disks'),
-    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Disk'), h('th', { scope: 'col' }, 'Node'), h('th', { scope: 'col' }, 'State'), h('th', { scope: 'col', class: 'num' }, 'Free'))),
+    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Disk'), h('th', { scope: 'col' }, 'Node'), h('th', { scope: 'col' }, 'State'), h('th', { scope: 'col', class: 'num' }, 'Free'), h('th', { scope: 'col', class: 'num' }, 'Size'))),
     h('tbody', {}, disks.map((d) => h('tr', {},
       h('td', { class: 'mono' }, d.disk.replace(/^https?:\/\/[^/]+/, '')),
       h('td', {}, d.node ?? 'this node'),
       h('td', {}, d.online ? badge('ok', 'Online') : badge('fault', 'Offline')),
       h('td', { class: 'num' }, d.error ? h('span', { class: 'error', title: d.error }, 'Not answering') : d.free_bytes != null ? bytes(d.free_bytes) : d.online ? 'unknown' : ''),
+      h('td', { class: 'num' }, d.total_bytes != null ? bytes(d.total_bytes) : ''),
     ))),
   );
 }
@@ -403,7 +413,9 @@ async function overview(main) {
     const { pools, cluster, diskInfo } = st;
     const hl = health(pools);
     const unreachable = cluster.nodes.filter((n) => !n.reachable).length;
-    const lead = !cluster.nodes.length ? 'One node serves everything.' : cluster.leads ? 'This node leads the cluster.' : 'Another node leads the cluster; this one follows.';
+    const host = (url) => url.replace(/^https?:\/\//, '');
+    const lead = !cluster.nodes.length ? 'One node serves everything.' : cluster.leads ? 'This node leads the cluster.'
+      : cluster.leader ? `${host(cluster.leader)} leads the cluster; this one follows.` : 'No node leads the cluster at the moment; an election is under way.';
     hero.replaceChildren(
       badge(hl.level, hl.label),
       h('h1', {}, hl.text),
@@ -420,7 +432,7 @@ async function overview(main) {
         h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Node'), h('th', { scope: 'col' }, 'Role'), h('th', { scope: 'col', class: 'num' }, 'Disks online'), h('th', { scope: 'col' }, 'Raft link'))),
         h('tbody', {},
           row(`${location.host} (this node)`, cluster.leads ? badge('lead', 'Leader') : 'Follower', local, 'n/a'),
-          cluster.nodes.map((n) => row(n.node.replace(/^https?:\/\//, ''), cluster.leads ? 'Follower' : 'Leader or follower', cluster.disks.filter((d) => d.node === n.node),
+          cluster.nodes.map((n) => row(host(n.node), n.leader ? badge('lead', 'Leader') : 'Follower', cluster.disks.filter((d) => d.node === n.node),
             n.reachable ? badge('ok', 'Answered') : badge('fault', 'No answer'))),
         )),
     );

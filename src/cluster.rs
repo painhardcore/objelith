@@ -123,7 +123,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
         let node = match nodes.iter().find(|n| n.base == base) {
             Some(n) => n.clone(),
             None => {
-                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()), reachable: true.into() });
+                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()), reachable: true.into(), leads: false.into() });
                 nodes.push(n.clone());
                 n
             }
@@ -208,6 +208,8 @@ pub struct Peer {
     pool: Mutex<Vec<SendRequest<Body>>>,
     /// Whether the last Raft message to the node got through.
     pub reachable: std::sync::atomic::AtomicBool,
+    /// Whether this node's Raft driver sees the node as the leader.
+    pub leads: std::sync::atomic::AtomicBool,
 }
 
 /// A request body fed by a channel, for streaming a shard as it is written. An empty chunk ends
@@ -329,10 +331,16 @@ impl Peer {
         Ok(res.into_body().collect().await.map_err(io::Error::other)?.to_bytes())
     }
 
-    /// Bytes free on disk `path`.
-    pub async fn free(&self, path: &str) -> io::Result<u64> {
-        let body = self.get(&format!("/_node/v1/df?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
-        std::str::from_utf8(&body).ok().and_then(|b| b.parse().ok()).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
+    /// Bytes free on disk `path`, and its size; a node of an older version tells only the first.
+    pub async fn free(&self, path: &str) -> io::Result<(u64, Option<u64>)> {
+        let body = self.get(&format!("/_node/v1/df?disk={}&total=1", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
+        let parse = |b: &str| {
+            let mut n = b.split(' ').map(str::parse::<u64>);
+            let free = n.next()?.ok()?;
+            let total = n.next().transpose().ok()?;
+            n.next().is_none().then_some((free, total))
+        };
+        std::str::from_utf8(&body).ok().and_then(parse).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
     }
 
     /// Shard files on disk `path` last written over `age` ago: (id, bytes). The node removes its
@@ -383,7 +391,7 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
-/// `GET /_node/v1/df?disk=<path>` for its free bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
+/// `GET /_node/v1/df?disk=<path>` for its free bytes (`&total=1`: then a space and its size), `GET /_node/v1/shards?disk=<path>&older=<s>`
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
@@ -417,8 +425,9 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
     let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::other("no such disk"))?;
     if req.uri().path() == "/_node/v1/df" {
         let dir = disk.clone();
-        let free = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
-        return Ok(reply(StatusCode::OK, free.to_string()));
+        let (free, total) = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
+        // Nodes of older versions ask without `total` and expect one number.
+        return Ok(reply(StatusCode::OK, if get("total").is_some() { format!("{free} {total}") } else { free.to_string() }));
     }
     if req.uri().path() == "/_node/v1/shards" {
         let age = Duration::from_secs(get("older").and_then(|s| s.parse().ok()).ok_or_else(|| bad("bad age"))?);

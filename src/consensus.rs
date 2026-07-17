@@ -573,6 +573,11 @@ impl Driver {
             }
         }
         self.leads.store(self.raft.is_leader(), Ordering::Relaxed);
+        for (i, p) in self.node.peers.iter().enumerate() {
+            if let Some(p) = p {
+                p.leads.store(self.raft.leader == Some(i), Ordering::Relaxed);
+            }
+        }
         Ok(())
     }
 
