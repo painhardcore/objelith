@@ -65,6 +65,17 @@ pub struct Request<'a> {
     pub headers: &'a HeaderMap,
     pub query: &'a [(String, String)],
     pub ip: Option<IpAddr>,
+    /// The object's tags, for `s3:ExistingObjectTag/<key>`; looked up only for policies that
+    /// use it (see `Policy::uses_object_tags`).
+    pub tags: Option<&'a [(String, String)]>,
+}
+
+const OBJECT_TAG: &str = "s3:existingobjecttag/";
+
+impl Policy {
+    pub fn uses_object_tags(&self) -> bool {
+        self.statements.iter().flat_map(|s| &s.conditions).any(|c| c.key.starts_with(OBJECT_TAG))
+    }
 }
 
 impl Request<'_> {
@@ -83,7 +94,9 @@ impl Request<'_> {
             "aws:referer" => header("referer"),
             "aws:principaltype" => Some(if self.user.is_some() { "User" } else { "Anonymous" }.into()),
             "aws:username" | "aws:userid" => self.user.map(str::to_owned),
-            _ => None,
+            // The stored key is lowercased, so tag keys match ignoring case; keep
+            // the key's case in `Condition` if tags differing only in case must be told apart.
+            _ => key.strip_prefix(OBJECT_TAG).and_then(|t| self.tags?.iter().find(|(k, _)| k.eq_ignore_ascii_case(t))).map(|(_, v)| v.clone()),
         }
     }
 }
@@ -345,7 +358,7 @@ mod tests {
         let p = parse(raw, "b1").unwrap();
         assert!(p.is_public());
         let mut h = HeaderMap::new();
-        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), user: None, headers: h, query: &[], ip: ip.parse().ok() });
+        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), user: None, headers: h, query: &[], ip: ip.parse().ok(), tags: None });
         assert_eq!(req("s3:GetObject", "pub/a", "10.1.2.3", &h), Effect::Allow);
         assert_eq!(req("s3:GetObject", "private/a", "10.1.2.3", &h), Effect::None);
         assert_eq!(req("s3:GetObject", "pub/a", "192.168.0.1", &h), Effect::Deny);
@@ -362,7 +375,7 @@ mod tests {
         let named = r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/alt","arn:aws:iam::bob:root"],"CanonicalUser":"carol"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::b1"}}"#;
         let p = parse(named, "b1").unwrap();
         assert!(!p.is_public());
-        let as_user = |user| p.evaluate(&Request { action: "s3:ListBucket", resource: "arn:aws:s3:::b1".into(), user, headers: &h, query: &[], ip: None });
+        let as_user = |user| p.evaluate(&Request { action: "s3:ListBucket", resource: "arn:aws:s3:::b1".into(), user, headers: &h, query: &[], ip: None, tags: None });
         for u in ["alt", "bob", "carol"] {
             assert_eq!(as_user(Some(u)), Effect::Allow, "{u}");
         }
@@ -371,11 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn existing_object_tags() {
+        let raw = r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b1/*","Condition":{"StringEquals":{"s3:ExistingObjectTag/Security":"public"}}}}"#;
+        let p = parse(raw, "b1").unwrap();
+        assert!(p.uses_object_tags());
+        let h = HeaderMap::new();
+        let tags = |t: &[(&str, &str)]| t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        let get = |t: Option<&[(String, String)]>| p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: t });
+        assert_eq!(get(Some(&tags(&[("foo", "bar"), ("Security", "public")]))), Effect::Allow);
+        assert_eq!(get(Some(&tags(&[("Security", "private")]))), Effect::None);
+        assert_eq!(get(Some(&tags(&[("Security1", "public")]))), Effect::None, "another key");
+        assert_eq!(get(None), Effect::None, "no tags");
+        assert!(!parse(&raw.replace("ExistingObjectTag/Security", "x-amz-acl"), "b1").unwrap().uses_object_tags());
+    }
+
+    #[test]
     fn identity_policies() {
         let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::logs","arn:aws:s3:::logs/*"]}]}"#;
         let p = parse_identity(raw).unwrap();
         let h = HeaderMap::new();
-        let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None });
+        let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None, tags: None });
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::logs/a"), Effect::Allow, "applies to whoever it is attached to");
         assert_eq!(req("s3:PutObject", "arn:aws:s3:::logs/a"), Effect::None);
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::other/a"), Effect::None);

@@ -589,7 +589,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             _ => Err(S3Error::access_denied()),
         };
     }
-    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip };
+    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None };
     // DeleteObjects authorizes each key.
     let mut meta = None;
     if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
@@ -617,7 +617,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
 
     if bucket.is_empty() {
         return match method {
-            Method::GET if q.0.is_empty() => list_buckets(st, &users, user.expect("anonymous callers are answered above"), &h).await,
+            Method::GET if q.only(&["max-buckets", "continuation-token", "prefix", "bucket-region"]) => list_buckets(st, &users, user.expect("anonymous callers are answered above"), &h, &q).await,
             _ => Err(S3Error::not_implemented()),
         };
     }
@@ -871,26 +871,42 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     }
 }
 
-/// The caller's buckets; all of them for root.
-/// The buckets a user owns; for a user with IAM policies, those it may list.
-async fn list_buckets(st: &State, users: &auth::Users, user: &auth::User, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+/// The buckets a user owns, all of them for root; for a user with IAM policies, those it may
+/// list. With `max-buckets`, a page of them, and the name to go on after as the continuation
+/// token. Every bucket is in the one region, so `bucket-region` filters nothing.
+async fn list_buckets(st: &State, users: &auth::Users, user: &auth::User, h: &HeaderMap, q: &Query) -> Result<Response<Body>, S3Error> {
+    let max = match q.get("max-buckets") {
+        None => usize::MAX,
+        Some(m) => m.parse().ok().filter(|m| (1..=10000).contains(m)).ok_or_else(|| S3Error::invalid_argument("max-buckets must be from 1 to 10000"))?,
+    };
+    let (prefix, after) = (q.get("prefix").unwrap_or(""), q.get("continuation-token").unwrap_or(""));
     let buckets = db(st, |s| s.list_buckets()).await?;
     let identity = users.identity(&user.id);
     let visible = |name: &str, owner: &str| match &identity {
         None => user.is_root() || owner == user.id,
         Some(policies) => {
-            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None };
+            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None, tags: None };
             policies.iter().any(|p| p.evaluate(&r) == Effect::Allow) && !policies.iter().any(|p| p.evaluate(&r) == Effect::Deny)
         }
     };
+    let mut listed = buckets.into_iter().filter(|(name, _, owner)| name.starts_with(prefix) && name.as_str() > after && visible(name, owner));
     let mut x = format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{}<Buckets>", owner_xml(&user.id));
-    for (name, created, _) in buckets.into_iter().filter(|(name, _, owner)| visible(name, owner)) {
+    let mut last = None;
+    for (name, created, _) in listed.by_ref().take(max) {
         x += "<Bucket>";
         tag(&mut x, "Name", &name);
         tag(&mut x, "CreationDate", &iso8601(created));
         x += "</Bucket>";
+        last = Some(name);
     }
-    x += "</Buckets></ListAllMyBucketsResult>";
+    x += "</Buckets>";
+    if let (Some(last), Some(_)) = (last, listed.next()) {
+        tag(&mut x, "ContinuationToken", &last);
+    }
+    if q.has("prefix") {
+        tag(&mut x, "Prefix", prefix);
+    }
+    x += "</ListAllMyBucketsResult>";
     xml(x)
 }
 
@@ -1079,6 +1095,16 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     };
     let users = st.users();
     let identity = r.user.and_then(|u| users.identity(u));
+    let uses_tags = meta.as_ref().and_then(|m| m.policy.as_ref()).is_some_and(Policy::uses_object_tags) || identity.iter().flatten().any(|p| p.uses_object_tags());
+    let (tags, with_tags);
+    let r = if uses_tags && !key.is_empty() {
+        let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
+        tags = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags))).await?;
+        with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref() };
+        &with_tags
+    } else {
+        r
+    };
     let perm = match verdict(meta.as_ref(), r, identity.as_deref()) {
         Verdict::Allow => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
@@ -1092,7 +1118,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
         // The handler reports a missing object to whoever may list its key, as S3 does.
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
-            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip };
+            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None };
             verdict(meta.as_ref(), &list, identity.as_deref()) == Verdict::Allow
         }
     };
@@ -1808,7 +1834,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, 
         let tags: Vec<String> = parse_tagging(xml, 10)?.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
     }
-    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip };
+    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None };
     let meta = authorize(st, &r, &bucket, &key, &Query(Vec::new())).await?;
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
