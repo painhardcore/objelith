@@ -27,7 +27,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use tokio::{io::AsyncWriteExt, sync::mpsc};
+use tokio::sync::mpsc;
 
 use crate::{auth, s3::Body, tls};
 
@@ -461,17 +461,44 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         Method::PUT => {
             let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
             // A shard directory gone (as on a disk that is unmounted) fails the disk, unlike a 404.
-            let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| io::Error::other(format!("cannot create {}: {e}", tmp.display())))?;
+            let t = tmp.clone();
+            let file = tokio::task::spawn_blocking(move || std::fs::File::create(&t)).await.map_err(io::Error::other)?;
+            let file = file.map_err(|e| io::Error::other(format!("cannot create {}: {e}", tmp.display())))?;
             let mut body = req.into_body();
-            let res: io::Result<()> = async {
-                while let Some(frame) = body.frame().await {
-                    if let Ok(data) = frame.map_err(io::Error::other)?.into_data() {
-                        f.write_all(&data).await?;
+            let (t, p) = (tmp.clone(), path.clone());
+            let res: io::Result<()> = async move {
+                // Frames are small: writing each in a blocking task of its own costs more CPU than
+                // the write. So they are gathered into 1 MiB chunks, and the last chunk's task makes
+                // the shard durable under its name.
+                const CHUNK: usize = 1 << 20;
+                let (mut file, mut buf) = (file, Vec::with_capacity(CHUNK));
+                loop {
+                    let frame = body.frame().await.transpose().map_err(io::Error::other)?;
+                    let end = frame.is_none();
+                    if let Some(data) = frame.and_then(|f| f.into_data().ok()) {
+                        buf.extend_from_slice(&data);
+                    }
+                    if buf.len() < CHUNK && !end {
+                        continue;
+                    }
+                    let (t, p) = (t.clone(), p.clone());
+                    (file, buf) = tokio::task::spawn_blocking(move || {
+                        let mut file = file;
+                        io::Write::write_all(&mut file, &buf)?;
+                        if end {
+                            file.sync_data()?;
+                            std::fs::rename(&t, &p)?;
+                            std::fs::File::open(p.parent().expect("shard paths have a parent"))?.sync_all()?;
+                        }
+                        buf.clear();
+                        Ok::<_, io::Error>((file, buf))
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    if end {
+                        return Ok(());
                     }
                 }
-                f.sync_data().await?;
-                tokio::fs::rename(&tmp, &path).await?;
-                sync_dir(&path).await
             }
             .await;
             if res.is_err() {
