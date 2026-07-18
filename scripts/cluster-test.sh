@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A three-node cluster, two disks per node, every node started with the same endpoint list.
 # Shards spread over every node; writes through any node show on every node; a user created on
-# one node works on the others. With the leader killed, the others elect a new one and go on
+# one node works on the others. A node's disk that fails comes back without a restart, and the
+# node rebuilds the shards it missed. With the leader killed, the others elect a new one and go on
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
 # writes go on.
@@ -58,6 +59,18 @@ expect 200 "$(as alicekey:alicesecret1 "$(ep 3)/bkt/small")" "alice reads throug
 expect 403 "$(as alicekey:alicesecret1 -T "$WORK/small" "$(ep 2)/bkt/alice")" "alice writes through node 2"
 echo "ok: a user added on node 1 works on nodes 2 and 3"
 
+# Node 2's second disk (the first holds its Raft log) goes away; a write through node 2 fails it.
+D=$WORK/n2/d2
+mv "$D" "$D.away"
+expect 200 "$(s3 -T "$WORK/big" "$(ep 2)/bkt/while-down")" "PUT through node 2 with a disk away"
+rg -q "disk $D is offline until it passes a probe" "$WORK/n2.log" || fail "node 2 did not fail its disk"
+mv "$D.away" "$D"
+for _ in $(seq 300); do rg -q "checked .* blobs, rebuilt [1-9][0-9]* shards" "$WORK/n2.log" && break; sleep 0.1; done
+rg -q "disk $D is back online" "$WORK/n2.log" || fail "node 2's disk did not come back"
+[ "$(fd -t f . "$D/blobs" | wc -l)" = "$(fd -t f . "$WORK/n1/d2/blobs" | wc -l)" ] || fail "node 2's disk holds $(fd -t f . "$D/blobs" | wc -l) shards, node 1's $(fd -t f . "$WORK/n1/d2/blobs" | wc -l)"
+for n in 1 2 3; do same $n while-down "$WORK/big" || fail "node $n reads while-down wrong"; done
+echo "ok: node 2's disk came back without a restart and got the shard it missed"
+
 code=$(curl -s -o /dev/null -w '%{http_code}' "$(ep 2)/_node/v1/shard?disk=$WORK/n2/d1&id=1" -H "Authorization: Node bad")
 expect 403 "$code" "a request with a wrong node key"
 echo "ok: a wrong node key is refused"
@@ -81,8 +94,8 @@ same "$L" later "$WORK/big" || fail "later reads back wrong on node $L"
 # The leader sweeps once it finds node $L back, which may come after reads healed its shards.
 for _ in $(seq 300); do [ -e "$ORPHAN" ] || break; sleep 0.2; done
 [ -e "$ORPHAN" ] && fail "the leader did not remove an orphaned shard on node $L"
-for _ in $(seq 100); do [ "$(shards "$L")" = 4 ] && break; sleep 0.2; done
-[ "$(shards "$L")" = 4 ] || fail "node $L holds $(shards "$L") shards after healing, want 4"
+for _ in $(seq 100); do [ "$(shards "$L")" = 6 ] && break; sleep 0.2; done
+[ "$(shards "$L")" = 6 ] || fail "node $L holds $(shards "$L") shards after healing, want 6 (3 large objects)"
 echo "ok: node $L caught up, its missed shards were rebuilt and an orphaned one removed"
 
 N=$(leader 1 2 3); F=$(printf '%s\n' 1 2 3 | rg -v "^$N$" | head -n 1)

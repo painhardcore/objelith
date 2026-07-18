@@ -416,11 +416,9 @@ impl Disks {
         let free = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
-        // A single disk takes writes down with it. In a cluster, the Raft snapshot sender reads
-        // the metadata of any online local disk, so a disk with stale metadata must not return.
-        // Cluster nodes' disks wait for a restart; have consensus.rs's send_snapshot
-        // pick a disk with `meta_current` and probe in clusters too.
-        let probes = endpoints.len() > 1 && endpoints.iter().all(|e| matches!(e, Endpoint::Local(_)));
+        // A single disk takes writes down with it, so it is never probed. A disk that comes back
+        // keeps stale metadata, which every metadata reader skips (see `meta_current`).
+        let probes = endpoints.len() > 1;
         let formats = (0..endpoints.len())
             .map(|d| match &endpoints[d] {
                 // Read moments ago by `open_pool`: a disk that cannot be read now is not probed.
