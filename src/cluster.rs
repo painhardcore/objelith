@@ -468,23 +468,26 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
             let (t, p) = (tmp.clone(), path.clone());
             let res: io::Result<()> = async move {
                 // Frames are small: writing each in a blocking task of its own costs more CPU than
-                // the write. So they are gathered into 1 MiB chunks, and the last chunk's task makes
-                // the shard durable under its name.
+                // the write. So a task writes 1 MiB of them, and the last one makes the shard
+                // durable under its name.
                 const CHUNK: usize = 1 << 20;
-                let (mut file, mut buf) = (file, Vec::with_capacity(CHUNK));
+                let (mut file, mut buf, mut len) = (file, Vec::<Bytes>::new(), 0);
                 loop {
                     let frame = body.frame().await.transpose().map_err(io::Error::other)?;
                     let end = frame.is_none();
                     if let Some(data) = frame.and_then(|f| f.into_data().ok()) {
-                        buf.extend_from_slice(&data);
+                        len += data.len();
+                        buf.push(data);
                     }
-                    if buf.len() < CHUNK && !end {
+                    if len < CHUNK && !end {
                         continue;
                     }
                     let (t, p) = (t.clone(), p.clone());
                     (file, buf) = tokio::task::spawn_blocking(move || {
                         let mut file = file;
-                        io::Write::write_all(&mut file, &buf)?;
+                        for b in &buf {
+                            io::Write::write_all(&mut file, b)?;
+                        }
                         if end {
                             file.sync_data()?;
                             std::fs::rename(&t, &p)?;
@@ -495,6 +498,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                     })
                     .await
                     .map_err(io::Error::other)??;
+                    len = 0;
                     if end {
                         return Ok(());
                     }
