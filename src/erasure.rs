@@ -651,22 +651,36 @@ impl Disks {
         self.write(sink, Bytes::copy_from_slice(&crc.value().to_le_bytes()))
     }
 
-    /// Makes a shard file durable under its final name.
-    fn finish(&self, sink: Sink) -> io::Result<()> {
-        match sink {
-            Sink::Local(mut l) => {
-                l.file.sync_data()?;
-                fs::rename(&l.tmp, &l.path)?;
-                l.done = true;
-                sync_parent(&l.path)
-            }
-            Sink::Remote { tx, task } => {
+    fn finish(&self, sinks: Vec<(usize, Sink)>) -> Vec<(usize, io::Result<()>)> {
+        // Remote uploads end first, so their nodes sync while the local disks do.
+        for (_, sink) in &sinks {
+            if let Sink::Remote { tx, .. } = sink {
                 // The empty chunk ends the upload; without it the node discards the shard. If the
                 // upload already ended, the task's result says why.
                 tx.blocking_send(Bytes::new()).ok();
-                self.block_on(task).map_err(io::Error::other)?
             }
         }
+        let (local, remote): (Vec<_>, Vec<_>) = sinks.into_iter().partition(|(_, s)| matches!(s, Sink::Local(_)));
+        let mut out: Vec<(usize, io::Result<()>)> = std::thread::scope(|s| {
+            let synced: Vec<_> = local
+                .into_iter()
+                .map(|(d, sink)| {
+                    let Sink::Local(mut l) = sink else { unreachable!("partitioned") };
+                    (d, s.spawn(move || {
+                        l.file.sync_data()?;
+                        fs::rename(&l.tmp, &l.path)?;
+                        l.done = true;
+                        sync_parent(&l.path)
+                    }))
+                })
+                .collect();
+            synced.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(io::Error::other("shard sync panicked"))))).collect()
+        });
+        for (d, sink) in remote {
+            let Sink::Remote { task, .. } = sink else { unreachable!("partitioned") };
+            out.push((d, self.block_on(task).map_err(io::Error::other).and_then(|r| r)));
+        }
+        out
     }
 
     /// Shard file `id` on disk `d`, to read; `None` if a local one is missing. Remote ones are
@@ -879,8 +893,8 @@ impl Disks {
                 self.write_chunk(sink, &shards[pool.shard_on(id, d)])?;
             }
         }
-        for sink in sinks {
-            self.finish(sink)?;
+        for (_, res) in self.finish(bad.iter().copied().zip(sinks).collect()) {
+            res?;
         }
         Ok(bad.len())
     }
@@ -919,8 +933,8 @@ impl ShardWriter {
     /// Makes the shards durable under their final names, so the caller can then log the record
     /// that references them. Dropped unfinished, the writer removes its temporary files.
     pub fn finish(self) -> io::Result<()> {
-        for (d, sink) in self.sinks {
-            match self.disks.finish(sink) {
+        for (d, res) in self.disks.finish(self.sinks) {
+            match res {
                 Ok(()) => {}
                 // The orphan sweep removed the temporary file of a write idle for over an hour;
                 // the disk is fine.
