@@ -14,7 +14,6 @@
 //! place.
 
 use std::{
-    borrow::Cow,
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
@@ -103,24 +102,24 @@ impl Pool {
     }
 
     /// The N shards of a block: K data shards, zero-padded, then M parity shards. Data shards
-    /// that need no padding borrow from `block`.
-    fn encode<'b>(&self, block: &'b [u8]) -> io::Result<Vec<Cow<'b, [u8]>>> {
+    /// that need no padding are slices of `block`, so a remote disk's upload holds no copy.
+    fn encode(&self, block: &Bytes) -> io::Result<Vec<Bytes>> {
         let s = self.shard_len(block.len());
-        let mut shards: Vec<Cow<[u8]>> = (0..self.data)
+        let mut shards: Vec<Bytes> = (0..self.data)
             .map(|i| {
-                let part = &block[(i * s).min(block.len())..((i + 1) * s).min(block.len())];
+                let part = block.slice((i * s).min(block.len())..((i + 1) * s).min(block.len()));
                 if part.len() == s {
-                    Cow::Borrowed(part)
+                    part
                 } else {
                     let mut padded = part.to_vec();
                     padded.resize(s, 0);
-                    Cow::Owned(padded)
+                    padded.into()
                 }
             })
             .collect();
         if self.parity > 0 {
             let parity = reed_solomon_simd::encode(self.data, self.parity, &shards).map_err(io::Error::other)?;
-            shards.extend(parity.into_iter().map(Cow::Owned));
+            shards.extend(parity.into_iter().map(Bytes::from));
         }
         Ok(shards)
     }
@@ -564,7 +563,7 @@ impl Disks {
         let mut r = ShardReader::new(self.clone(), id, len);
         let res = ShardWriter::create(self.clone(), to).and_then(|mut w| {
             for b in 0..len.div_ceil(BLOCK as u64) {
-                w.write_block(&r.block(b)?)?;
+                w.write_block(r.block(b)?)?;
             }
             w.finish()
         });
@@ -631,25 +630,25 @@ impl Disks {
         }
     }
 
-    fn write(&self, sink: &mut Sink, data: &[u8]) -> io::Result<()> {
+    fn write(&self, sink: &mut Sink, data: Bytes) -> io::Result<()> {
         match sink {
             Sink::Local(l) => {
-                l.file.write_all_at(data, l.pos)?;
+                l.file.write_all_at(&data, l.pos)?;
                 l.pos += data.len() as u64;
                 Ok(())
             }
-            Sink::Remote { tx, task } => match tx.blocking_send(Bytes::copy_from_slice(data)) {
+            Sink::Remote { tx, task } => match tx.blocking_send(data) {
                 Ok(()) => Ok(()),
                 Err(_) => Err(self.block_on(task).map_err(io::Error::other)?.err().unwrap_or_else(|| io::Error::other("the shard upload ended early"))),
             },
         }
     }
 
-    fn write_chunk(&self, sink: &mut Sink, shard: &[u8]) -> io::Result<()> {
+    fn write_chunk(&self, sink: &mut Sink, shard: &Bytes) -> io::Result<()> {
         let mut crc = Crc32c::new();
         crc.update(shard);
-        self.write(sink, shard)?;
-        self.write(sink, &crc.value().to_le_bytes())
+        self.write(sink, shard.clone())?;
+        self.write(sink, Bytes::copy_from_slice(&crc.value().to_le_bytes()))
     }
 
     /// Makes a shard file durable under its final name.
@@ -902,10 +901,10 @@ impl ShardWriter {
     }
 
     /// Writes the next block: `BLOCK` bytes, or fewer for the last one.
-    pub fn write_block(&mut self, block: &[u8]) -> io::Result<()> {
+    pub fn write_block(&mut self, block: Bytes) -> io::Result<()> {
         let disks = self.disks.clone();
         let pool = disks.pool(self.id)?;
-        let shards = pool.encode(block)?;
+        let shards = pool.encode(&block)?;
         let id = self.id;
         self.sinks.retain_mut(|(d, sink)| match disks.write_chunk(sink, &shards[pool.shard_on(id, *d)]) {
             Ok(()) => true,
@@ -1092,7 +1091,7 @@ mod tests {
     fn write(disks: &Arc<Disks>, id: u128, body: &[u8]) {
         let mut w = ShardWriter::create(disks.clone(), id).unwrap();
         for block in body.chunks(BLOCK) {
-            w.write_block(block).unwrap();
+            w.write_block(Bytes::copy_from_slice(block)).unwrap();
         }
         w.finish().unwrap();
     }
@@ -1153,7 +1152,7 @@ mod tests {
         };
         let id = disks.new_id();
         let mut w = ShardWriter::create(disks.clone(), id).unwrap();
-        w.write_block(b"body").unwrap();
+        w.write_block(Bytes::from_static(b"body")).unwrap();
         assert!((0..4).all(|d| files(d).len() == 1 && !shard_path(disks.local(d).unwrap(), id).exists()), "one temporary file per disk");
         drop(w);
         assert!((0..4).all(|d| files(d).is_empty()), "an aborted write leaves nothing");

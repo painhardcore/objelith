@@ -1640,7 +1640,7 @@ async fn spill(
     enc: Encoding<'_>,
 ) -> Result<(Blob, [u8; 16], Option<Checksum>), S3Error> {
     let id = store.disks.new_id();
-    let mut pipe = Pipeline { idle: None, busy: None, spare: None };
+    let mut pipe = Pipeline { idle: None, busy: None };
     let res: Result<_, S3Error> = async {
         let disks = store.disks.clone();
         pipe.idle = Some(blocking(move || ShardWriter::create(disks, id)).await?);
@@ -1654,8 +1654,8 @@ async fn spill(
         let mut block = Vec::with_capacity(erasure::BLOCK);
         async fn flush(pipe: &mut Pipeline, block: &mut Vec<u8>, all: bool) -> io::Result<()> {
             while block.len() >= erasure::BLOCK || (all && !block.is_empty()) {
-                let mut next = pipe.spare.take().unwrap_or_else(|| Vec::with_capacity(erasure::BLOCK));
-                next.clear();
+                // Not reused: uploads to remote disks may still hold slices of the last block.
+                let mut next = Vec::with_capacity(erasure::BLOCK);
                 next.extend_from_slice(block.get(erasure::BLOCK..).unwrap_or_default());
                 block.truncate(erasure::BLOCK);
                 pipe.write(std::mem::replace(block, next)).await?;
@@ -1715,23 +1715,17 @@ async fn spill(
 }
 
 /// The writer and the block it wrote.
-type Written = (ShardWriter, Vec<u8>);
-
 /// Writes a blob's blocks on a blocking thread while the next block arrives: one at a time.
 struct Pipeline {
     idle: Option<ShardWriter>,
-    busy: Option<tokio::task::JoinHandle<io::Result<Written>>>,
-    /// The last block written, for reuse: a fresh 1 MiB buffer costs page faults and zeroing.
-    spare: Option<Vec<u8>>,
+    busy: Option<tokio::task::JoinHandle<io::Result<ShardWriter>>>,
 }
 
 impl Pipeline {
     async fn writer(&mut self) -> io::Result<ShardWriter> {
         match self.busy.take() {
             Some(h) => {
-                let (w, block) = h.await.map_err(io::Error::other)??;
-                self.spare = Some(block);
-                Ok(w)
+                h.await.map_err(io::Error::other)?
             }
             None => self.idle.take().ok_or_else(|| io::Error::other("no blob writer")),
         }
@@ -1739,7 +1733,7 @@ impl Pipeline {
 
     async fn write(&mut self, block: Vec<u8>) -> io::Result<()> {
         let mut w = self.writer().await?;
-        self.busy = Some(tokio::task::spawn_blocking(move || w.write_block(&block).map(|()| (w, block))));
+        self.busy = Some(tokio::task::spawn_blocking(move || w.write_block(block.into()).map(|()| w)));
         Ok(())
     }
 }
