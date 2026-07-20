@@ -1714,7 +1714,6 @@ async fn spill(
     res
 }
 
-/// The writer and the block it wrote.
 /// Writes a blob's blocks on a blocking thread while the next block arrives: one at a time.
 struct Pipeline {
     idle: Option<ShardWriter>,
