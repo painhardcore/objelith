@@ -77,8 +77,8 @@ function explain(e) {
   const hints = {
     NetworkError: 'Check that the server is running and reachable from this browser.',
     AccessDenied: 'These keys are not allowed to do this. Sign in with keys whose policies allow it.',
-    SignatureDoesNotMatch: 'The secret key or the region is wrong. Sign out and check both.',
-    InvalidAccessKeyId: 'This server has no such access key. Sign out and check it.',
+    SignatureDoesNotMatch: 'The secret key or the region is wrong. Check both.',
+    InvalidAccessKeyId: 'This server has no such access key. Check it.',
     RequestTimeTooSkewed: "This computer's clock is more than 15 minutes off the server's. Set it right and try again.",
     QuotaExceeded: 'The bucket is at its quota. Raise the quota or delete objects.',
     BucketNotEmpty: 'Delete every object in the bucket first, earlier versions included.',
@@ -175,7 +175,12 @@ function bays(pool, disks) {
       );
       x += W + gap;
     }
-    if (groups.size > 1) parts.push(s('text', { class: 'node-label', x: start, y: H + 16 }, node.replace(/^https?:\/\//, '')));
+    if (groups.size > 1) {
+      const label = node.replace(/^https?:\/\//, '');
+      parts.push(s('text', { class: 'node-label', x: start, y: H + 16 }, label));
+      // Estimated 6.6 px per 11 px character, measure with getComputedTextLength if labels clip
+      x = Math.max(x, start + label.length * 6.6 + gap);
+    }
     x += groupGap - gap;
   }
   const width = Math.max(x - groupGap + gap, 1);
@@ -354,7 +359,7 @@ async function overview(main) {
   const metricsError = h('div');
   main.replaceChildren(hero, poolsEl,
     h('section', { class: 'live', 'aria-labelledby': 'live-title' },
-      h('div', { class: 'section-head' }, h('h2', { id: 'live-title' }, 'Live'), h('p', { class: 'quiet' }, `Every ${EVERY / 1000} s. Requests, errors and latency leave out the console's own admin requests.`)),
+      h('div', { class: 'section-head' }, h('h2', { id: 'live-title' }, 'Live'), h('p', { class: 'quiet' }, `This node's traffic, every ${EVERY / 1000} s, leaving out the console's own admin requests.`)),
       metricsError,
       h('div', { class: 'charts' }, Object.values(charts).map((c) => c.el)),
       facts),
