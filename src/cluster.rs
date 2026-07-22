@@ -471,7 +471,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                 // the write. So a task writes 1 MiB of them, and the last one makes the shard
                 // durable under its name.
                 const CHUNK: usize = 1 << 20;
-                let (mut file, mut buf, mut len) = (file, Vec::<Bytes>::new(), 0);
+                let (mut file, mut buf, mut len) = (crate::erasure::Direct::new(file), Vec::<Bytes>::new(), 0);
                 loop {
                     let frame = body.frame().await.transpose().map_err(io::Error::other)?;
                     let end = frame.is_none();
@@ -486,10 +486,10 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                     (file, buf) = tokio::task::spawn_blocking(move || {
                         let mut file = file;
                         for b in &buf {
-                            io::Write::write_all(&mut file, b)?;
+                            file.write(b)?;
                         }
                         if end {
-                            file.sync_data()?;
+                            file.finish()?;
                             std::fs::rename(&t, &p)?;
                             std::fs::File::open(p.parent().expect("shard paths have a parent"))?.sync_all()?;
                         }

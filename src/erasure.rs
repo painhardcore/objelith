@@ -352,6 +352,103 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
     Ok((down_until, Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }))
 }
 
+/// A shard file written past the page cache (O_DIRECT), so its data reaches the disk while the
+/// upload streams and the closing sync has little left to do. It must be from the first byte:
+/// leaving even the first 1 MiB in the page cache lost the whole gain. Writes are staged in a 4
+/// KiB-aligned 1 MiB buffer, as O_DIRECT needs, and the unaligned tail goes through the page
+/// cache at `finish`. Where the file system refuses O_DIRECT (tmpfs), or the device rejects a
+/// write, it writes through the page cache.
+pub struct Direct {
+    file: File,
+    pos: u64,
+    /// While O_DIRECT is on: the staging buffer, the offset in it where alignment starts, and the
+    /// bytes staged.
+    stage: Option<(Vec<u8>, usize, usize)>,
+}
+
+impl Direct {
+    const SIZE: usize = 1 << 20;
+    const ALIGN: usize = 4096;
+
+    pub fn new(file: File) -> Direct {
+        let refused = set_direct(&file, true).is_err();
+        let stage = (!refused).then(|| {
+            let buf = vec![0u8; Self::SIZE + Self::ALIGN];
+            let start = buf.as_ptr().align_offset(Self::ALIGN);
+            (buf, start, 0)
+        });
+        Direct { file, pos: 0, stage }
+    }
+
+    pub fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let Some((buf, start, len)) = &mut self.stage else {
+                return self.write_through(data);
+            };
+            let n = (Self::SIZE - *len).min(data.len());
+            let at = *start + *len;
+            buf[at..at + n].copy_from_slice(&data[..n]);
+            *len += n;
+            data = &data[n..];
+            if *len == Self::SIZE {
+                self.flush(Self::SIZE)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_through(&mut self, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, self.pos)?;
+        self.pos += data.len() as u64;
+        Ok(())
+    }
+
+    /// Writes the first `n` staged bytes, a multiple of the alignment.
+    fn flush(&mut self, n: usize) -> io::Result<()> {
+        let (buf, start, len) = self.stage.as_mut().expect("only staged bytes are flushed");
+        match self.file.write_all_at(&buf[*start..*start + n], self.pos) {
+            Ok(()) => {
+                self.pos += n as u64;
+                buf.copy_within(*start + n..*start + *len, *start);
+                *len -= n;
+                Ok(())
+            }
+            // The device wants a larger alignment: write the rest through the page cache.
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => self.leave_direct(),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn leave_direct(&mut self) -> io::Result<()> {
+        set_direct(&self.file, false)?;
+        let (buf, start, len) = self.stage.take().expect("staging while O_DIRECT is on");
+        self.write_through(&buf[start..start + len])
+    }
+
+    pub fn finish(&mut self) -> io::Result<()> {
+        if let Some((_, _, len)) = self.stage {
+            let aligned = len / Self::ALIGN * Self::ALIGN;
+            if aligned > 0 {
+                self.flush(aligned)?;
+            }
+            if self.stage.is_some() {
+                self.leave_direct()?;
+            }
+        }
+        self.file.sync_data()
+    }
+}
+
+fn set_direct(f: &File, on: bool) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: fcntl on an open descriptor reads and sets its flags; no memory of ours is touched.
+    let ok = unsafe {
+        let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(f.as_raw_fd(), libc::F_SETFL, if on { flags | libc::O_DIRECT } else { flags & !libc::O_DIRECT }) == 0
+    };
+    if ok { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 pub enum Sink {
     Local(LocalSink),
     Remote { tx: tokio::sync::mpsc::Sender<Bytes>, task: tokio::task::JoinHandle<io::Result<()>> },
@@ -360,8 +457,7 @@ pub enum Sink {
 /// A local shard file written as `tmp`, renamed to `path` when finished; removed if dropped
 /// before.
 pub struct LocalSink {
-    file: File,
-    pos: u64,
+    dio: Direct,
     tmp: PathBuf,
     path: PathBuf,
     done: bool,
@@ -619,7 +715,7 @@ impl Disks {
                 let path = shard_path(dir, id);
                 let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
                 let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-                Ok(Sink::Local(LocalSink { file, pos: 0, tmp, path, done: false }))
+                Ok(Sink::Local(LocalSink { dio: Direct::new(file), tmp, path, done: false }))
             }
             Endpoint::Remote { node, path } => {
                 let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -633,9 +729,7 @@ impl Disks {
     fn write(&self, sink: &mut Sink, data: Bytes) -> io::Result<()> {
         match sink {
             Sink::Local(l) => {
-                l.file.write_all_at(&data, l.pos)?;
-                l.pos += data.len() as u64;
-                Ok(())
+                l.dio.write(&data)
             }
             Sink::Remote { tx, task } => match tx.blocking_send(data) {
                 Ok(()) => Ok(()),
@@ -667,7 +761,7 @@ impl Disks {
                 .map(|(d, sink)| {
                     let Sink::Local(mut l) = sink else { unreachable!("partitioned") };
                     (d, s.spawn(move || {
-                        l.file.sync_data()?;
+                        l.dio.finish()?;
                         fs::rename(&l.tmp, &l.path)?;
                         l.done = true;
                         sync_parent(&l.path)
@@ -1108,6 +1202,25 @@ mod tests {
             w.write_block(Bytes::copy_from_slice(block)).unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn direct_writes_read_back() {
+        // /var/tmp is usually a disk file system, where O_DIRECT applies; the temp dir may be
+        // tmpfs, which refuses it.
+        let all: Vec<u8> = (0..3_500_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        for (dir, len) in [("/var/tmp".into(), all.len()), ("/var/tmp".into(), 300_001), (std::env::temp_dir(), all.len())] {
+            let dir: PathBuf = dir;
+            let data = &all[..len];
+            let path = dir.join(format!("objelith-direct-{}", uuid::Uuid::new_v4().simple()));
+            let mut w = Direct::new(File::create(&path).unwrap());
+            for piece in [&data[..1], &data[1..len / 7], &data[len / 7..len / 2], &data[len / 2..]] {
+                w.write(piece).unwrap();
+            }
+            w.finish().unwrap();
+            assert!(fs::read(&path).unwrap() == data, "{} {len}", dir.display());
+            fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
