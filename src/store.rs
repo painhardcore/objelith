@@ -1176,7 +1176,6 @@ impl Store {
         t.range((arn, 0)..=(arn, u64::MAX))?.take(limit).map(|e| e.map(|(k, v)| (k.value().1, v.value().to_vec())).map_err(S3Error::from)).collect()
     }
 
-    /// Records queued for all webhooks.
     pub fn queued_event_count(&self) -> Result<u64, S3Error> {
         Ok(self.primary().db.begin_read()?.open_table(EVENTS)?.len()?)
     }

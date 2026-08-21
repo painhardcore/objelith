@@ -54,7 +54,7 @@ pub struct State {
     pub users: std::sync::RwLock<(u64, Arc<auth::Users>)>,
     pub keys: sse::Keys,
     pub started: u64,
-    pub webhooks: notify::Targets,
+    pub targets: notify::Targets,
     pub remotes: replicate::Remotes,
 }
 
@@ -433,6 +433,12 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
+    let audit = crate::audit::on().then(|| {
+        let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
+        let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
+        let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
+        (bucket.clone().unwrap_or_default(), key, ip, access_key, header(header::USER_AGENT))
+    });
     // In a cluster, a node first catches up with every write committed so far.
     let mut res = if let Err(e) = st.store.barrier().await {
         Err(e)
@@ -462,6 +468,25 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     m.received_bytes.fetch_add(received, Ordering::Relaxed);
     m.sent_bytes.fetch_add(if head { 0 } else { sent }, Ordering::Relaxed);
     m.request(api, method, res.status().as_u16(), began.elapsed());
+    if let Some((bucket, key, ip, access_key, user_agent)) = audit {
+        crate::audit::record(serde_json::json!({
+            "time": iso8601(unix_ms()),
+            "requestID": request_id,
+            "api": api,
+            "method": method,
+            "bucket": bucket,
+            "object": key,
+            "status": res.status().as_u16(),
+            "accessKey": access_key,
+            "remoteIP": ip,
+            "userAgent": user_agent,
+            // By Content-Length, as for the byte metrics: 0 for a body streamed without one.
+            "requestBytes": received,
+            "responseBytes": if head { 0 } else { sent },
+            // Until the response headers: a body still streams after.
+            "timeToResponseMs": began.elapsed().as_secs_f64() * 1000.0,
+        }));
+    }
     Ok(res)
 }
 
@@ -728,7 +753,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&db(st, move |s| s.bucket(&bucket)).await?.notification))),
             Method::PUT if q.has("notification") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
-                let rules = notify::parse(&body, &st.webhooks, || uuid::Uuid::new_v4().simple().to_string())?;
+                let rules = notify::parse(&body, &st.targets, || uuid::Uuid::new_v4().simple().to_string())?;
                 st.store.update_bucket(&bucket, BucketChange::Notification(rules)).await?;
                 status(StatusCode::OK)
             }

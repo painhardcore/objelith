@@ -1,5 +1,6 @@
 mod access;
 mod admin;
+mod audit;
 mod auth;
 mod checksum;
 mod cluster;
@@ -71,15 +72,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
-    let webhooks = notify::Targets::from_env()?;
+    let targets = notify::Targets::from_env()?;
     let remotes = replicate::Remotes::from_env()?;
     let cluster = (node.peers.len() > 1).then(|| node.clone());
-    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, webhooks, remotes });
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, targets, remotes });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));
     tokio::spawn(state.store.clone().drain_loop());
-    notify::spawn(state.store.clone(), &state.webhooks);
+    notify::spawn(state.store.clone(), &state.targets);
+    audit::start()?;
     replicate::spawn(&state);
     let tls = tls::acceptor()?;
     let listener = TcpListener::bind(listen).await?;

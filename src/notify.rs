@@ -1,13 +1,38 @@
 //! Bucket event notifications. A bucket's notification configuration sends records of its object
-//! writes and deletes to webhooks. Records are queued in the metadata, committed before the
-//! write is acknowledged, and posted to each webhook in order until it answers 2xx: delivery is
-//! at least once, and survives restarts and webhook outages.
+//! writes and deletes to targets: webhooks, Kafka topics and NATS subjects. Records are queued in
+//! the metadata, committed before the write is acknowledged, and sent to each target in order
+//! until it takes them: delivery is at least once, and survives restarts and target outages.
 //!
-//! Webhooks are configured at startup: `OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID>=http://host/path`,
-//! with an optional `OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_<ID>` sent as a bearer token. A bucket's
-//! configuration names one by its ARN, `arn:objelith:sqs::<ID>:webhook`.
+//! Targets are configured at startup, each under an id of its own:
+//! - `OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID>=http://host/path`, with an optional
+//!   `OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_<ID>` sent as a bearer token; ARN
+//!   `arn:objelith:sqs::<ID>:webhook`.
+//! - `OBJELITH_NOTIFY_KAFKA_BROKERS_<ID>=host:port[,host:port...]` and
+//!   `OBJELITH_NOTIFY_KAFKA_TOPIC_<ID>`; records go to partition 0, which keeps them in order;
+//!   ARN `arn:objelith:sqs::<ID>:kafka`.
+//! - `OBJELITH_NOTIFY_NATS_ADDRESS_<ID>=host:port` and `OBJELITH_NOTIFY_NATS_SUBJECT_<ID>`, with
+//!   an optional `OBJELITH_NOTIFY_NATS_TOKEN_<ID>`, or `..._USERNAME_<ID>` and `..._PASSWORD_<ID>`;
+//!   ARN `arn:objelith:sqs::<ID>:nats`.
+//!
+//! A bucket's configuration names a target by its ARN.
 
 use std::{collections::BTreeMap, future::Future, net::IpAddr, sync::Arc, time::Duration};
+
+use rskafka::{
+    BackoffConfig,
+    client::{
+        ClientBuilder,
+        partition::{Compression, PartitionClient, UnknownTopicHandling},
+    },
+    record::Record,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -171,34 +196,77 @@ pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event
 
 #[derive(Clone)]
 pub struct Webhook {
-    uri: Uri,
-    token: Option<String>,
+    pub uri: Uri,
+    pub token: Option<String>,
 }
 
-/// Configured webhooks, by ARN.
+impl Webhook {
+    pub fn from_env(what: &str, id: &str) -> Result<Option<Webhook>, String> {
+        let name = format!("OBJELITH_{what}_ENDPOINT{id}");
+        let Ok(url) = std::env::var(&name) else { return Ok(None) };
+        let uri: Uri = url.parse().map_err(|e| format!("{name}: {e}"))?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+            return Err(format!("{name}: webhooks must be http(s)://host[:port]/path URLs"));
+        }
+        Ok(Some(Webhook { uri, token: std::env::var(format!("OBJELITH_{what}_AUTH_TOKEN{id}")).ok() }))
+    }
+}
+
+#[derive(Clone)]
+pub enum Target {
+    Webhook(Webhook),
+    Kafka { brokers: Vec<String>, topic: String },
+    /// `connect` is the CONNECT message's JSON, credentials included.
+    Nats { address: String, subject: String, connect: String },
+}
+
+/// Configured targets, by ARN.
 #[derive(Clone, Default)]
-pub struct Targets(pub Arc<BTreeMap<String, Webhook>>);
+pub struct Targets(pub Arc<BTreeMap<String, Target>>);
 
 impl Targets {
     pub fn from_env() -> Result<Targets, String> {
+        let var = |name: String| std::env::var(&name).map_err(|_| format!("{name} is not set"));
         let mut out = BTreeMap::new();
-        for (name, url) in std::env::vars() {
-            let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") else { continue };
-            let uri: Uri = url.parse().map_err(|e| format!("{name}: {e}"))?;
-            if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
-                return Err(format!("{name}: webhooks must be http(s)://host[:port]/path URLs"));
+        for (name, value) in std::env::vars() {
+            if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") {
+                let hook = Webhook::from_env("NOTIFY_WEBHOOK", &format!("_{id}"))?.expect("listed");
+                out.insert(format!("arn:objelith:sqs::{id}:webhook"), Target::Webhook(hook));
+            } else if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_KAFKA_BROKERS_") {
+                let brokers: Vec<String> = value.split(',').map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()).collect();
+                if brokers.is_empty() {
+                    return Err(format!("{name}: no brokers"));
+                }
+                let topic = var(format!("OBJELITH_NOTIFY_KAFKA_TOPIC_{id}"))?;
+                out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka { brokers, topic });
+            } else if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_NATS_ADDRESS_") {
+                let subject = var(format!("OBJELITH_NOTIFY_NATS_SUBJECT_{id}"))?;
+                if subject.is_empty() || subject.contains(char::is_whitespace) {
+                    return Err(format!("OBJELITH_NOTIFY_NATS_SUBJECT_{id}: a subject has no spaces"));
+                }
+                let mut connect = json!({ "verbose": false, "pedantic": false, "name": "objelith", "lang": "rust", "version": env!("CARGO_PKG_VERSION") });
+                if let Ok(token) = std::env::var(format!("OBJELITH_NOTIFY_NATS_TOKEN_{id}")) {
+                    connect["auth_token"] = token.into();
+                }
+                if let Ok(user) = std::env::var(format!("OBJELITH_NOTIFY_NATS_USERNAME_{id}")) {
+                    connect["user"] = user.into();
+                    connect["pass"] = var(format!("OBJELITH_NOTIFY_NATS_PASSWORD_{id}"))?.into();
+                }
+                out.insert(format!("arn:objelith:sqs::{id}:nats"), Target::Nats { address: value, subject, connect: connect.to_string() });
             }
-            let token = std::env::var(format!("OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_{id}")).ok();
-            out.insert(format!("arn:objelith:sqs::{id}:webhook"), Webhook { uri, token });
         }
         Ok(Targets(Arc::new(out)))
     }
 }
 
-/// Delivers each webhook's queued records, in order, for as long as the server runs.
 pub fn spawn(store: Store, targets: &Targets) {
-    for (arn, hook) in targets.0.iter() {
-        tokio::spawn(deliver(store.clone(), arn.clone(), Hook { hook: hook.clone(), conn: None }));
+    for (arn, target) in targets.0.iter() {
+        let (store, arn) = (store.clone(), arn.clone());
+        match target.clone() {
+            Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
+            Target::Kafka { brokers, topic } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, client: None })),
+            Target::Nats { address, subject, connect } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, conn: None })),
+        };
     }
 }
 
@@ -215,6 +283,85 @@ struct Hook {
 impl Sink for Hook {
     async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
         let r = post(&mut self.conn, &self.hook, record).await;
+        if r.is_err() {
+            self.conn = None;
+        }
+        r
+    }
+}
+
+/// A Kafka topic's partition 0.
+struct Kafka {
+    brokers: Vec<String>,
+    topic: String,
+    client: Option<PartitionClient>,
+}
+
+impl Sink for Kafka {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+        let send = async {
+            if self.client.is_none() {
+                // Without a deadline the client retries a broker that is down for ever.
+                let backoff = BackoffConfig { deadline: Some(Duration::from_secs(10)), ..Default::default() };
+                let client = ClientBuilder::new(self.brokers.clone()).client_id("objelith").backoff_config(backoff).build().await.map_err(|e| e.to_string())?;
+                self.client = Some(client.partition_client(self.topic.clone(), 0, UnknownTopicHandling::Retry).await.map_err(|e| e.to_string())?);
+            }
+            let record = Record { key: None, value: Some(record), headers: BTreeMap::new(), timestamp: rskafka::chrono::DateTime::from_timestamp_millis(crate::s3::unix_ms()).unwrap_or_default() };
+            let client = self.client.as_ref().expect("connected above");
+            client.produce(vec![record], Compression::NoCompression).await.map(drop).map_err(|e| e.to_string())
+        };
+        let r = tokio::time::timeout(Duration::from_secs(15), send).await.map_err(|_| "no answer within 15 s".to_owned()).and_then(|r| r);
+        if r.is_err() {
+            self.client = None;
+        }
+        r
+    }
+}
+
+/// A NATS subject, through the core protocol: a record counts as sent once the server answers the
+/// PING after it, as it handles a connection's messages in order.
+struct Nats {
+    address: String,
+    subject: String,
+    connect: String,
+    conn: Option<(BufReader<OwnedReadHalf>, OwnedWriteHalf)>,
+}
+
+impl Sink for Nats {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+        let send = async {
+            let mut line = String::new();
+            if self.conn.is_none() {
+                let (r, mut w) = TcpStream::connect(&self.address).await.map_err(|e| e.to_string())?.into_split();
+                let mut r = BufReader::new(r);
+                r.read_line(&mut line).await.map_err(|e| e.to_string())?;
+                let info: serde_json::Value = line.strip_prefix("INFO ").and_then(|i| serde_json::from_str(i).ok()).ok_or_else(|| format!("not a NATS server: {}", line.trim_end()))?;
+                // No TLS to NATS yet; add it (tls::connect after INFO) when a server needs it.
+                if info["tls_required"] == true {
+                    return Err("the server requires TLS, which objelith does not speak to NATS".to_owned());
+                }
+                w.write_all(format!("CONNECT {}\r\n", self.connect).as_bytes()).await.map_err(|e| e.to_string())?;
+                self.conn = Some((r, w));
+            }
+            let (r, w) = self.conn.as_mut().expect("connected above");
+            let mut msg = format!("PUB {} {}\r\n", self.subject, record.len()).into_bytes();
+            msg.extend_from_slice(&record);
+            msg.extend_from_slice(b"\r\nPING\r\n");
+            w.write_all(&msg).await.map_err(|e| e.to_string())?;
+            loop {
+                line.clear();
+                if r.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
+                    return Err("the server closed the connection".to_owned());
+                }
+                match line.trim_end() {
+                    "PONG" => return Ok(()),
+                    "PING" => w.write_all(b"PONG\r\n").await.map_err(|e| e.to_string())?,
+                    l if l.starts_with("-ERR") => return Err(l.to_owned()),
+                    _ => {} // +OK, or INFO about the cluster
+                }
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(10), send).await.map_err(|_| "no answer within 10 s".to_owned()).and_then(|r| r);
         if r.is_err() {
             self.conn = None;
         }
@@ -268,10 +415,9 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
     }
 }
 
-type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+pub type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
-/// Posts one record; anything but a 2xx answer within 10 s is an error.
-async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Result<(), String> {
+pub async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Result<(), String> {
     let send = async {
         if let Some(s) = conn
             && s.ready().await.is_err()
@@ -312,7 +458,7 @@ mod tests {
 
     #[test]
     fn parses_matches_and_renders() {
-        let targets = Targets(Arc::new(BTreeMap::from([("arn:objelith:sqs::1:webhook".to_owned(), Webhook { uri: Uri::from_static("http://h/"), token: None })])));
+        let targets = Targets(Arc::new(BTreeMap::from([("arn:objelith:sqs::1:webhook".to_owned(), Target::Webhook(Webhook { uri: Uri::from_static("http://h/"), token: None }))])));
         let xml = "<NotificationConfiguration><QueueConfiguration><Queue>arn:objelith:sqs::1:webhook</Queue><Event>s3:ObjectCreated:*</Event>\
                    <Filter><S3Key><FilterRule><Name>Prefix</Name><Value>img/</Value></FilterRule></S3Key></Filter></QueueConfiguration></NotificationConfiguration>";
         let rules = parse(xml, &targets, || "gen".to_owned()).unwrap();
