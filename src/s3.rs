@@ -416,6 +416,28 @@ impl Query {
     }
 }
 
+/// `OBJELITH_MAX_REQUESTS` S3 requests at a time, counted until their response bodies end. One
+/// more waits up to `OBJELITH_MAX_REQUESTS_WAIT_MS` (default 10 s) for a turn, then gets 503
+/// SlowDown. Admin requests don't count, so the server stays manageable under load.
+struct Limit {
+    slots: Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+}
+
+static LIMIT: std::sync::OnceLock<Option<Limit>> = std::sync::OnceLock::new();
+
+pub static THROTTLED: AtomicU64 = AtomicU64::new(0);
+
+pub fn limit_from_env() -> Result<(), String> {
+    let num = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().map_err(|_| format!("{name} must be a number, not {v}"))).transpose();
+    let limit = match num("OBJELITH_MAX_REQUESTS")? {
+        Some(0) => return Err("OBJELITH_MAX_REQUESTS must be at least 1".into()),
+        Some(n) => Some(Limit { slots: Arc::new(tokio::sync::Semaphore::new(n as usize)), wait: Duration::from_millis(num("OBJELITH_MAX_REQUESTS_WAIT_MS")?.unwrap_or(10_000)) }),
+        None => None,
+    };
+    LIMIT.set(limit).map_err(|_| "the request limit is set once".into())
+}
+
 pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     if req.uri().path() == "/_metrics" {
         return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "")));
@@ -439,8 +461,18 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
         let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
         (bucket.clone().unwrap_or_default(), key, ip, access_key, header(header::USER_AGENT))
     });
+    let permit = match LIMIT.get().and_then(Option::as_ref) {
+        Some(l) if api != "Admin" => match tokio::time::timeout(l.wait, l.slots.clone().acquire_owned()).await {
+            Ok(Ok(p)) => Ok(Some(p)),
+            _ => Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate.")),
+        },
+        _ => Ok(None),
+    };
     // In a cluster, a node first catches up with every write committed so far.
-    let mut res = if let Err(e) = st.store.barrier().await {
+    let mut res = if let Err(e) = &permit {
+        THROTTLED.fetch_add(1, Ordering::Relaxed);
+        Err(e.clone())
+    } else if let Err(e) = st.store.barrier().await {
         Err(e)
     } else if req.method() == Method::OPTIONS {
         preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
@@ -462,6 +494,16 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     .unwrap_or_else(|e| e.into_response(head, &target, &request_id));
     if let Ok(v) = header::HeaderValue::from_str(&request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
+    }
+    if let Ok(Some(permit)) = permit {
+        // The turn ends with the body, or with the connection.
+        res = res.map(|b| {
+            b.map_frame(move |f| {
+                let _turn = &permit;
+                f
+            })
+            .boxed_unsync()
+        });
     }
     let sent = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     let m = &metrics::METRICS;

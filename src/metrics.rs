@@ -66,6 +66,7 @@ impl Metrics {
         counter(&mut out, "shards_rebuilt_total", "Erasure-coded shards rebuilt by healing and scrubbing.", &self.shards_rebuilt);
         counter(&mut out, "blobs_beyond_repair_total", "Blobs healing or scrubbing found too damaged to rebuild.", &self.blobs_beyond_repair);
         counter(&mut out, "scrubs_total", "Completed scrubs.", &self.scrubs);
+        counter(&mut out, "requests_throttled_total", "S3 requests answered 503 SlowDown by the OBJELITH_MAX_REQUESTS limit.", &crate::s3::THROTTLED);
         counter(&mut out, "audit_dropped_total", "Audit records dropped because the audit webhook fell 10,000 records behind.", &crate::audit::DROPPED);
         let mut last = "";
         for (name, help, labels, value) in gauges {

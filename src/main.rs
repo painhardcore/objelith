@@ -82,6 +82,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(state.store.clone().drain_loop());
     notify::spawn(state.store.clone(), &state.targets);
     audit::start()?;
+    s3::limit_from_env()?;
     replicate::spawn(&state);
     let tls = tls::acceptor()?;
     let listener = TcpListener::bind(listen).await?;
