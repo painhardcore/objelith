@@ -1,3 +1,9 @@
+//! Request records: the audit log and the live trace.
+//!
+//! The live trace streams each request's record, as a JSON line, to every root client following
+//! `GET /_admin/v1/trace` (`objelith admin trace`), from when it connects until it goes away.
+//! Records are built only while an audit webhook is set or a trace client is connected.
+//!
 //! The audit log: one JSON record per S3 request, posted to a webhook in batches, as a JSON array
 //! of up to 100 records at least once a second. Set `OBJELITH_AUDIT_WEBHOOK_ENDPOINT` (and
 //! optionally `OBJELITH_AUDIT_WEBHOOK_AUTH_TOKEN`, sent as a bearer token) to turn it on.
@@ -8,16 +14,25 @@
 //! the records queued.
 
 use std::{
+    io,
+    pin::Pin,
     sync::{
-        OnceLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
-use tokio::sync::mpsc;
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::Frame;
+use tokio::sync::{broadcast, mpsc};
 
-use crate::notify::{Sender, Webhook, post};
+use crate::{
+    notify::{Sender, Webhook, post},
+    s3::Body,
+};
 
 const QUEUE: usize = 10_000;
 const BATCH: usize = 100;
@@ -34,16 +49,61 @@ pub fn start() -> Result<(), String> {
     Ok(())
 }
 
-pub fn on() -> bool {
-    TX.get().is_some()
+static TRACE: LazyLock<broadcast::Sender<Arc<serde_json::Value>>> = LazyLock::new(|| broadcast::channel(1024).0);
+
+pub fn wanted() -> bool {
+    TX.get().is_some() || TRACE.receiver_count() > 0
 }
 
-/// Queues a record, or drops it if the queue is full.
 pub fn record(r: serde_json::Value) {
-    if let Some(tx) = TX.get()
-        && tx.try_send(r).is_err()
-    {
+    let tracing = TRACE.receiver_count() > 0;
+    let Some(tx) = TX.get() else {
+        if tracing {
+            // An error only says the last client just left.
+            drop(TRACE.send(Arc::new(r)));
+        }
+        return;
+    };
+    if tracing {
+        drop(TRACE.send(Arc::new(r.clone())));
+    }
+    if tx.try_send(r).is_err() {
         DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The live trace as JSON lines, until the client goes away. A client too slow to keep up gets
+/// `{"skipped": n}` in place of the n records it missed.
+pub fn trace() -> Body {
+    let mut records = TRACE.subscribe();
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    tokio::spawn(async move {
+        loop {
+            let line = tokio::select! {
+                r = records.recv() => match r {
+                    Ok(v) => format!("{v}\n"),
+                    Err(broadcast::error::RecvError::Lagged(n)) => format!("{{\"skipped\":{n}}}\n"),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                // Gone while no requests came: stop following, so records stop being built.
+                () = tx.closed() => return,
+            };
+            if tx.send(Bytes::from(line)).await.is_err() {
+                return;
+            }
+        }
+    });
+    Lines(rx).boxed_unsync()
+}
+
+struct Lines(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for Lines {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        self.0.poll_recv(cx).map(|line| line.map(|l| Ok(Frame::data(l))))
     }
 }
 

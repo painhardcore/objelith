@@ -1,5 +1,5 @@
-//! The admin API: users, IAM policies, bucket quotas, usage, pools, the cluster's disks and the
-//! metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
+//! The admin API: users, IAM policies, bucket quotas, usage, pools, the cluster's disks, the
+//! live request trace and the metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
 //! `objelith admin ...` is its command-line client.
 
 use std::{
@@ -48,6 +48,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["usage"]) => usage(st),
         (Method::GET, ["pools"]) => pools(st),
         (Method::GET, ["cluster"]) => cluster(st).await,
+        (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["metrics"]) => {
             // The same text as /_metrics, which root may always read, token or not.
             let mut h = HeaderMap::new();
@@ -273,6 +274,8 @@ const USAGE: &str = "usage: objelith admin <command>
   pools                                       each pool's disks, free space and contents
   decommission <pool>                         move a pool's blobs to the others, so it can leave
   decommission-cancel <pool>
+  trace                                       every request as it is answered, as JSON lines,
+                                              until interrupted
 The server is OBJELITH_ENDPOINT (default http://127.0.0.1:9000); requests are signed with
 OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
 
@@ -281,6 +284,19 @@ pub async fn run(args: &[String]) -> Res<()> {
     let endpoint = std::env::var("OBJELITH_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
     let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
+    if args == ["trace"] {
+        let res = Conn::new(&server).send(Method::GET, PREFIX, "v1/trace", &[], HeaderMap::new(), import::empty()).await?;
+        let mut body = res.into_body();
+        let mut out = std::io::stdout();
+        while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+            if let Ok(data) = frame?.into_data() {
+                std::io::Write::write_all(&mut out, &data)?;
+                std::io::Write::flush(&mut out)?;
+            }
+        }
+        return Ok(());
+    }
     let (method, path, body) = match args.as_slice() {
         ["users"] => (Method::GET, "users".to_owned(), None),
         ["user-add", id, ak, sk, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"access_key": ak, "secret_key": sk, "policies": policies}))),
@@ -302,7 +318,6 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["decommission-cancel", pool] => (Method::DELETE, format!("pools/{pool}/decommission"), None),
         _ => return Err(USAGE.into()),
     };
-    let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
     let body = body.map_or_else(import::empty, |b| import::full(b.to_string()));
     let res = Conn::new(&server).send(method, PREFIX, &format!("v1/{path}"), &[], HeaderMap::new(), body).await?;
     let text = import::body_text(res).await?;

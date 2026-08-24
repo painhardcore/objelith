@@ -455,7 +455,7 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
-    let audit = crate::audit::on().then(|| {
+    let audit = crate::audit::wanted().then(|| {
         let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
         let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
         let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
