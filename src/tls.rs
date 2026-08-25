@@ -112,13 +112,17 @@ pub async fn connect(host: &str, port: u16, tls: bool) -> io::Result<Box<dyn Io>
     if !tls {
         return Ok(Box::new(tcp));
     }
+    upgrade(host, tcp).await
+}
+
+pub async fn upgrade(host: &str, tcp: TcpStream) -> io::Result<Box<dyn Io>> {
     let name = ServerName::try_from(host.to_owned()).map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("{host}: {e}")))?;
     let config = client_config().map_err(io::Error::other)?;
     Ok(Box::new(TlsConnector::from(config).connect(name, tcp).await?))
 }
 
 /// Trusts the system's CA bundle, or `SSL_CERT_FILE`, plus `OBJELITH_TLS_CA` if set.
-fn client_config() -> Result<Arc<ClientConfig>, String> {
+pub fn client_config() -> Result<Arc<ClientConfig>, String> {
     static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {

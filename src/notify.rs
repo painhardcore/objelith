@@ -9,10 +9,15 @@
 //!   `arn:objelith:sqs::<ID>:webhook`.
 //! - `OBJELITH_NOTIFY_KAFKA_BROKERS_<ID>=host:port[,host:port...]` and
 //!   `OBJELITH_NOTIFY_KAFKA_TOPIC_<ID>`; records go to partition 0, which keeps them in order;
-//!   ARN `arn:objelith:sqs::<ID>:kafka`.
+//!   ARN `arn:objelith:sqs::<ID>:kafka`. `..._TLS_<ID>=on` connects over TLS;
+//!   `..._SASL_USERNAME_<ID>` and `..._SASL_PASSWORD_<ID>` log in with SASL, by
+//!   `..._SASL_MECHANISM_<ID>`: `PLAIN` (the default), `SCRAM-SHA-256` or `SCRAM-SHA-512`.
 //! - `OBJELITH_NOTIFY_NATS_ADDRESS_<ID>=host:port` and `OBJELITH_NOTIFY_NATS_SUBJECT_<ID>`, with
 //!   an optional `OBJELITH_NOTIFY_NATS_TOKEN_<ID>`, or `..._USERNAME_<ID>` and `..._PASSWORD_<ID>`;
-//!   ARN `arn:objelith:sqs::<ID>:nats`.
+//!   ARN `arn:objelith:sqs::<ID>:nats`. TLS is used when the server requires it, or
+//!   `..._TLS_<ID>=on`.
+//!
+//! TLS trusts the system's CA certificates plus `OBJELITH_TLS_CA`.
 //!
 //! A bucket's configuration names a target by its ARN.
 
@@ -21,17 +26,14 @@ use std::{collections::BTreeMap, future::Future, net::IpAddr, sync::Arc, time::D
 use rskafka::{
     BackoffConfig,
     client::{
-        ClientBuilder,
+        ClientBuilder, Credentials, SaslConfig,
         partition::{Compression, PartitionClient, UnknownTopicHandling},
     },
     record::Record,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    net::TcpStream,
 };
 
 use bytes::Bytes;
@@ -215,9 +217,9 @@ impl Webhook {
 #[derive(Clone)]
 pub enum Target {
     Webhook(Webhook),
-    Kafka { brokers: Vec<String>, topic: String },
+    Kafka { brokers: Vec<String>, topic: String, tls: bool, sasl: Option<SaslConfig> },
     /// `connect` is the CONNECT message's JSON, credentials included.
-    Nats { address: String, subject: String, connect: String },
+    Nats { address: String, subject: String, connect: String, tls: bool },
 }
 
 /// Configured targets, by ARN.
@@ -227,6 +229,11 @@ pub struct Targets(pub Arc<BTreeMap<String, Target>>);
 impl Targets {
     pub fn from_env() -> Result<Targets, String> {
         let var = |name: String| std::env::var(&name).map_err(|_| format!("{name} is not set"));
+        let on = |name: String| match std::env::var(&name).as_deref() {
+            Err(_) | Ok("off") => Ok(false),
+            Ok("on") => Ok(true),
+            Ok(v) => Err(format!("{name} must be on or off, not {v}")),
+        };
         let mut out = BTreeMap::new();
         for (name, value) in std::env::vars() {
             if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") {
@@ -238,7 +245,20 @@ impl Targets {
                     return Err(format!("{name}: no brokers"));
                 }
                 let topic = var(format!("OBJELITH_NOTIFY_KAFKA_TOPIC_{id}"))?;
-                out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka { brokers, topic });
+                let sasl = match std::env::var(format!("OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_{id}")) {
+                    Err(_) => None,
+                    Ok(user) => {
+                        let creds = Credentials::new(user, var(format!("OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_{id}"))?);
+                        Some(match std::env::var(format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}")).as_deref().unwrap_or("PLAIN") {
+                            "PLAIN" => SaslConfig::Plain(creds),
+                            "SCRAM-SHA-256" => SaslConfig::ScramSha256(creds),
+                            "SCRAM-SHA-512" => SaslConfig::ScramSha512(creds),
+                            m => return Err(format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, not {m}")),
+                        })
+                    }
+                };
+                let tls = on(format!("OBJELITH_NOTIFY_KAFKA_TLS_{id}"))?;
+                out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka { brokers, topic, tls, sasl });
             } else if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_NATS_ADDRESS_") {
                 let subject = var(format!("OBJELITH_NOTIFY_NATS_SUBJECT_{id}"))?;
                 if subject.is_empty() || subject.contains(char::is_whitespace) {
@@ -252,7 +272,11 @@ impl Targets {
                     connect["user"] = user.into();
                     connect["pass"] = var(format!("OBJELITH_NOTIFY_NATS_PASSWORD_{id}"))?.into();
                 }
-                out.insert(format!("arn:objelith:sqs::{id}:nats"), Target::Nats { address: value, subject, connect: connect.to_string() });
+                if !value.contains(':') {
+                    return Err(format!("{name}: expected host:port"));
+                }
+                let tls = on(format!("OBJELITH_NOTIFY_NATS_TLS_{id}"))?;
+                out.insert(format!("arn:objelith:sqs::{id}:nats"), Target::Nats { address: value, subject, connect: connect.to_string(), tls });
             }
         }
         Ok(Targets(Arc::new(out)))
@@ -264,8 +288,8 @@ pub fn spawn(store: Store, targets: &Targets) {
         let (store, arn) = (store.clone(), arn.clone());
         match target.clone() {
             Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
-            Target::Kafka { brokers, topic } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, client: None })),
-            Target::Nats { address, subject, connect } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, conn: None })),
+            Target::Kafka { brokers, topic, tls, sasl } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, tls, sasl, client: None })),
+            Target::Nats { address, subject, connect, tls } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, conn: None })),
         };
     }
 }
@@ -294,6 +318,8 @@ impl Sink for Hook {
 struct Kafka {
     brokers: Vec<String>,
     topic: String,
+    tls: bool,
+    sasl: Option<SaslConfig>,
     client: Option<PartitionClient>,
 }
 
@@ -303,7 +329,14 @@ impl Sink for Kafka {
             if self.client.is_none() {
                 // Without a deadline the client retries a broker that is down for ever.
                 let backoff = BackoffConfig { deadline: Some(Duration::from_secs(10)), ..Default::default() };
-                let client = ClientBuilder::new(self.brokers.clone()).client_id("objelith").backoff_config(backoff).build().await.map_err(|e| e.to_string())?;
+                let mut builder = ClientBuilder::new(self.brokers.clone()).client_id("objelith").backoff_config(backoff);
+                if self.tls {
+                    builder = builder.tls_config(tls::client_config()?);
+                }
+                if let Some(sasl) = &self.sasl {
+                    builder = builder.sasl_config(sasl.clone());
+                }
+                let client = builder.build().await.map_err(|e| e.to_string())?;
                 self.client = Some(client.partition_client(self.topic.clone(), 0, UnknownTopicHandling::Retry).await.map_err(|e| e.to_string())?);
             }
             let record = Record { key: None, value: Some(record), headers: BTreeMap::new(), timestamp: rskafka::chrono::DateTime::from_timestamp_millis(crate::s3::unix_ms()).unwrap_or_default() };
@@ -324,7 +357,9 @@ struct Nats {
     address: String,
     subject: String,
     connect: String,
-    conn: Option<(BufReader<OwnedReadHalf>, OwnedWriteHalf)>,
+    tls: bool,
+    /// Reads are buffered; writes pass straight through.
+    conn: Option<BufReader<Box<dyn tls::Io>>>,
 }
 
 impl Sink for Nats {
@@ -332,30 +367,38 @@ impl Sink for Nats {
         let send = async {
             let mut line = String::new();
             if self.conn.is_none() {
-                let (r, mut w) = TcpStream::connect(&self.address).await.map_err(|e| e.to_string())?.into_split();
-                let mut r = BufReader::new(r);
-                r.read_line(&mut line).await.map_err(|e| e.to_string())?;
+                // The server sends INFO in the clear, then waits for the client to start TLS.
+                let mut tcp = BufReader::new(TcpStream::connect(&self.address).await.map_err(|e| e.to_string())?);
+                tcp.read_line(&mut line).await.map_err(|e| e.to_string())?;
                 let info: serde_json::Value = line.strip_prefix("INFO ").and_then(|i| serde_json::from_str(i).ok()).ok_or_else(|| format!("not a NATS server: {}", line.trim_end()))?;
-                // No TLS to NATS yet; add it (tls::connect after INFO) when a server needs it.
-                if info["tls_required"] == true {
-                    return Err("the server requires TLS, which objelith does not speak to NATS".to_owned());
+                if !tcp.buffer().is_empty() {
+                    return Err("the server sent more than INFO before CONNECT".to_owned());
                 }
-                w.write_all(format!("CONNECT {}\r\n", self.connect).as_bytes()).await.map_err(|e| e.to_string())?;
-                self.conn = Some((r, w));
+                let tcp = tcp.into_inner();
+                let io: Box<dyn tls::Io> = if self.tls || info["tls_required"] == true {
+                    let host = self.address.rsplit_once(':').map_or(self.address.as_str(), |(h, _)| h.trim_matches(['[', ']']));
+                    tls::upgrade(host, tcp).await.map_err(|e| format!("TLS: {e}"))?
+                } else {
+                    Box::new(tcp)
+                };
+                let mut conn = BufReader::new(io);
+                conn.write_all(format!("CONNECT {}\r\n", self.connect).as_bytes()).await.map_err(|e| e.to_string())?;
+                self.conn = Some(conn);
             }
-            let (r, w) = self.conn.as_mut().expect("connected above");
+            let c = self.conn.as_mut().expect("connected above");
             let mut msg = format!("PUB {} {}\r\n", self.subject, record.len()).into_bytes();
             msg.extend_from_slice(&record);
             msg.extend_from_slice(b"\r\nPING\r\n");
-            w.write_all(&msg).await.map_err(|e| e.to_string())?;
+            c.write_all(&msg).await.map_err(|e| e.to_string())?;
+            c.flush().await.map_err(|e| e.to_string())?;
             loop {
                 line.clear();
-                if r.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
+                if c.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
                     return Err("the server closed the connection".to_owned());
                 }
                 match line.trim_end() {
                     "PONG" => return Ok(()),
-                    "PING" => w.write_all(b"PONG\r\n").await.map_err(|e| e.to_string())?,
+                    "PING" => c.write_all(b"PONG\r\n").await.map_err(|e| e.to_string())?,
                     l if l.starts_with("-ERR") => return Err(l.to_owned()),
                     _ => {} // +OK, or INFO about the cluster
                 }
