@@ -24,6 +24,7 @@ mod sse;
 mod store;
 mod tier;
 mod tls;
+mod website;
 
 use std::{error::Error, net::SocketAddr, sync::Arc};
 

@@ -117,6 +117,9 @@ const IAM_USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("iam_users"
 const IAM_POLICIES: TableDefinition<&str, &str> = TableDefinition::new("iam_policies");
 /// bucket -> (bytes, object versions) its versions hold, delete markers included
 const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
+/// bucket -> its website configuration, if it has one; apart from `buckets` to keep that
+/// table's format
+const WEBSITES: TableDefinition<&str, &[u8]> = TableDefinition::new("websites");
 
 pub type Named = (String, String);
 
@@ -243,6 +246,7 @@ pub enum BucketChange {
     /// Replaces the replication rules; none removes the configuration.
     Replication(Vec<replicate::Rule>),
     Quota(Option<u64>),
+    Website(Option<crate::website::Website>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -509,6 +513,7 @@ impl Replica {
             tx.open_table(IAM_USERS)?;
             tx.open_table(IAM_POLICIES)?;
             tx.open_table(USAGE)?;
+            tx.open_table(WEBSITES)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -574,6 +579,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, IAM_USERS)?;
     copy_table(&src, &tx, IAM_POLICIES)?;
     copy_table(&src, &tx, USAGE)?;
+    copy_table(&src, &tx, WEBSITES)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -1214,6 +1220,13 @@ impl Store {
     pub fn usage(&self) -> Result<Vec<(String, u64, u64)>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         tx.open_table(USAGE)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().0, v.value().1)).map_err(S3Error::from)).collect()
+    }
+
+    /// A bucket's website configuration; NoSuchBucket if there is no bucket.
+    pub fn website(&self, bucket: &str) -> Result<Option<crate::website::Website>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        tx.open_table(WEBSITES)?.get(bucket)?.map(|g| decode(g.value())).transpose()
     }
 
     pub fn bucket_usage(&self, bucket: &str) -> Result<(u64, u64), S3Error> {
@@ -1932,6 +1945,7 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
     }
     tx.open_table(BUCKETS)?.remove(bucket)?;
     tx.open_table(USAGE)?.remove(bucket)?;
+    tx.open_table(WEBSITES)?.remove(bucket)?;
     Ok(())
 }
 
@@ -1962,6 +1976,14 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         }
         BucketChange::Replication(rules) => meta.replication = rules,
         BucketChange::Quota(q) => meta.quota = q,
+        BucketChange::Website(w) => {
+            let mut t = tx.open_table(WEBSITES)?;
+            match w {
+                Some(w) => t.insert(bucket, encode(&w)?.as_slice())?,
+                None => t.remove(bucket)?,
+            };
+            return Ok(());
+        }
     }
     tx.open_table(BUCKETS)?.insert(bucket, encode(&meta)?.as_slice())?;
     Ok(())

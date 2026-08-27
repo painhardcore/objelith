@@ -36,7 +36,7 @@ use crate::{
     admin,
     policy::{self, Effect, Policy},
     auth::{self, PATH, Payload},
-    cors, lifecycle, post,
+    cors, lifecycle, post, website,
     checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
@@ -183,17 +183,23 @@ impl S3Error {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "A header or query you provided implies functionality that is not implemented.")
     }
 
-    fn into_response(self, head: bool, target: &str, request_id: &str) -> Response<Body> {
+    fn into_response(self, head: bool, target: &str, request_id: &str, html: bool) -> Response<Body> {
         let message = if self.is_internal() {
             eprintln!("objelith: {} {target}: {}", self.code, self.message);
             "We encountered an internal error. Please try again."
         } else {
             &self.message
         };
-        let body = format!("{XML_DECL}<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{request_id}</RequestId></Error>", self.code, esc(message), esc(target));
+        let (body, kind) = if html {
+            let title = format!("{} {}", self.status.as_u16(), self.status.canonical_reason().unwrap_or(""));
+            let body = format!("<html><head><title>{title}</title></head><body><h1>{title}</h1><ul><li>Code: {}</li><li>Message: {}</li><li>RequestId: {request_id}</li></ul></body></html>", self.code, esc(message));
+            (body, "text/html; charset=utf-8")
+        } else {
+            (format!("{XML_DECL}<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{request_id}</RequestId></Error>", self.code, esc(message), esc(target)), "application/xml")
+        };
         let mut res = Response::new(if head || self.status == StatusCode::NOT_MODIFIED { empty() } else { full(body) });
         *res.status_mut() = self.status;
-        res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/xml"));
+        res.headers_mut().insert(header::CONTENT_TYPE, header::HeaderValue::from_static(kind));
         for (name, value) in self.headers {
             if let Ok(v) = header::HeaderValue::from_str(&value) {
                 res.headers_mut().insert(name, v);
@@ -438,14 +444,27 @@ pub fn limit_from_env() -> Result<(), String> {
     LIMIT.set(limit).map_err(|_| "the request limit is set once".into())
 }
 
-pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+/// A request body: boxed, so requests can also be made up inside, as for websites.
+type InBody = UnsyncBoxBody<Bytes, hyper::Error>;
+
+static WEBSITE_DOMAIN: std::sync::LazyLock<Option<String>> =
+    std::sync::LazyLock::new(|| std::env::var("OBJELITH_WEBSITE_DOMAIN").ok().map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty()));
+
+pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    // A request to a site: rewritten to its bucket's path, query and credentials dropped.
+    let site = WEBSITE_DOMAIN.as_deref().and_then(|d| website::bucket_of(req.headers().get(header::HOST)?.to_str().ok()?, d));
+    if let Some(bucket) = &site {
+        let path = format!("/{bucket}{}", req.uri().path());
+        *req.uri_mut() = path.parse().expect("a bucket name of [a-z0-9.-] before a path that parsed");
+        req.headers_mut().remove(header::AUTHORIZATION);
+    }
     if req.uri().path() == "/_metrics" {
-        return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "")));
+        return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
     }
     if let Some(res) = crate::console::serve(req.uri().path()) {
         return Ok(res);
     }
-    let (began, api, method) = (Instant::now(), api_name(&req), method_name(req.method()));
+    let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Unique per process run: start time and a counter.
@@ -474,12 +493,14 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
         Err(e.clone())
     } else if let Err(e) = st.store.barrier().await {
         Err(e)
+    } else if site.is_some() {
+        website(&st, req.map(BodyExt::boxed_unsync), &request_id).await
     } else if req.method() == Method::OPTIONS {
         preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
     } else {
         // A cross-origin request gets the headers of the rule allowing its method, errors included.
         let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
-        let mut res = route(&st, req, &request_id).await;
+        let mut res = route(&st, req.map(BodyExt::boxed_unsync), &request_id).await;
         if let (Some(origin), Some(bucket)) = (origin, bucket)
             && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
             && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
@@ -491,7 +512,7 @@ pub async fn handle(st: Arc<State>, req: Request<Incoming>) -> Result<Response<B
         }
         res
     }
-    .unwrap_or_else(|e| e.into_response(head, &target, &request_id));
+    .unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
     if let Ok(v) = header::HeaderValue::from_str(&request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
     }
@@ -611,7 +632,58 @@ async fn preflight(st: &State, bucket: Option<String>, origin: Option<&str>, met
     Ok(res)
 }
 
-async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<Response<Body>, S3Error> {
+/// A request to a site, as an anonymous GET of the object at its path, or of the index document
+/// for a path ending in `/`. A 4xx error shows the error document, if there is one.
+async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<Response<Body>, S3Error> {
+    let (parts, _) = req.into_parts();
+    let path = parts.uri.path();
+    let (bucket, raw_key) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
+    if parts.method != Method::GET && parts.method != Method::HEAD {
+        return Err(S3Error::new(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", "The specified method is not allowed against this resource."));
+    }
+    let b = bucket.to_owned();
+    let no_site = || S3Error::new(StatusCode::NOT_FOUND, "NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration");
+    let (index, error) = match db(st, move |s| s.website(&b)).await?.ok_or_else(no_site)? {
+        website::Website::Redirect { host, protocol } => {
+            let to = format!("{}://{host}/{raw_key}", protocol.as_deref().unwrap_or("http"));
+            return Ok(Response::builder().status(StatusCode::MOVED_PERMANENTLY).header(header::LOCATION, to).body(empty())?);
+        }
+        website::Website::Site { index, error } => (index, error),
+    };
+    let get = |method: Method, raw_key: &str, headers: Option<&HeaderMap>| -> Result<Request<InBody>, S3Error> {
+        let mut r = Request::new(Empty::<Bytes>::new().map_err(|never| match never {}).boxed_unsync());
+        *r.method_mut() = method;
+        *r.uri_mut() = format!("/{bucket}/{raw_key}").parse().map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "InvalidURI", "Couldn't parse the specified URI."))?;
+        if let Some(h) = headers {
+            *r.headers_mut() = h.clone();
+        }
+        if let Some(a) = parts.extensions.get::<std::net::SocketAddr>() {
+            r.extensions_mut().insert(*a);
+        }
+        Ok(r)
+    };
+    let index = utf8_percent_encode(&index, NON_ALPHANUMERIC).to_string();
+    let page = if raw_key.is_empty() || raw_key.ends_with('/') { format!("{raw_key}{index}") } else { raw_key.to_owned() };
+    let e = match Box::pin(route(st, get(parts.method.clone(), &page, Some(&parts.headers))?, request_id)).await {
+        Ok(res) => return Ok(res),
+        Err(e) => e,
+    };
+    let missing = e.status == StatusCode::NOT_FOUND || e.status == StatusCode::FORBIDDEN;
+    // A folder named without its `/`: send the browser into it, so relative links work.
+    if missing && page == raw_key && Box::pin(route(st, get(Method::HEAD, &format!("{raw_key}/{index}"), None)?, request_id)).await.is_ok() {
+        return Ok(Response::builder().status(StatusCode::FOUND).header(header::LOCATION, format!("/{raw_key}/")).body(empty())?);
+    }
+    if e.status.is_client_error()
+        && let Some(doc) = error
+        && let Ok(mut res) = Box::pin(route(st, get(parts.method.clone(), &utf8_percent_encode(&doc, NON_ALPHANUMERIC).to_string(), None)?, request_id)).await
+    {
+        *res.status_mut() = e.status;
+        return Ok(res);
+    }
+    Err(e)
+}
+
+async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
     let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned() };
@@ -632,7 +704,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     };
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
     let origin = origin(who);
-    let mut payload = Payload::new(body.boxed_unsync(), mode, &h)?;
+    let mut payload = Payload::new(body, mode, &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
         .decode_utf8()
@@ -646,7 +718,7 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
-        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "requestPayment", "website",
+        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "requestPayment",
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
@@ -826,6 +898,20 @@ async fn route(st: &State, req: Request<Incoming>, request_id: &str) -> Result<R
             }
             Method::DELETE if q.has("cors") => {
                 st.store.update_bucket(&bucket, BucketChange::Cors(Vec::new())).await?;
+                status(StatusCode::NO_CONTENT)
+            }
+            Method::GET if q.has("website") => {
+                let site = db(st, move |s| s.website(&bucket)).await?;
+                let site = site.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchWebsiteConfiguration", "The specified bucket does not have a website configuration"))?;
+                xml(format!("{XML_DECL}{}", website::render(&site)))
+            }
+            Method::PUT if q.has("website") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                st.store.update_bucket(&bucket, BucketChange::Website(Some(website::parse(&body)?))).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("website") => {
+                st.store.update_bucket(&bucket, BucketChange::Website(None)).await?;
                 status(StatusCode::NO_CONTENT)
             }
             Method::DELETE if q.has("encryption") => {
@@ -1034,6 +1120,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("policyStatus", "s3:GetBucketPolicyStatus"),
             ("publicAccessBlock", "s3:GetBucketPublicAccessBlock"),
             ("cors", "s3:GetBucketCORS"),
+            ("website", "s3:GetBucketWebsite"),
             ("notification", "s3:GetBucketNotification"),
             ("replication", "s3:GetReplicationConfiguration"),
             ("encryption", "s3:GetEncryptionConfiguration"),
@@ -1051,6 +1138,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("policy", "s3:PutBucketPolicy"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
+            ("website", "s3:PutBucketWebsite"),
             ("notification", "s3:PutBucketNotification"),
             ("replication", "s3:PutReplicationConfiguration"),
             ("encryption", "s3:PutEncryptionConfiguration"),
@@ -1065,6 +1153,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("replication", "s3:PutReplicationConfiguration"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
+            ("website", "s3:DeleteBucketWebsite"),
             ("encryption", "s3:PutEncryptionConfiguration"),
             ("lifecycle", "s3:PutLifecycleConfiguration"),
             ("tagging", "s3:PutBucketTagging"),
@@ -1877,9 +1966,9 @@ fn deleted_event<'a>(key: &'a str, d: &'a store::Deleted, seq: u64) -> Event<'a>
 
 /// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
 /// the form's fields as the request headers.
-async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: Incoming, ip: Option<std::net::IpAddr>, origin: Origin) -> Result<Response<Body>, S3Error> {
+async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip: Option<std::net::IpAddr>, origin: Origin) -> Result<Response<Body>, S3Error> {
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let mut raw = Payload::new(body.boxed_unsync(), auth::Mode::Unsigned, h)?;
+    let mut raw = Payload::new(body, auth::Mode::Unsigned, h)?;
     let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
     let users = st.users();
     let user = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
