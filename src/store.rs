@@ -1108,7 +1108,7 @@ impl Store {
     }
 
     async fn run(&self, op: Op, body: Option<(&str, &str, u64, &[u8])>) -> Result<Outcome, S3Error> {
-        self.submit(op, body)?.await.map_err(|_| stopped())?
+        self.submit(op, body)?.await.map_err(|_| stopped().unknown_outcome())?
     }
 
     /// With `object_lock`, the bucket starts versioned and lock-enabled.
@@ -1512,13 +1512,15 @@ fn find_seq(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8
     versions.get((bucket, key, vkey(seq)))?.map(|g| decode(g.value())).transpose()
 }
 
+/// For a job the committer never got. Once it has one, losing the reply means the job may
+/// still have been logged or committed: `unknown_outcome`, so its blobs stay.
 fn stopped() -> S3Error {
     S3Error::internal("committer thread stopped")
 }
 
 fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<Outcome, S3Error>>>) -> Result<(), S3Error> {
     for rx in pending.drain(..) {
-        rx.blocking_recv().map_err(|_| stopped())??;
+        rx.blocking_recv().map_err(|_| stopped().unknown_outcome())??;
     }
     Ok(())
 }
@@ -1564,12 +1566,18 @@ enum Op {
     DeletePolicy { name: String },
     /// A lifecycle transition copied the body of version `seq` to a remote tier.
     Transition { bucket: String, key: String, seq: u64, tiered: Tiered },
-    /// Ends the records of the Raft entries a node applied, through entry `index` of `term`.
+    /// Ended the records of the Raft entries a node applied, through entry `index` of `term`;
+    /// still read in logs written before `Entry`.
     Applied { index: u64, term: u64 },
     /// Starts or stops emptying the pool with `tag`.
     Drain { tag: u16, on: bool },
     /// Points the reference to blob `from` at its copy `to` in another pool.
     Rehome { at: BlobAt, from: u128, to: u128 },
+    /// Starts a node's apply of Raft entries through `index` (of `term`), whose `ops` records
+    /// follow. Replay applies them only all together, with this record: a torn tail of them is
+    /// dropped, and Raft applies the entries again. (`Applied`, which ended the ops instead,
+    /// left a torn tail applied and then applied it a second time.)
+    Entry { index: u64, term: u64, ops: u32 },
 }
 
 /// Where the metadata references a blob.
@@ -1657,7 +1665,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             Outcome::Done
         }
         Op::Rehome { at, from, to } => Outcome::Garbage(rehome(tx, &at, from, to)?),
-        Op::Applied { index, term } => {
+        Op::Applied { index, term } | Op::Entry { index, term, .. } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
             meta.insert("raft_term", term)?;
@@ -2402,10 +2410,10 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
 pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
 type DiskApply = (Results, bool, u64);
 
-/// The log record that ends a node's apply of Raft entries through `index` (of `term`), and
-/// the length of its op.
-pub(crate) fn applied_record(index: u64, term: u64) -> (Vec<u8>, usize) {
-    let op = encode(&Op::Applied { index, term }).expect("ops encode");
+/// The log record that starts a node's apply of Raft entries through `index` (of `term`),
+/// followed by `ops` records, and the length of its op.
+pub(crate) fn entry_record(index: u64, term: u64, ops: usize) -> (Vec<u8>, usize) {
+    let op = encode(&Op::Entry { index, term, ops: ops as u32 }).expect("ops encode");
     (segment::encode("", "", 0, &[], &op), op.len())
 }
 
@@ -2471,17 +2479,41 @@ fn replay(db: &Database, segments: &Segments, start: Loc) -> Result<Vec<Blob>, S
         Loc { seg: get("checkpoint_seg")?, offset: get("checkpoint_offset")? }
     };
     let (mut garbage, mut ops) = (Vec::new(), 0);
+    let mut run = |op: Op, at: Loc| -> Result<(), S3Error> {
+        match apply_op(&tx, op, at) {
+            Ok(outcome) => garbage.extend(outcome.garbage()),
+            Err(e) if e.is_internal() => return Err(e),
+            Err(_) => {} // failed the same way when it was first applied
+        }
+        ops += 1;
+        Ok(())
+    };
     for seg in segments.ids()?.into_iter().filter(|s| *s >= from.seg) {
         let start = if seg == from.seg { from.offset } else { 0 };
+        // A Raft entry's records, held until all of them are read; an append never spans
+        // segments, so one cut short ends its segment.
+        let mut entry: Option<(u32, Vec<(Op, Loc)>)> = None;
         segment::scan(&segments.path(seg), start, |rec| -> Result<(), S3Error> {
-            match apply_op(&tx, decode(&rec.op)?, Loc { seg, offset: rec.offset }) {
-                Ok(outcome) => garbage.extend(outcome.garbage()),
-                Err(e) if e.is_internal() => return Err(e),
-                Err(_) => {} // failed the same way when it was first applied
+            let (op, at): (Op, Loc) = (decode(&rec.op)?, Loc { seg, offset: rec.offset });
+            match (&mut entry, op) {
+                (Some((left, held)), op) => {
+                    held.push((op, at));
+                    *left -= 1;
+                }
+                (None, op @ Op::Entry { ops: n @ 1.., .. }) => entry = Some((n, vec![(op, at)])),
+                (None, op) => return run(op, at),
             }
-            ops += 1;
+            if let Some((0, held)) = &mut entry {
+                for (op, at) in std::mem::take(held) {
+                    run(op, at)?;
+                }
+                entry = None;
+            }
             Ok(())
         })?;
+        if let Some((left, held)) = entry {
+            eprintln!("objelith: dropped a torn Raft apply ({} of its ops logged, {left} missing); Raft applies it again", held.len() - 1);
+        }
     }
     if ops > 0 {
         eprintln!("objelith: replayed {ops} logged ops");
@@ -2750,6 +2782,27 @@ mod tests {
         assert!(recovered.next_seq() > VersionRef::parse(&v).map(|v| if let VersionRef::Seq(s) = v { s } else { 0 }).unwrap());
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(copy).unwrap();
+    }
+
+    #[test]
+    fn replay_drops_a_torn_raft_apply() {
+        let dir = std::env::temp_dir().join(format!("objelith-torn-{}", uuid::Uuid::new_v4().simple()));
+        let segs = Arc::new(Segments::open(dir.join("segments")).unwrap());
+        let rec = |op: Op| segment::encode("", "", 0, &[], &encode(&op).unwrap());
+        let bucket = |name: &str| rec(Op::CreateBucket { bucket: name.into(), created: 0, object_lock: false, owner: "o".into(), acl: None });
+        let entry = |index, ops| rec(Op::Entry { index, term: 1, ops });
+        // A whole entry, a local record, then an entry cut short after one of its two ops.
+        let records = [entry(1, 2), bucket("a"), bucket("b"), bucket("local"), entry(2, 2), bucket("torn")];
+        segs.writer_at(1).unwrap().append(&records.iter().map(Vec::as_slice).collect::<Vec<_>>(), true).unwrap();
+        let db = Database::create(dir.join("meta.redb")).unwrap();
+        replay(&db, &segs, Loc { seg: 2, offset: 0 }).unwrap();
+        let tx = db.begin_read().unwrap();
+        let buckets = tx.open_table(BUCKETS).unwrap();
+        for (b, there) in [("a", true), ("b", true), ("local", true), ("torn", false)] {
+            assert_eq!(buckets.get(b).unwrap().is_some(), there, "bucket {b}");
+        }
+        assert_eq!(tx.open_table(META).unwrap().get("raft_index").unwrap().unwrap().value(), 1);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

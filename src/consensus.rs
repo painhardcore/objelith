@@ -121,9 +121,15 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             std::thread::sleep(TICK);
         }
     })?;
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: 0, kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
+}
+
+/// Batch ids start anywhere: an entry this node proposed before a restart may commit after it,
+/// and must not be taken for a new batch's (the origin answers batches by id).
+fn random_start() -> u64 {
+    uuid::Uuid::new_v4().as_u64_pair().0
 }
 
 /// Refuses to start with another number of voters than the node had: a changed quorum could
@@ -499,7 +505,7 @@ impl Driver {
             let n = n.count().clamp(1, MAX_OPS);
             let batch: Vec<Pending> = jobs.drain(..n).collect();
             let id = self.next_batch;
-            self.next_batch += 1;
+            self.next_batch = self.next_batch.wrapping_add(1);
             let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, j.record.clone())).collect() };
             let data = postcard::to_allocvec(&data).expect("batches serialize");
             match self.raft.leader {
@@ -631,19 +637,19 @@ impl Driver {
             }
         }
         let last = committed.last().expect("entries to apply");
-        let (applied, applied_op) = store::applied_record(last.index, last.term);
-        let mut records: Vec<&[u8]> = Vec::new();
-        let mut ops: Vec<&[u8]> = Vec::new();
+        let count = batches.iter().map(|b| b.records.len()).sum();
+        // First, so replay can tell a torn apply from a whole one.
+        let (entry, entry_op) = store::entry_record(last.index, last.term, count);
+        let mut records: Vec<&[u8]> = vec![&entry];
+        let mut ops: Vec<&[u8]> = vec![&entry[entry.len() - entry_op..]];
         for b in &batches {
             for (op_len, r) in &b.records {
                 records.push(r);
                 ops.push(&r[r.len() - *op_len as usize..]);
             }
         }
-        records.push(&applied);
-        ops.push(&applied[applied.len() - applied_op..]);
         // The Raft log holds the entries until the store's log is synced.
-        let mut results = self.ap.apply(&records, &ops, false, false).map_err(|e| io::Error::other(e.message))?.into_iter();
+        let mut results = self.ap.apply(&records, &ops, false, false).map_err(|e| io::Error::other(e.message))?.into_iter().skip(1);
         for b in batches {
             let mine: Vec<_> = results.by_ref().take(b.records.len()).collect();
             if b.origin as usize == self.node.id
