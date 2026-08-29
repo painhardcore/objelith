@@ -359,9 +359,10 @@ impl Peer {
         self.send(Method::DELETE, path, id, "", HeaderMap::new(), empty()).await.map(drop)
     }
 
-    /// Copies shard `from` to `to` durably; a missing `from` copies nothing.
-    pub async fn copy(&self, path: &str, from: u128, to: u128) -> io::Result<()> {
-        self.send(Method::POST, path, to, &format!("&copy-from={from:032x}"), HeaderMap::new(), empty()).await.map(drop)
+    /// Copies shard `from` to `to` durably. False if there was no `from` to copy.
+    pub async fn copy(&self, path: &str, from: u128, to: u128) -> io::Result<bool> {
+        let res = self.send(Method::POST, path, to, &format!("&copy-from={from:032x}"), HeaderMap::new(), empty()).await?;
+        Ok(res.status() != StatusCode::NO_CONTENT)
     }
 }
 
@@ -517,7 +518,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         Method::POST => {
             let from = u128::from_str_radix(get("copy-from").unwrap_or_default(), 16).map_err(|_| bad("bad copy-from id"))?;
             match tokio::fs::copy(crate::erasure::shard_path(disk, from), &path).await {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(reply(StatusCode::OK, "")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(reply(StatusCode::NO_CONTENT, "")),
                 res => res?,
             };
             tokio::fs::File::open(&path).await?.sync_data().await?;

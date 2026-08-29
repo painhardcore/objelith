@@ -120,3 +120,19 @@ while read -r i; do
   for n in 1 2 3; do same "$n" "during/$i" "$WORK/small" || fail "during/$i, acknowledged while node $F caught up, reads back wrong on node $n"; done
 done < "$WORK/acked"
 echo "ok: node $F caught up through a snapshot after missing 3 MB of writes; $(wc -l < "$WORK/acked") writes made meanwhile read back on every node"
+
+# CopyObject across nodes: whole when it can copy every shard file, rebuilt when the source has
+# lost so many that a plain copy would not make a write quorum (3 of 6 here; it needs 4).
+expect 200 "$(s3 -T "$WORK/big" "$(ep 1)/bkt/src")" "PUT src"
+fd -t f . "$WORK"/n*/d*/blobs -0 | xargs -0 ls -t | head -n 6 > "$WORK/src-shards" # src's, the newest
+expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 2)/bkt/copy1")" "copy src through node 2"
+rg "/n2/" "$WORK/src-shards" | xargs rm -f
+rg -m1 "/n3/" "$WORK/src-shards" | xargs rm -f
+all_shards() { fd -t f . "$WORK"/n*/d*/blobs | wc -l; }
+before=$(all_shards)
+expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 3)/bkt/copy2")" "copy src with 3 shards lost, through node 3"
+[ $(($(all_shards) - before)) = 6 ] || fail "copy2 has $(($(all_shards) - before)) shard files, want all 6"
+for n in 1 2 3; do
+  same "$n" copy1 "$WORK/big" && same "$n" copy2 "$WORK/big" || fail "a copy reads back wrong on node $n"
+done
+echo "ok: copies read back on every node, also one made from a source missing half its shards"

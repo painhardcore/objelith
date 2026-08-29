@@ -75,6 +75,13 @@ impl Pool {
         if self.data == self.parity { self.data + 1 } else { self.data }
     }
 
+    fn enough(&self, done: usize) -> io::Result<()> {
+        if done < self.write_quorum() {
+            return Err(io::Error::other(format!("only {done} of {} disks took the write; it needs {}", self.len, self.write_quorum())));
+        }
+        Ok(())
+    }
+
     /// Bytes of each shard of a block of `block_len` bytes, rounded up to a multiple of 64.
     /// Reed-Solomon only needs an even length, but shard files are laid out by this rounding,
     /// so changing it breaks every existing blob.
@@ -853,7 +860,8 @@ impl Disks {
                 Err(e) => self.fail(d, &e),
             }
         }
-        self.check_pool(p)?;
+        // What counts is the disks that did it: one back online meanwhile did nothing.
+        p.enough(out.len())?;
         Ok(out)
     }
 
@@ -926,28 +934,42 @@ impl Disks {
         (n, bytes)
     }
 
-    /// Copies a blob's shards to a new id on each disk, durably, and returns the id. The kernel
-    /// moves the bytes. The new id places its shards like the old one.
-    pub fn copy(&self, from: u128) -> io::Result<u128> {
+    /// Copies blob `from`, of `len` stored bytes, to a new durable blob and returns its id.
+    /// The kernel copies each disk's shard file, under a new id that places shards like the old
+    /// one. Too few shard files to copy (missing, or a disk down), and the blob is read,
+    /// rebuilding what is missing, and written anew.
+    pub fn copy(self: &Arc<Self>, from: u128, len: u64) -> io::Result<u128> {
         let pool = self.pool(from)?;
         let to = std::iter::repeat_with(|| pool.id(uuid::Uuid::new_v4().as_u128())).find(|&to| pool.disk_of(to, 0) == pool.disk_of(from, 0)).expect("endless");
-        let res = self.each(pool, |d| match &self.endpoints[d] {
+        let copied = self.each(pool, |d| match &self.endpoints[d] {
             Endpoint::Local(dir) => {
                 let path = shard_path(dir, to);
                 match fs::copy(shard_path(dir, from), &path) {
-                    // A missing source shard is rebuilt later, if the source has enough others.
-                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
                     res => res?,
                 };
                 File::open(&path)?.sync_data()?;
-                sync_parent(&path)
+                sync_parent(&path)?;
+                Ok(true)
             }
             Endpoint::Remote { node, path } => self.block_on(node.copy(path, from, to)),
+        });
+        if copied.as_ref().is_ok_and(|c| pool.enough(c.iter().filter(|(_, c)| *c).count()).is_ok()) {
+            return Ok(to);
+        }
+        self.remove(to);
+        let to = pool.id(uuid::Uuid::new_v4().as_u128());
+        let mut r = ShardReader::new(self.clone(), from, len);
+        let res = ShardWriter::create(self.clone(), to).and_then(|mut w| {
+            for b in 0..len.div_ceil(BLOCK as u64) {
+                w.write_block(r.block(b)?)?;
+            }
+            w.finish()
         });
         if res.is_err() {
             self.remove(to);
         }
-        res.map(|_| to)
+        res.map(|()| to)
     }
 
     /// Checks a blob's shard files exist with the right size and rebuilds those that do not.
@@ -1021,15 +1043,16 @@ impl ShardWriter {
                 false
             }
         });
-        disks.check_pool(pool)
+        pool.enough(self.sinks.len())
     }
 
     /// Makes the shards durable under their final names, so the caller can then log the record
     /// that references them. Dropped unfinished, the writer removes its temporary files.
     pub fn finish(self) -> io::Result<()> {
+        let mut durable = 0;
         for (d, res) in self.disks.finish(self.sinks) {
             match res {
-                Ok(()) => {}
+                Ok(()) => durable += 1,
                 // The orphan sweep removed the temporary file of a write idle for over an hour;
                 // the disk is fine.
                 Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1038,7 +1061,7 @@ impl ShardWriter {
                 Err(e) => self.disks.fail(d, &e),
             }
         }
-        self.disks.check_pool(self.disks.pool(self.id)?)
+        self.disks.pool(self.id)?.enough(durable)
     }
 }
 
@@ -1264,9 +1287,28 @@ mod tests {
         let mut first = vec![0; pool.shard_len(BLOCK)];
         File::open(shard_path(disks.local(1).unwrap(), id(7))).unwrap().read_exact_at(&mut first, 0).unwrap();
         assert_eq!(first, body[..first.len()]);
-        let copy = disks.copy(id(7)).unwrap();
+        let copy = disks.copy(id(7), body.len() as u64).unwrap();
         assert_eq!(pool.disk_of(copy, 0), 1);
         assert_eq!(ShardReader::new(disks.clone(), copy, body.len() as u64).read_at(0, body.len()).unwrap(), body);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copies_rebuild_what_is_missing() {
+        let (root, disks) = set(4, Some(2));
+        let body: Vec<u8> = (0..BLOCK + 777).map(|i| (i * 7) as u8).collect();
+        let id = disks.pools[0].id(42);
+        write(&disks, id, &body);
+        for d in [0, 3] {
+            fs::remove_file(shard_path(disks.local(d).unwrap(), id)).unwrap();
+        }
+        let copy = disks.copy(id, body.len() as u64).unwrap();
+        for d in 0..4 {
+            assert!(shard_path(disks.local(d).unwrap(), copy).exists(), "disk {d}");
+        }
+        let mut r = ShardReader::new(disks.clone(), copy, body.len() as u64);
+        assert_eq!(r.read_at(0, body.len()).unwrap(), body);
+        assert!(r.bad.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
