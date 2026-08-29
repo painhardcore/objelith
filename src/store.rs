@@ -2365,6 +2365,15 @@ impl Applier {
         Ok((get("raft_index")?, get("raft_term")?))
     }
 
+    /// The Raft entry, and its term, that the snapshot in `dir` goes through.
+    pub(crate) fn snapshot_at(dir: &Path) -> Result<(u64, u64), S3Error> {
+        let db = Database::open(dir.join("meta.redb")).map_err(|e| S3Error::internal(format!("{}: {e}", dir.display())))?;
+        let tx = db.begin_read()?;
+        let meta = tx.open_table(META)?;
+        let get = |k: &str| -> Result<u64, S3Error> { Ok(meta.get(k)?.map_or(0, |g| g.value())) };
+        Ok((get("raft_index")?, get("raft_term")?))
+    }
+
     /// A job, for another thread, that writes a snapshot of this node's metadata into a
     /// directory while writes go on, and returns the Raft entry it goes through.
     pub(crate) fn snapshot(&self) -> impl FnOnce(&Path) -> Result<u64, S3Error> + Send + 'static {

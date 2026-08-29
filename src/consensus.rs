@@ -323,7 +323,8 @@ async fn receive_snapshot(raft: &Path, body: Incoming) -> io::Result<()> {
 }
 
 /// Installs a snapshot this node received before it restarted: copies it to every local disk,
-/// then drops the Raft log, which the snapshot replaces.
+/// and keeps of the Raft log only what follows it. A snapshot this node is already past (it
+/// arrived late, or the node caught up before restarting) is dropped instead.
 pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
     let Some(first) = (0..disks.len()).find_map(|d| disks.local(d)) else { return Ok(()) };
     let raft = first.join("raft");
@@ -331,20 +332,42 @@ pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
     if !snap.exists() {
         return Ok(());
     }
-    for d in (0..disks.len()).filter(|&d| disks.is_online(d)) {
-        if let Some(dir) = disks.local(d) {
-            store::copy_meta(&snap, dir)?;
+    let (index, term) = store::Applier::snapshot_at(&snap).map_err(|e| io::Error::other(e.message))?;
+    let installed = trim_log(&raft, index, term)?;
+    if installed {
+        for d in (0..disks.len()).filter(|&d| disks.is_online(d)) {
+            if let Some(dir) = disks.local(d) {
+                store::copy_meta(&snap, dir)?;
+            }
         }
-    }
-    match fs::remove_file(raft.join("log")) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
     }
     // Only now: a crash before this point installs the snapshot again at the next start.
     fs::remove_dir_all(&snap)?;
     File::open(&raft)?.sync_all()?;
-    eprintln!("objelith: installed the metadata snapshot from the leader");
+    match installed {
+        true => eprintln!("objelith: installed the metadata snapshot from the leader, through entry {index}"),
+        false => eprintln!("objelith: dropped a metadata snapshot through entry {index}: this node is past it"),
+    }
     Ok(())
+}
+
+/// Readies the Raft log in `raft` for a snapshot through entry `index` in `term`: false, and
+/// the log untouched, if the log starts past it, so the node applied more than the snapshot
+/// holds. Otherwise the log keeps the entries after it if they continue it, and none if they
+/// don't. Entries the node acknowledged after the snapshot stay: the leader counted them.
+fn trim_log(raft: &Path, index: u64, term: u64) -> io::Result<bool> {
+    let (mut log, _, entries) = Log::open(raft)?;
+    let first = entries.first().map_or(index + 1, |e| e.index);
+    if first > index + 1 {
+        return Ok(false);
+    }
+    if first == index + 1 || entries.iter().any(|e| e.index == index && e.term == term) {
+        log.compact(index)?;
+    } else {
+        log.file.set_len(0)?;
+        log.file.sync_all()?;
+    }
+    Ok(true)
 }
 
 struct Driver {
@@ -824,5 +847,37 @@ mod tests {
         let (_, _, entries) = Log::open(&dir).unwrap();
         assert_eq!(entries, vec![e(3, 2), e(4, 2), e(5, 2)]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshots_keep_the_log_after_them() {
+        let e = |index: u64, term: u64| Entry { term, index, data: Bytes::from(vec![index as u8; 10]) };
+        let with = |entries: &[Entry]| {
+            let dir = std::env::temp_dir().join(format!("objelith-raftlog-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            Log::open(&dir).unwrap().0.append(entries).unwrap();
+            dir
+        };
+        let left = |dir: &Path| Log::open(dir).unwrap().2;
+        // The log holds the snapshot's entry: what follows stays.
+        let dir = with(&[e(3, 1), e(4, 1), e(5, 2), e(6, 2)]);
+        assert!(trim_log(&dir, 4, 1).unwrap());
+        assert_eq!(left(&dir), [e(5, 2), e(6, 2)]);
+        // Again, as after a crash before the snapshot was removed: the log continues it.
+        assert!(trim_log(&dir, 4, 1).unwrap());
+        assert_eq!(left(&dir), [e(5, 2), e(6, 2)]);
+        // The node is past a snapshot through 3.
+        assert!(!trim_log(&dir, 3, 1).unwrap());
+        assert_eq!(left(&dir), [e(5, 2), e(6, 2)]);
+        // Entry 6 of another term: the log diverged, and goes.
+        assert!(trim_log(&dir, 6, 3).unwrap());
+        assert!(left(&dir).is_empty());
+        // A log that ends before the snapshot goes too.
+        let behind = with(&[e(1, 1), e(2, 1)]);
+        assert!(trim_log(&behind, 9, 2).unwrap());
+        assert!(left(&behind).is_empty());
+        for d in [dir, behind] {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 }
