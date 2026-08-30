@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     s3::{S3Error, State, iso8601, parse_iso8601, tag, unix_ms, xml_tags, xml_unescape},
-    store::{DeleteTarget, Expect, ObjectMeta, Store, Tags, VersionEntry, VersionRef},
+    store::{Expiry, ObjectMeta, Store, Tags, VersionEntry, VersionRef},
     tier,
 };
 
@@ -269,9 +269,7 @@ pub fn render(rules: &[Rule]) -> String {
 
 #[derive(Debug, PartialEq)]
 enum Action {
-    /// Expire the current version: a delete marker in versioned buckets.
-    Current(String),
-    Version(String, VersionRef),
+    Expire(Expiry),
     Transition(String, VersionRef, String),
     Abort(String, String),
 }
@@ -294,35 +292,29 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
     let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
     for (bucket, _, _) in buckets {
         let (s, b) = (store.clone(), bucket.clone());
-        let actions = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
+        let (rules, actions) = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
         let mut targets = Vec::new();
         let mut tier_down = false;
         for a in actions {
-            let (key, version) = match a {
-                Action::Current(key) => (key, None),
-                Action::Version(key, v) => (key, Some(v)),
+            match a {
+                Action::Expire(e) => targets.push(Expiry { marker: store.next_seq(), ..e }),
                 Action::Transition(key, v, class) => {
                     // One failure, such as the tier being down, ends this bucket's transitions until the next scan.
                     if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, v, &class).await {
                         eprintln!("objelith: lifecycle: transitioning {bucket}/{key} to {class}: {e}");
                         tier_down = true;
                     }
-                    continue;
                 }
-                Action::Abort(id, key) => {
-                    match store.abort_upload(&id, &bucket, &key).await {
-                        Ok(garbage) => store.remove_blobs(&garbage),
-                        Err(e) if e.is_internal() => return Err(e),
-                        Err(_) => {} // completed or aborted meanwhile
-                    }
-                    continue;
-                }
-            };
-            targets.push(DeleteTarget { key, version, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false });
+                Action::Abort(id, key) => match store.abort_upload(&id, &bucket, &key).await {
+                    Ok(garbage) => store.remove_blobs(&garbage),
+                    Err(e) if e.is_internal() => return Err(e),
+                    Err(_) => {} // completed or aborted meanwhile
+                },
+            }
         }
         for batch in targets.chunks(1000) {
             // Client errors, such as a locked version, leave that version alone.
-            for d in store.delete(&bucket, batch.to_vec()).await?.into_iter().flatten() {
+            for d in store.expire(&bucket, rules.clone(), batch.to_vec()).await?.into_iter().flatten() {
                 store.remove_blobs(&d.garbage);
             }
         }
@@ -330,27 +322,31 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
     Ok(())
 }
 
-/// Everything in `bucket` that its rules expire at time `now`. Blocking.
+/// The rules of `bucket`, and everything in it they expire at time `now`. Blocking.
 // Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
-fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S3Error> {
+fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Vec<Action>), S3Error> {
     let rules = store.bucket(bucket)?.lifecycle;
     let mut out = Vec::new();
     if rules.is_empty() {
-        return Ok(out);
+        return Ok((rules, out));
     }
+    let seen = |key: &str, meta: &ObjectMeta, current: bool| {
+        let version = VersionRef::parse(&meta.version_id()).expect("own version id");
+        Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, marker: 0 })
+    };
     // Versions come newest first per key; a noncurrent version became noncurrent when the
     // version above it was written.
     let (mut key_marker, mut version_marker) = (String::new(), None);
-    let mut lone_marker: Option<(String, VersionRef)> = None;
+    let mut lone_marker: Option<(String, Action)> = None;
     let (mut noncurrent_index, mut successor_mtime) = (0u32, 0i64);
     loop {
         let page = store.list_versions(bucket, "", None, &key_marker, version_marker, 1000)?;
         for e in &page.entries {
             let VersionEntry::Version { key, meta, latest } = e else { continue };
-            if let Some((k, v)) = lone_marker.take()
+            if let Some((k, a)) = lone_marker.take()
                 && k != *key
             {
-                out.push(Action::Version(k, v));
+                out.push(a);
             }
             if *latest {
                 (noncurrent_index, successor_mtime) = (0, meta.mtime);
@@ -359,10 +355,10 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S
                     // Only removable once no older versions remain; decided at the next key.
                     let expired = |r: &Rule| r.expired_delete_marker || r.expire_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
                     if rules.iter().any(|r| r.enabled && key.starts_with(&r.filter.prefix) && expired(r)) {
-                        lone_marker = Some((key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id")));
+                        lone_marker = Some((key.clone(), seen(key, meta, false)));
                     }
                 } else if rule_hits.clone().filter_map(|r| r.expiry(meta, day)).any(|t| t <= now) {
-                    out.push(Action::Current(key.clone()));
+                    out.push(seen(key, meta, true));
                 } else if meta.tierable()
                     && let Some(t) = rule_hits.filter_map(|r| r.transition.as_ref()).find(|t| t.due(meta.mtime, now, day))
                 {
@@ -376,7 +372,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S
                 });
                 let version = || VersionRef::parse(&meta.version_id()).expect("own version id");
                 if expired {
-                    out.push(Action::Version(key.clone(), version()));
+                    out.push(seen(key, meta, false));
                 } else if meta.tierable()
                     && let Some(t) = rules.iter().filter(|r| r.matches(key, meta)).filter_map(|r| r.noncurrent_transition.as_ref()).find(|t| t.due(since, now, day))
                 {
@@ -392,14 +388,14 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Vec<Action>, S
             _ => break,
         }
     }
-    out.extend(lone_marker.map(|(k, v)| Action::Version(k, v)));
+    out.extend(lone_marker.map(|(_, a)| a));
     for (id, up) in store.list_uploads(bucket, "")? {
         let stale = rules.iter().any(|r| r.enabled && up.key.starts_with(&r.filter.prefix) && r.abort_upload_days.is_some_and(|d| after_days(up.created, d, day) <= now));
         if stale {
             out.push(Action::Abort(id, up.key));
         }
     }
-    Ok(out)
+    Ok((rules, out))
 }
 
 #[cfg(test)]
@@ -435,7 +431,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn scan_finds_due_versions() {
-        use crate::store::{BucketChange, Versioning};
+        use crate::store::{BucketChange, Expect, Versioning};
         use md5::{Digest, Md5};
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
@@ -457,11 +453,39 @@ mod tests {
 
         let day = 1000;
         let at = |days: i64| due(&store, "b", unix_ms() + days * day, day).unwrap();
-        assert_eq!(at(0), []);
+        let seen = |days: i64| {
+            let (_, actions) = at(days);
+            actions.into_iter().map(|a| match a {
+                Action::Expire(e) => (e.current, e.version),
+                a => panic!("unexpected {a:?}"),
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(seen(0), []);
         // After a day the two oldest noncurrent versions go; the newest noncurrent one is kept.
-        let v = |i: usize| Action::Version("logs/a".into(), VersionRef::parse(&versions[i]).unwrap());
-        assert_eq!(at(1), [v(1), v(0)]);
-        assert_eq!(at(3), [Action::Current("logs/a".into()), v(1), v(0)]);
+        let v = |i: usize| (false, VersionRef::parse(&versions[i]).unwrap());
+        assert_eq!(seen(1), [v(1), v(0)]);
+        assert_eq!(seen(3), [(true, VersionRef::parse(&versions[3]).unwrap()), v(1), v(0)]);
+
+        // A version written after the scan is not what it chose: it stays current, with no
+        // delete marker on top. The noncurrent versions it chose go.
+        let (rules, actions) = at(3);
+        let latest = put("logs/a").await.unwrap().1.unwrap();
+        let targets = actions.into_iter().map(|a| match a {
+            Action::Expire(e) => Expiry { marker: store.next_seq(), ..e },
+            a => panic!("unexpected {a:?}"),
+        });
+        assert_eq!(store.expire("b", rules.clone(), targets.collect()).await.unwrap().len(), 2);
+        let (meta, ..) = store.get("b", "logs/a", None, false).unwrap();
+        assert_eq!(meta.version_id(), latest);
+        assert!(store.get("b", "logs/a", VersionRef::parse(&versions[0]), false).is_err());
+        // Rules that changed since the scan expire nothing.
+        let (_, actions) = at(3);
+        store.update_bucket("b", BucketChange::Lifecycle(Vec::new())).await.unwrap();
+        let targets = actions.into_iter().map(|a| match a {
+            Action::Expire(e) => e,
+            a => panic!("unexpected {a:?}"),
+        });
+        assert!(store.expire("b", rules, targets.collect()).await.unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

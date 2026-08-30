@@ -1168,6 +1168,12 @@ impl Store {
         Ok(results)
     }
 
+    /// Expires what a lifecycle scan under `rules` chose, where nothing changed since.
+    pub async fn expire(&self, bucket: &str, rules: Vec<lifecycle::Rule>, targets: Vec<Expiry>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
+        let Outcome::Deleted(results) = self.run(Op::Expire { bucket: bucket.to_owned(), rules, targets, now: unix_ms() }, None).await? else { unreachable!("expiries report deletions") };
+        Ok(results)
+    }
+
     pub async fn create_upload(&self, upload: Upload) -> Result<String, S3Error> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         self.run(Op::CreateUpload { id: id.clone(), upload }, None).await?;
@@ -1596,6 +1602,24 @@ enum Op {
     /// dropped, and Raft applies the entries again. (`Applied`, which ended the ops instead,
     /// left a torn tail applied and then applied it a second time.)
     Entry { index: u64, term: u64, ops: u32 },
+    /// Expires versions as a lifecycle scan under `rules` saw them; see [`expire`].
+    Expire { bucket: String, rules: Vec<lifecycle::Rule>, targets: Vec<Expiry>, now: i64 },
+}
+
+/// A version lifecycle rules expire, as the scan saw it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Expiry {
+    pub key: String,
+    pub version: VersionRef,
+    /// The version's sequence number: a replacement under the same version id ("null") has
+    /// another.
+    pub seq: u64,
+    pub tags: Tags,
+    /// Seen current: expiring it deletes the key (adds a delete marker, if versioned), and only
+    /// while it stays current.
+    pub current: bool,
+    /// The sequence number of that delete marker.
+    pub marker: u64,
 }
 
 /// Where the metadata references a blob.
@@ -1663,6 +1687,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             }
             Outcome::Deleted(results)
         }
+        Op::Expire { bucket, rules, targets, now } => Outcome::Deleted(expire(tx, &bucket, &rules, targets, now)?),
         Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload).map(|()| Outcome::Done)?,
         Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
         Op::CompleteUpload { id, bucket, key, parts, want, seq, expect } => {
@@ -2119,6 +2144,32 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
             Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage })
         }
     }
+}
+
+/// Expires `targets` unless they changed since the scan that chose them: a version replaced,
+/// no longer current or retagged stays, and with the bucket's rules changed, they all stay.
+/// The next scan decides again.
+fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], targets: Vec<Expiry>, now: i64) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
+    if require_bucket(tx, bucket)?.lifecycle != rules {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for t in targets {
+        let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
+        let seen = match t.current {
+            true => latest_in(&objs, bucket, &t.key)?,
+            false => find_version(&objs, &versions, bucket, &t.key, t.version)?,
+        };
+        drop((objs, versions));
+        if !seen.is_some_and(|m| m.seq == t.seq && m.tags == t.tags) {
+            continue;
+        }
+        match delete(tx, bucket, &t.key, (!t.current).then_some(t.version), t.marker, &Expect::default(), false, now) {
+            Err(e) if e.is_internal() => return Err(e),
+            r => out.push(r),
+        }
+    }
+    Ok(out)
 }
 
 fn seq_of(v: VersionRef) -> u64 {
