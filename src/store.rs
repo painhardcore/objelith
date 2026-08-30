@@ -922,8 +922,16 @@ impl Store {
         let deep = scrub.is_some();
         const MIB: f64 = (1 << 20) as f64;
         // Listed before the metadata is read, so a blob written in between is not taken for an
-        // orphan. Only the leader's metadata is known to be current.
-        let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE));
+        // orphan. Shards are shared, so one node sweeps: the leader. Its view must hold every
+        // reference committed before the read, which a barrier makes sure of; a node that lost
+        // its lease meanwhile fails the barrier, and sweeps nothing.
+        let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE)).filter(|_| match self.barrier_blocking() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("objelith: not removing orphaned shards: {e:?}");
+                false
+            }
+        });
         let blobs = match self.all_blobs() {
             Ok(b) => b,
             Err(e) => return eprintln!("objelith: cannot list blobs to check: {e:?}"),
@@ -1089,6 +1097,16 @@ impl Store {
         let (tx, rx) = oneshot::channel();
         self.jobs.send(Input::ReadIndex(tx)).map_err(|_| stopped())?;
         rx.await.map_err(|_| stopped())?
+    }
+
+    /// [`Store::barrier`], for threads outside the async runtime.
+    fn barrier_blocking(&self) -> Result<(), S3Error> {
+        if self.node.1 == 1 {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.jobs.send(Input::ReadIndex(tx)).map_err(|_| stopped())?;
+        rx.blocking_recv().map_err(|_| stopped())?
     }
 
     pub fn leads(&self) -> bool {
@@ -1789,6 +1807,9 @@ fn transition(tx: &WriteTransaction, bucket: &str, key: &str, seq: u64, tiered: 
     Ok(garbage)
 }
 
+/// Points the reference at `at` from blob `from` to its copy `to`, and returns the blob it no
+/// longer needs: `from`, or `to` if the reference changed meanwhile. Applied again, as a
+/// retried proposal may be, it finds `to` in place and returns nothing.
 fn rehome(tx: &WriteTransaction, at: &BlobAt, from: u128, to: u128) -> Result<Vec<Blob>, S3Error> {
     let swap = |b: &mut Blob| {
         (b.id == from).then(|| {
@@ -1805,20 +1826,27 @@ fn rehome(tx: &WriteTransaction, at: &BlobAt, from: u128, to: u128) -> Result<Ve
             drop((objs, versions));
             if let Some(mut meta) = found
                 && let Data::Blobs(blobs) = &mut meta.data
-                && let Some(old) = blobs.iter_mut().find_map(swap)
             {
-                if latest { set_latest(tx, bucket, key, &meta)? } else { set_older(tx, bucket, key, &meta)? }
-                return Ok(vec![old]);
+                if blobs.iter().any(|b| b.id == to) {
+                    return Ok(Vec::new());
+                }
+                if let Some(old) = blobs.iter_mut().find_map(swap) {
+                    if latest { set_latest(tx, bucket, key, &meta)? } else { set_older(tx, bucket, key, &meta)? }
+                    return Ok(vec![old]);
+                }
             }
         }
         BlobAt::Part { upload, number } => {
             let mut parts = tx.open_table(PARTS)?;
             let found: Option<Part> = parts.get((upload.as_str(), *number))?.map(|g| decode(g.value())).transpose()?;
-            if let Some(mut part) = found
-                && let Some(old) = swap(&mut part.blob)
-            {
-                parts.insert((upload.as_str(), *number), encode(&part)?.as_slice())?;
-                return Ok(vec![old]);
+            if let Some(mut part) = found {
+                if part.blob.id == to {
+                    return Ok(Vec::new());
+                }
+                if let Some(old) = swap(&mut part.blob) {
+                    parts.insert((upload.as_str(), *number), encode(&part)?.as_slice())?;
+                    return Ok(vec![old]);
+                }
             }
         }
     }
@@ -2558,6 +2586,22 @@ mod tests {
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
         Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_rehome_keeps_the_copy() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        let blob = |id: u128| Blob { id, len: 5, stored: 5, compressed: false };
+        let seq = store.next_seq();
+        let meta = ObjectMeta { size: 5, data: Data::Blobs(vec![blob(1)]), ..ObjectMeta::new(seq, vec![]) };
+        store.put("b", "k", meta, None, Expect::default()).await.unwrap();
+        let at = BlobAt::Version { bucket: "b".into(), key: "k".into(), seq };
+        let rehome = || store.run(Op::Rehome { at: at.clone(), from: 1, to: 2 }, None);
+        assert_eq!(rehome().await.unwrap().garbage(), [blob(1)]);
+        assert!(rehome().await.unwrap().garbage().is_empty(), "applied again, it must not return the copy");
+        assert_eq!(store.blob_refs().unwrap().iter().map(|(_, b)| b.id).collect::<Vec<_>>(), [2]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
