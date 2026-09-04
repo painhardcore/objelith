@@ -722,6 +722,16 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
+    // The IAM action and the handler each pick an operation by subresource, in their own order:
+    // with two subresources, a request could be authorized as one operation and run as another.
+    const SUBRESOURCES: &[&str] = &[
+        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "notification", "object-lock", "policy",
+        "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
+        "versioning", "versions", "website",
+    ];
+    if q.0.iter().filter(|(k, _)| SUBRESOURCES.contains(&k.as_str()) || UNSERVED.contains(&k.as_str())).count() > 1 {
+        return Err(S3Error::invalid_argument("a request takes at most one subresource"));
+    }
     if anonymous && bucket.is_empty() {
         return match method {
             Method::GET if q.0.is_empty() => xml(format!("{XML_DECL}<ListAllMyBucketsResult{XMLNS}>{}<Buckets></Buckets></ListAllMyBucketsResult>", owner_xml(""))),
@@ -735,6 +745,19 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         // Only owners may make requests objelith has no action name for; the handlers refuse most.
         let a = action(&method, !key.is_empty(), &q).unwrap_or("s3:Unknown");
         meta = authorize(st, &request(a, &bucket, &key), &bucket, &key, &q).await?;
+        let identity = who.and_then(|u| users.identity(u));
+        for a in side_actions(&method, !key.is_empty(), &q, &h) {
+            // A new object has no ACL yet: its writer will own it, which lets a user of its own
+            // account set one, but not an IAM user or an anonymous caller.
+            let allowed = match verdict(meta.as_ref(), &request(a, &bucket, &key), identity.as_deref()) {
+                Verdict::Allow => true,
+                Verdict::ObjectAcl(_) => who.is_some() && identity.is_none(),
+                Verdict::Deny => false,
+            };
+            if !allowed {
+                return Err(S3Error::access_denied());
+            }
+        }
         if method == Method::PUT && h.contains_key("x-amz-copy-source") {
             if anonymous {
                 return Err(S3Error::access_denied());
@@ -793,7 +816,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             Method::POST if q.has("delete") => {
                 let meta = st.store.bucket(&bucket)?;
                 let identity = who.and_then(|u| users.identity(u));
-                let allowed = |key: &str, versioned: bool| verdict(Some(&meta), &request(if versioned { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" }, &bucket, key), identity.as_deref()) == Verdict::Allow;
+                let allowed = |action: &'static str, key: &str| verdict(Some(&meta), &request(action, &bucket, key), identity.as_deref()) == Verdict::Allow;
                 delete_objects(st, &bucket, &meta, &h, payload, allowed, &origin).await
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
@@ -1360,8 +1383,8 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     xml(x)
 }
 
-/// `allowed(key, versioned)`: whether the caller may delete the key.
-async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&str, bool) -> bool, origin: &Origin) -> Result<Response<Body>, S3Error> {
+/// `allowed(action, key)`: whether the caller may take the IAM action on the key.
+async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&'static str, &str) -> bool, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let bypass = bypass_governance(h);
     let body = String::from_utf8(payload.read_all(2 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
@@ -1384,7 +1407,8 @@ async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap
             size: field("Size")?.map(|n| n.parse().map_err(|_| S3Error::malformed_xml())).transpose()?,
             ..Expect::default()
         };
-        if !allowed(&key, version.is_some()) {
+        let action = if version.is_some() { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" };
+        if !allowed(action, &key) || (bypass && !allowed("s3:BypassGovernanceRetention", &key)) {
             denied.push((Err(S3Error::access_denied()), key, version));
             continue;
         }
@@ -1473,6 +1497,34 @@ fn parse_lock_mode(s: &str) -> Option<LockMode> {
         "COMPLIANCE" => Some(LockMode::Compliance),
         _ => None,
     }
+}
+
+/// The IAM actions a request needs besides its own, for side effects its headers ask for: as
+/// on AWS, a bypass of governance retention, and an ACL, tags or object lock set on a new object.
+fn side_actions(method: &Method, object: bool, q: &Query, h: &HeaderMap) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if !object {
+        return out;
+    }
+    if bypass_governance(h) && (method == Method::DELETE || method == Method::PUT && q.has("retention")) {
+        out.push("s3:BypassGovernanceRetention");
+    }
+    if method == Method::PUT && q.0.is_empty() || method == Method::POST && q.has("uploads") {
+        let has = |name: &str| h.contains_key(name);
+        if h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
+            out.push("s3:PutObjectAcl");
+        }
+        if has("x-amz-tagging") {
+            out.push("s3:PutObjectTagging");
+        }
+        if has("x-amz-object-lock-mode") || has("x-amz-object-lock-retain-until-date") {
+            out.push("s3:PutObjectRetention");
+        }
+        if has("x-amz-object-lock-legal-hold") {
+            out.push("s3:PutObjectLegalHold");
+        }
+    }
+    out
 }
 
 fn bypass_governance(h: &HeaderMap) -> bool {

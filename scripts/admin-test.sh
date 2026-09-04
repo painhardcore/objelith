@@ -57,6 +57,31 @@ expect 200 "$(bob -T "$WORK/body" "$EP/bobs/x")" "bob PUT in his bucket"
 expect 403 "$(bob "$EP/logs/a")" "bob GET in logs"
 echo "ok: policies change at once; a user without policies has its own buckets"
 
+# Side effects a request asks for in headers need their own permission, as on AWS.
+cat > "$WORK/locked-rw.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ListBucket"], "Resource": ["arn:aws:s3:::locked", "arn:aws:s3:::locked/*"]}]}
+EOF
+admin policy-add locked-rw "$WORK/locked-rw.json" > /dev/null || fail "policy-add locked-rw: $(cat "$WORK/admin.err")"
+admin user-add eve evekey evesecret12 locked-rw > /dev/null || fail "user-add eve"
+eve() { as evekey evesecret12 "$@"; }
+expect 200 "$(root -X PUT -H "x-amz-bucket-object-lock-enabled: true" "$EP/locked")" "create locked"
+until=$(date -u -d '+1 day' +%Y-%m-%dT%H:%M:%SZ)
+V=$(curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -T "$WORK/body" \
+  -H "x-amz-object-lock-mode: GOVERNANCE" -H "x-amz-object-lock-retain-until-date: $until" "$EP/locked/held" | tr -d '\r' | sed -n 's/^x-amz-version-id: //Ip')
+[ -n "$V" ] || fail "no version id for locked/held"
+expect 200 "$(eve -T "$WORK/body" "$EP/locked/plain")" "eve PUT"
+expect 403 "$(eve -T "$WORK/body" -H "x-amz-tagging: a=b" "$EP/locked/tagged")" "eve PUT with tags, without s3:PutObjectTagging"
+expect 403 "$(eve -T "$WORK/body" -H "x-amz-acl: public-read" "$EP/locked/public")" "eve PUT with an ACL, without s3:PutObjectAcl"
+expect 403 "$(eve -T "$WORK/body" -H "x-amz-object-lock-legal-hold: ON" "$EP/locked/hold")" "eve PUT with a legal hold"
+expect 403 "$(eve -X DELETE -H "x-amz-bypass-governance-retention: true" "$EP/locked/held?versionId=$V")" "eve bypasses governance"
+printf '<Delete><Object><Key>held</Key><VersionId>%s</VersionId></Object></Delete>' "$V" > "$WORK/del.xml"
+curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user evekey:evesecret12 -X POST -H "x-amz-bypass-governance-retention: true" \
+  --data-binary @"$WORK/del.xml" "$EP/locked?delete" | grep -q "<Code>AccessDenied</Code>" || fail "eve bypasses governance through DeleteObjects"
+expect 200 "$(root "$EP/locked/held?versionId=$V")" "held version after eve's tries"
+expect 400 "$(eve -X PUT -T "$WORK/body" "$EP/locked/plain?uploadId=x&partNumber=1&tagging")" "two subresources"
+expect 204 "$(root -X DELETE -H "x-amz-bypass-governance-retention: true" "$EP/locked/held?versionId=$V")" "root bypasses governance"
+echo "ok: ACLs, tags, object lock and governance bypass need their own permissions; two subresources are refused"
+
 admin policy-rm readwrite > /dev/null && fail "deleted a built-in policy"
 admin user-policies bob logs-read > /dev/null || fail "attach logs-read to bob"
 admin policy-rm logs-read > /dev/null && fail "deleted an attached policy"
