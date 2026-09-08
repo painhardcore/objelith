@@ -326,6 +326,11 @@ pub fn verify<'a>(
     if !signed.contains(&"host") {
         return Err(denied("The host header must be signed"));
     }
+    // As on AWS: whoever holds a presigned URL could otherwise add side effects under its
+    // signature, such as x-amz-copy-source or x-amz-acl.
+    if let Some(name) = headers.keys().map(|k| k.as_str()).find(|k| k.starts_with("x-amz-") && !signed.contains(k)) {
+        return Err(denied(&format!("There were headers present in the request which were not signed: {name}")));
+    }
 
     // Canonical request, see https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
     let raw_path: Vec<u8> = percent_decode_str(path).collect();
@@ -689,6 +694,8 @@ mod tests {
         assert!(matches!(verify(&creds(), "GET", "/test.txt", "", &HeaderMap::new(), T), Ok(None)), "no signature: anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", "AWSAccessKeyId=a&Signature=b&Expires=1", &HeaderMap::new(), T).is_err(), "expired SigV2, not anonymous");
         assert!(verify(&creds(), "GET", "/test.txt", q, &h, T + 86401).is_err());
+        let added = headers(&[("host", "examplebucket.s3.amazonaws.com"), ("x-amz-copy-source", "/private/secret")]);
+        assert!(verify(&creds(), "GET", "/test.txt", q, &added, T + 10).is_err_and(|e| e.code == "AccessDenied"));
     }
 
     /// The examples of https://docs.aws.amazon.com/AmazonS3/latest/userguide/RESTAuthentication.html
