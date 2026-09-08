@@ -2,7 +2,8 @@
 # The admin API through `objelith admin`: users with IAM policies get exactly what the policies
 # allow, users without keep their own buckets, built-in and attached policies can't be deleted,
 # quotas refuse writes past them and usage follows writes and deletes. Everything survives a
-# restart; a deleted user's keys stop working.
+# restart; a deleted user's keys stop working. The console has a port of its own, where
+# objects are sandboxed.
 #   scripts/admin-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -10,6 +11,7 @@ PORT=${PORT:-9700}; EP=http://127.0.0.1:$PORT
 WORK=$(mktemp -d); SERVER=
 trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
 export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ENDPOINT=$EP
+CONSOLE=http://127.0.0.1:$((PORT + 1)); export OBJELITH_CONSOLE_LISTEN=127.0.0.1:$((PORT + 1))
 fail() { echo "FAIL: $*"; tail -5 "$WORK/server.log"; exit 1; }
 as() { local ak=$1 sk=$2; shift 2; curl -sS -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$ak:$sk" "$@"; }
 root() { as rootkey rootsecret123 "$@"; }
@@ -89,6 +91,15 @@ grep -q DeleteConflict "$WORK/admin.err" || fail "no DeleteConflict: $(cat "$WOR
 admin user-rm carol > /dev/null && fail "deleted a user from the users file"
 grep -q Conflict "$WORK/admin.err" || fail "carol's deletion was refused for the wrong reason: $(cat "$WORK/admin.err")"
 echo "ok: built-in, attached and startup entries are protected"
+
+printf '<script>alert(1)</script>' > "$WORK/page.html"
+expect 200 "$(root -T "$WORK/page.html" -H "content-type: text/html" "$EP/logs/page.html")" "PUT an HTML object"
+expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$CONSOLE/_console/")" "console page on the console port"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$EP/_console/")" = 200 ] && fail "the S3 port serves the console"
+headers() { curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$1" | tr -d '\r'; }
+headers "$CONSOLE/logs/page.html" | grep -qix "content-security-policy: sandbox" || fail "an object on the console port is not sandboxed"
+headers "$EP/logs/page.html" | grep -qi "content-security-policy" && fail "an object on the S3 port is sandboxed"
+echo "ok: the console has a port of its own, where objects are sandboxed"
 
 admin quota data 1000000 > /dev/null || fail "quota: $(cat "$WORK/admin.err")"
 # Clients send Expect: 100-continue, as AWS SDKs do, to learn of the refusal before sending the body.

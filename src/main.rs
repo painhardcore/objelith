@@ -90,6 +90,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let pools: Vec<String> = disks.pools.iter().map(|p| format!("{} disks ({} data + {} parity shards)", p.len, p.data, p.parity)).collect();
     eprintln!("objelith: serving {} on {scheme}://{listen}", pools.join(", "));
+    if let Ok(addr) = std::env::var("OBJELITH_CONSOLE_LISTEN") {
+        let addr: SocketAddr = addr.parse().map_err(|e| format!("OBJELITH_CONSOLE_LISTEN: {e}"))?;
+        let console = TcpListener::bind(addr).await.map_err(|e| format!("OBJELITH_CONSOLE_LISTEN {addr}: {e}"))?;
+        eprintln!("objelith: web console on {scheme}://{addr}/");
+        tokio::spawn(accept(console, tls.clone(), state.clone(), node.clone(), true));
+    }
+    accept(listener, tls, state, node, false).await;
+    Ok(())
+}
+
+async fn accept(listener: TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, state: Arc<s3::State>, node: Arc<cluster::Node>, console: bool) {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(conn) => conn,
@@ -104,10 +115,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let (state, node, tls) = (state.clone(), node.clone(), tls.clone());
         tokio::spawn(async move {
             match tls {
-                None => serve(stream, peer, state, node).await,
+                None => serve(stream, peer, state, node, console).await,
                 // No handshake timeout; a client that stalls mid-handshake holds a task until it disconnects.
                 Some(tls) => match tls.accept(stream).await {
-                    Ok(stream) => serve(stream, peer, state, node).await,
+                    Ok(stream) => serve(stream, peer, state, node, console).await,
                     Err(e) => eprintln!("objelith: TLS handshake with {peer}: {e}"),
                 },
             }
@@ -115,17 +126,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>) {
+/// Serves one connection. The console's port serves the console's page, which keeps the user's
+/// keys, and the S3 API it calls, on an origin of its own: whatever else it answers is
+/// sandboxed, so an object's HTML that opens there runs in an origin of its own instead.
+async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>, console: bool) {
     let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let (state, node) = (state.clone(), node.clone());
         async move {
-            // The nodes' own endpoint; `_node` is not a valid bucket name, so it shadows none.
-            if req.uri().path().starts_with("/_node/") {
+            if console {
+                if let Some(res) = console::serve(req.uri().path()) {
+                    return Ok(res);
+                }
+            } else if req.uri().path().starts_with("/_node/") {
+                // The nodes' own endpoint; `_node` is not a valid bucket name, so it shadows none.
                 return Ok(cluster::handle(&node, req).await);
             }
             // For aws:SourceIp in bucket policies.
             req.extensions_mut().insert(peer);
-            s3::handle(state, req).await
+            let mut res = s3::handle(state, req).await?;
+            if console {
+                let h = res.headers_mut();
+                h.insert(hyper::header::CONTENT_SECURITY_POLICY, hyper::header::HeaderValue::from_static("sandbox"));
+                h.insert(hyper::header::X_CONTENT_TYPE_OPTIONS, hyper::header::HeaderValue::from_static("nosniff"));
+            }
+            Ok::<_, std::convert::Infallible>(res)
         }
     });
     let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(io), svc);

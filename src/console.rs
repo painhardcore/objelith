@@ -1,6 +1,7 @@
-//! The web console: one page and its scripts under `/_console/`, embedded in the binary. The files
-//! hold no secrets, so they are served to anyone; the page signs its own requests with keys the
-//! user types in, which never leave the browser tab.
+//! The web console: one page and its scripts under `/_console/` on the console's own port
+//! (`OBJELITH_CONSOLE_LISTEN`), embedded in the binary. The files hold no secrets, so they are
+//! served to anyone; the page signs its own requests with keys the user types in, which never
+//! leave the browser tab. Objects open on the S3 port's origin, which holds no keys.
 
 use hyper::{Response, StatusCode, header};
 

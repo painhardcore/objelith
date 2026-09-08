@@ -461,9 +461,6 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     if req.uri().path() == "/_metrics" {
         return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
     }
-    if let Some(res) = crate::console::serve(req.uri().path()) {
-        return Ok(res);
-    }
     let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
