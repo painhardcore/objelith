@@ -760,7 +760,9 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
                 return Err(S3Error::access_denied());
             }
             let (b, k, v) = copy_source(&h)?;
-            authorize(st, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &Query(Vec::new())).await?;
+            // The version the copy reads, whose ACL and tags decide.
+            let source = Query(v.map(|v| ("versionId".to_owned(), version_ref_id(v))).into_iter().collect());
+            authorize(st, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
         }
     }
     if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)

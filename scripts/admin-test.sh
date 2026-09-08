@@ -84,6 +84,15 @@ expect 400 "$(eve -X PUT -T "$WORK/body" "$EP/locked/plain?uploadId=x&partNumber
 expect 204 "$(root -X DELETE -H "x-amz-bypass-governance-retention: true" "$EP/locked/held?versionId=$V")" "root bypasses governance"
 echo "ok: ACLs, tags, object lock and governance bypass need their own permissions; two subresources are refused"
 
+# A copy is authorized against the source version it reads, not the latest one.
+expect 200 "$(root -X PUT "$EP/vers")" "create vers"
+expect 200 "$(root -X PUT --data '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>' "$EP/vers?versioning")" "enable versioning"
+OLD=$(curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -T "$WORK/body" "$EP/vers/doc" | tr -d '\r' | sed -n 's/^x-amz-version-id: //Ip')
+expect 200 "$(root -T "$WORK/body" -H "x-amz-acl: public-read" "$EP/vers/doc")" "PUT a public latest version"
+expect 200 "$(bob -X PUT -H "x-amz-copy-source: /vers/doc" "$EP/bobs/latest")" "bob copies the public latest version"
+expect 403 "$(bob -X PUT -H "x-amz-copy-source: /vers/doc?versionId=$OLD" "$EP/bobs/old")" "bob copies the private older version"
+echo "ok: a copy needs read access to the source version it copies"
+
 admin policy-rm readwrite > /dev/null && fail "deleted a built-in policy"
 admin user-policies bob logs-read > /dev/null || fail "attach logs-read to bob"
 admin policy-rm logs-read > /dev/null && fail "deleted an attached policy"
