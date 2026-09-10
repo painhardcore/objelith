@@ -93,6 +93,13 @@ expect 200 "$(bob -X PUT -H "x-amz-copy-source: /vers/doc" "$EP/bobs/latest")" "
 expect 403 "$(bob -X PUT -H "x-amz-copy-source: /vers/doc?versionId=$OLD" "$EP/bobs/old")" "bob copies the private older version"
 echo "ok: a copy needs read access to the source version it copies"
 
+expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$EP/vers/doc")" "anonymous GET of a public object"
+expect 400 "$(curl -s -o /dev/null -w '%{http_code}' "$EP/vers/doc?response-content-type=text/html")" "anonymous response override"
+H=$(curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$EP/vers/doc?response-set-cookie=a%3Db&response-content-type=text/plain" | tr -d '\r')
+grep -qi "^set-cookie" <<< "$H" && fail "response-set-cookie set a header"
+grep -qix "content-type: text/plain" <<< "$H" || fail "response-content-type did not apply"
+echo "ok: only signed requests override response headers, and only the six S3 allows"
+
 admin policy-rm readwrite > /dev/null && fail "deleted a built-in policy"
 admin user-policies bob logs-read > /dev/null || fail "attach logs-read to bob"
 admin policy-rm logs-read > /dev/null && fail "deleted an attached policy"

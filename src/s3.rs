@@ -1013,6 +1013,9 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         }
         Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload, "s3:ObjectCreated:Put", &origin).await,
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
+            if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
+                return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
+            }
             get_object(st, bucket, key, &h, &q, method == Method::HEAD).await
         }
         Method::DELETE if q.has("uploadId") => {
@@ -2347,8 +2350,11 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     res = with_sse(res, meta.sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     // `headers_mut` is None if a stored header was invalid; `body` below reports that.
     if let Some(headers) = res.headers_mut() {
-        for (k, v) in q.0.iter().filter(|(k, _)| k.starts_with("response-")) {
-            let name = header::HeaderName::from_bytes(&k.as_bytes()["response-".len()..]).map_err(|_| S3Error::invalid_argument("Invalid response header override"))?;
+        // The headers S3 lets a signed request override; other response-* parameters are ignored.
+        const OVERRIDES: &[&str] = &["cache-control", "content-disposition", "content-encoding", "content-language", "content-type", "expires"];
+        for (k, v) in &q.0 {
+            let Some(name) = OVERRIDES.iter().find(|o| k.strip_prefix("response-") == Some(**o)) else { continue };
+            let name = header::HeaderName::from_static(name);
             let value = header::HeaderValue::from_str(v).map_err(|_| S3Error::invalid_argument("Invalid response header override"))?;
             headers.insert(name, value);
         }
