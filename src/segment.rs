@@ -73,8 +73,10 @@ pub struct Record {
     pub op: Vec<u8>,
 }
 
-/// Calls `f` for each record from byte `from` on, in order, stopping at the end or at a torn or
-/// corrupt record.
+/// Calls `f` for each record from byte `from` on, in order, stopping at the end or at a torn
+/// tail: a record cut short by a crash. A writer never appends to a segment it did not create,
+/// so a torn record is the file's last; a bad record with a whole one after it is corruption,
+/// and an error.
 pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record) -> Result<(), E>) -> Result<(), E> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(from))?;
@@ -88,7 +90,7 @@ pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record
         }
         let int = |a: usize, b: usize| h[a..b].iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x));
         if int(0, 4) != u64::from(MAGIC) {
-            return Ok(());
+            return torn(path, offset);
         }
         let (crc, version, body_len, op_len) = (int(4, 8) as u32, int(8, 16), int(16, 20) as usize, int(20, 24) as usize);
         let (bucket_len, key_len) = (int(24, 26) as usize, int(26, 28) as usize);
@@ -101,16 +103,42 @@ pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record
         check.update(&h[8..]);
         check.update(&rest);
         if check.value() != crc {
-            return Ok(());
+            return torn(path, offset);
         }
         let op = rest.split_off(bucket_len + key_len + body_len);
         let body = rest.split_off(bucket_len + key_len);
         let key = rest.split_off(bucket_len);
-        let (Ok(bucket), Ok(key)) = (String::from_utf8(rest), String::from_utf8(key)) else { return Ok(()) };
+        let (Ok(bucket), Ok(key)) = (String::from_utf8(rest), String::from_utf8(key)) else { return torn(path, offset) };
         let len = record_len(&bucket, &key, body.len() as u64) + op.len() as u64;
         f(Record { offset, bucket, key, version, body, op })?;
         offset += len;
     }
+}
+
+/// Ends a scan at the bad record at `offset` if it is a torn tail, with no whole record after it.
+fn torn<E: From<io::Error>>(path: &Path, offset: u64) -> Result<(), E> {
+    let mut rest = Vec::new();
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset + 1))?;
+    file.read_to_end(&mut rest)?;
+    if (0..rest.len()).any(|i| whole_record_at(&rest[i..])) {
+        let msg = format!("{}: the record at byte {offset} is corrupt, and whole records follow it", path.display());
+        return Err(io::Error::new(ErrorKind::InvalidData, msg).into());
+    }
+    Ok(())
+}
+
+fn whole_record_at(b: &[u8]) -> bool {
+    let Some(h) = b.get(..HEADER as usize) else { return false };
+    let int = |a: usize, z: usize| h[a..z].iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x)) as usize;
+    if int(0, 4) != MAGIC as usize {
+        return false;
+    }
+    let Some(rest) = b.get(HEADER as usize..HEADER as usize + int(16, 20) + int(20, 24) + int(24, 26) + int(26, 28)) else { return false };
+    let mut check = Crc32c::new();
+    check.update(&h[8..]);
+    check.update(rest);
+    check.value() == int(4, 8) as u32
 }
 
 pub struct Segments {
@@ -248,22 +276,28 @@ mod tests {
         // A torn tail (crash mid-append) ends the scan without an error.
         let torn = encode("b", "k3", 0, b"lost", b"");
         segs.files.read().unwrap()[&locs[0].seg].write_all_at(&torn[..30], w.len).unwrap();
-        let seen = |from| {
+        let scanned = |from| {
             let mut seen = Vec::new();
             scan::<io::Error>(&segs.path(locs[0].seg), from, |r| {
                 seen.push((r.offset, r.key, r.version, r.body, r.op));
                 Ok(())
             })
-            .unwrap();
-            seen
+            .map(|()| seen)
         };
+        let seen = |from| scanned(from).unwrap();
+        let first = (0, "k1".into(), 0, b"hello".to_vec(), b"op1".to_vec());
         let second = (locs[1].offset, "key/2".into(), 7, vec![], vec![]);
-        assert_eq!(seen(0), [(0, "k1".into(), 0, b"hello".to_vec(), b"op1".to_vec()), second.clone()]);
+        assert_eq!(seen(0), [first.clone(), second.clone()]);
         assert_eq!(seen(locs[1].offset), [second], "scan resumes at a record boundary");
 
-        // A flipped byte fails the record's CRC and ends the scan there.
-        segs.files.read().unwrap()[&locs[0].seg].write_all_at(b"X", 30).unwrap();
-        assert!(seen(0).is_empty());
+        // A flipped byte in the last whole record makes it part of the torn tail.
+        let file = segs.files.read().unwrap()[&locs[0].seg].clone();
+        file.write_all_at(b"X", locs[1].offset + 9).unwrap();
+        assert_eq!(seen(0), [first]);
+        // One in a record with a whole one after it is corruption: an error, not an end.
+        file.write_all_at(&b, locs[1].offset).unwrap();
+        file.write_all_at(b"X", 30).unwrap();
+        assert_eq!(scanned(0).unwrap_err().kind(), ErrorKind::InvalidData);
         fs::remove_dir_all(dir).unwrap();
     }
 }

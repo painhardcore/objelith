@@ -736,20 +736,23 @@ impl Log {
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("log"))?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
+        // An entry whose length and checksum hold, from the start of `b`.
+        let whole = |b: &[u8]| -> Option<(Entry, usize)> {
+            let len = u32::from_le_bytes(b.get(..4)?.try_into().expect("4 bytes")) as usize;
+            let body = b.get(8..8 + len)?;
+            (crc(body) == u32::from_le_bytes(b[4..8].try_into().expect("4 bytes"))).then_some(())?;
+            Some((postcard::from_bytes::<Entry>(body).ok()?, 8 + len))
+        };
         let (mut entries, mut starts, mut at) = (Vec::<Entry>::new(), Vec::new(), 0);
-        while let Some(head) = buf.get(at..at + 8) {
-            let len = u32::from_le_bytes(head[..4].try_into().expect("4 bytes")) as usize;
-            let Some(body) = buf.get(at + 8..at + 8 + len) else { break };
-            if crc(body) != u32::from_le_bytes(head[4..].try_into().expect("4 bytes")) {
-                break;
-            }
-            let Ok(e) = postcard::from_bytes::<Entry>(body) else { break };
-            if entries.last().is_some_and(|l| l.index + 1 != e.index) {
-                break;
-            }
+        while let Some((e, len)) = whole(&buf[at..]).filter(|(e, _)| entries.last().is_none_or(|l| l.index + 1 == e.index)) {
             starts.push(at as u64);
             entries.push(e);
-            at += 8 + len;
+            at += len;
+        }
+        // Appends go to the end, so a crash cuts only the tail short. A bad entry with a whole
+        // one after it is corruption: dropping what follows would lose acknowledged entries.
+        if (at + 1..buf.len()).any(|i| whole(&buf[i..]).is_some()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}/log: the entry at byte {at} is corrupt, and whole entries follow it", dir.display())));
         }
         if at < buf.len() {
             eprintln!("objelith: {}/log: dropping {} bytes of torn or corrupt tail", dir.display(), buf.len() - at);
@@ -846,6 +849,11 @@ mod tests {
         f.write_all(&[9, 0, 0, 0, 1]).unwrap();
         let (_, _, entries) = Log::open(&dir).unwrap();
         assert_eq!(entries, vec![e(3, 2), e(4, 2), e(5, 2)]);
+        // A flipped byte before whole entries is corruption, and the log stays as it was.
+        let len = fs::metadata(dir.join("log")).unwrap().len();
+        std::os::unix::fs::FileExt::write_all_at(&OpenOptions::new().write(true).open(dir.join("log")).unwrap(), b"X", 20).unwrap();
+        assert_eq!(Log::open(&dir).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), len);
         fs::remove_dir_all(dir).unwrap();
     }
 
