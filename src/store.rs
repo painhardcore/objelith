@@ -1135,7 +1135,9 @@ impl Store {
     }
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<(), S3Error> {
-        self.run(Op::DeleteBucket { bucket: bucket.to_owned() }, None).await.map(drop)
+        let garbage = self.run(Op::DeleteBucket { bucket: bucket.to_owned() }, None).await?.garbage();
+        self.remove_blobs(&garbage);
+        Ok(())
     }
 
     pub async fn update_bucket(&self, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
@@ -1667,7 +1669,7 @@ impl Outcome {
 fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error> {
     Ok(match op {
         Op::CreateBucket { bucket, created, object_lock, owner, acl } => create_bucket(tx, &bucket, created, object_lock, owner, acl).map(|()| Outcome::Done)?,
-        Op::DeleteBucket { bucket } => delete_bucket(tx, &bucket).map(|()| Outcome::Done)?,
+        Op::DeleteBucket { bucket } => Outcome::Garbage(delete_bucket(tx, &bucket)?),
         Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
         Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
         Op::Put { bucket, key, mut meta, expect } => {
@@ -1996,7 +1998,10 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
     Ok(())
 }
 
-fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
+/// Removes `bucket`, which must hold no objects, and aborts its multipart uploads, so none
+/// lives on in a bucket of the same name; returns the blobs of their parts.
+// Scans every upload; index them by bucket if there are many.
+fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<Vec<Blob>, S3Error> {
     require_bucket(tx, bucket)?;
     let objs = tx.open_table(OBJECTS)?;
     if let Some(e) = objs.range((bucket, "")..)?.next()
@@ -2004,10 +2009,23 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<(), S3Error> {
     {
         return Err(S3Error::bucket_not_empty());
     }
+    let mut uploads = Vec::new();
+    for e in tx.open_table(UPLOADS)?.iter()? {
+        let (id, up) = e?;
+        if decode::<Upload>(up.value())?.bucket == bucket {
+            uploads.push(id.value().to_owned());
+        }
+    }
+    let mut garbage = Vec::new();
+    for id in uploads {
+        let parts = parts(tx, &id)?;
+        remove_upload(tx, &id, parts.keys().copied())?;
+        garbage.extend(parts.into_values().map(|p| p.blob));
+    }
     tx.open_table(BUCKETS)?.remove(bucket)?;
     tx.open_table(USAGE)?.remove(bucket)?;
     tx.open_table(WEBSITES)?.remove(bucket)?;
-    Ok(())
+    Ok(garbage)
 }
 
 fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
@@ -2180,7 +2198,11 @@ fn seq_of(v: VersionRef) -> u64 {
 }
 
 fn create_upload(tx: &WriteTransaction, id: &str, up: &Upload) -> Result<(), S3Error> {
-    require_bucket(tx, &up.bucket)?;
+    let b = require_bucket(tx, &up.bucket)?;
+    // Refused now, as a put is, rather than at completion.
+    if (up.retention.is_some() || up.legal_hold) && !b.object_lock {
+        return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
+    }
     tx.open_table(UPLOADS)?.insert(id, encode(up)?.as_slice())?;
     Ok(())
 }
@@ -2287,9 +2309,11 @@ fn complete_upload(
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
     let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(seq, up.headers) };
+    // The object first: an op that fails leaves what it wrote before, so a put that failed
+    // after the upload went would lose it.
+    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
-    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
     garbage.extend(replaced);
     Ok(Completed { etag, garbage, version_id, checksum, sse: mode })
 }
@@ -2516,6 +2540,9 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. });
+        // An op that fails with a client error keeps what it wrote before failing, as the batch
+        // commits: ops check everything before they write. (redb has no savepoint to roll one
+        // op back to once a table is open.)
         let result = apply_op(&tx, op, loc);
         if let Err(e) = &result
             && e.is_internal()
@@ -2637,6 +2664,22 @@ mod tests {
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
         Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploads_end_with_their_bucket_and_refuse_object_lock_without_it() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        let upload = |legal_hold| Upload { bucket: "b".into(), key: "k".into(), headers: vec![], tags: vec![], retention: None, legal_hold, created: 0, checksum: None, sse: None, acl: None };
+        assert_eq!(store.create_upload(upload(true)).await.unwrap_err().code, "InvalidRequest");
+        let id = store.create_upload(upload(false)).await.unwrap();
+        let part = Part { blob: Blob { id: 9, len: 5, stored: 5, compressed: false }, md5: [0; 16], mtime: 0, checksum: None };
+        store.put_part(&id, "b", "k", 1, part).await.unwrap();
+        store.delete_bucket("b").await.unwrap();
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
+        assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
