@@ -814,9 +814,16 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q, &owner).await,
             Method::POST if q.has("delete") => {
                 let meta = st.store.bucket(&bucket)?;
+                if h.get("x-amz-expected-bucket-owner").is_some_and(|want| want.as_bytes() != meta.owner.as_bytes()) {
+                    return Err(S3Error::access_denied());
+                }
                 let identity = who.and_then(|u| users.identity(u));
-                let allowed = |action: &'static str, key: &str| verdict(Some(&meta), &request(action, &bucket, key), identity.as_deref()) == Verdict::Allow;
-                delete_objects(st, &bucket, &meta, &h, payload, allowed, &origin).await
+                // As for one key: a policy on the objects' tags reads each key's tags.
+                let uses_tags = meta.policy.as_ref().is_some_and(Policy::uses_object_tags) || identity.iter().flatten().any(|p| p.uses_object_tags());
+                let allowed = |action: &'static str, key: &str, tags: Option<&[(String, String)]>| {
+                    verdict(Some(&meta), &policy::Request { tags, ..request(action, &bucket, key) }, identity.as_deref()) == Verdict::Allow
+                };
+                delete_objects(st, &bucket, &meta, &h, payload, allowed, uses_tags, &origin).await
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
             Method::GET if q.has("lifecycle") => {
@@ -1385,10 +1392,23 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     xml(x)
 }
 
-/// `allowed(action, key)`: whether the caller may take the IAM action on the key.
-async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap, mut payload: Payload, allowed: impl Fn(&'static str, &str) -> bool, origin: &Origin) -> Result<Response<Body>, S3Error> {
+/// `allowed(action, key, tags)`: whether the caller may take the IAM action on the key, whose
+/// version to delete has `tags`, read only if `uses_tags`.
+#[allow(clippy::too_many_arguments)]
+async fn delete_objects(
+    st: &State,
+    bucket: &str,
+    bm: &BucketMeta,
+    h: &HeaderMap,
+    mut payload: Payload,
+    allowed: impl Fn(&'static str, &str, Option<&[(String, String)]>) -> bool,
+    uses_tags: bool,
+    origin: &Origin,
+) -> Result<Response<Body>, S3Error> {
     let bypass = bypass_governance(h);
-    let body = String::from_utf8(payload.read_all(2 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
+    let body = payload.read_all(2 << 20).await?;
+    check_md5(content_md5(h)?, Md5::digest(&body).into())?;
+    let body = String::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
     let objects = xml_tags(&body, "Object");
     if objects.is_empty() || objects.len() > 1000 {
@@ -1410,7 +1430,14 @@ async fn delete_objects(st: &State, bucket: &str, bm: &BucketMeta, h: &HeaderMap
             ..Expect::default()
         };
         let action = if version.is_some() { "s3:DeleteObjectVersion" } else { "s3:DeleteObject" };
-        if !allowed(action, &key) || (bypass && !allowed("s3:BypassGovernanceRetention", &key)) {
+        let tags = match uses_tags {
+            true => {
+                let (b, k) = (bucket.to_owned(), key.clone());
+                db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags))).await?
+            }
+            false => None,
+        };
+        if !allowed(action, &key, tags.as_deref()) || (bypass && !allowed("s3:BypassGovernanceRetention", &key, tags.as_deref())) {
             denied.push((Err(S3Error::access_denied()), key, version));
             continue;
         }

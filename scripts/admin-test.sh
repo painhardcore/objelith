@@ -100,6 +100,23 @@ grep -qi "^set-cookie" <<< "$H" && fail "response-set-cookie set a header"
 grep -qix "content-type: text/plain" <<< "$H" || fail "response-content-type did not apply"
 echo "ok: only signed requests override response headers, and only the six S3 allows"
 
+cat > "$WORK/protect.json" <<'EOF'
+{"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::guarded/*", "Condition": {"StringEquals": {"s3:ExistingObjectTag/protected": "true"}}}]}
+EOF
+admin policy-add protect "$WORK/protect.json" > /dev/null || fail "policy-add protect: $(cat "$WORK/admin.err")"
+admin user-policies alice readwrite protect > /dev/null || fail "user-policies alice: $(cat "$WORK/admin.err")"
+expect 200 "$(root -X PUT "$EP/guarded")" "create guarded"
+expect 200 "$(root -T "$WORK/body" -H "x-amz-tagging: protected=true" "$EP/guarded/keep")" "PUT a protected object"
+expect 403 "$(alice -X DELETE "$EP/guarded/keep")" "alice deletes a protected object"
+printf '<Delete><Object><Key>keep</Key></Object></Delete>' > "$WORK/del-keep.xml"
+md5=$(openssl md5 -binary "$WORK/del-keep.xml" | base64)
+curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 -X POST -H "content-md5: $md5" \
+  --data-binary @"$WORK/del-keep.xml" "$EP/guarded?delete" | grep -q "<Code>AccessDenied</Code>" || fail "alice deletes a protected object through DeleteObjects"
+expect 200 "$(root "$EP/guarded/keep")" "the protected object after alice's tries"
+expect 400 "$(alice -X POST -H "content-md5: AAAAAAAAAAAAAAAAAAAAAA==" --data-binary @"$WORK/del-keep.xml" "$EP/guarded?delete")" "DeleteObjects with a wrong Content-MD5"
+admin user-policies alice readwrite > /dev/null || fail "user-policies alice back"
+echo "ok: DeleteObjects honors tag conditions per key and checks Content-MD5"
+
 admin policy-rm readwrite > /dev/null && fail "deleted a built-in policy"
 admin user-policies bob logs-read > /dev/null || fail "attach logs-read to bob"
 admin policy-rm logs-read > /dev/null && fail "deleted an attached policy"
