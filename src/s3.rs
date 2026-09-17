@@ -1037,7 +1037,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             let target = store::DeleteTarget { key: key.clone(), version, seq, expect, bypass_governance: bypass_governance(&h) };
             let deleted = st.store.delete(&bucket, vec![target]).await?.pop().expect("one result per target")?;
             if let Some(m) = &meta {
-                notify(st, &bucket, m, &origin, &[deleted_event(&key, &deleted, seq)]).await?;
+                notify(st, &bucket, m, &origin, &[deleted_event(&key, version.is_some(), &deleted, seq)]).await?;
             }
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
@@ -1447,7 +1447,7 @@ async fn delete_objects(
     // internal error fails the whole request.
     let names: Vec<(String, Option<VersionRef>, u64)> = targets.iter().map(|t| (t.key.clone(), t.version, t.seq)).collect();
     let done = if targets.is_empty() { Vec::new() } else { st.store.delete(bucket, targets).await? };
-    let events: Vec<Event> = done.iter().zip(&names).filter_map(|(r, (key, _, seq))| Some(deleted_event(key, r.as_ref().ok()?, *seq))).collect();
+    let events: Vec<Event> = done.iter().zip(&names).filter_map(|(r, (key, version, seq))| Some(deleted_event(key, version.is_some(), r.as_ref().ok()?, *seq))).collect();
     notify(st, bucket, bm, origin, &events).await?;
     let names = names.into_iter().map(|(key, version, _)| (key, version));
     let results = denied.into_iter().chain(done.into_iter().zip(names).map(|(r, (key, version))| (r, key, version)));
@@ -2040,8 +2040,8 @@ async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, even
 
 /// The event for a delete of `key`, of one version if `versioned`. Removing a delete marker
 /// is a Delete, as on S3: it creates none, and replication must not delete the key for it.
-fn deleted_event<'a>(key: &'a str, d: &'a store::Deleted, seq: u64) -> Event<'a> {
-    let name = if d.delete_marker { "s3:ObjectRemoved:DeleteMarkerCreated" } else { "s3:ObjectRemoved:Delete" };
+fn deleted_event<'a>(key: &'a str, versioned: bool, d: &'a store::Deleted, seq: u64) -> Event<'a> {
+    let name = if d.delete_marker && !versioned { "s3:ObjectRemoved:DeleteMarkerCreated" } else { "s3:ObjectRemoved:Delete" };
     Event { name, key, created: None, version_id: d.version_id.as_deref(), seq }
 }
 

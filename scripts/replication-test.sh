@@ -60,6 +60,18 @@ for _ in $(seq 100); do dst -o /dev/null "$DST/dst/large" 2>/dev/null || break; 
 dst -o /dev/null "$DST/dst/large" 2>/dev/null && fail "delete marker not replicated"
 echo "ok: delete marker replicated"
 
+# Removing a delete marker version is no delete: the remote keeps the key.
+src -T "$WORK/small" "$EP/bkt/undo" > /dev/null || fail "PUT undo"
+arrived undo "$WORK/small"
+M=$(src -X DELETE -D - -o /dev/null "$EP/bkt/undo" | tr -d '\r' | sed -n 's/^x-amz-version-id: //Ip')
+[ -n "$M" ] || fail "no version id for the delete marker"
+src -T "$WORK/large" "$EP/bkt/undo" > /dev/null || fail "PUT undo again"
+arrived undo "$WORK/large"
+src -X DELETE "$EP/bkt/undo?versionId=$M" > /dev/null || fail "DELETE the delete marker version"
+sleep 2
+dst -o "$WORK/got" "$DST/dst/undo" 2>/dev/null && cmp -s "$WORK/got" "$WORK/large" || fail "removing a delete marker version deleted the key on the remote"
+echo "ok: removing a delete marker version is not replicated as a delete"
+
 kill -9 "$REMOTE"; wait "$REMOTE" 2>/dev/null
 for i in $(seq 20); do src -T "$WORK/small" "$EP/bkt/later/$i" > /dev/null || fail "PUT later/$i with the remote down"; done
 kill -9 "$SERVER"; wait "$SERVER" 2>/dev/null
