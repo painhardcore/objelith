@@ -68,13 +68,19 @@ impl Metrics {
         counter(&mut out, "scrubs_total", "Completed scrubs.", &self.scrubs);
         counter(&mut out, "requests_throttled_total", "S3 requests answered 503 SlowDown by the OBJELITH_MAX_REQUESTS limit.", &crate::s3::THROTTLED);
         counter(&mut out, "audit_dropped_total", "Audit records dropped because the audit webhook fell 10,000 records behind.", &crate::audit::DROPPED);
-        let mut last = "";
-        for (name, help, labels, value) in gauges {
-            if *name != last {
-                let _ = write!(out, "# HELP objelith_{name} {help}\n# TYPE objelith_{name} gauge\n");
-                last = name;
+        // A family's samples go together under one HELP and TYPE, or Prometheus refuses the
+        // page; the gauges interleave families, as each pool's shards and each bucket's usage do.
+        let mut families: Vec<(&str, &str)> = Vec::new();
+        for (name, help, ..) in gauges {
+            if !families.iter().any(|(n, _)| n == name) {
+                families.push((name, help));
             }
-            let _ = writeln!(out, "objelith_{name}{labels} {value}");
+        }
+        for (family, help) in families {
+            let _ = write!(out, "# HELP objelith_{family} {help}\n# TYPE objelith_{family} gauge\n");
+            for (_, _, labels, value) in gauges.iter().filter(|g| g.0 == family) {
+                let _ = writeln!(out, "objelith_{family}{labels} {value}");
+            }
         }
         let all = self.requests.lock().expect("metrics lock");
         out += "# HELP objelith_requests_total S3 requests by API, method and status code.\n# TYPE objelith_requests_total counter\n";
@@ -124,5 +130,14 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
+    }
+
+    #[test]
+    fn keeps_each_gauge_family_together() {
+        let g = |name, bucket: &str| (name, "Help.", format!("{{bucket=\"{bucket}\"}}"), 1.0);
+        let text = Metrics::default().render(&[g("bucket_bytes", "a"), g("bucket_objects", "a"), g("bucket_bytes", "b"), g("bucket_objects", "b")]);
+        assert_eq!(text.matches("# TYPE objelith_bucket_bytes gauge").count(), 1);
+        let bytes: Vec<_> = text.lines().skip_while(|l| !l.starts_with("# TYPE objelith_bucket_bytes")).skip(1).take(2).collect();
+        assert_eq!(bytes, [r#"objelith_bucket_bytes{bucket="a"} 1"#, r#"objelith_bucket_bytes{bucket="b"} 1"#]);
     }
 }
