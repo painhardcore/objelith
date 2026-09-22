@@ -1722,7 +1722,23 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             Outcome::Done
         }
         Op::PutUser { user } => {
-            tx.open_table(IAM_USERS)?.insert(user.id.as_str(), encode(&user)?.as_slice())?;
+            // Checked here, not only by the admin API, which checks against one node's users:
+            // two nodes, or a user racing the delete of its policy, must not store a set that
+            // no node can load.
+            let mut users = tx.open_table(IAM_USERS)?;
+            for e in users.iter()? {
+                let other: IamUser = decode(e?.1.value())?;
+                if other.id != user.id && other.access_key == user.access_key {
+                    return Err(S3Error::new(hyper::StatusCode::CONFLICT, "Conflict", format!("User {} has that access key", other.id)));
+                }
+            }
+            let policies = tx.open_table(IAM_POLICIES)?;
+            for p in &user.policies {
+                if !crate::policy::BUILTIN.iter().any(|(n, _)| n == p) && policies.get(p.as_str())?.is_none() {
+                    return Err(no_such_entity("policy", p));
+                }
+            }
+            users.insert(user.id.as_str(), encode(&user)?.as_slice())?;
             Outcome::Done
         }
         Op::DeleteUser { id } => {
@@ -2679,6 +2695,21 @@ mod tests {
         store.create_bucket("b", false, "o", None).await.unwrap();
         assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
         assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stored_users_keep_unique_keys_and_known_policies() {
+        let (dir, store) = temp_store();
+        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect() };
+        store.put_user(user("a", "key-a", &["readonly"])).await.unwrap();
+        store.put_user(user("a", "key-a", &[])).await.expect("a user keeps its own key");
+        assert_eq!(store.put_user(user("b", "key-a", &[])).await.unwrap_err().code, "Conflict");
+        assert!(store.put_user(user("b", "key-b", &["gone"])).await.is_err(), "stored a user with an unknown policy");
+        store.put_policy("mine", r#"{"Version":"2012-10-17","Statement":[]}"#).await.unwrap();
+        store.put_user(user("b", "key-b", &["mine"])).await.unwrap();
+        let (users, _) = store.iam().unwrap();
+        assert_eq!(users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

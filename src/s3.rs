@@ -60,6 +60,8 @@ pub struct State {
 
 impl State {
     /// The users, reloaded first if an admin change applied since, on this node or another.
+    /// If they can't be reloaded, only those from startup: users stored through the admin API
+    /// then get nothing rather than what an older set gave them, such as a deleted user's keys.
     pub fn users(&self) -> Arc<auth::Users> {
         let (generation, users) = self.users.read().expect("users lock poisoned").clone();
         if generation == self.store.iam_generation() {
@@ -68,8 +70,8 @@ impl State {
         match self.reload_users() {
             Ok(()) => self.users.read().expect("users lock poisoned").1.clone(),
             Err(e) => {
-                eprintln!("objelith: cannot reload users: {}", e.message);
-                users
+                eprintln!("objelith: cannot reload users, so serving only those from startup: {}", e.message);
+                Arc::new(users.with_stored(Vec::new(), Vec::new()).expect("startup users name only built-in policies"))
             }
         }
     }
