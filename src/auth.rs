@@ -27,6 +27,8 @@ const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495
 const MAX_SKEW_SECS: i64 = 15 * 60;
 const MAX_PRESIGN_SECS: i64 = 7 * 24 * 3600;
 const MAX_CHUNK: usize = 16 << 20;
+/// The most bytes of trailers after the final chunk: a checksum and a signature need ~200.
+const MAX_TRAILERS: usize = 16 << 10;
 
 #[derive(serde::Deserialize, Clone)]
 pub struct Credentials {
@@ -149,6 +151,7 @@ pub struct ChunkSigner {
     amz_date: String,
     scope: String,
     prev: String,
+    trailer: bool,
 }
 
 impl ChunkSigner {
@@ -165,6 +168,29 @@ impl ChunkSigner {
         self.prev = sig.to_owned();
         Ok(())
     }
+
+    /// Checks the `x-amz-trailer-signature` line of `trailers` against the other lines, chained
+    /// to the final chunk's signature.
+    fn verify_trailer(&self, trailers: &str) -> Result<(), S3Error> {
+        let (mut canonical, mut sig) = (String::new(), None);
+        for (name, value) in trailers.lines().filter(|l| !l.trim().is_empty()).map(|l| l.split_once(':').ok_or_else(malformed_trailer)).collect::<Result<Vec<_>, _>>()? {
+            let name = name.trim().to_ascii_lowercase();
+            match name.as_str() {
+                "x-amz-trailer-signature" => sig = Some(value.trim()),
+                _ => canonical += &format!("{name}:{}\n", value.trim()),
+            }
+        }
+        let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", self.amz_date, self.scope, self.prev, hex::encode(Sha256::digest(canonical)));
+        check_mac(&self.key, &sts, sig.ok_or_else(mismatch)?)
+    }
+}
+
+fn malformed_trailer() -> S3Error {
+    S3Error::new(
+        StatusCode::BAD_REQUEST,
+        "MalformedTrailerError",
+        "The request contained trailing data that was not well-formed or did not conform to our published schema.",
+    )
 }
 
 pub(crate) fn mismatch() -> S3Error {
@@ -359,13 +385,12 @@ pub fn verify<'a>(
 
     let mode = match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
-        // The -TRAILER variant's trailing checksum and trailer signature are not verified yet;
-        // every data chunk signature still is.
         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Mode::Chunked(ChunkSigner {
             key,
             amz_date: amz_date.to_owned(),
             scope,
             prev: signature.to_ascii_lowercase(),
+            trailer: payload_hash.ends_with("-TRAILER"),
         }),
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Mode::UnsignedTrailer,
         h => Mode::Sha256(
@@ -439,6 +464,8 @@ pub struct Payload {
     /// from the trailer (None until it arrives), or none at all.
     sum: Option<(Algo, Hasher)>,
     want: Option<String>,
+    /// Whether x-amz-trailer declared the checksum, which must then arrive in the trailers.
+    trailer: bool,
     computed: Option<Checksum>,
 }
 
@@ -473,6 +500,10 @@ impl Payload {
             (None, Some(t)) => (Some(Algo::ALL.into_iter().find(|a| a.header() == t).ok_or_else(|| invalid("Unsupported x-amz-trailer"))?), None),
             (None, None) => (header("x-amz-sdk-checksum-algorithm").map(|a| Algo::parse(a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
         };
+        let trailer = header("x-amz-trailer").is_some();
+        if trailer && !matches!(mode, Mode::Chunked(_) | Mode::UnsignedTrailer) {
+            return Err(invalid("x-amz-trailer needs an aws-chunked body"));
+        }
         Ok(Payload {
             body,
             sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
@@ -483,6 +514,7 @@ impl Payload {
             done: false,
             sum: algo.map(|a| (a, a.hasher())),
             want,
+            trailer,
             computed: None,
         })
     }
@@ -503,7 +535,7 @@ impl Payload {
     /// For requests whose x-amz-checksum-* header describes something other than the body:
     /// CompleteMultipartUpload names the whole object's checksum.
     pub fn ignore_checksum(&mut self) {
-        (self.sum, self.want) = (None, None);
+        (self.sum, self.want, self.trailer) = (None, None, false);
     }
 
     /// The verified additional checksum, once the body has been read to the end.
@@ -563,16 +595,27 @@ impl Payload {
                 }
                 self.done = true;
                 // Whatever follows the final chunk is trailers: `name:value` lines.
-                while let Some(frame) = self.body.frame().await {
+                while self.buf.len() <= MAX_TRAILERS
+                    && let Some(frame) = self.body.frame().await
+                {
                     if let Ok(data) = frame.map_err(|_| incomplete())?.into_data() {
                         self.buf.extend_from_slice(&data);
                     }
                 }
-                if let Some((algo, _)) = &self.sum
-                    && self.want.is_none()
+                if self.buf.len() > MAX_TRAILERS {
+                    return Err(malformed_trailer());
+                }
+                let trailers = std::str::from_utf8(&self.buf).map_err(|_| malformed_trailer())?;
+                if let Mode::Chunked(signer) = &self.mode
+                    && signer.trailer
                 {
-                    let trailers = std::str::from_utf8(&self.buf).map_err(|_| bad_chunk())?;
-                    self.want = trailers.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(algo.header())).map(|(_, v)| v.trim().to_owned()));
+                    signer.verify_trailer(trailers)?;
+                }
+                if self.trailer
+                    && let Some((algo, _)) = &self.sum
+                {
+                    let value = trailers.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(algo.header())).map(|(_, v)| v.trim().to_owned()));
+                    self.want = Some(value.ok_or_else(malformed_trailer)?);
                 }
                 if self.decoded_len.is_some_and(|n| n != self.decoded) {
                     return Err(incomplete());
@@ -748,5 +791,57 @@ mod tests {
         tampered[200] = b'b';
         let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap().unwrap().0;
         assert!(read(tampered, mode).await.is_err());
+    }
+
+    /// Bodies laid out as minio-go's StreamingReader writes them, with signed trailers.
+    #[tokio::test]
+    async fn streaming_put_with_trailers() {
+        let key = signing_key("secret", "20130524", "us-east-1");
+        let (amz_date, scope, seed) = ("20130524T000000Z", "20130524/us-east-1/s3/aws4_request", "aa".repeat(32));
+        let signer = || ChunkSigner { key, amz_date: amz_date.into(), scope: scope.into(), prev: seed.clone(), trailer: true };
+        let data = b"hello trailers";
+        let mut h = Algo::Crc32c.hasher();
+        h.update(data);
+        let crc = Checksum { algo: Algo::Crc32c, value: h.finalize(), parts: None }.encoded();
+        let body = |trailers: &str, signed: &str| {
+            let mut prev = seed.clone();
+            let mut out = Vec::new();
+            for chunk in [&data[..], b""] {
+                let sts = format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev}\n{EMPTY_SHA256}\n{}", hex::encode(Sha256::digest(chunk)));
+                prev = hex::encode(hmac(&key, sts.as_bytes()));
+                out.extend(format!("{:x};chunk-signature={prev}\r\n", chunk.len()).bytes());
+                out.extend(chunk);
+                if !chunk.is_empty() {
+                    out.extend(b"\r\n");
+                }
+            }
+            let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{prev}\n{}", hex::encode(Sha256::digest(signed)));
+            out.extend(format!("{trailers}\r\nx-amz-trailer-signature:{}\r\n\r\n", hex::encode(hmac(&key, sts.as_bytes()))).bytes());
+            out
+        };
+        let read = |body: Vec<u8>, mode: Mode, trailer: Option<&'static str>| async move {
+            let mut pairs = vec![("x-amz-decoded-content-length", "14")];
+            pairs.extend(trailer.map(|t| ("x-amz-trailer", t)));
+            let body = Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed_unsync();
+            let mut p = Payload::new(body, mode, &headers(&pairs))?;
+            p.read_all(1 << 20).await?;
+            Ok::<_, S3Error>(p.checksum().map(Checksum::encoded))
+        };
+        let line = format!("x-amz-checksum-crc32c:{crc}\n");
+        let good = read(body(&line, &line), Mode::Chunked(signer()), Some("x-amz-checksum-crc32c")).await;
+        assert_eq!(good.unwrap(), Some(crc.clone()));
+
+        let forged = "x-amz-checksum-crc32c:AAAAAA==\n";
+        let err = read(body(forged, &line), Mode::Chunked(signer()), Some("x-amz-checksum-crc32c")).await.unwrap_err();
+        assert_eq!(err.code, "SignatureDoesNotMatch", "a trailer changed after signing");
+        let mut unsigned = body(&line, &line);
+        unsigned.truncate(unsigned.len() - 4 - 64 - "x-amz-trailer-signature:".len());
+        assert!(read(unsigned, Mode::Chunked(signer()), Some("x-amz-checksum-crc32c")).await.is_err(), "trailers without their signature");
+
+        let missing = format!("{:x}\r\n{}\r\n0\r\n\r\n", data.len(), std::str::from_utf8(data).unwrap());
+        let err = read(missing.into_bytes(), Mode::UnsignedTrailer, Some("x-amz-checksum-crc32c")).await.unwrap_err();
+        assert_eq!(err.code, "MalformedTrailerError", "a declared trailer that never came");
+        let huge = format!("{:x}\r\n{}\r\n0\r\n{}", data.len(), std::str::from_utf8(data).unwrap(), "x".repeat(MAX_TRAILERS + 1));
+        assert_eq!(read(huge.into_bytes(), Mode::UnsignedTrailer, None).await.unwrap_err().code, "MalformedTrailerError");
     }
 }
