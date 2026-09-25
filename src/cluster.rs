@@ -197,6 +197,79 @@ fn is_local(host: &str) -> Result<bool, String> {
 }
 
 
+/// How long a connection to a node may make no progress, reading or writing, before it fails:
+/// a node that hangs fails the requests to it, which then go to other disks, rather than
+/// stalling them. Long enough for a node's fsync of a large shard.
+// Fixed limits; make them settings if slow disks or links need more.
+const STALL: Duration = Duration::from_secs(60);
+/// How long connecting to a node may take: milliseconds on a working network, while a hung
+/// node's full accept queue drops the connection silently.
+const CONNECT: Duration = Duration::from_secs(3);
+/// How long a shard read or length may take in all: a block's shard, never large, so a node
+/// slower than this is better read around, from parity.
+const SMALL: Duration = Duration::from_secs(10);
+
+async fn within<T>(base: &str, limit: Duration, f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(limit, f).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("{base}: no answer in {limit:?}")))?
+}
+
+/// A connection that fails once a read or write has waited `limit` with no progress in either
+/// direction. Bytes moved either way restart the clock, so a slow upload that moves keeps
+/// going; a flush does not, since hyper flushes on every wakeup, the timer's own included.
+struct Stall<T> {
+    io: T,
+    limit: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    armed: bool,
+}
+
+impl<T> Stall<T> {
+    fn new(io: T, limit: Duration) -> Self {
+        Stall { io, limit, timer: Box::pin(tokio::time::sleep(limit)), armed: false }
+    }
+
+    fn watch<R>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<R>>, moved: bool) -> Poll<io::Result<R>> {
+        if poll.is_ready() {
+            if moved {
+                self.armed = false;
+            }
+            return poll;
+        }
+        if !self.armed {
+            self.timer.as_mut().reset(tokio::time::Instant::now() + self.limit);
+            self.armed = true;
+        }
+        match self.timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, format!("no progress in {:?}", self.limit)))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Stall<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.io).poll_read(cx, buf);
+        self.watch(cx, poll, true)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Stall<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.io).poll_write(cx, data);
+        let moved = matches!(poll, Poll::Ready(Ok(n)) if n > 0);
+        self.watch(cx, poll, moved)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.io).poll_flush(cx);
+        self.watch(cx, poll, false)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
 pub struct Peer {
     pub base: String,
     host: String,
@@ -289,8 +362,8 @@ impl Peer {
     }
 
     async fn connect(&self) -> io::Result<SendRequest<Body>> {
-        let io = tls::connect(&self.host, self.port, self.tls).await?;
-        let (s, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await.map_err(io::Error::other)?;
+        let io = within(&self.base, CONNECT, tls::connect(&self.host, self.port, self.tls)).await?;
+        let (s, conn) = hyper::client::conn::http1::handshake(TokioIo::new(Stall::new(io, STALL))).await.map_err(io::Error::other)?;
         tokio::spawn(async move { drop(conn.await) });
         Ok(s)
     }
@@ -301,6 +374,10 @@ impl Peer {
     }
 
     pub async fn read(&self, path: &str, id: u128, at: u64, n: usize) -> io::Result<Option<Bytes>> {
+        within(&self.base, SMALL, self.read_unlimited(path, id, at, n)).await
+    }
+
+    async fn read_unlimited(&self, path: &str, id: u128, at: u64, n: usize) -> io::Result<Option<Bytes>> {
         let mut h = HeaderMap::new();
         h.insert(header::RANGE, format!("bytes={at}-{}", at + n as u64 - 1).parse().map_err(io::Error::other)?);
         let res = self.send(Method::GET, path, id, "", h, empty()).await?;
@@ -315,7 +392,7 @@ impl Peer {
     }
 
     pub async fn len(&self, path: &str, id: u128) -> io::Result<Option<u64>> {
-        let res = self.send(Method::HEAD, path, id, "", HeaderMap::new(), empty()).await?;
+        let res = within(&self.base, SMALL, self.send(Method::HEAD, path, id, "", HeaderMap::new(), empty())).await?;
         if not_found(&res) {
             return Ok(None);
         }
@@ -535,6 +612,37 @@ async fn sync_dir(path: &std::path::Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_connection_without_progress_fails_and_one_with_progress_lives() {
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+        let limit = super::Duration::from_millis(200);
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut conn = super::Stall::new(near, limit);
+        let feed = tokio::spawn(async move {
+            for _ in 0..5 {
+                tokio::time::sleep(limit / 2).await;
+                far.write_all(b"x").await.unwrap();
+            }
+            far
+        });
+        let mut got = [0; 5];
+        conn.read_exact(&mut got).await.expect("a connection that moves lives");
+        let _far = feed.await.unwrap();
+        let err = conn.read(&mut got).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // As hyper waits for a response: a flush, then a read, on every wakeup.
+        let (near, _far) = tokio::io::duplex(64);
+        let mut conn = super::Stall::new(near, limit);
+        let mut buf = [0; 1];
+        let waited = std::future::poll_fn(|cx| {
+            let _ = std::pin::Pin::new(&mut conn).poll_flush(cx);
+            std::pin::Pin::new(&mut conn).poll_read(cx, &mut tokio::io::ReadBuf::new(&mut buf))
+        });
+        let err = tokio::time::timeout(limit * 5, waited).await.expect("flushes kept a dead connection alive").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
     use super::*;
 
     #[test]

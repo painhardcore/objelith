@@ -39,6 +39,9 @@ use crate::{
 pub const BLOCK: usize = 1 << 20;
 
 const REMOTE_RETRY_MS: u64 = 10_000;
+/// How long a node may take to accept the next chunk of a shard upload: a node that takes
+/// longer is written around, as an offline disk is, rather than holding up the whole write.
+const REMOTE_SEND: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 struct Format {
@@ -558,17 +561,23 @@ impl Disks {
     }
 
     /// Takes a local disk offline until it passes a probe (or until restart), after an error
-    /// that leaves it out of date, or a remote disk for a while.
+    /// that leaves it out of date, or a remote disk for a while, with the node's other disks:
+    /// a node that hangs would otherwise make reads wait on each of its disks in turn.
     pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
         self.missed.store(true, Ordering::Release);
-        self.meta_current[disk].store(false, Ordering::Release);
-        let (until, how) = match &self.endpoints[disk] {
-            Endpoint::Local(_) if self.formats[disk].is_some() => (u64::MAX, "offline until it passes a probe".to_owned()),
-            Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned()),
-            Endpoint::Remote { .. } => (now_ms() + REMOTE_RETRY_MS, format!("unreachable; retrying in {} s", REMOTE_RETRY_MS / 1000)),
+        let (until, how, disks): (_, _, Vec<usize>) = match &self.endpoints[disk] {
+            Endpoint::Local(_) if self.formats[disk].is_some() => (u64::MAX, "offline until it passes a probe".to_owned(), vec![disk]),
+            Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned(), vec![disk]),
+            Endpoint::Remote { node, .. } => {
+                let same = |d: &usize| matches!(&self.endpoints[*d], Endpoint::Remote { node: n, .. } if n.base == node.base);
+                (now_ms() + REMOTE_RETRY_MS, format!("unreachable; retrying in {} s", REMOTE_RETRY_MS / 1000), (0..self.len()).filter(same).collect())
+            }
         };
-        if self.down_until[disk].swap(until, Ordering::AcqRel) <= now_ms() {
-            eprintln!("objelith: disk {} is {how}: {e}", self.endpoints[disk]);
+        for d in disks {
+            self.meta_current[d].store(false, Ordering::Release);
+            if self.down_until[d].swap(until, Ordering::AcqRel) <= now_ms() {
+                eprintln!("objelith: disk {} is {how}: {e}", self.endpoints[d]);
+            }
         }
     }
 
@@ -738,8 +747,9 @@ impl Disks {
             Sink::Local(l) => {
                 l.dio.write(&data)
             }
-            Sink::Remote { tx, task } => match tx.blocking_send(data) {
+            Sink::Remote { tx, task } => match self.block_on(tx.send_timeout(data, REMOTE_SEND)) {
                 Ok(()) => Ok(()),
+                Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => Err(io::Error::new(ErrorKind::TimedOut, format!("the node took no shard data in {REMOTE_SEND:?}"))),
                 Err(_) => Err(self.block_on(task).map_err(io::Error::other)?.err().unwrap_or_else(|| io::Error::other("the shard upload ended early"))),
             },
         }
@@ -754,11 +764,15 @@ impl Disks {
 
     fn finish(&self, sinks: Vec<(usize, Sink)>) -> Vec<(usize, io::Result<()>)> {
         // Remote uploads end first, so their nodes sync while the local disks do.
-        for (_, sink) in &sinks {
-            if let Sink::Remote { tx, .. } = sink {
+        let mut stuck = Vec::new();
+        for (d, sink) in &sinks {
+            if let Sink::Remote { tx, task } = sink {
                 // The empty chunk ends the upload; without it the node discards the shard. If the
                 // upload already ended, the task's result says why.
-                tx.blocking_send(Bytes::new()).ok();
+                if let Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) = self.block_on(tx.send_timeout(Bytes::new(), REMOTE_SEND)) {
+                    task.abort();
+                    stuck.push(*d);
+                }
             }
         }
         let (local, remote): (Vec<_>, Vec<_>) = sinks.into_iter().partition(|(_, s)| matches!(s, Sink::Local(_)));
@@ -779,7 +793,21 @@ impl Disks {
         });
         for (d, sink) in remote {
             let Sink::Remote { task, .. } = sink else { unreachable!("partitioned") };
-            out.push((d, self.block_on(task).map_err(io::Error::other).and_then(|r| r)));
+            // A node found hung on one disk is not waited for again on its others.
+            let res = if stuck.contains(&d) {
+                Err(io::Error::new(ErrorKind::TimedOut, format!("the node took no shard data in {REMOTE_SEND:?}")))
+            } else if !self.is_online(d) {
+                task.abort();
+                Err(io::Error::other("the node went offline"))
+            } else {
+                self.block_on(task).map_err(io::Error::other).and_then(|r| r)
+            };
+            if let Err(e) = &res
+                && e.kind() != ErrorKind::NotFound
+            {
+                self.fail(d, e);
+            }
+            out.push((d, res));
         }
         out
     }
@@ -1036,7 +1064,8 @@ impl ShardWriter {
         let pool = disks.pool(self.id)?;
         let shards = pool.encode(&block)?;
         let id = self.id;
-        self.sinks.retain_mut(|(d, sink)| match disks.write_chunk(sink, &shards[pool.shard_on(id, *d)]) {
+        // A disk that went offline, as with another of its node's disks, gets no more.
+        self.sinks.retain_mut(|(d, sink)| disks.is_online(*d) && match disks.write_chunk(sink, &shards[pool.shard_on(id, *d)]) {
             Ok(()) => true,
             Err(e) => {
                 disks.fail(*d, &e);
