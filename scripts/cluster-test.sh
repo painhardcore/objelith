@@ -6,7 +6,7 @@
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
 # writes go on.
-# Requests without the node key are refused.
+# Requests without the node key are refused. A node that lost its Raft state refuses to start.
 #   scripts/cluster-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -136,3 +136,16 @@ for n in 1 2 3; do
   same "$n" copy1 "$WORK/big" && same "$n" copy2 "$WORK/big" || fail "a copy reads back wrong on node $n"
 done
 echo "ok: copies read back on every node, also one made from a source missing half its shards"
+
+# A node whose Raft state is gone (its first disk replaced) must not start over from term 0: it
+# could vote twice in a term. It refuses to start, and starts once the state is back.
+kill -9 "${PIDS[1]}"; wait "${PIDS[1]}" 2>/dev/null
+mv "$WORK/n1/d1/raft" "$WORK/raft1"
+# shellcheck disable=SC2086 # the list is split into endpoints on purpose
+OBJELITH_LISTEN=127.0.0.1:$((BASE + 1)) timeout 20 "$BIN" $LIST > "$WORK/lost.log" 2>&1 && fail "node 1 started without its Raft state"
+rg -q "the Raft state is missing" "$WORK/lost.log" || fail "node 1 failed without saying why: $(tail -3 "$WORK/lost.log")"
+rm -rf "$WORK/n1/d1/raft"; mv "$WORK/raft1" "$WORK/n1/d1/raft"
+start 1
+for _ in $(seq 100); do same 1 copy2 "$WORK/big" && break; sleep 0.1; done
+same 1 copy2 "$WORK/big" || fail "node 1 reads wrong after its Raft state came back"
+echo "ok: a node without its Raft state refuses to start, and starts once it is back"

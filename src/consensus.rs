@@ -94,6 +94,16 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     fs::create_dir_all(&dir)?;
     let (log, hard, entries) = Log::open(&dir)?;
     let (applied, applied_term) = ap.raft_applied().map_err(|e| io::Error::other(e.message))?;
+    // A node that applied entries saved a term at least theirs. Starting over from term 0
+    // would forget the vote it cast in its last term, and a second vote there can elect two
+    // leaders.
+    if hard.term < applied_term {
+        return Err(io::Error::other(format!(
+            "{}: the Raft state is missing (term {}), but this node applied entries up to term {applied_term}: restore the directory, or start the node with empty disks so it rejoins as a new one",
+            dir.display(),
+            hard.term
+        )));
+    }
     let entries: Vec<Entry> = entries.into_iter().filter(|e| e.index > applied).collect();
     if entries.first().is_some_and(|e| e.index != applied + 1) {
         return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
