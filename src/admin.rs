@@ -163,10 +163,6 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
 async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>, S3Error> {
     let pools = &st.store.disks.pools;
     let tag = u16::from_str_radix(tag, 16).ok().filter(|t| pools.iter().any(|p| p.tag == *t)).ok_or_else(|| bad(&format!("No pool {tag}; see GET pools")))?;
-    let draining = st.store.draining()?;
-    if on && pools.iter().all(|p| p.tag == tag || draining.contains(&p.tag)) {
-        return Err(bad("Every other pool is being decommissioned: one must take the blobs"));
-    }
     st.store.drain(tag, on).await?;
     Ok(Response::new(full("")))
 }

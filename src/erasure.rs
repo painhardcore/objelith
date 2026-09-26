@@ -265,6 +265,16 @@ pub fn old_shards(disk: &Path, age: Duration) -> io::Result<Vec<(u128, u64)>> {
     Ok(out)
 }
 
+/// Whether a local disk holds any shard file, finished or still being written.
+pub fn holds_shards(disk: &Path) -> io::Result<bool> {
+    for dir in fs::read_dir(disk.join("blobs"))? {
+        if fs::read_dir(dir?.path())?.next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_format(dir: &Path) -> io::Result<Option<Format>> {
     match fs::read(dir.join("format.json")) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("format.json: {e}"))),
@@ -941,6 +951,25 @@ impl Disks {
             }
         }
         out
+    }
+
+    /// Whether any disk of the pool with `tag` holds a shard file, finished or still being
+    /// written; an error if one can't be asked. Blocking.
+    pub fn pool_holds_shards(&self, tag: u16) -> io::Result<bool> {
+        let pool = self.pools.iter().find(|p| p.tag == tag).ok_or_else(|| io::Error::other(format!("no pool {tag:04x}")))?;
+        for d in pool.disks() {
+            if !self.is_online(d) {
+                return Err(io::Error::other(format!("disk {} is offline", self.endpoints[d])));
+            }
+            let holds = match &self.endpoints[d] {
+                Endpoint::Local(dir) => holds_shards(dir)?,
+                Endpoint::Remote { node, path } => self.block_on(node.holds_shards(path))?,
+            };
+            if holds {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Removes the shard files in `listed` whose blob is not in `referenced`; returns how many

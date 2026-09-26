@@ -420,6 +420,12 @@ impl Peer {
         std::str::from_utf8(&body).ok().and_then(parse).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
     }
 
+    /// Whether disk `path` holds any shard file, finished or still being written.
+    pub async fn holds_shards(&self, path: &str) -> io::Result<bool> {
+        let body = self.get(&format!("/_node/v1/holds?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
+        Ok(body.as_ref() != b"0")
+    }
+
     /// Shard files on disk `path` last written over `age` ago: (id, bytes). The node removes its
     /// temporary files that old.
     pub async fn old_shards(&self, path: &str, age: Duration) -> io::Result<Vec<(u128, u64)>> {
@@ -506,6 +512,11 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         let (free, total) = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
         // Nodes of older versions ask without `total` and expect one number.
         return Ok(reply(StatusCode::OK, if get("total").is_some() { format!("{free} {total}") } else { free.to_string() }));
+    }
+    if req.uri().path() == "/_node/v1/holds" {
+        let dir = disk.clone();
+        let holds = tokio::task::spawn_blocking(move || crate::erasure::holds_shards(&dir)).await.map_err(io::Error::other)??;
+        return Ok(reply(StatusCode::OK, if holds { "1" } else { "0" }.to_owned()));
     }
     if req.uri().path() == "/_node/v1/shards" {
         let age = Duration::from_secs(get("older").and_then(|s| s.parse().ok()).ok_or_else(|| bad("bad age"))?);

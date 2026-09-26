@@ -68,7 +68,9 @@ s3 -o /dev/null -X POST --data "<CompleteMultipartUpload><Part><PartNumber>1</Pa
 echo "multi $(cat "$WORK/part1" "$WORK/part2" | md5sum | cut -c1-32)" >> "$WORK/objects"
 put after 2000000
 [ "$(shards a)" = 0 ] || fail "a decommissioned pool took new blobs"
-echo "ok: pool $TAG emptied; it takes no new blobs"
+OTHER=$(pools | jq -r '.[1].pool')
+"$BIN" admin decommission "$OTHER" > /dev/null 2>&1 && fail "decommissioned the last pool taking blobs"
+echo "ok: pool $TAG emptied; it takes no new blobs; the last pool taking blobs can't be decommissioned"
 stop
 
 start "$B"

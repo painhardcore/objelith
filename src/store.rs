@@ -637,6 +637,15 @@ fn vkey(seq: u64) -> u64 {
     u64::MAX - seq
 }
 
+fn drain_tags(meta: &impl ReadableTable<&'static str, u64>) -> Result<Vec<u16>, S3Error> {
+    let mut out = Vec::new();
+    for e in meta.range(DRAIN..)? {
+        let Some(tag) = e?.0.value().strip_prefix(DRAIN).map(|t| u16::from_str_radix(t, 16)) else { break };
+        out.push(tag.map_err(|e| S3Error::internal(format!("bad pool tag: {e}")))?);
+    }
+    Ok(out)
+}
+
 fn upload(t: &impl ReadableTable<&'static str, &'static [u8]>, id: &str, bucket: &str, key: &str) -> Result<Upload, S3Error> {
     let up: Upload = match t.get(id)? {
         Some(g) => decode(g.value())?,
@@ -976,18 +985,14 @@ impl Store {
 
     /// Tags of the pools being emptied.
     pub fn draining(&self) -> Result<Vec<u16>, S3Error> {
-        let tx = self.primary().db.begin_read()?;
-        let mut out = Vec::new();
-        for e in tx.open_table(META)?.range(DRAIN..)? {
-            let Some(tag) = e?.0.value().strip_prefix(DRAIN).map(|t| u16::from_str_radix(t, 16)) else { break };
-            out.push(tag.map_err(|e| S3Error::internal(format!("bad pool tag: {e}")))?);
-        }
-        Ok(out)
+        drain_tags(&self.primary().db.begin_read()?.open_table(META)?)
     }
 
-    /// Starts or stops emptying the pool with `tag`.
+    /// Starts or stops emptying the pool with `tag`; refused if no other pool would be left to
+    /// write to.
     pub async fn drain(&self, tag: u16, on: bool) -> Result<(), S3Error> {
-        self.run(Op::Drain { tag, on }, None).await.map(drop)
+        let pools = self.disks.pools.iter().map(|p| p.tag).collect();
+        self.run(Op::DrainOf { tag, on, pools }, None).await.map(drop)
     }
 
     /// Every 10 s, takes up which pools are being emptied and, on the leader, moves their
@@ -996,10 +1001,16 @@ impl Store {
         let mut busy = false;
         loop {
             match self.drain_pass().await {
-                Ok((0, 0)) if busy => {
-                    busy = false;
-                    eprintln!("objelith: the pools being decommissioned are empty; they can leave the endpoint list");
-                }
+                // Empty in the metadata, but a write that chose the pool before every node knew
+                // it was draining may still be landing there: empty means no shard file either.
+                Ok((0, 0)) if busy => match self.draining_hold_shards().await {
+                    Ok(false) => {
+                        busy = false;
+                        eprintln!("objelith: the pools being decommissioned are empty; they can leave the endpoint list");
+                    }
+                    Ok(true) => {}
+                    Err(e) => eprintln!("objelith: decommissioning: cannot tell whether the pools are empty: {e}"),
+                },
                 Ok((0, 0)) => {}
                 Ok((moved, failed)) => {
                     busy = true;
@@ -1034,6 +1045,19 @@ impl Store {
         Ok(out)
     }
 
+    async fn draining_hold_shards(&self) -> std::io::Result<bool> {
+        let (disks, draining) = (self.disks.clone(), self.draining().map_err(|e| std::io::Error::other(e.message))?);
+        tokio::task::spawn_blocking(move || {
+            for tag in draining {
+                if disks.pool_holds_shards(tag)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await?
+    }
+
     /// Moves every blob of the pools being emptied to other pools; returns how many it moved
     /// and how many it could not.
     pub async fn drain_pass(&self) -> Result<(usize, usize), S3Error> {
@@ -1042,6 +1066,8 @@ impl Store {
         if draining.is_empty() || !self.leads() {
             return Ok((0, 0));
         }
+        // Every reference committed so far, also by an earlier leader, must be in view.
+        self.barrier().await?;
         let (mut moved, mut failed) = (0, 0);
         for (at, b) in self.blob_refs()?.into_iter().filter(|(_, b)| draining.contains(&((b.id >> 112) as u16))) {
             let disks = self.disks.clone();
@@ -1606,6 +1632,8 @@ enum Op {
     Entry { index: u64, term: u64, ops: u32 },
     /// Expires versions as a lifecycle scan under `rules` saw them; see [`expire`].
     Expire { bucket: String, rules: Vec<lifecycle::Rule>, targets: Vec<Expiry>, now: i64 },
+    /// `Drain`, refused if it would leave none of `pools` to write to.
+    DrainOf { tag: u16, on: bool, pools: Vec<u16> },
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1699,6 +1727,13 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
         Op::Retire { seg } => Outcome::Retired(retire(tx, seg)?),
         Op::Transition { bucket, key, seq, tiered } => Outcome::Garbage(transition(tx, &bucket, &key, seq, tiered)?),
+        Op::DrainOf { tag, on, pools } => {
+            let draining = drain_tags(&tx.open_table(META)?)?;
+            if on && pools.iter().all(|p| *p == tag || draining.contains(p)) {
+                return Err(S3Error::new(hyper::StatusCode::CONFLICT, "Conflict", "Decommissioning that pool would leave none to write to"));
+            }
+            return apply_op(tx, Op::Drain { tag, on }, loc);
+        }
         Op::Drain { tag, on } => {
             let mut meta = tx.open_table(META)?;
             let key = format!("{DRAIN}{tag:04x}");
