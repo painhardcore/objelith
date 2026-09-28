@@ -258,6 +258,7 @@ fn usage(st: &State) -> Result<Response<Body>, S3Error> {
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const USAGE: &str = "usage: objelith admin <command>
+  health                                      whether the node can take writes; fails if not (no keys needed)
   users                                       list users (secrets are not shown)
   user-add <id> <access-key> <secret-key> [policy...]
   user-policies <id> [policy...]              replace a user's policies; none gives it its own buckets
@@ -280,6 +281,13 @@ pub async fn run(args: &[String]) -> Res<()> {
     let endpoint = std::env::var("OBJELITH_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
     let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Unauthenticated, so it works without the keys, as in a container health check.
+    if args == ["health"] {
+        let server = Arc::new(Server::new(&endpoint, Credentials { access_key: String::new(), secret_key: String::new() }, &region)?);
+        let res = Conn::new(&server).send(Method::GET, "_health", "", &[], HeaderMap::new(), import::empty()).await?;
+        print!("{}", import::body_text(res).await?);
+        return Ok(());
+    }
     let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
     if args == ["trace"] {
         let res = Conn::new(&server).send(Method::GET, PREFIX, "v1/trace", &[], HeaderMap::new(), import::empty()).await?;

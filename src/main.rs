@@ -90,7 +90,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let scheme = if tls.is_some() { "https" } else { "http" };
     let pools: Vec<String> = disks.pools.iter().map(|p| format!("{} disks ({} data + {} parity shards)", p.len, p.data, p.parity)).collect();
     eprintln!("objelith: serving {} on {scheme}://{listen}", pools.join(", "));
-    if let Ok(addr) = std::env::var("OBJELITH_CONSOLE_LISTEN") {
+    // Empty turns the console off, as the Docker image sets an address by default.
+    if let Ok(addr) = std::env::var("OBJELITH_CONSOLE_LISTEN")
+        && !addr.is_empty()
+    {
         let addr: SocketAddr = addr.parse().map_err(|e| format!("OBJELITH_CONSOLE_LISTEN: {e}"))?;
         let console = TcpListener::bind(addr).await.map_err(|e| format!("OBJELITH_CONSOLE_LISTEN {addr}: {e}"))?;
         eprintln!("objelith: web console on {scheme}://{addr}/");

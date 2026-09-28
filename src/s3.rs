@@ -463,6 +463,9 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     if req.uri().path() == "/_metrics" {
         return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
     }
+    if req.uri().path() == "/_health" {
+        return Ok(health(&st));
+    }
     let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -2038,6 +2041,27 @@ async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, even
         return Ok(());
     }
     st.store.queue_events(records).await
+}
+
+fn health(st: &State) -> Response<Body> {
+    let disks = &st.store.disks;
+    let mut problems: Vec<String> = disks
+        .pools
+        .iter()
+        .filter_map(|p| {
+            let online = p.disks().filter(|d| disks.is_online(*d)).count();
+            (online < p.write_quorum()).then(|| format!("pool {:04x} has {online} disks online; writes need {}", p.tag, p.write_quorum()))
+        })
+        .collect();
+    let leader = st.store.leads() || disks.endpoints.iter().any(|e| matches!(e, crate::cluster::Endpoint::Remote { node, .. } if node.leads.load(Ordering::Relaxed)));
+    if !leader {
+        problems.push("no leader is known".to_owned());
+    }
+    let (code, text) = match problems.is_empty() {
+        true => (StatusCode::OK, "ok\n".to_owned()),
+        false => (StatusCode::SERVICE_UNAVAILABLE, problems.join("\n") + "\n"),
+    };
+    Response::builder().status(code).header(header::CONTENT_TYPE, "text/plain").body(full(text)).expect("a valid response")
 }
 
 /// The event for a delete of `key`, of one version if `versioned`. Removing a delete marker

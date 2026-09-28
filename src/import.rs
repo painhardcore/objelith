@@ -139,7 +139,9 @@ impl Conn {
         let status = res.status();
         let body = String::from_utf8_lossy(&res.into_body().collect().await?.to_bytes()).into_owned();
         let tag = |name| xml_tags(&body, name).first().map_or_else(String::new, |c| c.to_string());
-        Err(Box::new(Failed { status, code: tag("Code"), message: tag("Message"), what }))
+        // A body that is not an S3 error, such as /_health's reasons, is the message itself.
+        let message = if body.trim_start().starts_with('<') { tag("Message") } else { body.trim().to_owned() };
+        Err(Box::new(Failed { status, code: tag("Code"), message, what }))
     }
 
     async fn text(&mut self, method: Method, bucket: &str, key: &str, query: &[(&str, String)]) -> Res<String> {
