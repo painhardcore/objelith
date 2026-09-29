@@ -5,6 +5,8 @@
 # version deletes its remote copy, and reads fail cleanly while the tier is down.
 #   scripts/tier-test.sh
 set -uo pipefail
+# Shards go as soon as nothing refers to them, so the counts below hold at once.
+export OBJELITH_REMOVE_GRACE_SECS=0
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 PORT=${PORT:-9620}; TIER_PORT=$((PORT + 1)); EP=http://127.0.0.1:$PORT; TIER=http://127.0.0.1:$TIER_PORT
 WORK=$(mktemp -d); SERVER=; REMOTE=

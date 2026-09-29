@@ -2511,7 +2511,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
             continue;
         }
         let from = start.max(bs) - bs;
-        // An overwrite racing this read can remove the shards first; defer removal if it shows up.
+        // A blob replaced or deleted meanwhile keeps its shards for the store's removal grace.
         // Every block is checked against its shards' CRCs before it is sent.
         let mut reader = ShardReader::new(store.disks.clone(), b.id, b.stored);
         let (mut pos, stop) = (from, end.min(be) - bs);

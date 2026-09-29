@@ -5,6 +5,8 @@
 # and every object still reads back.
 #   scripts/pools-test.sh
 set -uo pipefail
+# Shards go as soon as nothing refers to them, so the counts below hold at once.
+export OBJELITH_REMOVE_GRACE_SECS=0
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 PORT=${PORT:-9450}; EP=http://127.0.0.1:$PORT
 WORK=$(mktemp -d); SERVER=

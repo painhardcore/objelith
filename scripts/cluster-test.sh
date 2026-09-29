@@ -9,6 +9,8 @@
 # Requests without the node key are refused. A node that lost its Raft state refuses to start.
 #   scripts/cluster-test.sh
 set -uo pipefail
+# Shards go as soon as nothing refers to them, so the counts below hold at once.
+export OBJELITH_REMOVE_GRACE_SECS=0
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 BASE=${PORT:-9800}
 WORK=$(mktemp -d); PIDS=()
