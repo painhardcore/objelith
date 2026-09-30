@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
@@ -275,6 +275,17 @@ pub fn holds_shards(disk: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn device(path: &Path) -> io::Result<u64> {
+    let mut p = path;
+    loop {
+        match fs::metadata(p) {
+            Ok(m) => return Ok(m.dev()),
+            Err(e) if e.kind() == ErrorKind::NotFound => p = p.parent().ok_or(e)?,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn read_format(dir: &Path) -> io::Result<Option<Format>> {
     match fs::read(dir.join("format.json")) {
         Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("format.json: {e}"))),
@@ -297,10 +308,16 @@ fn sync_parent(path: &Path) -> io::Result<()> {
 
 fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool) -> Result<(Vec<AtomicU64>, Pool), String> {
     let n = endpoints.len();
+    // A disk whose mount failed is an empty directory on the root file system. When another of
+    // this node's disks is on a file system of its own, such a directory is not formatted, so
+    // that shards do not fill the system disk.
+    let root = fs::metadata("/").map(|m| m.dev()).ok();
+    let devices: Vec<Option<u64>> = endpoints.iter().map(|e| if let Endpoint::Local(p) = e { device(p).ok() } else { None }).collect();
+    let mounted = devices.iter().flatten().any(|d| Some(*d) != root);
     let mut formats = Vec::new();
     for e in endpoints {
         let f = match e {
-            Endpoint::Local(p) => fs::create_dir_all(p).and_then(|_| read_format(p)),
+            Endpoint::Local(p) => read_format(p),
             Endpoint::Remote { .. } => Ok(None),
         };
         if let Err(err) = &f {
@@ -352,7 +369,11 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             (Endpoint::Remote { .. }, _) => true,
             (Endpoint::Local(p), Ok(Some(f))) if f.index != i => return Err(format!("disk {} is disk {} of the set; give the disks in their original order", p.display(), f.index + 1)),
             (Endpoint::Local(_), Ok(Some(_))) => true,
-            (Endpoint::Local(p), Ok(None)) => match write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i }) {
+            (Endpoint::Local(_), Ok(None)) if mounted && devices[i] == root => {
+                eprintln!("objelith: disk {e} is offline: it is on the root file system, unlike the other disks, so it is not formatted; mount its disk there");
+                false
+            }
+            (Endpoint::Local(p), Ok(None)) => match fs::create_dir_all(p).and_then(|()| write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i })) {
                 Ok(()) => true,
                 Err(err) => {
                     eprintln!("objelith: disk {e} is offline: {err}");
@@ -1275,6 +1296,23 @@ mod tests {
         let root = std::env::temp_dir().join(format!("objelith-disks-{}", uuid::Uuid::new_v4().simple()));
         let disks = Arc::new(Disks::open((0..n).map(|i| root.join(format!("d{i}"))).collect(), parity).unwrap());
         (root, disks)
+    }
+
+    #[test]
+    fn a_fresh_disk_on_the_root_file_system_among_mounted_ones_stays_unformatted() {
+        // Needs /var/tmp on the root file system and /dev/shm on another, as on most Linux hosts.
+        let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+        if dev("/var/tmp") != dev("/") || dev("/dev/shm") == dev("/") || dev("/dev/shm").is_none() {
+            return eprintln!("skipped: needs /var/tmp on / and /dev/shm elsewhere");
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let (mounted, root) = (PathBuf::from(format!("/dev/shm/objelith-{id}")), PathBuf::from(format!("/var/tmp/objelith-{id}")));
+        let paths = vec![mounted.join("d0"), mounted.join("d1"), root.join("d2"), mounted.join("d3")];
+        let disks = Disks::open(paths.clone(), None).unwrap();
+        assert_eq!(disks.online().collect::<Vec<_>>(), [0, 1, 3]);
+        assert!(!root.exists(), "the unmounted disk's directory was created");
+        assert!(paths[0].join("format.json").exists());
+        fs::remove_dir_all(&mounted).unwrap();
     }
 
     fn write(disks: &Arc<Disks>, id: u128, body: &[u8]) {
