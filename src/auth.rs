@@ -125,6 +125,10 @@ impl Users {
         Some(u.policies.iter().filter_map(|p| self.policies.get(p)).collect())
     }
 
+    pub fn account<'a>(&self, id: &'a str) -> &'a str {
+        if id == ROOT || self.by_id(id).is_some_and(|u| !u.policies.is_empty()) { ROOT } else { id }
+    }
+
     pub fn get(&self, access_key: &str) -> Option<&User> {
         self.users.iter().find(|u| u.creds.access_key == access_key)
     }
@@ -469,6 +473,8 @@ pub struct Payload {
     computed: Option<Checksum>,
 }
 
+const BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn incomplete() -> S3Error {
     S3Error::new(
         StatusCode::BAD_REQUEST,
@@ -560,6 +566,14 @@ impl Payload {
         Ok(chunk)
     }
 
+    /// The body's next frame; S3's RequestTimeout once the client has sent nothing for
+    /// `BODY_IDLE`, so a stalled upload does not hold its request slot.
+    async fn frame(&mut self) -> Result<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>, S3Error> {
+        tokio::time::timeout(BODY_IDLE, self.body.frame()).await.map_err(|_| {
+            S3Error::new(StatusCode::BAD_REQUEST, "RequestTimeout", "Your socket connection to the server was not read from or written to within the timeout period.")
+        })
+    }
+
     /// Integrity errors surface before the final `None`, so callers must not commit anything
     /// until they have seen `Ok(None)`.
     async fn next_raw(&mut self) -> Result<Option<Bytes>, S3Error> {
@@ -567,7 +581,7 @@ impl Payload {
             return Ok(None);
         }
         if !matches!(self.mode, Mode::Chunked(_) | Mode::UnsignedTrailer) {
-            while let Some(frame) = self.body.frame().await {
+            while let Some(frame) = self.frame().await? {
                 let Ok(data) = frame.map_err(|_| incomplete())?.into_data() else { continue };
                 if let Some(sha) = &mut self.sha {
                     sha.update(&data);
@@ -596,7 +610,7 @@ impl Payload {
                 self.done = true;
                 // Whatever follows the final chunk is trailers: `name:value` lines.
                 while self.buf.len() <= MAX_TRAILERS
-                    && let Some(frame) = self.body.frame().await
+                    && let Some(frame) = self.frame().await?
                 {
                     if let Ok(data) = frame.map_err(|_| incomplete())?.into_data() {
                         self.buf.extend_from_slice(&data);
@@ -622,7 +636,7 @@ impl Payload {
                 }
                 return Ok(None);
             }
-            match self.body.frame().await {
+            match self.frame().await? {
                 None => return Err(incomplete()),
                 Some(frame) => {
                     if let Ok(data) = frame.map_err(|_| incomplete())?.into_data() {

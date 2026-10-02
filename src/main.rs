@@ -86,6 +86,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     s3::limit_from_env()?;
     replicate::spawn(&state);
     let tls = tls::acceptor()?;
+    policy::SECURE_TRANSPORT.store(tls.is_some(), std::sync::atomic::Ordering::Relaxed);
     let listener = TcpListener::bind(listen).await?;
     let scheme = if tls.is_some() { "https" } else { "http" };
     let pools: Vec<String> = disks.pools.iter().map(|p| format!("{} disks ({} data + {} parity shards)", p.len, p.data, p.parity)).collect();
@@ -119,10 +120,10 @@ async fn accept(listener: TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, s
         tokio::spawn(async move {
             match tls {
                 None => serve(stream, peer, state, node, console).await,
-                // No handshake timeout; a client that stalls mid-handshake holds a task until it disconnects.
-                Some(tls) => match tls.accept(stream).await {
-                    Ok(stream) => serve(stream, peer, state, node, console).await,
-                    Err(e) => eprintln!("objelith: TLS handshake with {peer}: {e}"),
+                Some(tls) => match tokio::time::timeout(std::time::Duration::from_secs(10), tls.accept(stream)).await {
+                    Ok(Ok(stream)) => serve(stream, peer, state, node, console).await,
+                    Ok(Err(e)) => eprintln!("objelith: TLS handshake with {peer}: {e}"),
+                    Err(_) => eprintln!("objelith: TLS handshake with {peer}: no progress for 10 s"),
                 },
             }
         });

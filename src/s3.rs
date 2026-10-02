@@ -426,9 +426,12 @@ impl Query {
 
 /// `OBJELITH_MAX_REQUESTS` S3 requests at a time, counted until their response bodies end. One
 /// more waits up to `OBJELITH_MAX_REQUESTS_WAIT_MS` (default 10 s) for a turn, then gets 503
-/// SlowDown. Admin requests don't count, so the server stays manageable under load.
+/// SlowDown, as does one beyond as many waiting as may run. Admin requests don't count, so the
+/// server stays manageable under load.
 struct Limit {
     slots: Arc<tokio::sync::Semaphore>,
+    max: usize,
+    waiting: std::sync::atomic::AtomicUsize,
     wait: Duration,
 }
 
@@ -440,7 +443,7 @@ pub fn limit_from_env() -> Result<(), String> {
     let num = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().map_err(|_| format!("{name} must be a number, not {v}"))).transpose();
     let limit = match num("OBJELITH_MAX_REQUESTS")? {
         Some(0) => return Err("OBJELITH_MAX_REQUESTS must be at least 1".into()),
-        Some(n) => Some(Limit { slots: Arc::new(tokio::sync::Semaphore::new(n as usize)), wait: Duration::from_millis(num("OBJELITH_MAX_REQUESTS_WAIT_MS")?.unwrap_or(10_000)) }),
+        Some(n) => Some(Limit { slots: Arc::new(tokio::sync::Semaphore::new(n as usize)), max: n as usize, waiting: Default::default(), wait: Duration::from_millis(num("OBJELITH_MAX_REQUESTS_WAIT_MS")?.unwrap_or(10_000)) }),
         None => None,
     };
     LIMIT.set(limit).map_err(|_| "the request limit is set once".into())
@@ -483,10 +486,21 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         (bucket.clone().unwrap_or_default(), key, ip, access_key, header(header::USER_AGENT))
     });
     let permit = match LIMIT.get().and_then(Option::as_ref) {
-        Some(l) if api != "Admin" => match tokio::time::timeout(l.wait, l.slots.clone().acquire_owned()).await {
-            Ok(Ok(p)) => Ok(Some(p)),
-            _ => Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate.")),
-        },
+        Some(l) if api != "Admin" => {
+            let got = match l.slots.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) if l.waiting.fetch_add(1, Ordering::Relaxed) >= l.max => {
+                    l.waiting.fetch_sub(1, Ordering::Relaxed);
+                    None
+                }
+                Err(_) => {
+                    let got = tokio::time::timeout(l.wait, l.slots.clone().acquire_owned()).await.ok().and_then(Result::ok);
+                    l.waiting.fetch_sub(1, Ordering::Relaxed);
+                    got
+                }
+            };
+            got.map(Some).ok_or_else(|| S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."))
+        }
         _ => Ok(None),
     };
     // In a cluster, a node first catches up with every write committed so far.
@@ -751,7 +765,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         for a in side_actions(&method, !key.is_empty(), &q, &h) {
             // A new object has no ACL yet: its writer will own it, which lets a user of its own
             // account set one, but not an IAM user or an anonymous caller.
-            let allowed = match verdict(meta.as_ref(), &request(a, &bucket, &key), identity.as_deref()) {
+            let allowed = match verdict(meta.as_ref(), &request(a, &bucket, &key), identity.as_deref(), &users) {
                 Verdict::Allow => true,
                 Verdict::ObjectAcl(_) => who.is_some() && identity.is_none(),
                 Verdict::Deny => false,
@@ -826,7 +840,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
                 // As for one key: a policy on the objects' tags reads each key's tags.
                 let uses_tags = meta.policy.as_ref().is_some_and(Policy::uses_object_tags) || identity.iter().flatten().any(|p| p.uses_object_tags());
                 let allowed = |action: &'static str, key: &str, tags: Option<&[(String, String)]>| {
-                    verdict(Some(&meta), &policy::Request { tags, ..request(action, &bucket, key) }, identity.as_deref()) == Verdict::Allow
+                    verdict(Some(&meta), &policy::Request { tags, ..request(action, &bucket, key) }, identity.as_deref(), &users) == Verdict::Allow
                 };
                 delete_objects(st, &bucket, &meta, &h, payload, allowed, uses_tags, &origin).await
             }
@@ -1246,7 +1260,7 @@ enum Verdict {
 /// Other users and anonymous callers need an Allow in the policy or a grant in the ACLs. The
 /// bucket's public access block can discount public grants, and public policies for anonymous
 /// callers. Creating a bucket is left to the handler, which knows who owns an existing one.
-fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[&Policy]>) -> Verdict {
+fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[&Policy]>, users: &auth::Users) -> Verdict {
     // A user with IAM policies may do what they allow, and owning a bucket grants it nothing.
     let iam = identity.map(|policies| {
         policies.iter().map(|p| p.evaluate(r)).fold(Effect::None, |a, e| match (a, e) {
@@ -1261,7 +1275,8 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
     if iam == Some(Effect::Deny) {
         return Verdict::Deny;
     }
-    let effect = bucket.and_then(|b| b.policy.as_ref()).map_or(Effect::None, |p| p.evaluate(r));
+    let policy = bucket.and_then(|b| b.policy.as_ref());
+    let effect = policy.map_or(Effect::None, |p| p.evaluate(r));
     let owner = identity.is_none() && r.user.is_some_and(|u| u == auth::ROOT || bucket.is_some_and(|b| b.owner == u));
     if owner {
         let manages_policy = matches!(r.action, "s3:GetBucketPolicy" | "s3:PutBucketPolicy" | "s3:DeleteBucketPolicy");
@@ -1270,8 +1285,8 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
     let block = bucket.and_then(|b| b.public_block).unwrap_or_default();
     match (effect, acl_permission(r.action)) {
         (Effect::Deny, _) => Verdict::Deny,
-        // All users belong to the bucket owner's account, which RestrictPublicBuckets spares.
-        (Effect::Allow, _) if !(block.restrict_public_buckets && r.user.is_none()) => Verdict::Allow,
+        // RestrictPublicBuckets lets a public policy grant only to the bucket owner's account.
+        (Effect::Allow, _) if !(block.restrict_public_buckets && policy.is_some_and(Policy::is_public)) || r.user.zip(bucket).is_some_and(|(u, b)| users.account(u) == users.account(&b.owner)) => Verdict::Allow,
         _ if iam == Some(Effect::Allow) => Verdict::Allow,
         (_, Some((perm, true))) => Verdict::ObjectAcl(perm),
         (_, Some((perm, false))) if access::granted(bucket.and_then(|b| b.acl.as_ref()), r.user, perm, !block.ignore_public_acls) => Verdict::Allow,
@@ -1298,7 +1313,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     } else {
         r
     };
-    let perm = match verdict(meta.as_ref(), r, identity.as_deref()) {
+    let perm = match verdict(meta.as_ref(), r, identity.as_deref(), &users) {
         Verdict::Allow => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
         Verdict::ObjectAcl(p) => p,
@@ -1312,7 +1327,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
             let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None };
-            verdict(meta.as_ref(), &list, identity.as_deref()) == Verdict::Allow
+            verdict(meta.as_ref(), &list, identity.as_deref(), &users) == Verdict::Allow
         }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
@@ -1983,8 +1998,8 @@ fn declared_len(h: &HeaderMap) -> u64 {
     h.get("x-amz-decoded-content-length").or_else(|| h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0)
 }
 
-/// Refuses a write of `size` more bytes that would take the bucket past its quota.
-// Concurrent writes are each checked against the usage before any of them, so together they can overshoot the quota.
+/// Refuses early a write of `size` more bytes that would take the bucket past its quota, before
+/// its body comes. The commit checks the bytes actually written (see `add_version`).
 fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result<(), S3Error> {
     let Some(quota) = meta.quota else { return Ok(()) };
     let (used, _) = st.store.bucket_usage(bucket)?;

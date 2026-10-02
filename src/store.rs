@@ -1969,6 +1969,7 @@ fn set_older(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) 
 /// Adds a version as the newest one, replacing the null version if `meta` is one. Returns the
 /// blobs of a replaced version.
 fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
+    check_quota(tx, bucket, key, meta)?;
     let mut garbage = Vec::new();
     count_live(tx, bucket, key, meta, true)?;
     count_usage(tx, bucket, meta, true)?;
@@ -1999,6 +2000,25 @@ fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta
         None => set_latest(tx, bucket, key, meta)?,
     }
     Ok(garbage)
+}
+
+/// Refuses a version that would take its bucket past its quota, counting the bytes of the
+/// null version it replaces as freed. A version that adds no bytes, as a delete marker, always
+/// passes. Checked in the commit, so concurrent writes cannot overshoot together.
+fn check_quota(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    let Some(quota) = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?.quota else { return Ok(()) };
+    let freed = match meta.null_version {
+        true => match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
+            Some(l) if l.null_version => l.size,
+            _ => older_in(&tx.open_table(VERSIONS)?, bucket, key)?.into_iter().find(|o| o.null_version).map_or(0, |o| o.size),
+        },
+        false => 0,
+    };
+    let used = tx.open_table(USAGE)?.get(bucket)?.map_or(0, |g| g.value().0);
+    if meta.size > freed && used.saturating_sub(freed).saturating_add(meta.size) > quota {
+        return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "QuotaExceeded", format!("The bucket's quota of {quota} bytes would be exceeded")));
+    }
+    Ok(())
 }
 
 /// Removes one version; if it was the newest, the next newer one takes its place.
@@ -2756,6 +2776,21 @@ mod tests {
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
         Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_commit_holds_a_bucket_to_its_quota() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.update_bucket("b", BucketChange::Quota(Some(10))).await.unwrap();
+        put_small(&store, "b", "k".into(), vec![1; 8]).await.unwrap();
+        put_small(&store, "b", "k".into(), vec![2; 9]).await.expect("an overwrite frees the bytes it replaces");
+        assert_eq!(put_small(&store, "b", "j".into(), vec![3; 2]).await.unwrap_err().code, "QuotaExceeded");
+        store.update_bucket("b", BucketChange::Quota(Some(5))).await.unwrap();
+        delete_one(&store, "k", None).await;
+        put_small(&store, "b", "j".into(), vec![3; 2]).await.expect("the delete freed the bytes");
+        assert_eq!(store.bucket_usage("b").unwrap(), (2, 1));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

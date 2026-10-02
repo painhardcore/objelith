@@ -72,6 +72,31 @@ pub struct Request<'a> {
 
 const OBJECT_TAG: &str = "s3:existingobjecttag/";
 
+/// Whether requests come over TLS: the server speaks HTTPS only, or HTTP only.
+pub static SECURE_TRANSPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Condition keys that, held to fixed values, keep a grant to everyone from being public, as AWS
+/// defines it; `aws:sourceip` also needs ranges narrower than /8 (IPv4) or /32 (IPv6).
+const FIXING_KEYS: &[&str] = &["aws:sourceip", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce", "aws:sourceowner", "aws:sourceaccount", "aws:principalorgid", "aws:principalaccount", "aws:userid", "aws:username"];
+
+impl Condition {
+    fn fixes_caller(&self) -> bool {
+        let narrow = |cidr: &str| match cidr.split_once('/') {
+            None => true,
+            Some((net, bits)) => bits.parse::<u32>().is_ok_and(|b| b >= if net.contains(':') { 32 } else { 8 }),
+        };
+        !self.negated
+            && !self.if_exists
+            && !self.values.is_empty()
+            && FIXING_KEYS.contains(&self.key.as_str())
+            && match self.op {
+                Op::Ip => self.values.iter().all(|v| narrow(v)),
+                Op::Equals | Op::EqualsIgnoreCase => self.values.iter().all(|v| !v.contains(['*', '?'])),
+                _ => false,
+            }
+    }
+}
+
 impl Policy {
     pub fn uses_object_tags(&self) -> bool {
         self.statements.iter().flat_map(|s| &s.conditions).any(|c| c.key.starts_with(OBJECT_TAG))
@@ -89,7 +114,7 @@ impl Request<'_> {
         match key {
             "s3:prefix" | "s3:delimiter" | "s3:max-keys" | "s3:versionid" => query(&key[3..]),
             "aws:sourceip" => self.ip.map(|ip| ip.to_string()),
-            "aws:securetransport" => Some("false".into()),
+            "aws:securetransport" => Some(SECURE_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed).to_string()),
             "aws:useragent" => header("user-agent"),
             "aws:referer" => header("referer"),
             "aws:principaltype" => Some(if self.user.is_some() { "User" } else { "Anonymous" }.into()),
@@ -182,9 +207,10 @@ impl Policy {
         effect
     }
 
-    /// Whether the policy grants anything to everyone without conditions.
+    /// Whether the policy grants anything to everyone, unless conditions hold the callers to
+    /// fixed sources or accounts (see `FIXING_KEYS`).
     pub fn is_public(&self) -> bool {
-        self.statements.iter().any(|s| !s.deny && s.anyone && s.conditions.is_empty())
+        self.statements.iter().any(|s| !s.deny && s.anyone && !s.conditions.iter().any(Condition::fixes_caller))
     }
 }
 
@@ -348,6 +374,23 @@ impl PublicBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grant_to_everyone_is_public_unless_held_to_fixed_callers() {
+        let with = |cond: &str| parse(&format!(r#"{{"Statement":[{{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b1/*","Condition":{cond}}}]}}"#), "b1").unwrap().is_public();
+        assert!(with(r#"{"StringLike":{"aws:UserAgent":"curl*"}}"#), "the user agent is the caller's to choose");
+        assert!(with(r#"{"IpAddress":{"aws:SourceIp":"0.0.0.0/0"}}"#), "every address");
+        assert!(with(r#"{"IpAddress":{"aws:SourceIp":["10.0.0.0/8","1.0.0.0/4"]}}"#), "one range wider than /8");
+        assert!(with(r#"{"NotIpAddress":{"aws:SourceIp":"10.0.0.0/8"}}"#), "everywhere but a range");
+        assert!(with(r#"{"StringLike":{"aws:SourceArn":"arn:*"}}"#), "a wildcard source");
+        assert!(!with(r#"{"IpAddress":{"aws:SourceIp":["10.0.0.0/8","2001:db8::/32"]}}"#));
+        assert!(!with(r#"{"StringEquals":{"aws:SourceVpc":"vpc-1"},"StringLike":{"aws:UserAgent":"*"}}"#));
+        let req = Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None };
+        assert_eq!(req.value("aws:securetransport").as_deref(), Some("false"));
+        SECURE_TRANSPORT.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(req.value("aws:securetransport").as_deref(), Some("true"));
+        SECURE_TRANSPORT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 
     #[test]
     fn evaluates_statements_and_conditions() {
