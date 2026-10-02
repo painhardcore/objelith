@@ -65,7 +65,10 @@ impl Files {
         }
         let key = PrivateKeyDer::from_pem_file(&self.key).map_err(|e| format!("{}: {e}", self.key.display()))?;
         let key = any_supported_type(&key).map_err(|e| format!("{}: {e}", self.key.display()))?;
-        Ok((stamp, Arc::new(CertifiedKey::new(chain, key))))
+        let pair = CertifiedKey::new(chain, key);
+        // A certificate and key swapped in one at a time are, for a moment, of different pairs.
+        pair.keys_match().map_err(|e| format!("{} and {}: the key is not the certificate's ({e})", self.cert.display(), self.key.display()))?;
+        Ok((stamp, Arc::new(pair)))
     }
 }
 

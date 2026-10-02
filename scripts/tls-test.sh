@@ -63,3 +63,10 @@ for _ in $(seq 150); do served | grep -q "CN *= *two" && break; sleep 0.1; done
 served | grep -q "CN *= *two" || fail "the new certificate was not picked up"
 s3 "$EP/bkt/obj" > /dev/null || fail "GET after the certificate change"
 echo "ok: new certificate picked up without a restart"
+
+cp "$WORK/one.pem" "$WORK/cert.pem" # key.pem is still two's
+sleep 11
+for _ in $(seq 50); do served > /dev/null; grep -q "keeping the old TLS certificate" "$WORK/server.log" && break; sleep 0.1; done
+grep -q "keeping the old TLS certificate.*the key is not the certificate's" "$WORK/server.log" || fail "a certificate without its key was not refused"
+served | grep -q "CN *= *two" || fail "a certificate without its key was loaded"
+echo "ok: a certificate with another's key is refused, and the old pair kept"

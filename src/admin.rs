@@ -260,7 +260,7 @@ type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 const USAGE: &str = "usage: objelith admin <command>
   health                                      whether the node can take writes; fails if not (no keys needed)
   users                                       list users (secrets are not shown)
-  user-add <id> <access-key> <secret-key> [policy...]
+  user-add <id> <access-key> <secret-key> [policy...]  secret-key - reads it from stdin
   user-policies <id> [policy...]              replace a user's policies; none gives it its own buckets
   user-rm <id>
   policies                                    list IAM policies, built-in ones included
@@ -303,7 +303,15 @@ pub async fn run(args: &[String]) -> Res<()> {
     }
     let (method, path, body) = match args.as_slice() {
         ["users"] => (Method::GET, "users".to_owned(), None),
-        ["user-add", id, ak, sk, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"access_key": ak, "secret_key": sk, "policies": policies}))),
+        ["user-add", id, ak, sk, policies @ ..] => {
+            // `-` reads the secret from stdin, which other users of the machine cannot see as
+            // they can a command line.
+            let sk = match *sk {
+                "-" => std::io::read_to_string(std::io::stdin())?.trim_end_matches(['\r', '\n']).to_owned(),
+                sk => sk.to_owned(),
+            };
+            (Method::PUT, format!("users/{id}"), Some(json!({"access_key": ak, "secret_key": sk, "policies": policies})))
+        }
         ["user-policies", id, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"policies": policies}))),
         ["user-rm", id] => (Method::DELETE, format!("users/{id}"), None),
         ["policies"] => (Method::GET, "policies".to_owned(), None),
