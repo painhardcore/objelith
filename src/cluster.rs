@@ -216,7 +216,7 @@ async fn within<T>(base: &str, limit: Duration, f: impl Future<Output = io::Resu
 /// A connection that fails once a read or write has waited `limit` with no progress in either
 /// direction. Bytes moved either way restart the clock, so a slow upload that moves keeps
 /// going; a flush does not, since hyper flushes on every wakeup, the timer's own included.
-struct Stall<T> {
+pub(crate) struct Stall<T> {
     io: T,
     limit: Duration,
     timer: Pin<Box<tokio::time::Sleep>>,
@@ -224,7 +224,7 @@ struct Stall<T> {
 }
 
 impl<T> Stall<T> {
-    fn new(io: T, limit: Duration) -> Self {
+    pub(crate) fn new(io: T, limit: Duration) -> Self {
         Stall { io, limit, timer: Box::pin(tokio::time::sleep(limit)), armed: false }
     }
 

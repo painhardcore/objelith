@@ -24,8 +24,8 @@ use crate::{
     import::{self, Conn, Server},
     notify::{self, Event, Sink},
     s3::{self, S3Error, State, XMLNS, tag, xml_tags, xml_unescape},
-    sse,
-    store::VersionRef,
+    sse::{self, DataKey},
+    store::{ObjectMeta, VersionRef},
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -200,11 +200,53 @@ impl Replica {
             let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
             headers.insert("x-amz-tagging", meta.tags.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&").parse()?);
         }
+        // A multipart version is copied in the same parts, so its ETag is the same on the remote
+        // and one over the remote's single-PUT limit (5 GiB on S3) goes through.
+        if meta.etag.contains('-') {
+            return self.copy_parts(job, &meta, headers, data_key).await;
+        }
         headers.insert(header::CONTENT_LENGTH, meta.size.into());
-        // One PUT per version, so objects over the remote's single-PUT limit (5 GiB on S3) fail; copy those as multipart uploads if needed.
         let body = s3::object_body(&self.state, &meta, small, 0, meta.size, data_key).await.map_err(|e| e.message)?;
         let res = self.conn.send(Method::PUT, &job.dest, &job.key, &[], headers, body).await?;
         import::body_text(res).await?;
+        Ok(())
+    }
+
+    async fn copy_parts(&mut self, job: &Job, meta: &ObjectMeta, headers: HeaderMap, key: Option<DataKey>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let res = self.conn.send(Method::POST, &job.dest, &job.key, &[("uploads", String::new())], headers, import::empty()).await?;
+        let created = import::body_text(res).await?;
+        let id = xml_tags(&created, "UploadId").first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message)?.ok_or("CreateMultipartUpload returned no UploadId")?;
+        let result = self.upload_parts(job, meta, &id, key).await;
+        if result.is_err()
+            && let Err(e) = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("uploadId", id.clone())], HeaderMap::new(), import::empty()).await
+        {
+            eprintln!("objelith: aborting upload {id} of {}/{}: {e}", job.dest, job.key);
+        }
+        result
+    }
+
+    async fn upload_parts(&mut self, job: &Job, meta: &ObjectMeta, id: &str, key: Option<DataKey>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (mut start, mut done) = (0, String::from("<CompleteMultipartUpload>"));
+        for (i, len) in meta.part_lens().into_iter().enumerate() {
+            let body = s3::object_body(&self.state, meta, None, start, start + len, key.clone()).await.map_err(|e| e.message)?;
+            start += len;
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_LENGTH, len.into());
+            let n = i + 1;
+            let up = self.conn.send(Method::PUT, &job.dest, &job.key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, body).await?;
+            let etag = up.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart returned no ETag")?.to_owned();
+            import::body_text(up).await?;
+            done += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
+        }
+        done += "</CompleteMultipartUpload>";
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, done.len().into());
+        let res = self.conn.send(Method::POST, &job.dest, &job.key, &[("uploadId", id.to_owned())], h, import::full(done)).await?;
+        // CompleteMultipartUpload can fail after a 200, in its body.
+        let body = import::body_text(res).await?;
+        if body.contains("<Error>") {
+            return Err(format!("CompleteMultipartUpload failed: {body}").into());
+        }
         Ok(())
     }
 }

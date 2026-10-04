@@ -53,6 +53,8 @@ H=$(dst -I "$DST/dst/a%20b" | tr -d '\r')
 grep -qi "^x-amz-meta-color: blue" <<< "$H" || fail "metadata not replicated: $H"
 grep -qi "^content-type: text/plain" <<< "$H" || fail "content type not replicated: $H"
 dst "$DST/dst/a%20b?tagging" | grep -q "<Value>v w</Value>" || fail "tags not replicated"
+etag() { tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
+[ "$(dst -I "$DST/dst/multi" | etag)" = "$(src -I "$EP/bkt/multi" | etag)" ] || fail "the multipart version's ETag differs on the remote: it was not copied in its parts"
 echo "ok: small, large and multipart versions replicated with metadata and tags"
 
 src -X DELETE "$EP/bkt/large" > /dev/null || fail "DELETE"

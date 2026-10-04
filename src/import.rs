@@ -127,6 +127,9 @@ impl Conn {
         if self.sender.is_none() {
             let (name, port) = self.server.host.rsplit_once(':').expect("host:port, made in Server::new");
             let stream = tls::connect(name, port.parse()?, self.server.tls).await?;
+            // A server that stops answering, mid-request or mid-body, fails the request after a
+            // minute instead of holding up the import, replication or tier move waiting on it.
+            let stream = crate::cluster::Stall::new(stream, std::time::Duration::from_secs(60));
             let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
             // A broken connection also fails the request in flight, which reports it.
             tokio::spawn(async move { drop(conn.await) });
