@@ -175,8 +175,30 @@ impl Sink for Replica {
 impl Replica {
     async fn run(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(v) = &job.version else {
-            let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], HeaderMap::new(), import::empty()).await?;
-            import::body_text(res).await?;
+            // A tiered copy, with no source bucket, goes with all its versions, so a tier bucket
+            // with versioning does not keep its data behind a delete marker. Its key is unique.
+            let mut versions = Vec::new();
+            if job.bucket.is_empty() {
+                let q = [("versions", String::new()), ("prefix", job.key.clone())];
+                let res = self.conn.send(Method::GET, &job.dest, "", &q, HeaderMap::new(), import::empty()).await?;
+                let listed = import::body_text(res).await?;
+                for entry in xml_tags(&listed, "Version").into_iter().chain(xml_tags(&listed, "DeleteMarker")) {
+                    let field = |name| xml_tags(entry, name).first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message);
+                    if field("Key")?.as_deref() == Some(job.key.as_str())
+                        && let Some(id) = field("VersionId")?
+                    {
+                        versions.push(id);
+                    }
+                }
+            }
+            if versions.is_empty() {
+                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], HeaderMap::new(), import::empty()).await?;
+                import::body_text(res).await?;
+            }
+            for id in versions {
+                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("versionId", id)], HeaderMap::new(), import::empty()).await?;
+                import::body_text(res).await?;
+            }
             return Ok(());
         };
         let version = VersionRef::parse(v).ok_or("bad version id")?;

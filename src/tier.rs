@@ -3,8 +3,12 @@
 //! stays local; reads are proxied to the remote copy, and deleting the version queues the copy's
 //! deletion.
 
+use std::sync::{Arc, Mutex};
+
+use base64::Engine;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, StatusCode, header};
+use md5::{Digest, Md5};
 
 use crate::{
     import::{self, Conn},
@@ -24,10 +28,31 @@ pub async fn transition(st: &State, bucket: &str, key: &str, version: VersionRef
     let remote_key = format!("{bucket}/{}", uuid::Uuid::new_v4().simple());
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_LENGTH, meta.size.into());
-    let body = s3::stream_blobs(st.store.clone(), meta.blobs().to_vec(), 0, meta.size, None);
+    // The local copy goes only once the remote one is known whole: a single-part version's MD5
+    // is its ETag, which the remote checks as Content-MD5; a multipart one's is computed as it
+    // streams and checked against the ETag the remote answers, where that is an MD5.
+    if let Ok(md5) = hex::decode(&meta.etag) {
+        headers.insert("content-md5", base64::engine::general_purpose::STANDARD.encode(md5).parse().expect("base64 is a valid header value"));
+    }
+    let sum = Arc::new(Mutex::new(Md5::new()));
+    let s = sum.clone();
+    let body = s3::stream_blobs(st.store.clone(), meta.blobs().to_vec(), 0, meta.size, None)
+        .map_frame(move |f| {
+            if let Some(d) = f.data_ref() {
+                s.lock().expect("md5 lock poisoned").update(d);
+            }
+            f
+        })
+        .boxed_unsync();
     let put = async {
         let res = Conn::new(server).send(Method::PUT, tier_bucket, &remote_key, &[], headers, body).await?;
-        import::body_text(res).await
+        let etag = res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|e| e.trim_matches('"').to_ascii_lowercase());
+        import::body_text(res).await?;
+        let sent = hex::encode(sum.lock().expect("md5 lock poisoned").clone().finalize());
+        match etag {
+            Some(e) if e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit()) && e != sent => Err(format!("the tier stored MD5 {e}, not the {sent} sent").into()),
+            _ => Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),
+        }
     };
     // A crash between this upload and the commit below leaves the copy orphaned on the tier.
     put.await.map_err(|e| format!("copying {bucket}/{key} to {tier_bucket}/{remote_key}: {e}"))?;
@@ -44,5 +69,17 @@ pub async fn read(st: &State, t: &Tiered, start: u64, end: u64) -> Result<Body, 
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, format!("bytes={start}-{}", end - 1).parse().expect("a valid range header"));
     let res = Conn::new(server).send(Method::GET, &t.bucket, &t.key, &[], h, import::empty()).await.map_err(|e| unavailable(e.to_string()))?;
+    // Exactly the bytes asked for, or a server that ignored the range would send the wrong ones.
+    let get = |name| res.headers().get(name).and_then(|v| v.to_str().ok());
+    let len = get(header::CONTENT_LENGTH).and_then(|l| l.parse::<u64>().ok());
+    let exact = match res.status() {
+        StatusCode::PARTIAL_CONTENT => get(header::CONTENT_RANGE).is_some_and(|r| r.starts_with(&format!("bytes {start}-{}/", end - 1))),
+        // The whole object is the range when it starts at 0 and is as long.
+        StatusCode::OK => start == 0,
+        _ => false,
+    };
+    if !exact || len != Some(end - start) {
+        return Err(unavailable(format!("the tier answered {} with {len:?} bytes for bytes {start}-{}", res.status(), end - 1)));
+    }
     Ok(res.into_body().map_err(std::io::Error::other).boxed_unsync())
 }

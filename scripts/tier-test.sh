@@ -30,6 +30,8 @@ tiered() { tier "$TIER/cold?list-type=2" | grep -o "<Key>" | wc -l; }
 
 start_tier; start_src
 tier -X PUT "$TIER/cold" > /dev/null || fail "create tier bucket"
+# With versioning, a plain DELETE would keep a deleted copy's data behind a delete marker.
+tier -X PUT "$TIER/cold?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null || fail "tier versioning"
 src -X PUT "$EP/bkt" > /dev/null
 rule() { echo "<LifecycleConfiguration><Rule><ID>cold</ID><Filter><Prefix>old/</Prefix></Filter><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>$1</StorageClass></Transition></Rule></LifecycleConfiguration>"; }
 grep -q InvalidStorageClass <<< "$(src -X PUT "$EP/bkt?lifecycle" -d "$(rule GLACIER)" 2>&1)" || fail "accepted an unknown storage class"
@@ -67,6 +69,8 @@ echo "ok: tiered versions read back whole, by range and by part, across a restar
 src -X DELETE "$EP/bkt/old/big" > /dev/null || fail "DELETE"
 for _ in $(seq 100); do [ "$(tiered)" = 1 ] && break; sleep 0.1; done
 [ "$(tiered)" = 1 ] || fail "the remote copy of a deleted version stayed"
+V=$(tier "$TIER/cold?versions" | grep -o "<Version>\|<DeleteMarker>" | wc -l)
+[ "$V" = 1 ] || fail "the tier bucket keeps $V versions and delete markers, want 1: the deleted copy's data stayed"
 echo "ok: deleting a tiered version deletes its remote copy"
 
 kill -9 "$REMOTE"; wait "$REMOTE" 2>/dev/null
