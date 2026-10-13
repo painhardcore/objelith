@@ -2259,6 +2259,8 @@ fn parse_encryption(body: &str) -> Result<sse::Mode, S3Error> {
 
 async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let (src_bucket, src_key, src_version) = copy_source(h)?;
+    // If-Match and If-None-Match are about the destination, as for a PUT.
+    let expect = expect(h)?;
     let replace = match h.get("x-amz-metadata-directive").map(|v| v.as_bytes()) {
         None | Some(b"COPY") => false,
         Some(b"REPLACE") => true,
@@ -2295,7 +2297,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let (old, version_id) = match body {
         Some(body) => {
             let body = seal(data_key.as_ref(), unseal(src_data_key.as_ref(), body)?);
-            st.store.put(&bucket, &key, meta, Some(&body), Expect::default()).await?
+            st.store.put(&bucket, &key, meta, Some(&body), expect.clone()).await?
         }
         None => {
             let blobs = match (&src_data_key, &data_key) {
@@ -2303,7 +2305,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
                 _ => reseal_blobs(&st.store, src.blobs(), src_data_key, data_key.as_ref()).await?,
             };
             let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
-            st.store.put(&bucket, &key, meta, None, Expect::default()).await.inspect_err(|e| discard_failed(st, blobs, e))?
+            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|e| discard_failed(st, blobs, e))?
         }
     };
     discard(st, old);

@@ -260,7 +260,21 @@ struct Worker {
 }
 
 impl Worker {
-    async fn copy_key(&mut self, bucket: &str, versions: Vec<Entry>, stats: &Stats) {
+    async fn copy_key(&mut self, bucket: &str, mut versions: Vec<Entry>, stats: &Stats) {
+        // A versioned key resumes after the history the target already has, so a rerun does
+        // not copy its versions again.
+        if versions.first().is_some_and(|e| e.version.is_some()) {
+            match self.copied(bucket, &versions).await {
+                Ok(n) => {
+                    stats.skipped.fetch_add(n as u64, Relaxed);
+                    versions.truncate(versions.len() - n);
+                }
+                Err(err) => {
+                    stats.failed.fetch_add(versions.len() as u64, Relaxed);
+                    return eprintln!("objelith import: {bucket}/{}: listing the target's versions: {err}", versions[0].key);
+                }
+            }
+        }
         for e in versions.into_iter().rev() {
             let result = if e.delete_marker {
                 self.dst.send(Method::DELETE, bucket, &e.key, &[], HeaderMap::new(), empty()).await.map(drop)
@@ -274,22 +288,68 @@ impl Worker {
         }
     }
 
+    /// How many of a versioned key's oldest versions (`versions` is newest first) the target
+    /// already has, in the same order: delete markers, and versions with the same ETag.
+    // Reads one page of the target's versions, 1000; a key with more is compared on those.
+    async fn copied(&mut self, bucket: &str, versions: &[Entry]) -> Res<usize> {
+        let key = &versions[0].key;
+        let q = [("versions", String::new()), ("prefix", key.clone()), ("encoding-type", "url".to_owned())];
+        let page = self.dst.text(Method::GET, bucket, "", &q).await?;
+        let have: Vec<Entry> = entries(&page, true)?.into_iter().filter(|e| e.key == *key).collect();
+        let same = |a: &Entry, b: &Entry| a.delete_marker == b.delete_marker && (a.delete_marker || a.etag == b.etag);
+        let n = versions.iter().rev().zip(have.iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        if n < have.len() {
+            eprintln!("objelith import: {bucket}/{key}: the target has {} versions the source has not, in this order; copying the source's after them", have.len() - n);
+        }
+        Ok(n)
+    }
+
+    /// Whether the target's `key` is the source's: the same ETag, stored headers and tags. Only
+    /// an object whose ETag matches costs requests to the source.
+    async fn same_object(&mut self, bucket: &str, key: &str, etag: &str) -> Res<bool> {
+        let dst = match self.dst.send(Method::HEAD, bucket, key, &[], HeaderMap::new(), empty()).await {
+            Ok(r) => r,
+            Err(err) if status_of(err.as_ref()) == Some(StatusCode::NOT_FOUND) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if dst.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|v| v.trim_matches('"')) != Some(etag) {
+            return Ok(false);
+        }
+        let src = self.src.send(Method::HEAD, bucket, key, &[], HeaderMap::new(), empty()).await?;
+        let kept = |h: &HeaderMap| {
+            let tags = h.get("x-amz-tagging-count").and_then(|v| v.to_str().ok()).unwrap_or("0").to_owned();
+            let mut kept: Vec<(String, Vec<u8>)> = object_headers(h).iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
+            kept.sort();
+            (kept, tags)
+        };
+        let (a, b) = (kept(src.headers()), kept(dst.headers()));
+        if a != b {
+            return Ok(false);
+        }
+        if a.1 == "0" {
+            return Ok(true);
+        }
+        // Tagged: the same number of tags may still be other tags.
+        let tagging = [("tagging", String::new())];
+        let (src_tags, dst_tags) = (self.src.text(Method::GET, bucket, key, &tagging).await?, self.dst.text(Method::GET, bucket, key, &tagging).await?);
+        let set = |xml: &str| -> Res<Vec<(Option<String>, Option<String>)>> {
+            let mut v = xml_tags(xml, "Tag").into_iter().map(|t| Ok((field(t, "Key")?, field(t, "Value")?))).collect::<Res<Vec<_>>>()?;
+            v.sort();
+            Ok(v)
+        };
+        Ok(set(&src_tags)? == set(&dst_tags)?)
+    }
+
     async fn copy_version(&mut self, bucket: &str, e: &Entry, stats: &Stats) -> Res<()> {
         let key = e.key.as_str();
-        if e.version.is_none() {
-            // Unversioned buckets resume: an object with the same ETag was copied before.
-            match self.dst.send(Method::HEAD, bucket, key, &[], HeaderMap::new(), empty()).await {
-                Ok(r) if r.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|v| v.trim_matches('"')) == Some(&e.etag) => {
-                    stats.skipped.fetch_add(1, Relaxed);
-                    return Ok(());
-                }
-                Ok(_) => {}
-                Err(err) if status_of(err.as_ref()) == Some(StatusCode::NOT_FOUND) => {}
-                Err(err) => return Err(err),
-            }
+        // Unversioned buckets resume: an object the same in ETag, metadata and tags was copied before.
+        if e.version.is_none() && self.same_object(bucket, key, &e.etag).await? {
+            stats.skipped.fetch_add(1, Relaxed);
+            return Ok(());
         }
         let mut query: Vec<(&str, String)> = e.version.iter().map(|v| ("versionId", v.clone())).collect();
-        let parts = e.etag.rsplit_once('-').and_then(|(_, n)| n.parse::<u32>().ok()).filter(|&n| n > 1);
+        // A multipart object, even of one part, is copied in its parts, which keeps its ETag.
+        let parts = e.etag.rsplit_once('-').and_then(|(_, n)| n.parse::<u32>().ok()).filter(|&n| n >= 1);
         let mut part_query = query.clone();
         if parts.is_some() {
             part_query.push(("partNumber", "1".into()));
@@ -298,7 +358,8 @@ impl Worker {
         let mut headers = object_headers(first.headers());
         if first.headers().get("x-amz-tagging-count").and_then(|v| v.to_str().ok()).is_some_and(|n| n != "0") {
             query.push(("tagging", String::new()));
-            let xml = self.src.text(Method::GET, bucket, key, &query).await?;
+            // On a connection of its own: this one is busy until the object's body is read.
+            let xml = Conn::new(&self.src.server).text(Method::GET, bucket, key, &query).await?;
             query.pop();
             let enc = |s: &str| utf8_percent_encode(s, STRICT).to_string();
             let mut tags = Vec::new();
@@ -310,7 +371,7 @@ impl Worker {
         // A server that ignores partNumber sends the whole object, which is copied in one PUT.
         let count = first.headers().get("x-amz-mp-parts-count").and_then(|v| v.to_str().ok()?.parse::<u32>().ok());
         let size = match (first.status() == StatusCode::PARTIAL_CONTENT, count) {
-            (true, Some(n)) if n > 1 => self.copy_parts(bucket, key, &query, first, n, headers).await?,
+            (true, Some(n)) if n >= 1 => self.copy_parts(bucket, key, &query, first, n, headers).await?,
             _ => {
                 let len = first.headers().get(header::CONTENT_LENGTH).cloned().ok_or("GET response without Content-Length")?;
                 headers.insert(header::CONTENT_LENGTH, len.clone());

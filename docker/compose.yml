@@ -1,6 +1,8 @@
 # Three nodes with two disks each: one pool of 6 disks, 3 data + 3 parity shards, so any one
 # node can be lost. S3 and the console are published from node1; every node serves both.
-#   OBJELITH_SECRET_KEY=change-me-long-secret docker compose -f docker/compose.yml up -d
+# Put the root keys in docker/.env, which compose reads for every command, `down` included:
+#   printf 'OBJELITH_SECRET_KEY=%s\n' "$(head -c 24 /dev/urandom | base64)" > docker/.env
+#   docker compose -f docker/compose.yml up -d
 x-node: &node
   image: objelith
   build: ..
