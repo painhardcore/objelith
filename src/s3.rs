@@ -803,12 +803,14 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     }
     if key.is_empty() {
         return match method {
-            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, user.expect("anonymous callers may not create buckets"), meta.as_ref()).await,
+            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, payload, user.expect("anonymous callers may not create buckets"), meta.as_ref()).await,
             Method::DELETE if q.0.is_empty() => st.store.delete_bucket(&bucket).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::HEAD if q.0.is_empty() => db(st, move |s| s.bucket(&bucket)).await.and_then(|_| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
                 db(st, move |s| s.bucket(&bucket)).await?;
-                xml(format!("{XML_DECL}<LocationConstraint{XMLNS}></LocationConstraint>"))
+                // us-east-1 is named by an empty constraint, as AWS does.
+                let region = region().filter(|r| r != "us-east-1").unwrap_or_default();
+                xml(format!("{XML_DECL}<LocationConstraint{XMLNS}>{}</LocationConstraint>", esc(&region)))
             }
             Method::GET if q.has("versioning") => get_versioning(st, bucket).await,
             Method::PUT if q.has("versioning") => put_versioning(st, bucket, payload).await,
@@ -1124,9 +1126,20 @@ fn valid_bucket_name(b: &str) -> bool {
         && b.parse::<std::net::Ipv4Addr>().is_err()
 }
 
-async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, user: &auth::User, existing: Option<&BucketMeta>) -> Result<Response<Body>, S3Error> {
+fn region() -> Option<String> {
+    std::env::var("OBJELITH_REGION").ok().filter(|r| !r.is_empty())
+}
+
+async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, mut payload: Payload, user: &auth::User, existing: Option<&BucketMeta>) -> Result<Response<Body>, S3Error> {
     if !valid_bucket_name(&bucket) {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidBucketName", "The specified bucket is not valid."));
+    }
+    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    let location = xml_tags(&body, "LocationConstraint").first().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty());
+    if let (Some(want), Some(have)) = (location, region())
+        && want != have
+    {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidLocationConstraint", format!("The specified location-constraint is not valid: this server's region is {have}")));
     }
     if existing.is_some_and(|b| b.owner != user.id) {
         return Err(S3Error::new(StatusCode::CONFLICT, "BucketAlreadyExists", "The requested bucket name is not available. Please select a different name and try again."));
@@ -2337,7 +2350,7 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
         _ if a.is_empty() && b.is_empty() => return Ok(None),
         (Err(_), Ok(n)) if a.is_empty() => (size.saturating_sub(n), size),
         (Ok(s), Err(_)) if b.is_empty() => (s, size),
-        (Ok(s), Ok(e)) if s <= e => (s, (e + 1).min(size)),
+        (Ok(s), Ok(e)) if s <= e => (s, e.saturating_add(1).min(size)),
         _ => return Ok(None),
     };
     if range.0 >= size || range.0 == range.1 {
@@ -2369,14 +2382,16 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         (None, _) => None,
     };
     let (start, end) = range.unwrap_or((0, meta.size));
+    // An empty part has no byte range to name: it is answered whole, as an empty object is.
+    let partial = range.is_some() && end > start;
     let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
     let mut res = Response::builder()
-        .status(if range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
+        .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header(header::ETAG, format!("\"{}\"", meta.etag))
         .header(header::LAST_MODIFIED, http_date(meta.mtime))
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, end - start);
-    if range.is_some() {
+    if partial {
         res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{}/{}", end - 1, meta.size));
     }
     if let Some(n) = part.filter(|_| multipart) {
@@ -2626,15 +2641,24 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let expect = expect(h)?;
     let sse_req = sse::customer(h, sse::CUSTOMER)?;
-    // An SSE-C upload completes only with its key.
+    let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m);
+    let declared_size = h.get("x-amz-mp-object-size").map(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| invalid("Invalid x-amz-mp-object-size"))).transpose()?;
+    // An SSE-C upload completes only with its key, and with the checksum type it began with.
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
-    match db(st, move |s| s.upload(&i, &b, &k)).await {
+    let open = match db(st, move |s| s.upload(&i, &b, &k)).await {
         Ok(up) => {
             st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+            if let Some(kind) = h.get("x-amz-checksum-type")
+                && let Some((_, full)) = up.checksum
+                && kind.as_bytes() != if full { &b"FULL_OBJECT"[..] } else { b"COMPOSITE" }
+            {
+                return Err(invalid("The checksum type does not match the one the upload was created with"));
+            }
+            true
         }
-        Err(e) if e.code == "NoSuchUpload" => {} // perhaps a retried completion, which the store answers
+        Err(e) if e.code == "NoSuchUpload" => false, // perhaps a retried completion, which the store answers
         Err(e) => return Err(e),
-    }
+    };
     payload.ignore_checksum();
     let body = String::from_utf8(payload.read_all(4 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
     let mut chosen = Vec::new();
@@ -2644,6 +2668,18 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         let (Some(number), Some(etag)) = (n, etag) else { return Err(S3Error::malformed_xml()) };
         let checksum = Algo::ALL.iter().find_map(|a| xml_tags(p, &a.xml_tag()).first().map(|v| v.trim().to_owned()));
         chosen.push(store::ChosenPart { number, etag: etag.trim().trim_matches('"').to_owned(), checksum });
+    }
+    if let (Some(size), true) = (declared_size, open) {
+        // Checked before the commit, so a part replaced meanwhile goes unseen; the
+        // store would have to take the size to close that.
+        let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
+        let (parts, _) = db(st, move |s| s.list_parts(&i, &b, &k, 0, 10_000)).await?;
+        let lens: std::collections::HashMap<u32, u64> = parts.iter().map(|(n, p)| (*n, p.blob.len)).collect();
+        if let Some(sum) = chosen.iter().map(|c| lens.get(&c.number)).sum::<Option<u64>>()
+            && sum != size
+        {
+            return Err(invalid("x-amz-mp-object-size does not match the size of the parts"));
+        }
     }
     let want = Algo::ALL.iter().find_map(|a| h.get(a.header()).and_then(|v| v.to_str().ok()).map(str::to_owned));
     let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect).await?;
@@ -2841,8 +2877,12 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
     let (mut entries, mut prefixes, mut truncated, mut last) = (String::new(), Vec::<String>::new(), false, None);
     let mut count = 0;
-    // Without an upload id marker, the key marker skips every upload of that key.
-    let after_marker = |id: &str, key: &str| if id_marker.is_empty() { key > key_marker } else { (key, id) > (key_marker, id_marker) };
+    // Without an upload id marker, the key marker skips every upload of that key; a marker that
+    // is a common prefix (it ends with the delimiter) skips every key under it.
+    let marker_prefix = delimiter.is_some_and(|d| key_marker.ends_with(d));
+    let after_marker = |id: &str, key: &str| {
+        !(marker_prefix && key.starts_with(key_marker)) && if id_marker.is_empty() { key > key_marker } else { (key, id) > (key_marker, id_marker) }
+    };
     for (id, up) in uploads.iter().filter(|(id, up)| after_marker(id, &up.key)) {
         let cp = delimiter.and_then(|d| up.key[prefix.len()..].find(d).map(|i| up.key[..prefix.len() + i + d.len()].to_owned()));
         if cp.as_ref().is_some_and(|cp| prefixes.last() == Some(cp)) {
@@ -2854,8 +2894,12 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
         }
         count += 1;
         match cp {
-            Some(cp) => prefixes.push(cp),
+            Some(cp) => {
+                last = Some((cp.clone(), String::new()));
+                prefixes.push(cp);
+            }
             None => {
+                last = Some((up.key.clone(), id.clone()));
                 entries += "<Upload>";
                 tag(&mut entries, "Key", &enc(&up.key));
                 tag(&mut entries, "UploadId", id);
@@ -2866,7 +2910,6 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
                 entries += "</Upload>";
             }
         }
-        last = Some((up.key.clone(), id.clone()));
     }
     let mut x = format!("{XML_DECL}<ListMultipartUploadsResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
@@ -2874,7 +2917,9 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     tag(&mut x, "UploadIdMarker", id_marker);
     if let (true, Some((k, id))) = (truncated, &last) {
         tag(&mut x, "NextKeyMarker", &enc(k));
-        tag(&mut x, "NextUploadIdMarker", id);
+        if !id.is_empty() {
+            tag(&mut x, "NextUploadIdMarker", id);
+        }
     }
     tag(&mut x, "Prefix", &enc(&prefix));
     if let Some(d) = delimiter {
@@ -2916,6 +2961,7 @@ mod tests {
         assert_eq!(parse_range("bytes=90-", 100).unwrap(), Some((90, 100)));
         assert_eq!(parse_range("bytes=-10", 100).unwrap(), Some((90, 100)));
         assert_eq!(parse_range("bytes=50-500", 100).unwrap(), Some((50, 100)));
+        assert_eq!(parse_range(&format!("bytes=5-{}", u64::MAX), 100).unwrap(), Some((5, 100)));
         assert_eq!(parse_range("bytes=0-1,5-6", 100).unwrap(), None);
         assert!(parse_range("bytes=100-", 100).is_err());
         assert!(parse_range("bytes=-5", 0).is_err());
