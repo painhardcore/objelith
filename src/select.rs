@@ -1087,6 +1087,9 @@ fn records_event(payload: &[u8]) -> Bytes {
     message(&[(":event-type", "Records"), (":content-type", "application/octet-stream"), (":message-type", "event")], payload)
 }
 
+/// The longest input record, as on S3.
+const MAX_RECORD: usize = 1 << 20;
+
 pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
@@ -1104,6 +1107,11 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
                 buf.extend_from_slice(&chunk);
                 let used = run.feed(&buf, false)?;
                 buf.drain(..used);
+                // What stays is one unfinished record: bounded as on S3, so that a record without
+                // an end neither fills memory nor is parsed again for every chunk.
+                if buf.len() > MAX_RECORD {
+                    return Err(bad("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB."));
+                }
                 if run.out.len() >= 64 << 10 && tx.send(Ok(records_event(&std::mem::take(&mut run.out)))).await.is_err() {
                     return Ok(()); // the client left
                 }

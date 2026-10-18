@@ -49,3 +49,17 @@ echo "ok: upload pages do not repeat a common prefix"
 [ "$(code -X PUT -H "x-amz-copy-source: /wire/r" -H "If-None-Match: *" "$URL/wire/s")" = 412 ] || fail "CopyObject ignored If-None-Match on its destination"
 [ "$(code -X PUT -H "x-amz-copy-source: /wire/r" -H "If-None-Match: *" "$URL/wire/new")" = 200 ] || fail "CopyObject to a new key with If-None-Match"
 echo "ok: CopyObject destination conditions"
+
+# Browser POST: the policy's length range, the fields-size cap, and a private bucket.
+policy=$(printf '{"expiration":"2099-01-01T00:00:00Z","conditions":[{"bucket":"wire"},["starts-with","$key","up/"],["content-length-range",0,3]]}' | base64 -w0)
+sig=$(printf %s "$policy" | openssl dgst -sha1 -hmac wiresecret1 -binary | base64 -w0)
+post() { curl -sS -o "$WORK/post.out" -w '%{http_code}' "$URL/wire" --form-string key=up/p --form-string AWSAccessKeyId=wirekey --form-string "policy=$policy" --form-string "signature=$sig" "$@"; }
+printf abc > "$WORK/abc"; printf abcde > "$WORK/abcde"
+[ "$(post -F "file=@$WORK/abc")" = 204 ] || fail "a signed POST within its policy: $(cat "$WORK/post.out")"
+[ "$(s3 "$URL/wire/up/p")" = abc ] || fail "the POSTed object"
+[ "$(post -F "file=@$WORK/abcde")" = 400 ] && grep -q EntityTooLarge "$WORK/post.out" || fail "a file over the policy's range"
+head -c 2000000 /dev/zero | tr '\0' a > "$WORK/bigfield"
+code=$(curl -sS -o "$WORK/post.out" -w '%{http_code}' "$URL/wire" --form-string key=k -F "x-ignore-pad=<$WORK/bigfield" -F "file=@$WORK/abc")
+[ "$code" = 400 ] && grep -q MaxPostPreDataLengthExceeded "$WORK/post.out" || fail "2 MB of fields before the file: $code $(head -c 300 "$WORK/post.out")"
+[ "$(curl -sS -o /dev/null -w '%{http_code}' "$URL/wire" --form-string key=anon -F "file=@$WORK/abc")" = 403 ] || fail "an anonymous POST to a private bucket"
+echo "ok: browser POST: policy length range, fields cap, private bucket"

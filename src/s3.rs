@@ -2101,13 +2101,28 @@ fn deleted_event<'a>(key: &'a str, versioned: bool, d: &'a store::Deleted, seq: 
 
 /// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
 /// the form's fields as the request headers.
-async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip: Option<std::net::IpAddr>, origin: Origin) -> Result<Response<Body>, S3Error> {
+async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip: Option<std::net::IpAddr>, mut origin: Origin) -> Result<Response<Body>, S3Error> {
     let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     let mut raw = Payload::new(body, auth::Mode::Unsigned, h)?;
-    let form = post::parse(content_type, Bytes::from(raw.read_all(post::MAX_FORM).await?))?;
+    // The fields come before the file: the form is authorized on them, before the file is read.
+    let mut buf = Vec::new();
+    let form = loop {
+        if let Some(form) = post::fields(content_type, &buf)? {
+            break form;
+        }
+        match raw.next().await? {
+            Some(chunk) if buf.len() + chunk.len() <= post::MAX_FIELDS => buf.extend_from_slice(&chunk),
+            Some(_) => return Err(S3Error::new(StatusCode::BAD_REQUEST, "MaxPostPreDataLengthExceeded", "Your POST request fields preceding the upload file were too large.")),
+            None => return Err(post::parse(content_type, Bytes::from(buf)).err().unwrap_or_else(S3Error::malformed_xml)),
+        }
+    };
     let users = st.users();
-    let user = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
+    let (user, lengths) = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
+    origin.principal = user.map(|u| u.id.clone()).unwrap_or_default();
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
+    if key.len() > 1024 {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
+    }
     let mut fields = HeaderMap::new();
     for (name, value) in form.fields() {
         let bad = || S3Error::invalid_argument(&format!("Invalid form field {name}"));
@@ -2123,6 +2138,9 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
     }
+    buf.extend(raw.read_all(post::MAX_FORM.saturating_sub(buf.len())).await?);
+    let form = post::parse(content_type, Bytes::from(buf))?;
+    post::check_length(&lengths, form.file.len() as u64)?;
     let file = Full::new(form.file.clone()).map_err(|never| match never {}).boxed_unsync();
     let put = put_object(st, bucket.clone(), key.clone(), &fields, Payload::new(file, auth::Mode::Unsigned, &fields)?, "s3:ObjectCreated:Post", &origin).await?;
     let etag = put.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();

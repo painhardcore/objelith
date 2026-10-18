@@ -58,5 +58,12 @@ try:
 except botocore.exceptions.EventStreamError as e:
     assert "CastFailed" in str(e), e
 print("ok: SQL errors answer 400; evaluation errors arrive as error events")
+s3.put_object(Bucket="sel", Key="long.csv", Body=b"a\n" + b"x" * (3 << 20))
+try:
+    select("long.csv", "SELECT * FROM S3Object", CSV_IN, {"CSV": {}})
+    raise SystemExit("FAIL: a 3 MiB record was accepted")
+except botocore.exceptions.EventStreamError as e:
+    assert "OverMaxRecordSize" in str(e), e
+print("ok: a record over 1 MiB is refused")
 EOF
 "$PYTHON" -I "$WORK/t.py" "$EP" 2>&1 || { echo "FAIL: see above"; tail -5 "$WORK/server.log"; exit 1; }

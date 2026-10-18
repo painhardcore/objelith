@@ -2,6 +2,7 @@
 //! policy document in the form instead of a signed request.
 
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
@@ -13,8 +14,11 @@ use sha1::Sha1;
 use crate::auth::{self, User, Users};
 use crate::s3::{S3Error, parse_iso8601};
 
-// The form is buffered whole; stream the file field if large browser uploads matter.
+// The file is buffered whole (after authorization); stream it if large browser
+// uploads matter.
 pub const MAX_FORM: usize = 64 << 20;
+/// The most of a form read before it is authorized: its fields, which precede the file.
+pub const MAX_FIELDS: usize = 1 << 20;
 
 pub struct Form {
     /// Lowercased names, in order: S3 matches form field names case-insensitively.
@@ -36,37 +40,67 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Parses a multipart/form-data body. Fields after the file are ignored, as on S3, and
-/// `${filename}` in the key becomes the file's name.
-pub fn parse(content_type: &str, body: Bytes) -> Result<Form, S3Error> {
-    let bad = || S3Error::new(StatusCode::BAD_REQUEST, "MalformedPOSTRequest", "The body of your POST request is not well-formed multipart/form-data.");
-    let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"')).filter(|b| !b.is_empty()).ok_or_else(bad)?;
+fn malformed() -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "MalformedPOSTRequest", "The body of your POST request is not well-formed multipart/form-data.")
+}
+
+type Fields = Vec<(String, String)>;
+
+/// The fields of a multipart/form-data body up to its file, where the file's content starts,
+/// and the delimiter that ends it; `None` if `body` ends before the file's content begins.
+/// Fields after the file are ignored, as on S3, and `${filename}` in the key becomes the
+/// file's name.
+fn split(content_type: &str, body: &[u8]) -> Result<Option<(Fields, usize, String)>, S3Error> {
+    let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary=")).map(|b| b.trim_matches('"')).filter(|b| !b.is_empty()).ok_or_else(malformed)?;
     let delim = format!("\r\n--{boundary}");
     // The first delimiter has no CRLF before it.
-    let mut pos = find(&body, &delim.as_bytes()[2..]).ok_or_else(bad)? + delim.len() - 2;
-    let (mut fields, mut file, mut filename) = (Vec::new(), None, None);
-    while body[pos..].starts_with(b"\r\n") {
-        let start = pos + 2;
-        let head_end = start + find(&body[start..], b"\r\n\r\n").ok_or_else(bad)?;
-        let head = std::str::from_utf8(&body[start..head_end]).map_err(|_| bad())?;
-        let content = head_end + 4;
-        let end = content + find(&body[content..], delim.as_bytes()).ok_or_else(bad)?;
-        let disposition = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v)).ok_or_else(bad)?;
-        let param = |p: &str| disposition.split(';').find_map(|kv| kv.trim().strip_prefix(p)?.strip_prefix('=').map(|v| v.trim_matches('"').to_owned()));
-        let name = param("name").ok_or_else(bad)?.to_ascii_lowercase();
-        if name == "file" {
-            file = Some(body.slice(content..end));
-            filename = param("filename");
-            break;
+    let Some(first) = find(body, &delim.as_bytes()[2..]) else { return Ok(None) };
+    let (mut pos, mut fields): (usize, Fields) = (first + delim.len() - 2, Vec::new());
+    loop {
+        if body.len() < pos + 2 {
+            return Ok(None);
         }
-        fields.push((name, String::from_utf8(body[content..end].to_vec()).map_err(|_| bad())?));
-        pos = end + delim.len();
+        if !body[pos..].starts_with(b"\r\n") {
+            return Err(S3Error::invalid_argument("POST requires exactly one file upload per request."));
+        }
+        let start = pos + 2;
+        let Some(head_len) = find(&body[start..], b"\r\n\r\n") else { return Ok(None) };
+        let head = std::str::from_utf8(&body[start..start + head_len]).map_err(|_| malformed())?;
+        let content = start + head_len + 4;
+        let disposition = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v)).ok_or_else(malformed)?;
+        let param = |p: &str| disposition.split(';').find_map(|kv| kv.trim().strip_prefix(p)?.strip_prefix('=').map(|v| v.trim_matches('"').to_owned()));
+        let name = param("name").ok_or_else(malformed)?.to_ascii_lowercase();
+        if name == "file" {
+            if let (Some(file), Some((_, key))) = (param("filename"), fields.iter_mut().find(|(n, _)| n == "key")) {
+                *key = key.replace("${filename}", &file);
+            }
+            return Ok(Some((fields, content, delim)));
+        }
+        let Some(len) = find(&body[content..], delim.as_bytes()) else { return Ok(None) };
+        fields.push((name, String::from_utf8(body[content..content + len].to_vec()).map_err(|_| malformed())?));
+        pos = content + len + delim.len();
     }
-    let file = file.ok_or_else(|| S3Error::invalid_argument("POST requires exactly one file upload per request."))?;
-    if let (Some(name), Some((_, key))) = (filename, fields.iter_mut().find(|(n, _)| n == "key")) {
-        *key = key.replace("${filename}", &name);
+}
+
+/// The form's fields, with an empty file, once `body` (a prefix of the form) reaches the file.
+pub fn fields(content_type: &str, body: &[u8]) -> Result<Option<Form>, S3Error> {
+    Ok(split(content_type, body)?.map(|(fields, _, _)| Form { fields, file: Bytes::new() }))
+}
+
+pub fn parse(content_type: &str, body: Bytes) -> Result<Form, S3Error> {
+    let (fields, content, delim) = split(content_type, &body)?.ok_or_else(malformed)?;
+    let end = content + find(&body[content..], delim.as_bytes()).ok_or_else(malformed)?;
+    Ok(Form { fields, file: body.slice(content..end) })
+}
+
+pub fn check_length(range: &RangeInclusive<u64>, len: u64) -> Result<(), S3Error> {
+    if len > *range.end() {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size"));
     }
-    Ok(Form { fields, file })
+    if len < *range.start() {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size"));
+    }
+    Ok(())
 }
 
 fn invalid_policy(msg: &str) -> S3Error {
@@ -77,10 +111,11 @@ fn policy_denied(msg: String) -> S3Error {
     S3Error::new(StatusCode::FORBIDDEN, "AccessDenied", format!("Invalid according to Policy: {msg}"))
 }
 
-/// Checks the form's signature over its policy, then the policy against the form, and returns
-/// the signer. `None` for an anonymous form, one without a policy.
-pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> Result<Option<&'a User>, S3Error> {
-    let Some(policy) = form.get("policy") else { return Ok(None) };
+/// Checks the form's signature over its policy, then the policy against the form's fields, and
+/// returns the signer (`None` for an anonymous form, one without a policy) and the file lengths
+/// the policy allows, for [`check_length`].
+pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> Result<(Option<&'a User>, RangeInclusive<u64>), S3Error> {
+    let Some(policy) = form.get("policy") else { return Ok((None, 0..=u64::MAX)) };
     let user;
     let wrong_key = || S3Error::new(StatusCode::FORBIDDEN, "InvalidAccessKeyId", "The AWS Access Key Id you provided does not exist in our records.");
     if let Some(sig) = form.get("x-amz-signature") {
@@ -112,7 +147,7 @@ pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> R
     }
     let conditions = doc.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid_policy("missing conditions"))?;
     let field = |name: &str| if name == "bucket" { bucket } else { form.get(name).unwrap_or("") };
-    let mut covered = HashSet::new();
+    let (mut covered, mut lengths) = (HashSet::new(), 0..=u64::MAX);
     for c in conditions {
         let failed = || policy_denied(format!("Policy Condition failed: {c}"));
         match c {
@@ -136,13 +171,7 @@ pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> R
                 }
                 (Some("content-length-range"), 3) => {
                     let (Some(min), Some(max)) = (a[1].as_u64(), a[2].as_u64()) else { return Err(invalid_policy("content-length-range needs two non-negative integers")) };
-                    let len = form.file.len() as u64;
-                    if len > max {
-                        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size"));
-                    }
-                    if len < min {
-                        return Err(S3Error::new(StatusCode::BAD_REQUEST, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size"));
-                    }
+                    lengths = min..=max;
                 }
                 _ => return Err(invalid_policy("unknown condition")),
             },
@@ -155,7 +184,7 @@ pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> R
     if let Some((name, _)) = form.fields.iter().find(|(n, _)| !exempt(n) && !covered.contains(n)) {
         return Err(policy_denied(format!("Extra input fields: {name}")));
     }
-    Ok(Some(user))
+    Ok((Some(user), lengths))
 }
 
 #[cfg(test)]
@@ -188,15 +217,23 @@ mod tests {
         let f = signed(ok, &[]);
         assert_eq!(f.get("key"), Some("up/a.txt"));
         assert_eq!(&f.file[..], b"hello\r\nworld");
-        assert_eq!(authorize(&f, "b1", &creds, 0).unwrap().map(|u| u.id.as_str()), Some(auth::ROOT));
-        let code = |f: &Form, bucket| authorize(f, bucket, &creds, 0).map(|u| u.map(|u| &u.id)).unwrap_err().code;
+        let (user, lengths) = authorize(&f, "b1", &creds, 0).unwrap();
+        assert_eq!(user.map(|u| u.id.as_str()), Some(auth::ROOT));
+        assert_eq!(lengths, 1..=100);
+        let code = |f: &Form, bucket| authorize(f, bucket, &creds, 0).map(|(u, _)| u.map(|u| &u.id)).unwrap_err().code;
         assert_eq!(code(&f, "b2"), "AccessDenied");
         assert_eq!(code(&signed(ok, &[("x-amz-meta-a", "1")]), "b1"), "AccessDenied", "fields must be covered");
         authorize(&signed(ok, &[("x-ignore-a", "1")]), "b1", &creds, 0).unwrap();
-        let small = ok.replace("100]", "3]");
-        assert_eq!(code(&signed(&small, &[]), "b1"), "EntityTooLarge");
+        assert_eq!(check_length(&(1..=3), 12).unwrap_err().code, "EntityTooLarge");
+        assert_eq!(check_length(&(1..=3), 0).unwrap_err().code, "EntityTooSmall");
+        let whole = form(&[("key", "k")], "hello");
+        for cut in [0, 10, whole.len() / 2] {
+            assert!(fields("multipart/form-data; boundary=XyZ", &whole[..cut]).unwrap().is_none(), "a prefix without the file's start");
+        }
+        let at_file = whole.len() - "hello\r\n--XyZ--\r\n".len();
+        assert_eq!(fields("multipart/form-data; boundary=XyZ", &whole[..at_file]).unwrap().unwrap().get("key"), Some("k"));
         let expired = ok.replace("2099", "2000");
-        assert_eq!(authorize(&signed(&expired, &[]), "b1", &creds, 1 << 40).map(|u| u.map(|u| &u.id)).unwrap_err().code, "AccessDenied");
+        assert_eq!(authorize(&signed(&expired, &[]), "b1", &creds, 1 << 40).map(|(u, _)| u.map(|u| &u.id)).unwrap_err().code, "AccessDenied");
         assert_eq!(code(&signed(&ok.replace("conditions", "CONDITIONS"), &[]), "b1"), "InvalidPolicyDocument");
         let mut tampered = signed(ok, &[]);
         tampered.fields[2].1 = B64.encode(ok.replace("up/", ""));
