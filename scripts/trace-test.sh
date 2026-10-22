@@ -37,3 +37,28 @@ echo "ok: two followers each got the 3 requests made while they followed, in ord
 kill $T1 $T2; wait $T1 $T2 2>/dev/null; T1=; T2=
 s3 -o /dev/null "$EP/bkt/greeting" || fail "GET after the followers left"
 echo "ok: requests go on after the followers leave"
+
+# Records name the user a signature proved, count the bytes that went out, and say whether the
+# whole body did; open metrics leave out bucket names and disk paths.
+head -c 20000000 /dev/urandom | s3 -o /dev/null -T - "$EP/bkt/big"
+"$BIN" admin trace > "$WORK/t3" 2> "$WORK/t3.err" & T1=$!
+sleep 1
+s3 -o /dev/null "$EP/bkt/greeting"
+curl -sS -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "tracekey:wrongsecret" "$EP/bkt/greeting"
+s3 "$EP/bkt/big" 2>/dev/null | head -c 1000 > /dev/null
+for _ in $(seq 100); do [ "$(s3only "$WORK/t3" | wc -l)" -ge 3 ] && break; sleep 0.1; done
+python3 -I - "$WORK/t3" <<'PY' || fail "records: $(cat "$WORK/t3")"
+import json, sys
+ok, forged, cut = [r for r in map(json.loads, open(sys.argv[1])) if r["api"] != "Admin"][:3]
+assert ok["principal"] and ok["responseBytes"] == 6 and ok["complete"], ok
+assert forged["status"] == 403 and forged["accessKey"] == "tracekey" and forged["principal"] is None, forged
+assert cut["status"] == 200 and not cut["complete"] and cut["responseBytes"] < 20000000, cut
+assert cut["timeToLastByteMs"] >= cut["timeToResponseMs"], cut
+PY
+echo "ok: records carry the proved principal, the bytes sent, and whether the body was whole"
+M=$(curl -sS "$EP/_metrics")
+echo "$M" | grep -q 'bucket="bkt"' && fail "open metrics name a bucket"
+echo "$M" | grep -q "$WORK" && fail "open metrics name a disk path"
+echo "$M" | grep -q 'objelith_disk_online{disk="0"} 1' || fail "open metrics lack the disk gauge: $(echo "$M" | grep disk_online)"
+s3 "$EP/_admin/v1/metrics" | grep -q 'bucket="bkt"' || fail "root's metrics lack the bucket gauges"
+echo "ok: open metrics leave out bucket names and disk paths; root sees them"

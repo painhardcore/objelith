@@ -50,12 +50,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["cluster"]) => cluster(st).await,
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["metrics"]) => {
-            // The same text as /_metrics, which root may always read, token or not.
-            let mut h = HeaderMap::new();
-            if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
-                h.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().map_err(|_| bad("OBJELITH_METRICS_TOKEN is not a valid header value"))?);
-            }
-            crate::s3::metrics_response(st, &h).await
+            crate::s3::metrics_response(st, true).await
         }
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::PUT, ["buckets", bucket, "quota"]) => {

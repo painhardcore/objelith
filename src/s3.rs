@@ -464,7 +464,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         req.headers_mut().remove(header::AUTHORIZATION);
     }
     if req.uri().path() == "/_metrics" {
-        return Ok(metrics_response(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
+        return Ok(public_metrics(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
     }
     if req.uri().path() == "/_health" {
         return Ok(health(&st));
@@ -472,8 +472,9 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
-    // Unique per process run: start time and a counter.
-    let request_id = format!("{:X}{:08X}", st.started, REQUESTS.fetch_add(1, Ordering::Relaxed));
+    // Unique per process, across nodes too: a random part drawn at start, and a counter.
+    static RUN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u32);
+    let request_id = format!("{:08X}{:08X}", *RUN, REQUESTS.fetch_add(1, Ordering::Relaxed));
     let head = req.method() == Method::HEAD;
     let target = req.uri().path().to_owned();
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
@@ -504,69 +505,108 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         _ => Ok(None),
     };
     // In a cluster, a node first catches up with every write committed so far.
-    let mut res = if let Err(e) = &permit {
-        THROTTLED.fetch_add(1, Ordering::Relaxed);
-        Err(e.clone())
-    } else if let Err(e) = st.store.barrier().await {
-        Err(e)
-    } else if site.is_some() {
-        website(&st, req.map(BodyExt::boxed_unsync), &request_id).await
-    } else if req.method() == Method::OPTIONS {
-        preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
-    } else {
-        // A cross-origin request gets the headers of the rule allowing its method, errors included.
-        let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
-        let mut res = route(&st, req.map(BodyExt::boxed_unsync), &request_id).await;
-        if let (Some(origin), Some(bucket)) = (origin, bucket)
-            && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
-            && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
-        {
-            match &mut res {
-                Ok(r) => add_headers(r.headers_mut(), headers),
-                Err(e) => e.headers.extend(headers),
+    let (res, principal) = PRINCIPAL.scope(std::cell::RefCell::new(None), async {
+        let res = if let Err(e) = &permit {
+            THROTTLED.fetch_add(1, Ordering::Relaxed);
+            Err(e.clone())
+        } else if let Err(e) = st.store.barrier().await {
+            Err(e)
+        } else if site.is_some() {
+            website(&st, req.map(BodyExt::boxed_unsync), &request_id).await
+        } else if req.method() == Method::OPTIONS {
+            preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
+        } else {
+            // A cross-origin request gets the headers of the rule allowing its method, errors included.
+            let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
+            let mut res = route(&st, req.map(BodyExt::boxed_unsync), &request_id).await;
+            if let (Some(origin), Some(bucket)) = (origin, bucket)
+                && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
+                && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
+            {
+                match &mut res {
+                    Ok(r) => add_headers(r.headers_mut(), headers),
+                    Err(e) => e.headers.extend(headers),
+                }
             }
+            res
         }
-        res
-    }
-    .unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
+        .unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
+        (res, PRINCIPAL.with(|p| p.borrow_mut().take()))
+    })
+    .await;
+    let mut res = res;
     if let Ok(v) = header::HeaderValue::from_str(&request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
     }
-    if let Ok(Some(permit)) = permit {
-        // The turn ends with the body, or with the connection.
-        res = res.map(|b| {
-            b.map_frame(move |f| {
-                let _turn = &permit;
-                f
-            })
-            .boxed_unsync()
-        });
-    }
-    let sent = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
-    let m = &metrics::METRICS;
-    m.received_bytes.fetch_add(received, Ordering::Relaxed);
-    m.sent_bytes.fetch_add(if head { 0 } else { sent }, Ordering::Relaxed);
-    m.request(api, method, res.status().as_u16(), began.elapsed());
-    if let Some((bucket, key, ip, access_key, user_agent)) = audit {
-        crate::audit::record(serde_json::json!({
-            "time": iso8601(unix_ms()),
-            "requestID": request_id,
-            "api": api,
-            "method": method,
-            "bucket": bucket,
-            "object": key,
-            "status": res.status().as_u16(),
-            "accessKey": access_key,
-            "remoteIP": ip,
-            "userAgent": user_agent,
-            // By Content-Length, as for the byte metrics: 0 for a body streamed without one.
-            "requestBytes": received,
-            "responseBytes": if head { 0 } else { sent },
-            // Until the response headers: a body still streams after.
-            "timeToResponseMs": began.elapsed().as_secs_f64() * 1000.0,
-        }));
-    }
+    let permit = permit.ok().flatten();
+    let (status, declared) = (res.status().as_u16(), res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()));
+    let to_head = began.elapsed();
+    // Bytes sent and the request's time are counted when its body ends, or the client leaves.
+    let report = move |sent: u64| {
+        drop(permit);
+        let m = &metrics::METRICS;
+        m.received_bytes.fetch_add(received, Ordering::Relaxed);
+        m.sent_bytes.fetch_add(sent, Ordering::Relaxed);
+        m.request(api, method, status, began.elapsed());
+        if let Some((bucket, key, ip, access_key, user_agent)) = audit {
+            crate::audit::record(serde_json::json!({
+                "time": iso8601(unix_ms()),
+                "requestID": request_id,
+                "api": api,
+                "method": method,
+                "bucket": bucket,
+                "object": key,
+                "status": status,
+                // As the request names it; `principal` is the user its signature proved, if any.
+                "accessKey": access_key,
+                "principal": principal,
+                "remoteIP": ip,
+                "userAgent": user_agent,
+                // By Content-Length: 0 for a body streamed without one.
+                "requestBytes": received,
+                "responseBytes": sent,
+                // Whether the whole body went out: false when the client left or the read failed.
+                "complete": head || declared.is_none_or(|n| n == sent),
+                "timeToResponseMs": to_head.as_secs_f64() * 1000.0,
+                "timeToLastByteMs": began.elapsed().as_secs_f64() * 1000.0,
+            }));
+        }
+    };
+    let mut done = OnDrop { sent: 0, report: Some(report) };
+    let res = res.map(|b| {
+        b.map_frame(move |f| {
+            let done = &mut done; // the whole guard, not just its field, lives with the body
+            if let Some(d) = f.data_ref() {
+                done.sent += d.len() as u64;
+            }
+            f
+        })
+        .boxed_unsync()
+    });
     Ok(res)
+}
+
+tokio::task_local! {
+    /// The user a request's signature proved, set where it is verified, for the audit log.
+    static PRINCIPAL: std::cell::RefCell<Option<String>>;
+}
+
+/// Records who a request's signature proved, for its audit record.
+fn proved(user: Option<&str>) {
+    let _ = PRINCIPAL.try_with(|p| *p.borrow_mut() = user.map(str::to_owned)); // outside a request (tests) there is no record
+}
+
+struct OnDrop<F: FnOnce(u64)> {
+    sent: u64,
+    report: Option<F>,
+}
+
+impl<F: FnOnce(u64)> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.report.take() {
+            f(self.sent);
+        }
+    }
 }
 
 fn api_name(req: &Request<Incoming>) -> &'static str {
@@ -592,17 +632,23 @@ fn method_name(m: &Method) -> &'static str {
     }
 }
 
-pub(crate) async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
-    if let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") {
-        let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-        if !auth::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
-            return Err(S3Error::access_denied());
-        }
+/// `/_metrics`: with `OBJELITH_METRICS_TOKEN` set, everything to its bearer; without, open to
+/// all but without bucket names and disk paths.
+async fn public_metrics(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+    let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") else { return metrics_response(st, false).await };
+    let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+    if !auth::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
+        return Err(S3Error::access_denied());
     }
+    metrics_response(st, true).await
+}
+
+pub(crate) async fn metrics_response(st: &State, detailed: bool) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let mut gauges = Vec::new();
     for (d, e) in disks.endpoints.iter().enumerate() {
-        let labels = format!("{{disk=\"{}\"}}", metrics::label(&e.to_string()));
+        let disk = if detailed { e.to_string() } else { d.to_string() };
+        let labels = format!("{{disk=\"{}\"}}", metrics::label(&disk));
         gauges.push(("disk_online", "Whether a disk is online (1) or offline (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
     }
     gauges.push(("leader", "Whether this node leads the cluster: runs lifecycle rules, webhook delivery and scrubs (always 1 alone).", String::new(), if st.store.leads() { 1.0 } else { 0.0 }));
@@ -615,7 +661,7 @@ pub(crate) async fn metrics_response(st: &State, h: &HeaderMap) -> Result<Respon
     let queued = db(st, |s| s.queued_event_count()).await?;
     gauges.push(("events_queued", "Event records and replication jobs waiting for delivery.", String::new(), queued as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
-    for (bucket, bytes, versions) in db(st, |s| s.usage()).await? {
+    for (bucket, bytes, versions) in if detailed { db(st, |s| s.usage()).await? } else { Vec::new() } {
         let labels = format!("{{bucket=\"{}\"}}", metrics::label(&bucket));
         gauges.push(("bucket_usage_bytes", "Bytes in a bucket's object versions, noncurrent ones included.", labels.clone(), bytes as f64));
         gauges.push(("bucket_objects", "Object versions in a bucket, delete markers included.", labels, versions as f64));
@@ -719,6 +765,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         None => (auth::Mode::Unsigned, None),
     };
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
+    proved(who);
     let origin = origin(who);
     let mut payload = Payload::new(body, mode, &h)?;
     let q = Query::parse(raw_query);
@@ -2119,6 +2166,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     let users = st.users();
     let (user, lengths) = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
     origin.principal = user.map(|u| u.id.clone()).unwrap_or_default();
+    proved(user.map(|u| u.id.as_str()));
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
     if key.len() > 1024 {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
