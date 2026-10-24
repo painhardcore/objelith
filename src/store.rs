@@ -1041,26 +1041,47 @@ impl Store {
         }
     }
 
-    /// Every blob the metadata references, with where.
-    // Collects them all in memory; page through the tables if that grows too big.
-    pub fn blob_refs(&self) -> Result<Vec<(BlobAt, Blob)>, S3Error> {
+    /// Calls `f` with every blob the metadata references, and a way to name where, streaming the
+    /// tables instead of holding them.
+    fn each_blob(&self, mut f: impl FnMut(&dyn Fn() -> BlobAt, Blob)) -> Result<(), S3Error> {
         let tx = self.primary().db.begin_read()?;
-        let mut out = Vec::new();
-        for table in [tx.open_table(OBJECTS)?.iter()?.map(|e| e.map(|e| ((e.0.value().0.to_owned(), e.0.value().1.to_owned()), e.1.value().to_vec()))).collect::<Vec<_>>(), {
-            let v = tx.open_table(VERSIONS)?;
-            v.iter()?.map(|e| e.map(|e| ((e.0.value().0.to_owned(), e.0.value().1.to_owned()), e.1.value().to_vec()))).collect()
-        }] {
-            for e in table {
-                let ((bucket, key), value) = e?;
-                let meta: ObjectMeta = decode(&value)?;
-                out.extend(meta.blobs().iter().map(|b| (BlobAt::Version { bucket: bucket.clone(), key: key.clone(), seq: meta.seq }, *b)));
+        for e in tx.open_table(OBJECTS)?.iter()? {
+            let e = e?;
+            let ((bucket, key), meta) = (e.0.value(), decode::<ObjectMeta>(e.1.value())?);
+            for b in meta.blobs() {
+                f(&|| BlobAt::Version { bucket: bucket.to_owned(), key: key.to_owned(), seq: meta.seq }, *b);
+            }
+        }
+        for e in tx.open_table(VERSIONS)?.iter()? {
+            let e = e?;
+            let ((bucket, key, _), meta) = (e.0.value(), decode::<ObjectMeta>(e.1.value())?);
+            for b in meta.blobs() {
+                f(&|| BlobAt::Version { bucket: bucket.to_owned(), key: key.to_owned(), seq: meta.seq }, *b);
             }
         }
         for e in tx.open_table(PARTS)?.iter()? {
             let e = e?;
             let (upload, number) = e.0.value();
-            out.push((BlobAt::Part { upload: upload.to_owned(), number }, decode::<Part>(e.1.value())?.blob));
+            f(&|| BlobAt::Part { upload: upload.to_owned(), number }, decode::<Part>(e.1.value())?.blob);
         }
+        Ok(())
+    }
+
+    /// Every blob the metadata references, with where.
+    // Collects them all in memory (decommissioning only); page through if that grows too big.
+    pub fn blob_refs(&self) -> Result<Vec<(BlobAt, Blob)>, S3Error> {
+        let mut out = Vec::new();
+        self.each_blob(|at, b| out.push((at(), b)))?;
+        Ok(out)
+    }
+
+    /// Per pool tag, how many blobs the metadata references there and their stored bytes.
+    pub fn pool_usage(&self) -> Result<HashMap<u16, (u64, u64)>, S3Error> {
+        let mut out: HashMap<u16, (u64, u64)> = HashMap::new();
+        self.each_blob(|_, b| {
+            let u = out.entry((b.id >> 112) as u16).or_default();
+            *u = (u.0 + 1, u.1 + b.stored);
+        })?;
         Ok(out)
     }
 

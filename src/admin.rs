@@ -46,7 +46,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             change(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
         }
         (Method::GET, ["usage"]) => usage(st),
-        (Method::GET, ["pools"]) => pools(st),
+        (Method::GET, ["pools"]) => pools(st).await,
         (Method::GET, ["cluster"]) => cluster(st).await,
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["metrics"]) => {
@@ -80,16 +80,17 @@ fn json(v: Value) -> Result<Response<Body>, S3Error> {
 
 /// Each pool: its disks, shards, free space and size (in blob bytes: the smallest of its online
 /// disks, times its data shards), whether it is being emptied, and what it holds.
-fn pools(st: &State) -> Result<Response<Body>, S3Error> {
+async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let draining = st.store.draining()?;
-    let refs = st.store.blob_refs()?;
+    let store = st.store.clone();
+    let usage = tokio::task::spawn_blocking(move || store.pool_usage()).await??;
     json(
         disks
             .pools
             .iter()
             .map(|p| {
-                let held: Vec<_> = refs.iter().filter(|(_, b)| (b.id >> 112) as u16 == p.tag).collect();
+                let (blobs, bytes) = usage.get(&p.tag).copied().unwrap_or_default();
                 json!({
                     "pool": format!("{:04x}", p.tag),
                     "disks": p.disks().map(|d| disks.endpoints[d].to_string()).collect::<Vec<_>>(),
@@ -99,8 +100,8 @@ fn pools(st: &State) -> Result<Response<Body>, S3Error> {
                     "free_bytes": disks.pool_free(p),
                     "total_bytes": disks.pool_total(p),
                     "decommissioning": draining.contains(&p.tag),
-                    "blobs": held.len(),
-                    "blob_bytes": held.iter().map(|(_, b)| b.stored).sum::<u64>(),
+                    "blobs": blobs,
+                    "blob_bytes": bytes,
                 })
             })
             .collect(),
