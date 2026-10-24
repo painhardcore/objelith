@@ -36,6 +36,8 @@ async function failure(status, statusText, text) {
 }
 
 const xml = (text) => new DOMParser().parseFromString(text, 'application/xml');
+
+const PART = 64 << 20;
 const all = (node, tag) => Array.from(node.getElementsByTagName(tag));
 const text = (node, tag) => node.getElementsByTagName(tag)[0]?.textContent ?? '';
 
@@ -116,21 +118,41 @@ export class Client {
   }
 
   /**
-   * Uploads a file with one PUT, reporting progress as (sent, total) bytes.
-   * One PUT per file, so up to the server's single-request limit; use multipart for larger files.
+   * Uploads a file, reporting progress as (sent, total) bytes: with one PUT, or in parts of
+   * 64 MiB when larger, so that no request is huge and no single-PUT size limit applies.
    */
   async upload(bucket, key, file, onProgress) {
-    const u = url(objectPath(bucket, key));
+    const path = objectPath(bucket, key);
+    if (file.size <= PART) return this.put(url(path), file, file.type, (sent) => onProgress(sent, file.size));
+    const headers = file.type ? { 'content-type': file.type } : {};
+    const id = text(xml(await (await this.request('POST', path, { query: { uploads: '' }, headers })).text()), 'UploadId');
+    try {
+      const parts = [];
+      for (let n = 1, start = 0; start < file.size; n++, start += PART) {
+        const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(start, start + PART), null, (sent) => onProgress(start + sent, file.size));
+        parts.push(`<Part><PartNumber>${n}</PartNumber><ETag>${etag}</ETag></Part>`);
+      }
+      await this.request('POST', path, { query: { uploadId: id }, body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>` });
+    } catch (e) {
+      // The upload's own failure is the one to report; a failed abort leaves parts that the
+      // bucket's lifecycle rules or a later abort clean up.
+      await this.request('DELETE', path, { query: { uploadId: id } }).catch((abort) => console.warn('Aborting the upload failed too:', abort));
+      throw e;
+    }
+  }
+
+  /** One PUT of `body` to the URL `u`, reporting the bytes sent; resolves to the ETag. */
+  async put(u, body, type, onProgress) {
     const headers = await sign({ method: 'PUT', url: u, payloadHash: UNSIGNED, credentials: this.credentials, region: this.credentials.region });
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', u);
       for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
-      if (file.type) xhr.setRequestHeader('content-type', file.type);
-      xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
-      xhr.onload = async () => (xhr.status < 300 ? resolve() : reject(await failure(xhr.status, xhr.statusText, xhr.responseText)));
+      if (type) xhr.setRequestHeader('content-type', type);
+      xhr.upload.onprogress = (e) => onProgress(e.loaded);
+      xhr.onload = async () => (xhr.status < 300 ? resolve(xhr.getResponseHeader('etag')) : reject(await failure(xhr.status, xhr.statusText, xhr.responseText)));
       xhr.onerror = () => reject(new ApiError(0, 'NetworkError', 'The upload was cut off before the server answered.'));
-      xhr.send(file);
+      xhr.send(body);
     });
   }
 }

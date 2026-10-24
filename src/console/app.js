@@ -877,6 +877,13 @@ window.addEventListener('hashchange', () => {
   route().then(() => $('#main').focus({ preventScroll: true }));
 });
 
+// Browsers sign (Web Crypto) only on HTTPS or localhost: say so instead of failing obscurely.
+const INSECURE = !window.isSecureContext
+  ? `This page is on plain HTTP from another host, where browsers do not offer the signing the console needs. Open it over HTTPS (set OBJELITH_TLS_CERT and OBJELITH_TLS_KEY), or through a tunnel to localhost: ssh -L 9001:localhost:9001 ${location.hostname}, then http://localhost:9001/_console/.`
+  : null;
 const keys = saved();
-if (keys) start(new Client(keys)).catch((e) => showLogin(`${explain(e).title} ${explain(e).detail}`));
+if (INSECURE) {
+  showLogin(INSECURE);
+  $('#login-form [type=submit]').disabled = true;
+} else if (keys) start(new Client(keys)).catch((e) => showLogin(`${explain(e).title} ${explain(e).detail}`));
 else showLogin();
