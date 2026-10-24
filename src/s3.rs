@@ -466,8 +466,11 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     if req.uri().path() == "/_metrics" {
         return Ok(public_metrics(&st, req.headers()).await.unwrap_or_else(|e| e.into_response(false, "/_metrics", "", false)));
     }
-    if req.uri().path() == "/_health" {
-        return Ok(health(&st));
+    match req.uri().path() {
+        "/_health" => return Ok(health(&st, true)),
+        "/_health/read" => return Ok(health(&st, false)),
+        "/_health/live" => return Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain").body(full("ok\n")).expect("a valid response")),
+        _ => {}
     }
     let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
     let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
@@ -477,6 +480,8 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     let request_id = format!("{:08X}{:08X}", *RUN, REQUESTS.fetch_add(1, Ordering::Relaxed));
     let head = req.method() == Method::HEAD;
     let target = req.uri().path().to_owned();
+    // What an operator reads to find out why the cluster is stuck needs no leader to answer.
+    let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace"].contains(&target.as_str());
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
@@ -509,7 +514,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         let res = if let Err(e) = &permit {
             THROTTLED.fetch_add(1, Ordering::Relaxed);
             Err(e.clone())
-        } else if let Err(e) = st.store.barrier().await {
+        } else if !diagnostic && let Err(e) = st.store.barrier().await {
             Err(e)
         } else if site.is_some() {
             website(&st, req.map(BodyExt::boxed_unsync), &request_id).await
@@ -2118,14 +2123,17 @@ async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, even
     st.store.queue_events(records).await
 }
 
-fn health(st: &State) -> Response<Body> {
+/// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
+/// else 503 and the reasons. Either needs a known leader, through whom a node catches up.
+fn health(st: &State, write: bool) -> Response<Body> {
     let disks = &st.store.disks;
+    let what = if write { "writes" } else { "reads" };
     let mut problems: Vec<String> = disks
         .pools
         .iter()
         .filter_map(|p| {
-            let online = p.disks().filter(|d| disks.is_online(*d)).count();
-            (online < p.write_quorum()).then(|| format!("pool {:04x} has {online} disks online; writes need {}", p.tag, p.write_quorum()))
+            let (online, need) = (p.disks().filter(|d| disks.is_online(*d)).count(), if write { p.write_quorum() } else { p.data });
+            (online < need).then(|| format!("pool {:04x} has {online} disks online; {what} need {need}", p.tag))
         })
         .collect();
     let leader = st.store.leads() || disks.endpoints.iter().any(|e| matches!(e, crate::cluster::Endpoint::Remote { node, .. } if node.leads.load(Ordering::Relaxed)));

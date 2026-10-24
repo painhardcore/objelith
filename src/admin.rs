@@ -142,7 +142,8 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
             "disk": e.to_string(),
             "node": node,
             "pool": pool,
-            "online": space.is_some(),
+            // Online only if it answered just now, not merely if it was online at the last check.
+            "online": matches!(space, Some(Ok(_))),
             "free_bytes": space.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.0),
             "total_bytes": space.as_ref().and_then(|s| s.as_ref().ok()).and_then(|s| s.1),
             "error": space.as_ref().and_then(|s| s.as_ref().err()).map(ToString::to_string),

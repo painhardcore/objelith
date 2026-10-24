@@ -133,7 +133,10 @@ const head = (title, lead) => h('header', { class: 'page-head' }, h('h1', {}, ti
 /** Writes need this many of a pool's disks: K, or K + 1 when K = M. */
 const writeQuorum = (p) => p.data_shards + (p.data_shards === p.parity_shards ? 1 : 0);
 
-function health(pools) {
+function health(pools, cluster) {
+  if (cluster.nodes.length && !cluster.leads && !cluster.leader) {
+    return { level: 'fault', label: 'No leader', text: 'No node leads the cluster: writes and changes to buckets wait until a majority of nodes elect one.' };
+  }
   const total = pools.reduce((t, p) => t + p.disks.length, 0);
   const offline = pools.reduce((t, p) => t + p.disks.length - p.online, 0);
   const stopped = pools.filter((p) => p.online < writeQuorum(p));
@@ -416,7 +419,7 @@ async function overview(main) {
       return;
     }
     const { pools, cluster, diskInfo } = st;
-    const hl = health(pools);
+    const hl = health(pools, cluster);
     const unreachable = cluster.nodes.filter((n) => !n.reachable).length;
     const host = (url) => url.replace(/^https?:\/\//, '');
     const lead = !cluster.nodes.length ? 'One node serves everything.' : cluster.leads ? 'This node leads the cluster.'

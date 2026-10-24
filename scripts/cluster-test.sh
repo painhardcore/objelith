@@ -151,3 +151,15 @@ start 1
 for _ in $(seq 100); do same 1 copy2 "$WORK/big" && break; sleep 0.1; done
 same 1 copy2 "$WORK/big" || fail "node 1 reads wrong after its Raft state came back"
 echo "ok: a node without its Raft state refuses to start, and starts once it is back"
+
+# With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
+# its diagnostics still answer, and show the dead nodes' disks offline.
+for n in 2 3; do kill -9 "${PIDS[$n]}"; wait "${PIDS[$n]}" 2>/dev/null; done
+sleep 3
+expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$(ep 1)/_health/live")" "liveness with two nodes down"
+expect 503 "$(curl -s -o /dev/null -w '%{http_code}' "$(ep 1)/_health")" "write readiness with two nodes down"
+expect 503 "$(curl -s -o /dev/null -w '%{http_code}' "$(ep 1)/_health/read")" "read readiness with two nodes down"
+curl -s "$(ep 1)/_health/read" | rg -q "no leader" || fail "read readiness does not say why"
+C=$(curl -sS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep 1)/_admin/v1/cluster") || fail "the cluster view did not answer without a leader"
+python3 -I -c 'import json, sys; c = json.loads(sys.argv[1]); assert not c["leads"] and c["leader"] is None, c; assert sum(not d["online"] for d in c["disks"]) == 4, c["disks"]' "$C" || fail "cluster view: $C"
+echo "ok: with two nodes down, node 1 is live but not ready, and its cluster view answers"
