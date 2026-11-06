@@ -665,6 +665,8 @@ pub(crate) async fn metrics_response(st: &State, detailed: bool) -> Result<Respo
     let buckets = db(st, |s| s.list_buckets()).await?.len();
     let queued = db(st, |s| s.queued_event_count()).await?;
     gauges.push(("events_queued", "Event records and replication jobs waiting for delivery.", String::new(), queued as f64));
+    let parked = db(st, |s| s.parked_event_count()).await?;
+    gauges.push(("events_parked", "Event records and replication jobs set aside after their target refused them; see GET /_admin/v1/queue.", String::new(), parked as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
     for (bucket, bytes, versions) in if detailed { db(st, |s| s.usage()).await? } else { Vec::new() } {
         let labels = format!("{{bucket=\"{}\"}}", metrics::label(&bucket));

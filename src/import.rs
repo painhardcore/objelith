@@ -161,7 +161,7 @@ pub(crate) async fn body_text(res: Response<Incoming>) -> Res<String> {
     Ok(String::from_utf8(res.into_body().collect().await?.to_bytes().to_vec())?)
 }
 
-fn status_of(e: &(dyn Error + Send + Sync + 'static)) -> Option<StatusCode> {
+pub(crate) fn status_of(e: &(dyn Error + Send + Sync + 'static)) -> Option<StatusCode> {
     e.downcast_ref::<Failed>().map(|f| f.status)
 }
 

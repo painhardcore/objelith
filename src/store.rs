@@ -123,6 +123,22 @@ const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
 /// bucket -> its website configuration, if it has one; apart from `buckets` to keep that
 /// table's format
 const WEBSITES: TableDefinition<&str, &[u8]> = TableDefinition::new("websites");
+/// (target ARN, number) -> Parked: a record of `events` set aside
+const PARKED: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("parked_events");
+
+/// A queued event record or replication job set aside after its target refused it again and
+/// again; see [`notify::PARK_AFTER`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Parked {
+    pub record: Vec<u8>,
+    pub attempts: u32,
+    pub error: String,
+    /// When it was set aside, in Unix milliseconds.
+    pub at: i64,
+}
+
+/// See [`Store::queue_status`].
+pub type QueueStatus = (BTreeMap<String, u64>, BTreeMap<String, u64>, Vec<(String, u64, Parked)>);
 
 pub type Named = (String, String);
 
@@ -517,6 +533,7 @@ impl Replica {
             tx.open_table(IAM_POLICIES)?;
             tx.open_table(USAGE)?;
             tx.open_table(WEBSITES)?;
+            tx.open_table(PARKED)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -583,6 +600,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, IAM_POLICIES)?;
     copy_table(&src, &tx, USAGE)?;
     copy_table(&src, &tx, WEBSITES)?;
+    copy_table(&src, &tx, PARKED)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -1283,6 +1301,37 @@ impl Store {
         self.run(Op::EventsSent { arn: arn.to_owned(), upto }, None).await.map(drop)
     }
 
+    /// Sets record `number` of `arn`'s queue aside, after `attempts` failed, the last with `error`.
+    pub async fn park_event(&self, arn: &str, number: u64, attempts: u32, error: String) -> Result<(), S3Error> {
+        self.run(Op::ParkEvent { arn: arn.to_owned(), number, attempts, error, at: unix_ms() }, None).await.map(drop)
+    }
+
+    /// Puts records set aside back at the end of their queues (`retry`), or deletes them: all,
+    /// all of `arn`'s, or its record `number`. Returns how many.
+    pub async fn unpark_events(&self, arn: Option<String>, number: Option<u64>, retry: bool) -> Result<u64, S3Error> {
+        let Outcome::Count(n) = self.run(Op::Unpark { arn, number, retry }, None).await? else { unreachable!("unparking reports a count") };
+        Ok(n)
+    }
+
+    pub fn parked_event_count(&self) -> Result<u64, S3Error> {
+        Ok(self.primary().db.begin_read()?.open_table(PARKED)?.len()?)
+    }
+
+    /// Records waiting and records set aside, each counted by target, and the first `limit` set
+    /// aside, as (target, number, record).
+    pub fn queue_status(&self, limit: usize) -> Result<QueueStatus, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let parked = tx.open_table(PARKED)?;
+        let mut first = Vec::new();
+        for e in parked.iter()?.take(limit) {
+            let (k, v) = e?;
+            first.push((k.value().0.to_owned(), k.value().1, decode(v.value())?));
+        }
+        // Counts by scanning both tables, O(queue length) per call; keep per-target
+        // counters in `meta` if queues of millions make this slow.
+        Ok((count_by_target(&tx.open_table(EVENTS)?)?, count_by_target(&parked)?, first))
+    }
+
     pub async fn put_user(&self, user: IamUser) -> Result<(), S3Error> {
         self.run(Op::PutUser { user }, None).await.map(drop)
     }
@@ -1680,6 +1729,11 @@ enum Op {
     Expire { bucket: String, rules: Vec<lifecycle::Rule>, targets: Vec<Expiry>, now: i64 },
     /// `Drain`, refused if it would leave none of `pools` to write to.
     DrainOf { tag: u16, on: bool, pools: Vec<u16> },
+    /// Sets record `number` of `arn`'s queue aside, after `attempts` failed, the last with `error`.
+    ParkEvent { arn: String, number: u64, attempts: u32, error: String, at: i64 },
+    /// Puts records set aside back at the end of their queues (`retry`), or deletes them: all,
+    /// all of `arn`'s, or its record `number`.
+    Unpark { arn: Option<String>, number: Option<u64>, retry: bool },
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1724,6 +1778,7 @@ pub(crate) enum Outcome {
     Completed(Completed),
     Retired(bool),
     Version(String),
+    Count(u64),
 }
 
 impl Outcome {
@@ -1733,7 +1788,7 @@ impl Outcome {
             Outcome::Put(g, _) | Outcome::Garbage(g) => g,
             Outcome::Completed(c) => c.garbage,
             Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
-            Outcome::Done | Outcome::Retired(_) | Outcome::Version(_) => Vec::new(),
+            Outcome::Done | Outcome::Retired(_) | Outcome::Version(_) | Outcome::Count(_) => Vec::new(),
         }
     }
 }
@@ -1802,6 +1857,14 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             tx.open_table(EVENTS)?.retain_in((arn.as_str(), 0)..=(arn.as_str(), upto), |_, _| false)?;
             Outcome::Done
         }
+        Op::ParkEvent { arn, number, attempts, error, at } => {
+            let mut events = tx.open_table(EVENTS)?;
+            let record = events.get((arn.as_str(), number))?.map(|g| g.value().to_vec()).ok_or_else(|| no_such_record(&arn, number))?;
+            events.remove((arn.as_str(), number))?;
+            tx.open_table(PARKED)?.insert((arn.as_str(), number), encode(&Parked { record, attempts, error, at })?.as_slice())?;
+            Outcome::Done
+        }
+        Op::Unpark { arn, number, retry } => Outcome::Count(unpark(tx, arn, number, retry)?),
         Op::PutUser { user } => {
             // Checked here, not only by the admin API, which checks against one node's users:
             // two nodes, or a user racing the delete of its policy, must not store a set that
@@ -1854,6 +1917,53 @@ fn queue_events(tx: &WriteTransaction, events: Vec<(String, Vec<u8>)>) -> Result
     }
     meta.insert("events", n)?;
     Ok(())
+}
+
+fn no_such_record(arn: &str, number: u64) -> S3Error {
+    no_such_entity("record", &format!("{number} of {arn}"))
+}
+
+/// Takes records set aside out of `parked_events`: all, all of `arn`'s, or its record `number`;
+/// with `retry`, back into their queues, renumbered behind what waits there, so a delivery
+/// loop's removal of the records it sent can't take them. Returns how many.
+fn unpark(tx: &WriteTransaction, arn: Option<String>, number: Option<u64>, retry: bool) -> Result<u64, S3Error> {
+    if arn.is_none() && number.is_some() {
+        return Err(S3Error::invalid_argument("A record number needs its target"));
+    }
+    let mut parked = tx.open_table(PARKED)?;
+    let mut chosen = Vec::new();
+    // Scans every record set aside, even for one; range over the key if that grows large.
+    for e in parked.iter()? {
+        let (k, v) = e?;
+        let (a, n) = k.value();
+        if arn.as_deref().is_none_or(|x| x == a) && number.is_none_or(|x| x == n) {
+            chosen.push((a.to_owned(), n, decode::<Parked>(v.value())?.record));
+        }
+    }
+    if let (Some(a), Some(n), true) = (&arn, number, chosen.is_empty()) {
+        return Err(no_such_record(a, n));
+    }
+    for (a, n, _) in &chosen {
+        parked.remove((a.as_str(), *n))?;
+    }
+    let count = chosen.len() as u64;
+    if retry {
+        queue_events(tx, chosen.into_iter().map(|(a, _, record)| (a, record)).collect())?;
+    }
+    Ok(count)
+}
+
+fn count_by_target(t: &impl ReadableTable<(&'static str, u64), &'static [u8]>) -> Result<BTreeMap<String, u64>, S3Error> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for e in t.iter()? {
+        let k = e?.0;
+        let arn = k.value().0;
+        match out.get_mut(arn) {
+            Some(c) => *c += 1,
+            None => drop(out.insert(arn.to_owned(), 1)),
+        }
+    }
+    Ok(out)
 }
 
 fn require_bucket(tx: &WriteTransaction, bucket: &str) -> Result<BucketMeta, S3Error> {
@@ -2797,6 +2907,49 @@ mod tests {
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
         Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_records_are_set_aside_without_blocking_and_come_back() {
+        struct Fake(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl notify::Sink for Fake {
+            async fn send(&mut self, record: Vec<u8>) -> Result<(), notify::Failure> {
+                if record == b"bad" {
+                    return Err(notify::Failure::Refused("answered 400".into()));
+                }
+                self.0.lock().unwrap().push(record);
+                Ok(())
+            }
+        }
+        let (dir, store) = temp_store();
+        let rec = |r: &[u8]| ("t".to_owned(), r.to_vec());
+        store.queue_events(vec![rec(b"bad"), rec(b"good"), rec(b"bad")]).await.unwrap();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let delivery = tokio::spawn(notify::deliver(store.clone(), "t".into(), Fake(got.clone())));
+        // Each bad record takes PARK_AFTER refusals, over 1.5 s of backoff.
+        for _ in 0..100 {
+            if store.parked_event_count().unwrap() == 2 && store.queued_event_count().unwrap() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        delivery.abort();
+        assert_eq!(*got.lock().unwrap(), vec![b"good".to_vec()], "the record behind a refused one was not delivered");
+        let (waiting, parked, first) = store.queue_status(1).unwrap();
+        assert!(waiting.is_empty());
+        assert_eq!(parked, BTreeMap::from([("t".to_owned(), 2)]));
+        let [(arn, n, p)] = first.as_slice() else { panic!("listed {} records, not the 1 asked for", first.len()) };
+        assert_eq!((arn.as_str(), *n, p.record.as_slice(), p.attempts, p.error.as_str()), ("t", 1, &b"bad"[..], notify::PARK_AFTER, "answered 400"));
+
+        assert_eq!(store.unpark_events(Some("t".into()), Some(99), true).await.unwrap_err().code, "NoSuchEntity");
+        assert_eq!(store.unpark_events(None, Some(1), true).await.unwrap_err().code, "InvalidArgument");
+        assert_eq!(store.unpark_events(Some("t".into()), Some(1), true).await.unwrap(), 1);
+        let queued = store.queued_events("t", 10).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].0 > 3 && queued[0].1 == b"bad", "the retried record is not at the end of the queue: {queued:?}");
+        assert_eq!(store.unpark_events(None, None, false).await.unwrap(), 1, "drop all");
+        assert_eq!((store.parked_event_count().unwrap(), store.queued_event_count().unwrap()), (0, 1));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

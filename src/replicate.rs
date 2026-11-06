@@ -1,8 +1,8 @@
 //! Bucket replication. A versioned bucket's replication configuration copies its new object
 //! versions, and optionally its delete markers, to a bucket on another S3 server. Like event
 //! records, replication jobs are queued in the metadata before the write is acknowledged and
-//! sent in order until the remote takes them: replication is asynchronous and survives restarts
-//! and remote outages.
+//! sent in order until the remote takes them, or set aside if it refuses them for good:
+//! replication is asynchronous and survives restarts and remote outages.
 //!
 //! Remote S3 servers, for replication and tiering, are configured at startup:
 //! `OBJELITH_REMOTE_ENDPOINT_<ID>=https://host[:port]`, with `OBJELITH_REMOTE_ACCESS_KEY_<ID>`
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::Credentials,
     import::{self, Conn, Server},
-    notify::{self, Event, Sink},
+    notify::{self, Event, Failure, Sink},
     s3::{self, S3Error, State, XMLNS, tag, xml_tags, xml_unescape},
     sse::{self, DataKey},
     store::{ObjectMeta, VersionRef},
@@ -153,6 +153,18 @@ pub fn delete_job(remote: &str, bucket: &str, key: &str) -> (String, Vec<u8>) {
     (queue(remote), postcard::to_allocvec(&job).expect("a job encodes"))
 }
 
+/// The key a job of [`records`] or [`delete_job`] is about, as `bucket/key`: the source bucket's,
+/// or for a tiered copy the remote's.
+pub fn job_key(record: &[u8]) -> Option<String> {
+    let job: Job = postcard::from_bytes(record).ok()?;
+    Some(format!("{}/{}", if job.bucket.is_empty() { &job.dest } else { &job.bucket }, job.key))
+}
+
+/// Whether `queue` holds replication and tiering jobs, not event records.
+pub fn is_queue(queue: &str) -> bool {
+    queue.starts_with("arn:objelith:s3::")
+}
+
 pub fn spawn(state: &Arc<State>) {
     for (id, server) in state.remotes.servers.iter() {
         tokio::spawn(notify::deliver(state.store.clone(), queue(id), Replica { state: state.clone(), conn: Conn::new(server) }));
@@ -165,10 +177,15 @@ struct Replica {
 }
 
 impl Sink for Replica {
-    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
-        let job: Job = postcard::from_bytes(&record).map_err(|e| format!("unreadable replication job: {e}"))?;
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
+        let job: Job = postcard::from_bytes(&record).map_err(|e| Failure::Refused(format!("unreadable replication job: {e}")))?;
         let what = if job.version.is_some() { "copying to" } else { "deleting" };
-        self.run(&job).await.map_err(|e| format!("{what} {}/{}: {e}", job.dest, job.key))
+        self.run(&job).await.map_err(|e| {
+            // Such as NoSuchBucket, for a remote bucket deleted since.
+            let refused = import::status_of(e.as_ref()).is_some_and(notify::refuses);
+            let e = format!("{what} {}/{}: {e}", job.dest, job.key);
+            if refused { Failure::Refused(e) } else { Failure::Down(e) }
+        })
     }
 }
 

@@ -1,5 +1,5 @@
 //! The admin API: users, IAM policies, bucket quotas, usage, pools, the cluster's disks, the
-//! live request trace and the metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
+//! event and replication queue, the live request trace and the metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
 //! `objelith admin ...` is its command-line client.
 
 use std::{
@@ -17,8 +17,8 @@ use crate::{
     cluster::{Endpoint, Peer},
     erasure,
     import::{self, Conn, Server},
-    policy,
-    s3::{Body, S3Error, State, full},
+    notify, policy, replicate,
+    s3::{Body, S3Error, State, full, iso8601},
     store::{BucketChange, IamUser},
 };
 
@@ -53,6 +53,21 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             crate::s3::metrics_response(st, true).await
         }
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
+        (Method::GET, ["queue"]) => queue(st).await,
+        (Method::POST, ["queue", action @ ("retry" | "drop")]) => {
+            #[derive(Deserialize)]
+            struct Chosen {
+                target: Option<String>,
+                number: Option<u64>,
+            }
+            let body = body(&mut payload).await?;
+            let c: Chosen = if body.trim().is_empty() { Chosen { target: None, number: None } } else { serde_json::from_str(&body).map_err(|e| bad(&format!("Expected {{\"target\", \"number\"}}, both optional: {e}")))? };
+            if c.target.is_none() && c.number.is_some() {
+                return Err(bad("A number needs its target"));
+            }
+            let n = st.store.unpark_events(c.target, c.number, *action == "retry").await?;
+            json(json!({"jobs": n}))
+        }
         (Method::PUT, ["buckets", bucket, "quota"]) => {
             #[derive(Deserialize)]
             struct Quota {
@@ -164,6 +179,21 @@ async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>,
     Ok(Response::new(full("")))
 }
 
+/// Event records and replication jobs waiting and set aside, by target, and the first 1000 set
+/// aside, with why.
+async fn queue(st: &State) -> Result<Response<Body>, S3Error> {
+    let store = st.store.clone();
+    let (waiting, parked, first) = tokio::task::spawn_blocking(move || store.queue_status(1000)).await??;
+    let jobs: Vec<Value> = first
+        .into_iter()
+        .map(|(target, number, p)| {
+            let key = if replicate::is_queue(&target) { replicate::job_key(&p.record) } else { notify::record_key(&p.record) };
+            json!({"target": target, "number": number, "key": key, "attempts": p.attempts, "error": p.error, "parked": iso8601(p.at)})
+        })
+        .collect();
+    json(json!({"waiting": waiting, "parked": parked, "jobs": jobs}))
+}
+
 fn users(st: &State) -> Result<Response<Body>, S3Error> {
     let users = st.users();
     // Secrets are never shown.
@@ -268,6 +298,11 @@ const USAGE: &str = "usage: objelith admin <command>
   pools                                       each pool's disks, free space and contents
   decommission <pool>                         move a pool's blobs to the others, so it can leave
   decommission-cancel <pool>
+  queue                                       event records and replication jobs waiting, by
+                                              target, and those set aside, with why
+  queue-retry [target [number]]               put jobs set aside back in their queue: all,
+                                              a target's, or one
+  queue-drop [target [number]]                delete jobs set aside: all, a target's, or one
   trace                                       every request as it is answered, as JSON lines,
                                               until interrupted
 The server is OBJELITH_ENDPOINT (default http://127.0.0.1:9000); requests are signed with
@@ -325,6 +360,11 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["pools"] => (Method::GET, "pools".to_owned(), None),
         ["decommission", pool] => (Method::PUT, format!("pools/{pool}/decommission"), None),
         ["decommission-cancel", pool] => (Method::DELETE, format!("pools/{pool}/decommission"), None),
+        ["queue"] => (Method::GET, "queue".to_owned(), None),
+        [cmd @ ("queue-retry" | "queue-drop"), chosen @ ..] if chosen.len() <= 2 => {
+            let number = chosen.get(1).map(|n| n.parse::<u64>().map_err(|_| format!("number must be a job's number, not {n}"))).transpose()?;
+            (Method::POST, format!("queue/{}", cmd.trim_start_matches("queue-")), Some(json!({"target": chosen.first(), "number": number})))
+        }
         _ => return Err(USAGE.into()),
     };
     let body = body.map_or_else(import::empty, |b| import::full(b.to_string()));

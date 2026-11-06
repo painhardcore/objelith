@@ -1,7 +1,8 @@
 //! Bucket event notifications. A bucket's notification configuration sends records of its object
 //! writes and deletes to targets: webhooks, Kafka topics and NATS subjects. Records are queued in
 //! the metadata, committed before the write is acknowledged, and sent to each target in order
-//! until it takes them: delivery is at least once, and survives restarts and target outages.
+//! until it takes them: delivery is at least once, and survives restarts and target outages. A
+//! record the target refuses for good is set aside instead (see [`Failure`]).
 //!
 //! Targets are configured at startup, each under an id of its own:
 //! - `OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID>=http://host/path`, with an optional
@@ -40,7 +41,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Uri, header};
 use hyper_util::rt::TokioIo;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -196,6 +197,14 @@ pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event
         .collect()
 }
 
+/// The bucket and key a record of [`records`] is about, as `bucket/key`.
+pub fn record_key(record: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(record).ok()?;
+    let s3 = &v["Records"][0]["s3"];
+    let key = s3["object"]["key"].as_str()?.replace('+', " ");
+    Some(format!("{}/{}", s3["bucket"]["name"].as_str()?, percent_decode_str(&key).decode_utf8_lossy()))
+}
+
 #[derive(Clone)]
 pub struct Webhook {
     pub uri: Uri,
@@ -295,8 +304,64 @@ pub fn spawn(store: Store, targets: &Targets) {
 }
 
 pub trait Sink: Send + 'static {
-    /// Delivers one record; an error retries it later.
-    fn send(&mut self, record: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
+    /// Delivers one record; an error retries it later, or sets it aside (see [`Failure`]).
+    fn send(&mut self, record: Vec<u8>) -> impl Future<Output = Result<(), Failure>> + Send;
+}
+
+#[derive(Debug)]
+pub enum Failure {
+    /// No answer, or one that says to try later or to fix the target's setup: the record waits,
+    /// in order, until the target takes it. Kafka and NATS failures are all of this kind: their
+    /// records are small JSON, so a refusal there is about the target's setup (credentials,
+    /// ACLs, topic), which an operator fixes for every record at once.
+    Down(String),
+    /// The target answered that it will not take this record: after [`PARK_AFTER`] such answers
+    /// the record is set aside, so it stops blocking the records behind it.
+    Refused(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Failure::Down(e) | Failure::Refused(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Failure {
+        Failure::Down(e)
+    }
+}
+
+/// Whether an HTTP answer refuses the request for good: a client error, except a timeout, a
+/// rate limit or bad credentials or permissions, which retrying can get past once fixed.
+pub fn refuses(status: hyper::StatusCode) -> bool {
+    status.is_client_error() && !matches!(status.as_u16(), 401 | 403 | 408 | 429)
+}
+
+/// Refusals of the record at the head of a queue after which it is set aside. With the backoff
+/// between attempts, they span at least 1.5 s.
+pub const PARK_AFTER: u32 = 5;
+
+/// The failed attempts at the record at the head of a queue.
+#[derive(Default)]
+struct Strikes {
+    number: u64,
+    attempts: u32,
+    refusals: u32,
+}
+
+impl Strikes {
+    /// Counts a failure to deliver record `number`; true once it is to be set aside.
+    fn fail(&mut self, number: u64, failure: &Failure) -> bool {
+        if self.number != number {
+            *self = Strikes { number, ..Strikes::default() };
+        }
+        self.attempts += 1;
+        self.refusals += matches!(failure, Failure::Refused(_)) as u32;
+        self.refusals >= PARK_AFTER
+    }
 }
 
 struct Hook {
@@ -305,7 +370,7 @@ struct Hook {
 }
 
 impl Sink for Hook {
-    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
         let r = post(&mut self.conn, &self.hook, record).await;
         if r.is_err() {
             self.conn = None;
@@ -324,7 +389,7 @@ struct Kafka {
 }
 
 impl Sink for Kafka {
-    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
         let send = async {
             if self.client.is_none() {
                 // Without a deadline the client retries a broker that is down for ever.
@@ -347,7 +412,7 @@ impl Sink for Kafka {
         if r.is_err() {
             self.client = None;
         }
-        r
+        Ok(r?)
     }
 }
 
@@ -363,7 +428,7 @@ struct Nats {
 }
 
 impl Sink for Nats {
-    async fn send(&mut self, record: Vec<u8>) -> Result<(), String> {
+    async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
         let send = async {
             let mut line = String::new();
             if self.conn.is_none() {
@@ -408,13 +473,14 @@ impl Sink for Nats {
         if r.is_err() {
             self.conn = None;
         }
-        r
+        Ok(r?)
     }
 }
 
 /// Sends the records queued under `arn` to `sink`, in order, for as long as the server runs.
 pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
     let mut backoff = Duration::from_millis(100);
+    let mut strikes = Strikes::default();
     loop {
         // In a cluster the leader delivers; a change of leader may deliver a batch twice.
         if !store.leads() {
@@ -436,12 +502,17 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let mut sent = None;
+        let (mut sent, mut failed, mut park) = (None, false, None);
         for (n, body) in batch {
             match sink.send(body).await {
                 Ok(()) => sent = Some(n),
+                Err(e) if strikes.fail(n, &e) => {
+                    park = Some((n, e));
+                    break;
+                }
                 Err(e) => {
                     eprintln!("objelith: {arn}: {e}; retrying in {backoff:?}");
+                    failed = true;
                     break;
                 }
             }
@@ -451,7 +522,18 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
             if let Err(e) = store.events_sent(&arn, upto).await {
                 eprintln!("objelith: cannot remove delivered events for {arn}: {e:?}");
             }
-        } else {
+        }
+        if let Some((n, e)) = park {
+            eprintln!("objelith: {arn}: setting record {n} aside after {} attempts: {e}", strikes.attempts);
+            if let Err(err) = store.park_event(&arn, n, strikes.attempts, e.to_string()).await {
+                eprintln!("objelith: cannot set record {n} of {arn} aside: {err:?}");
+                failed = true;
+            }
+            backoff = Duration::from_millis(100);
+        }
+        // Each attempt at a failing record waits out the backoff, even after progress, so
+        // its refusals span time.
+        if failed {
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
@@ -460,7 +542,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
 
 pub type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 
-pub async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Result<(), String> {
+pub async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> Result<(), Failure> {
     let send = async {
         if let Some(s) = conn
             && s.ready().await.is_err()
@@ -490,14 +572,52 @@ pub async fn post(conn: &mut Option<Sender>, hook: &Webhook, body: Vec<u8>) -> R
         let status = res.status();
         // Read the body so the connection can be reused.
         res.into_body().collect().await.map_err(|e| e.to_string())?;
-        if status.is_success() { Ok(()) } else { Err(format!("answered {status}")) }
+        match status {
+            s if s.is_success() => Ok(()),
+            s if refuses(s) => Err(Failure::Refused(format!("answered {s}"))),
+            s => Err(Failure::Down(format!("answered {s}"))),
+        }
     };
-    tokio::time::timeout(Duration::from_secs(10), send).await.map_err(|_| "no answer within 10 s".to_owned())?
+    tokio::time::timeout(Duration::from_secs(10), send).await.map_err(|_| Failure::Down("no answer within 10 s".to_owned()))?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_repeated_refusals_set_a_record_aside() {
+        use hyper::StatusCode;
+        assert!(refuses(StatusCode::BAD_REQUEST) && refuses(StatusCode::NOT_FOUND) && refuses(StatusCode::PAYLOAD_TOO_LARGE));
+        for s in [StatusCode::OK, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS, StatusCode::INTERNAL_SERVER_ERROR, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(!refuses(s), "{s} refused");
+        }
+
+        let (down, refused) = (Failure::Down("down".into()), Failure::Refused("no".into()));
+        let mut s = Strikes::default();
+        for _ in 0..100 {
+            assert!(!s.fail(7, &down), "a target that is down set a record aside");
+        }
+        for _ in 1..PARK_AFTER {
+            assert!(!s.fail(7, &refused), "set aside before {PARK_AFTER} refusals");
+        }
+        assert!(!s.fail(8, &refused), "another record inherited the count");
+        for _ in 2..PARK_AFTER {
+            assert!(!s.fail(8, &refused));
+        }
+        assert!(!s.fail(8, &down));
+        assert!(s.fail(8, &refused));
+        assert_eq!(s.attempts, PARK_AFTER + 1);
+    }
+
+    #[test]
+    fn record_keys_decode() {
+        let rules = [Rule { id: "r".into(), arn: "a".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: String::new(), suffix: String::new() }];
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into() };
+        let ev = Event { name: "s3:ObjectCreated:Put", key: "dir/a b+c", created: None, version_id: None, seq: 1 };
+        assert_eq!(record_key(&records(&rules, "bkt", "o", &origin, &ev, 0)[0].1).as_deref(), Some("bkt/dir/a b+c"));
+        assert_eq!(record_key(b"not json"), None);
+    }
 
     #[test]
     fn parses_matches_and_renders() {
