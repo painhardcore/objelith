@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# S3 wire details: huge range ends, an empty multipart part, the null version id of a suspended
+# S3 wire details: huge range ends, an empty multipart part, no version id from a suspended
 # bucket, common prefixes in paged upload listings, the location constraint, the declared size
 # of a multipart object, and CopyObject's conditions on its destination.
 #   scripts/wire-test.sh
@@ -35,8 +35,8 @@ echo "$H" | grep -qi "^content-range" && fail "the empty part has a Content-Rang
 echo "ok: declared multipart size; an empty part"
 
 s3 -X PUT "$URL/wire?versioning" -d "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>" > /dev/null
-s3 -T "$WORK/ten" -D - -o /dev/null "$URL/wire/s" | tr -d '\r' | grep -qi "^x-amz-version-id: null$" || fail "a suspended bucket's PUT has no null version id"
-echo "ok: null version id"
+s3 -T "$WORK/ten" -D - -o /dev/null "$URL/wire/s" | tr -d '\r' | grep -qi "^x-amz-version-id:" && fail "a suspended bucket's PUT returned a version id; AWS returns none"
+echo "ok: no version id from a suspended bucket's PUT, as AWS"
 
 for k in a/1 a/2 a/3 b; do s3 -X POST "$URL/wire/$k?uploads" > /dev/null; done
 P1=$(s3 "$URL/wire?uploads&delimiter=/&max-uploads=1")

@@ -2341,7 +2341,7 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
     expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
     let garbage = add_version(tx, bucket, key, &meta)?;
-    Ok((garbage, (versioning != Versioning::Unversioned).then(|| meta.version_id())))
+    Ok((garbage, (versioning == Versioning::Enabled).then(|| meta.version_id())))
 }
 
 /// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
@@ -3127,7 +3127,7 @@ mod tests {
         assert_eq!(body(&store, "k", None).unwrap(), b"v2");
 
         store.update_bucket("b", BucketChange::Versioning(Versioning::Suspended)).await.unwrap();
-        assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap().as_deref(), Some("null"), "suspended buckets report the null version id");
+        assert_eq!(put_small(&store, "b", "k".into(), b"s1".to_vec()).await.unwrap(), None, "suspended buckets report no version id, as AWS does");
         let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
         assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"s1");
