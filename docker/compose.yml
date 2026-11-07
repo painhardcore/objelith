@@ -1,16 +1,20 @@
 # Three nodes with two disks each: one pool of 6 disks, 3 data + 3 parity shards, so any one
 # node can be lost. S3 and the console are published from node1; every node serves both.
-# Put the root keys in docker/.env, which compose reads for every command, `down` included:
-#   printf 'OBJELITH_SECRET_KEY=%s\n' "$(head -c 24 /dev/urandom | base64)" > docker/.env
+# Put the root secret and the node secret, which the nodes authenticate to each other with, in
+# docker/.env, which compose reads for every command, `down` included:
+#   printf 'OBJELITH_SECRET_KEY=%s\nOBJELITH_NODE_SECRET=%s\n' "$(head -c 24 /dev/urandom | base64)" "$(head -c 24 /dev/urandom | base64)" > docker/.env
 #   docker compose -f docker/compose.yml up -d
+# Nodes talk over plain HTTP here: keep them on a trusted network, as this compose network is.
 x-node: &node
   image: objelith
   build: ..
-  # Every node gets the same endpoint list and root keys; each finds its own disks in it.
+  # Every node gets the same endpoint list and secrets; each finds its own disks in it.
   command: ["http://node{1...3}:9000/data{1...2}"]
   environment:
     OBJELITH_ACCESS_KEY: ${OBJELITH_ACCESS_KEY:-admin}
     OBJELITH_SECRET_KEY: ${OBJELITH_SECRET_KEY:?set OBJELITH_SECRET_KEY}
+    # Empty, if docker/.env has none: the root secret derives the node key then.
+    OBJELITH_NODE_SECRET: ${OBJELITH_NODE_SECRET:-}
   # A node that starts before the others resolve exits, and is started again.
   restart: unless-stopped
 

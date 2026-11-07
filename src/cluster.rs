@@ -4,8 +4,9 @@
 //!
 //! Every node runs with the same endpoint list; a URL whose host is one of this machine's
 //! addresses and whose port is the one this node listens on names a local disk. Nodes
-//! authenticate to each other with a key derived from the root secret key, and name the disk
-//! set in every request, so a node started with another endpoint list is refused.
+//! authenticate to each other with a key derived from `OBJELITH_NODE_SECRET` (without it, from
+//! the root secret key), and name the disk set in every request, so a node started with another
+//! endpoint list is refused.
 
 use std::{
     fmt, io,
@@ -65,13 +66,35 @@ pub fn expand(arg: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The secret nodes derive their key from: `node`, `OBJELITH_NODE_SECRET`, when set (empty is
+/// unset), so the root secret opens nothing of the node API and can change on its own; without
+/// it the root secret, as before that setting existed.
+pub fn node_secret<'a>(root: &'a str, node: Option<&'a str>) -> Result<&'a str, String> {
+    match node.filter(|s| !s.is_empty()) {
+        None => Ok(root),
+        Some(s) if s.len() < 16 => Err("OBJELITH_NODE_SECRET must have at least 16 characters".into()),
+        Some(s) if s == root => Err("OBJELITH_NODE_SECRET must differ from OBJELITH_SECRET_KEY, or the root secret opens the node API".into()),
+        Some(s) => Ok(s),
+    }
+}
+
+fn node_key(secret: &str, set: &str) -> String {
+    hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()))
+}
+
+/// Whether a request to the node API presents `key`, the set's node key, and nothing else.
+fn authorized(headers: &HeaderMap, key: &str) -> bool {
+    let sent = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node "));
+    !key.is_empty() && sent.is_some_and(|k| auth::constant_time_eq(k.as_bytes(), key.as_bytes()))
+}
+
 /// A pool's disks, and the id every node derives for it when the set has remote disks.
 pub type PoolSpec = (Vec<Endpoint>, Option<String>);
 
 /// The endpoints of `args`, expanded, in pools: as in MinIO, each argument is a pool when they
 /// use `{a...b}` ranges (or list several endpoints, separated by spaces), else all are one. An endpoint is a local path, or a URL that is local
-/// when its host is this machine's and its port is `listen`'s. `secret` derives the key nodes
-/// sign with; `voters`, if given, is part of the set's identity. A pool's id depends on its own
+/// when its host is this machine's and its port is `listen`'s. `secret` (see [`node_secret`])
+/// derives the key nodes sign with; `voters`, if given, is part of the set's identity. A pool's id depends on its own
 /// endpoints alone, so it stays when other pools come or go.
 pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Option<usize>) -> Result<Vec<PoolSpec>, String> {
     let mut groups = Vec::new();
@@ -85,8 +108,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
     if !args.iter().any(|a| a.contains('{') || a.trim().contains(char::is_whitespace)) {
         groups = vec![groups.concat()];
     }
-    // Every node derives the same ids and key from the same endpoint list, voters and root
-    // secret.
+    // Every node derives the same ids and key from the same endpoint list, voters and secret.
     let id = |disks: &[String], with_voters: bool| {
         let mut id = disks.join("\n");
         if let Some(v) = voters.filter(|_| with_voters) {
@@ -97,7 +119,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
     let all = groups.concat();
     let set = id(&all, true);
     let pool_ids: Vec<String> = groups.iter().map(|g| id(g, false)).collect();
-    let key = hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()));
+    let key = node_key(secret, &set);
     let mut nodes: Vec<Arc<Peer>> = Vec::new();
     let mut out = Vec::new();
     for e in all {
@@ -479,8 +501,9 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
-    let authorized = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node ")).is_some_and(|k| auth::constant_time_eq(k.as_bytes(), node.key.as_bytes()));
-    let Some(set) = node.set.as_ref().filter(|_| authorized) else { return reply(StatusCode::FORBIDDEN, "not a node of this set") };
+    let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.key)) else {
+        return reply(StatusCode::FORBIDDEN, "not a node of this set: the node key differs; every node needs the same OBJELITH_NODE_SECRET (or, without it, OBJELITH_SECRET_KEY)");
+    };
     if req.headers().get("x-objelith-set").is_none_or(|s| s.as_bytes() != set.as_bytes()) {
         return reply(StatusCode::CONFLICT, "this node runs with another endpoint list or OBJELITH_VOTERS");
     }
@@ -655,6 +678,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn node_keys_come_from_the_node_secret_alone() {
+        const NS: &str = "node-secret-0123456789";
+        assert_eq!(node_secret("rootsecret", None), Ok("rootsecret"));
+        assert_eq!(node_secret("rootsecret", Some("")), Ok("rootsecret"), "empty is unset");
+        assert!(node_secret("rootsecret", Some("fifteen-chars..")).is_err(), "too short");
+        assert!(node_secret(NS, Some(NS)).is_err(), "the root secret again");
+        assert_eq!(node_secret("rootsecret", Some(NS)), Ok(NS));
+
+        let key = |root, node| node_key(node_secret(root, node).unwrap(), "set");
+        assert_eq!(key("rootsecret-a", Some(NS)), key("rootsecret-b", Some(NS)), "a new root secret changed the node key");
+        assert_ne!(key("rootsecret-a", None), key("rootsecret-b", None));
+        assert_ne!(key("rootsecret-a", Some(NS)), key("rootsecret-a", None));
+        assert_ne!(node_key(NS, "set1"), node_key(NS, "set2"));
+
+        let h = |v: &str| HeaderMap::from_iter([(header::AUTHORIZATION, v.parse().unwrap())]);
+        let k = key("rootsecret", Some(NS));
+        assert!(authorized(&h(&format!("Node {k}")), &k));
+        assert!(!authorized(&h(&format!("Node {}", key("rootsecret", None))), &k), "the key the root secret derives");
+        assert!(!authorized(&h("Node rootsecret"), &k), "the root secret itself");
+        assert!(!authorized(&h(&format!("Node {NS}")), &k), "the node secret itself");
+        assert!(!authorized(&h("AWS4-HMAC-SHA256 Credential=rk/20130524/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=00"), &k), "an S3 signature");
+        assert!(!authorized(&HeaderMap::new(), &k));
+        assert!(!authorized(&h("Node "), ""), "a node outside any set");
+    }
 
     #[test]
     fn expands_ranges() {

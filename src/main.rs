@@ -65,13 +65,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
-    // The root secret also derives the key nodes sign with: an empty or short one is a mistake.
+    // Without OBJELITH_NODE_SECRET the root secret also derives the key nodes sign with: an
+    // empty or short one is a mistake.
     if root.access_key.is_empty() || root.secret_key.len() < 8 {
         return Err("OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters".into());
     }
     let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose()?;
-    let pools = cluster::endpoints(&args[1..], listen, &root.secret_key, voters)?;
+    let node_secret = std::env::var("OBJELITH_NODE_SECRET").ok();
+    let pools = cluster::endpoints(&args[1..], listen, cluster::node_secret(&root.secret_key, node_secret.as_deref())?, voters)?;
     let node = Arc::new(cluster::Node::new(&pools, voters)?);
+    if let Some(p) = node.peers.iter().flatten().find(|p| p.base.starts_with("http://")) {
+        eprintln!(
+            "objelith: warning: nodes talk over plain HTTP (to {}, for one): shards, Raft messages and the node key cross the network unencrypted. Run the cluster on a trusted network, or use https:// endpoints with OBJELITH_TLS_CERT and OBJELITH_TLS_KEY on every node",
+            p.base
+        );
+    }
     let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;

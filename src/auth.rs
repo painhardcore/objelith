@@ -725,6 +725,12 @@ mod tests {
     }
 
     #[test]
+    fn a_node_key_opens_no_s3_request() {
+        let h = headers(&[("host", "examplebucket.s3.amazonaws.com"), ("x-amz-date", "20130524T000000Z"), ("authorization", "Node 0123456789abcdef")]);
+        assert!(verify(&creds(), "GET", "/test.txt", "", &h, T).is_err());
+    }
+
+    #[test]
     fn amz_date() {
         assert_eq!(parse_amz_date("20130524T000000Z"), Some(T));
     }
