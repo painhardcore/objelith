@@ -71,9 +71,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters".into());
     }
     let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose()?;
-    let node_secret = std::env::var("OBJELITH_NODE_SECRET").ok();
-    let pools = cluster::endpoints(&args[1..], listen, cluster::node_secret(&root.secret_key, node_secret.as_deref())?, voters)?;
-    let node = Arc::new(cluster::Node::new(&pools, voters)?);
+    let (node_secret, previous) = (std::env::var("OBJELITH_NODE_SECRET").ok(), std::env::var("OBJELITH_NODE_SECRET_PREVIOUS").ok());
+    let (sign, previous) = cluster::node_secrets(&root.secret_key, node_secret.as_deref(), previous.as_deref())?;
+    let pools = cluster::endpoints(&args[1..], listen, sign, voters)?;
+    let node = Arc::new(cluster::Node::new(&pools, voters, previous)?);
     if let Some(p) = node.peers.iter().flatten().find(|p| p.base.starts_with("http://")) {
         eprintln!(
             "objelith: warning: nodes talk over plain HTTP (to {}, for one): shards, Raft messages and the node key cross the network unencrypted. Run the cluster on a trusted network, or use https:// endpoints with OBJELITH_TLS_CERT and OBJELITH_TLS_KEY on every node",

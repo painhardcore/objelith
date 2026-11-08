@@ -66,26 +66,35 @@ pub fn expand(arg: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The secret nodes derive their key from: `node`, `OBJELITH_NODE_SECRET`, when set (empty is
-/// unset), so the root secret opens nothing of the node API and can change on its own; without
-/// it the root secret, as before that setting existed.
-pub fn node_secret<'a>(root: &'a str, node: Option<&'a str>) -> Result<&'a str, String> {
-    match node.filter(|s| !s.is_empty()) {
-        None => Ok(root),
-        Some(s) if s.len() < 16 => Err("OBJELITH_NODE_SECRET must have at least 16 characters".into()),
-        Some(s) if s == root => Err("OBJELITH_NODE_SECRET must differ from OBJELITH_SECRET_KEY, or the root secret opens the node API".into()),
-        Some(s) => Ok(s),
-    }
+/// The secret nodes sign with, and another whose key they also accept, if any.
+///
+/// The first is `node`, `OBJELITH_NODE_SECRET`, when set (empty is unset), so the root secret
+/// opens nothing of the node API and can change on its own; without it the root secret, as
+/// before that setting existed. The second is `previous`, `OBJELITH_NODE_SECRET_PREVIOUS`, for
+/// rolling from one node secret to another: it may be the root secret, to turn a node secret on.
+pub fn node_secrets<'a>(root: &'a str, node: Option<&'a str>, previous: Option<&'a str>) -> Result<(&'a str, Option<&'a str>), String> {
+    let sign = match node.filter(|s| !s.is_empty()) {
+        None => root,
+        Some(s) if s.len() < 16 => return Err("OBJELITH_NODE_SECRET must have at least 16 characters".into()),
+        Some(s) if s == root => return Err("OBJELITH_NODE_SECRET must differ from OBJELITH_SECRET_KEY, or the root secret opens the node API".into()),
+        Some(s) => s,
+    };
+    let previous = match previous.filter(|s| !s.is_empty()) {
+        None => None,
+        Some(p) if p == sign => return Err("OBJELITH_NODE_SECRET_PREVIOUS must differ from the node secret, or from OBJELITH_SECRET_KEY without one".into()),
+        Some(p) if p.len() < 16 && p != root => return Err("OBJELITH_NODE_SECRET_PREVIOUS must have at least 16 characters, or be OBJELITH_SECRET_KEY".into()),
+        Some(p) => Some(p),
+    };
+    Ok((sign, previous))
 }
 
 fn node_key(secret: &str, set: &str) -> String {
     hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()))
 }
 
-/// Whether a request to the node API presents `key`, the set's node key, and nothing else.
-fn authorized(headers: &HeaderMap, key: &str) -> bool {
+fn authorized(headers: &HeaderMap, keys: &[String]) -> bool {
     let sent = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Node "));
-    !key.is_empty() && sent.is_some_and(|k| auth::constant_time_eq(k.as_bytes(), key.as_bytes()))
+    sent.is_some_and(|sent| keys.iter().any(|k| !k.is_empty() && auth::constant_time_eq(sent.as_bytes(), k.as_bytes())))
 }
 
 /// A pool's disks, and the id every node derives for it when the set has remote disks.
@@ -93,7 +102,7 @@ pub type PoolSpec = (Vec<Endpoint>, Option<String>);
 
 /// The endpoints of `args`, expanded, in pools: as in MinIO, each argument is a pool when they
 /// use `{a...b}` ranges (or list several endpoints, separated by spaces), else all are one. An endpoint is a local path, or a URL that is local
-/// when its host is this machine's and its port is `listen`'s. `secret` (see [`node_secret`])
+/// when its host is this machine's and its port is `listen`'s. `secret` (see [`node_secrets`])
 /// derives the key nodes sign with; `voters`, if given, is part of the set's identity. A pool's id depends on its own
 /// endpoints alone, so it stays when other pools come or go.
 pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Option<usize>) -> Result<Vec<PoolSpec>, String> {
@@ -162,7 +171,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
 
 pub struct Node {
     pub local: Vec<PathBuf>,
-    key: String,
+    keys: Vec<String>,
     /// The set id every node derives from the same endpoint list; `None` with no remote disks.
     pub set: Option<String>,
     /// Every node, in the order the endpoint list first names them: `None` for this one.
@@ -176,7 +185,7 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(pools: &[PoolSpec], voters: Option<usize>) -> Result<Node, String> {
+    pub fn new(pools: &[PoolSpec], voters: Option<usize>, previous: Option<&str>) -> Result<Node, String> {
         let endpoints = || pools.iter().flat_map(|p| &p.0);
         let local = endpoints().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
         let remote = endpoints().find_map(|e| if let Endpoint::Remote { node, .. } = e { Some(node) } else { None });
@@ -208,7 +217,8 @@ impl Node {
         if !(1..=peers.len()).contains(&voters) {
             return Err(format!("OBJELITH_VOTERS={voters}: there are {} nodes", peers.len()));
         }
-        Ok(Node { local, key: remote.map(|n| n.key.clone()).unwrap_or_default(), set, peers, id: id.unwrap_or(0), voters, raft: Default::default() })
+        let keys = remote.map(|n| [Some(n.key.clone()), previous.map(|p| node_key(p, &n.set))].into_iter().flatten().collect()).unwrap_or_default();
+        Ok(Node { local, keys, set, peers, id: id.unwrap_or(0), voters, raft: Default::default() })
     }
 }
 
@@ -501,7 +511,7 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
-    let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.key)) else {
+    let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
         return reply(StatusCode::FORBIDDEN, "not a node of this set: the node key differs; every node needs the same OBJELITH_NODE_SECRET (or, without it, OBJELITH_SECRET_KEY)");
     };
     if req.headers().get("x-objelith-set").is_none_or(|s| s.as_bytes() != set.as_bytes()) {
@@ -682,27 +692,82 @@ mod tests {
     #[test]
     fn node_keys_come_from_the_node_secret_alone() {
         const NS: &str = "node-secret-0123456789";
-        assert_eq!(node_secret("rootsecret", None), Ok("rootsecret"));
-        assert_eq!(node_secret("rootsecret", Some("")), Ok("rootsecret"), "empty is unset");
-        assert!(node_secret("rootsecret", Some("fifteen-chars..")).is_err(), "too short");
-        assert!(node_secret(NS, Some(NS)).is_err(), "the root secret again");
-        assert_eq!(node_secret("rootsecret", Some(NS)), Ok(NS));
+        let secret = |root, node| node_secrets(root, node, None).map(|s| s.0);
+        assert_eq!(secret("rootsecret", None), Ok("rootsecret"));
+        assert_eq!(secret("rootsecret", Some("")), Ok("rootsecret"), "empty is unset");
+        assert!(secret("rootsecret", Some("fifteen-chars..")).is_err(), "too short");
+        assert!(secret(NS, Some(NS)).is_err(), "the root secret again");
+        assert_eq!(secret("rootsecret", Some(NS)), Ok(NS));
 
-        let key = |root, node| node_key(node_secret(root, node).unwrap(), "set");
+        let key = |root, node| node_key(secret(root, node).unwrap(), "set");
         assert_eq!(key("rootsecret-a", Some(NS)), key("rootsecret-b", Some(NS)), "a new root secret changed the node key");
         assert_ne!(key("rootsecret-a", None), key("rootsecret-b", None));
         assert_ne!(key("rootsecret-a", Some(NS)), key("rootsecret-a", None));
         assert_ne!(node_key(NS, "set1"), node_key(NS, "set2"));
 
         let h = |v: &str| HeaderMap::from_iter([(header::AUTHORIZATION, v.parse().unwrap())]);
-        let k = key("rootsecret", Some(NS));
-        assert!(authorized(&h(&format!("Node {k}")), &k));
+        let k = vec![key("rootsecret", Some(NS))];
+        assert!(authorized(&h(&format!("Node {}", k[0])), &k));
         assert!(!authorized(&h(&format!("Node {}", key("rootsecret", None))), &k), "the key the root secret derives");
         assert!(!authorized(&h("Node rootsecret"), &k), "the root secret itself");
         assert!(!authorized(&h(&format!("Node {NS}")), &k), "the node secret itself");
         assert!(!authorized(&h("AWS4-HMAC-SHA256 Credential=rk/20130524/us-east-1/s3/aws4_request,SignedHeaders=host,Signature=00"), &k), "an S3 signature");
         assert!(!authorized(&HeaderMap::new(), &k));
-        assert!(!authorized(&h("Node "), ""), "a node outside any set");
+        assert!(!authorized(&h("Node "), &[]), "a node outside any set");
+        assert!(!authorized(&h("Node "), &[String::new()]), "an empty key");
+    }
+
+    /// The keys a node signs with and accepts, for its (root secret, node secret, previous).
+    type Config<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+    fn node_config((root, node, previous): Config) -> (String, Vec<String>) {
+        let (sign, previous) = node_secrets(root, node, previous).unwrap();
+        let sign = node_key(sign, "set");
+        let accept = [Some(sign.clone()), previous.map(|p| node_key(p, "set"))].into_iter().flatten().collect();
+        (sign, accept)
+    }
+
+    /// Whether, in a 3-node cluster that starts with `start` and is restarted one node at a time
+    /// into each of `rounds` in turn, every node accepts what every other signs with after each
+    /// restart.
+    fn rolls_talking(start: Config, rounds: &[Config]) -> bool {
+        let mut nodes = [start; 3];
+        for &round in rounds {
+            for n in 0..nodes.len() {
+                nodes[n] = round;
+                let configs: Vec<_> = nodes.iter().map(|&c| node_config(c)).collect();
+                let h = |sign: &str| HeaderMap::from_iter([(header::AUTHORIZATION, format!("Node {sign}").parse().unwrap())]);
+                if !configs.iter().all(|(sign, _)| configs.iter().all(|(_, accept)| authorized(&h(sign), accept))) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn node_secrets_roll_with_a_previous_one() {
+        const OLD: &str = "old-node-secret-0123";
+        const NEW: &str = "new-node-secret-4567";
+        const ROOT: &str = "rootsecret";
+        let previous = |node, previous| node_secrets(ROOT, node, previous).map(|s| s.1);
+        assert_eq!(previous(Some(NEW), Some(OLD)), Ok(Some(OLD)));
+        assert_eq!(previous(Some(NEW), Some("")), Ok(None), "empty is unset");
+        assert!(previous(Some(NEW), Some(NEW)).is_err(), "the node secret again");
+        assert!(previous(None, Some(ROOT)).is_err(), "the root secret, which signs already");
+        assert!(previous(Some(NEW), Some("short-previous")).is_err(), "too short");
+        assert_eq!(previous(Some(NEW), Some(ROOT)), Ok(Some(ROOT)), "the root secret may be previous, though short");
+
+        let (sign, accept) = node_config((ROOT, Some(NEW), Some(OLD)));
+        assert_eq!(sign, node_key(NEW, "set"), "signs with the node secret");
+        assert_eq!(accept, [node_key(NEW, "set"), node_key(OLD, "set")]);
+
+        // Accept the new secret first, then sign with it, then drop the old one: every node talks
+        // to every other at every restart.
+        assert!(rolls_talking((ROOT, Some(OLD), None), &[(ROOT, Some(OLD), Some(NEW)), (ROOT, Some(NEW), Some(OLD)), (ROOT, Some(NEW), None)]));
+        // Turning a node secret on: the root secret is the old one.
+        assert!(rolls_talking((ROOT, None, None), &[(ROOT, None, Some(NEW)), (ROOT, Some(NEW), Some(ROOT)), (ROOT, Some(NEW), None)]));
+        // Signing with the new secret first cuts the first node restarted off from the others.
+        assert!(!rolls_talking((ROOT, Some(OLD), None), &[(ROOT, Some(NEW), Some(OLD)), (ROOT, Some(NEW), None)]));
     }
 
     #[test]

@@ -395,7 +395,8 @@ async function overview(main) {
     const g = (name) => sum(m, name);
     const batches = g('objelith_commit_batches_total');
     const beyond = g('objelith_blobs_beyond_repair_total');
-    const fact = (term, value, cls) => h('div', {}, h('dt', {}, term), h('dd', { class: cls }, value));
+    const parked = g('objelith_events_parked');
+    const fact = (term, value, cls, title) => h('div', {}, h('dt', {}, term), h('dd', { class: cls, title }, value));
     facts.replaceChildren(...[
       fact('Up for', duration(g('objelith_uptime_seconds'))),
       fact('Memory', bytes(g('objelith_resident_memory_bytes'))),
@@ -403,6 +404,7 @@ async function overview(main) {
       fact('Object versions', count(g('objelith_bucket_objects'))),
       fact('Stored', bytes(g('objelith_bucket_usage_bytes'))),
       fact('Events waiting', count(g('objelith_events_queued'))),
+      fact('Events set aside', count(parked), parked ? 'warn' : null, parked ? 'Event records and replication jobs their target refused for good. List, retry or drop them with objelith admin queue.' : null),
       fact('Changes per log fsync', batches ? (g('objelith_commit_ops_total') / batches).toFixed(1) : 'none yet'),
       fact('Shards rebuilt', count(g('objelith_shards_rebuilt_total'))),
       fact('Blobs beyond repair', count(beyond), beyond ? 'error' : null),

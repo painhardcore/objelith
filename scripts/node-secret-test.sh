@@ -3,7 +3,9 @@
 # plain HTTP. The node API refuses requests signed with root's keys, and S3 refuses the node
 # scheme. A node started with another node secret is refused by the others and says why. The
 # root secret then rotates one node at a time, with writes and reads in between: each node takes
-# the secret it was started with.
+# the secret it was started with. Last, the node secret rolls to a new one, one node at a time,
+# in three rounds (accept the new one, sign with it, drop the old one), with writes and reads
+# after every restart.
 #   scripts/node-secret-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -83,3 +85,25 @@ for n in 1 2 3; do
   done
 done
 echo "ok: the root secret rotated one node at a time, with writes and reads on every node in between"
+
+# shellcheck disable=SC2086
+OBJELITH_NODE_SECRET_PREVIOUS=$OBJELITH_NODE_SECRET OBJELITH_LISTEN=127.0.0.1:$((BASE + 3)) timeout 10 "$BIN" $LIST > "$WORK/same.log" 2>&1 && fail "started with the node secret as the previous one"
+grep -q "OBJELITH_NODE_SECRET_PREVIOUS must differ" "$WORK/same.log" || fail "no reason given for a previous node secret equal to the node secret: $(cat "$WORK/same.log")"
+
+# Roll the node secret to a new one, one node at a time, in three rounds: accept the new secret,
+# sign with it, drop the old one. Every node must stay ready, and take writes and reads, after
+# each restart.
+OLDNS=$OBJELITH_NODE_SECRET; NEWNS=new-node-secret-4567; i=0
+for round in "$OLDNS $NEWNS" "$NEWNS $OLDNS" "$NEWNS"; do
+  read -r ns prev <<< "$round"
+  for n in 1 2 3; do
+    stop $n
+    start $n OBJELITH_SECRET_KEY=newrootsecret456 OBJELITH_NODE_SECRET="$ns" OBJELITH_NODE_SECRET_PREVIOUS="${prev:-}"
+    for m in 1 2 3; do ready $m; done
+    i=$((i + 1))
+    expect 200 "$(as $NEW -T "$WORK/body" "$(ep $n)/bkt/s$i")" "PUT s$i after node $n restarted with '$round'"
+    for m in 1 2 3; do same $m $NEW "s$i" "$WORK/body" || fail "node $m reads s$i wrong after node $n restarted with '$round'"; done
+  done
+done
+same 1 $NEW a "$WORK/body" || fail "a, written before the rolls, reads wrong"
+echo "ok: the node secret rolled to a new one in three rounds of restarts, with every node ready, writing and reading after each"
