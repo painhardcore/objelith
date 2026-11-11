@@ -15,6 +15,8 @@ x-node: &node
     OBJELITH_SECRET_KEY: ${OBJELITH_SECRET_KEY:?set OBJELITH_SECRET_KEY}
     # Empty, if docker/.env has none: the root secret derives the node key then.
     OBJELITH_NODE_SECRET: ${OBJELITH_NODE_SECRET:-}
+    # For rolling the node secret to a new one.
+    OBJELITH_NODE_SECRET_PREVIOUS: ${OBJELITH_NODE_SECRET_PREVIOUS:-}
   # A node that starts before the others resolve exits, and is started again.
   restart: unless-stopped
 

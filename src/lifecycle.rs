@@ -389,7 +389,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
         }
     }
     out.extend(lone_marker.map(|(_, a)| a));
-    for (id, up) in store.list_uploads(bucket, "")? {
+    for (id, up, _) in store.list_uploads(bucket, "")? {
         let stale = rules.iter().any(|r| r.enabled && up.key.starts_with(&r.filter.prefix) && r.abort_upload_days.is_some_and(|d| after_days(up.created, d, day) <= now));
         if stale {
             out.push(Action::Abort(id, up.key));

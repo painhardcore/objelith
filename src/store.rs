@@ -125,6 +125,9 @@ const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
 const WEBSITES: TableDefinition<&str, &[u8]> = TableDefinition::new("websites");
 /// (target ARN, number) -> Parked: a record of `events` set aside
 const PARKED: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("parked_events");
+/// upload id -> id of the user who started it; apart from `uploads` to keep that table's format.
+/// Uploads started anonymously, or before this table, have no entry.
+const INITIATORS: TableDefinition<&str, &str> = TableDefinition::new("upload_initiators");
 
 /// A queued event record or replication job set aside after its target refused it again and
 /// again; see [`notify::PARK_AFTER`].
@@ -534,6 +537,7 @@ impl Replica {
             tx.open_table(USAGE)?;
             tx.open_table(WEBSITES)?;
             tx.open_table(PARKED)?;
+            tx.open_table(INITIATORS)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -601,6 +605,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, USAGE)?;
     copy_table(&src, &tx, WEBSITES)?;
     copy_table(&src, &tx, PARKED)?;
+    copy_table(&src, &tx, INITIATORS)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -1260,9 +1265,14 @@ impl Store {
         Ok(results)
     }
 
-    pub async fn create_upload(&self, upload: Upload) -> Result<String, S3Error> {
+    /// `initiator`: the user starting it; `None` if anonymous.
+    pub async fn create_upload(&self, upload: Upload, initiator: Option<&str>) -> Result<String, S3Error> {
         let id = uuid::Uuid::new_v4().simple().to_string();
-        self.run(Op::CreateUpload { id: id.clone(), upload }, None).await?;
+        let op = match initiator {
+            Some(initiator) => Op::CreateUploadBy { id: id.clone(), upload, initiator: initiator.to_owned() },
+            None => Op::CreateUpload { id: id.clone(), upload },
+        };
+        self.run(op, None).await?;
         Ok(id)
     }
 
@@ -1550,6 +1560,12 @@ impl Store {
         upload(&tx.open_table(UPLOADS)?, id, bucket, key)
     }
 
+    /// The user who started upload `id`, if known.
+    pub fn initiator(&self, id: &str) -> Result<Option<String>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        Ok(tx.open_table(INITIATORS)?.get(id)?.map(|v| v.value().to_owned()))
+    }
+
     /// Parts numbered above `marker`, at most `max`; true if more follow.
     pub fn list_parts(&self, id: &str, bucket: &str, key: &str, marker: u32, max: usize) -> Result<(Vec<(u32, Part)>, bool), S3Error> {
         let tx = self.primary().db.begin_read()?;
@@ -1565,17 +1581,20 @@ impl Store {
         Ok((out, false))
     }
 
-    /// In-progress uploads of a bucket under `prefix`, ordered by key, then upload id.
+    /// In-progress uploads of a bucket under `prefix`, with who started them if known, ordered by
+    /// key, then upload id.
     // Scans every upload in the store; index uploads by (bucket, key) if many stay open.
-    pub fn list_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, Upload)>, S3Error> {
+    pub fn list_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, Upload, Option<String>)>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        let initiators = tx.open_table(INITIATORS)?;
         let mut out = Vec::new();
         for e in tx.open_table(UPLOADS)?.iter()? {
             let (k, v) = e?;
             let up: Upload = decode(v.value())?;
             if up.bucket == bucket && up.key.starts_with(prefix) {
-                out.push((k.value().to_owned(), up));
+                let initiator = initiators.get(k.value())?.map(|i| i.value().to_owned());
+                out.push((k.value().to_owned(), up, initiator));
             }
         }
         out.sort_by(|a, b| (&a.1.key, &a.0).cmp(&(&b.1.key, &b.0)));
@@ -1734,6 +1753,8 @@ enum Op {
     /// Puts records set aside back at the end of their queues (`retry`), or deletes them: all,
     /// all of `arn`'s, or its record `number`.
     Unpark { arn: Option<String>, number: Option<u64>, retry: bool },
+    /// `CreateUpload`, recording the user who started it.
+    CreateUploadBy { id: String, upload: Upload, initiator: String },
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1819,7 +1840,8 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             Outcome::Deleted(results)
         }
         Op::Expire { bucket, rules, targets, now } => Outcome::Deleted(expire(tx, &bucket, &rules, targets, now)?),
-        Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload).map(|()| Outcome::Done)?,
+        Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload, None).map(|()| Outcome::Done)?,
+        Op::CreateUploadBy { id, upload, initiator } => create_upload(tx, &id, &upload, Some(&initiator)).map(|()| Outcome::Done)?,
         Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
         Op::CompleteUpload { id, bucket, key, parts, want, seq, expect } => {
             Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want.as_deref(), seq, &expect)?)
@@ -1982,6 +2004,7 @@ fn parts(tx: &WriteTransaction, id: &str) -> Result<BTreeMap<u32, Part>, S3Error
 
 fn remove_upload(tx: &WriteTransaction, id: &str, part_numbers: impl Iterator<Item = u32>) -> Result<(), S3Error> {
     tx.open_table(UPLOADS)?.remove(id)?;
+    tx.open_table(INITIATORS)?.remove(id)?;
     let mut t = tx.open_table(PARTS)?;
     for n in part_numbers {
         t.remove((id, n))?;
@@ -2424,13 +2447,16 @@ fn seq_of(v: VersionRef) -> u64 {
     }
 }
 
-fn create_upload(tx: &WriteTransaction, id: &str, up: &Upload) -> Result<(), S3Error> {
+fn create_upload(tx: &WriteTransaction, id: &str, up: &Upload, initiator: Option<&str>) -> Result<(), S3Error> {
     let b = require_bucket(tx, &up.bucket)?;
     // Refused now, as a put is, rather than at completion.
     if (up.retention.is_some() || up.legal_hold) && !b.object_lock {
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
     }
     tx.open_table(UPLOADS)?.insert(id, encode(up)?.as_slice())?;
+    if let Some(initiator) = initiator {
+        tx.open_table(INITIATORS)?.insert(id, initiator)?;
+    }
     Ok(())
 }
 
@@ -2972,13 +2998,18 @@ mod tests {
         let (dir, store) = temp_store();
         store.create_bucket("b", false, "o", None).await.unwrap();
         let upload = |legal_hold| Upload { bucket: "b".into(), key: "k".into(), headers: vec![], tags: vec![], retention: None, legal_hold, created: 0, checksum: None, sse: None, acl: None };
-        assert_eq!(store.create_upload(upload(true)).await.unwrap_err().code, "InvalidRequest");
-        let id = store.create_upload(upload(false)).await.unwrap();
+        assert_eq!(store.create_upload(upload(true), None).await.unwrap_err().code, "InvalidRequest");
+        let id = store.create_upload(upload(false), Some("alt")).await.unwrap();
+        let anonymous = store.create_upload(upload(false), None).await.unwrap();
+        assert_eq!(store.initiator(&id).unwrap().as_deref(), Some("alt"));
+        let listed: Vec<_> = store.list_uploads("b", "").unwrap().into_iter().map(|(id, _, by)| (id, by)).collect();
+        assert!(listed.contains(&(id.clone(), Some("alt".into()))) && listed.contains(&(anonymous, None)), "{listed:?}");
         let part = Part { blob: Blob { id: 9, len: 5, stored: 5, compressed: false }, md5: [0; 16], mtime: 0, checksum: None };
         store.put_part(&id, "b", "k", 1, part).await.unwrap();
         store.delete_bucket("b").await.unwrap();
         store.create_bucket("b", false, "o", None).await.unwrap();
         assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
+        assert_eq!(store.initiator(&id).unwrap(), None, "an upload's initiator outlived it");
         assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
         fs::remove_dir_all(dir).unwrap();
     }

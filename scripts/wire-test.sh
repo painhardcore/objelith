@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# S3 wire details: huge range ends, an empty multipart part, no version id from a suspended
-# bucket, common prefixes in paged upload listings, the location constraint, the declared size
-# of a multipart object, and CopyObject's conditions on its destination.
+# S3 wire details: huge range ends, an empty multipart part, a part sent again and listed with
+# both ETags, no version id from a suspended bucket, common prefixes in paged upload listings,
+# the location constraint, the declared size of a multipart object, and CopyObject's conditions
+# on its destination.
 #   scripts/wire-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -33,6 +34,14 @@ H=$(s3 -D - -o /dev/null "$URL/wire/empty?partNumber=1" | tr -d '\r')
 echo "$H" | grep -q "^HTTP/1.1 200" || fail "the empty part: $(echo "$H" | head -1)"
 echo "$H" | grep -qi "^content-range" && fail "the empty part has a Content-Range"
 echo "ok: declared multipart size; an empty part"
+
+ID=$(s3 -X POST "$URL/wire/resent?uploads" | sed -n 's:.*<UploadId>\(.*\)</UploadId>.*:\1:p')
+etag() { s3 -X PUT --data-binary "$1" -D - -o /dev/null "$URL/wire/resent?partNumber=1&uploadId=$ID" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
+EB=$(etag BBBB); EA=$(etag AAAA)
+done_xml="<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$EB</ETag></Part><Part><PartNumber>1</PartNumber><ETag>$EA</ETag></Part></CompleteMultipartUpload>"
+[ "$(code -X POST "$URL/wire/resent?uploadId=$ID" -d "$done_xml")" = 200 ] || fail "a part listed again with its newer ETag was refused"
+[ "$(s3 "$URL/wire/resent")" = AAAA ] || fail "the completed object does not hold the part sent last"
+echo "ok: a part sent again counts with the ETag listed last"
 
 s3 -X PUT "$URL/wire?versioning" -d "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>" > /dev/null
 s3 -T "$WORK/ten" -D - -o /dev/null "$URL/wire/s" | tr -d '\r' | grep -qi "^x-amz-version-id:" && fail "a suspended bucket's PUT returned a version id; AWS returns none"

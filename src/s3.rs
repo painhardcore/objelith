@@ -97,7 +97,6 @@ fn owner_xml(id: &str) -> String {
     x + "</Owner>"
 }
 
-/// Uploads are shown as started by the bucket owner.
 fn initiator_xml(id: &str) -> String {
     let mut x = String::from("<Initiator>");
     tag(&mut x, "ID", id);
@@ -1124,7 +1123,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             }
             Ok(res.body(empty())?)
         }
-        Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h).await,
+        Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h, &origin).await,
         Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload, &origin).await,
         Method::POST if q.has("select") => select_object(st, bucket, key, &h, payload).await,
         _ => Err(S3Error::not_implemented()),
@@ -2646,7 +2645,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
     Ok(())
 }
 
-async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
+async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let headers = stored_headers(h);
     let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
     let algo = h.get("x-amz-checksum-algorithm").map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?;
@@ -2670,7 +2669,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap) -
     let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref())?;
     let mode = sse.as_ref().map(|s| s.mode.clone());
     let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse, acl: header_acl(st, &bucket, h)? };
-    let id = st.store.create_upload(upload).await?;
+    let id = st.store.create_upload(upload, Some(origin.principal.as_str()).filter(|p| !p.is_empty())).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
@@ -2737,14 +2736,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     };
     payload.ignore_checksum();
     let body = String::from_utf8(payload.read_all(4 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
-    let mut chosen = Vec::new();
-    for p in xml_tags(&body, "Part") {
-        let n = xml_tags(p, "PartNumber").first().and_then(|n| n.trim().parse().ok());
-        let etag = xml_tags(p, "ETag").first().map(|e| xml_unescape(e)).transpose()?;
-        let (Some(number), Some(etag)) = (n, etag) else { return Err(S3Error::malformed_xml()) };
-        let checksum = Algo::ALL.iter().find_map(|a| xml_tags(p, &a.xml_tag()).first().map(|v| v.trim().to_owned()));
-        chosen.push(store::ChosenPart { number, etag: etag.trim().trim_matches('"').to_owned(), checksum });
-    }
+    let chosen = chosen_parts(&body)?;
     if let (Some(size), true) = (declared_size, open) {
         // Checked before the commit, so a part replaced meanwhile goes unseen; the
         // store would have to take the size to close that.
@@ -2784,6 +2776,23 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         res = res.header("x-amz-version-id", v);
     }
     Ok(res.body(full(x))?)
+}
+
+/// The parts a CompleteMultipartUpload body lists. A part number listed twice in a row, as by a
+/// client that sent the part again and kept both ETags, counts once, with the ETag listed last.
+fn chosen_parts(body: &str) -> Result<Vec<store::ChosenPart>, S3Error> {
+    let mut chosen: Vec<store::ChosenPart> = Vec::new();
+    for p in xml_tags(body, "Part") {
+        let n = xml_tags(p, "PartNumber").first().and_then(|n| n.trim().parse().ok());
+        let etag = xml_tags(p, "ETag").first().map(|e| xml_unescape(e)).transpose()?;
+        let (Some(number), Some(etag)) = (n, etag) else { return Err(S3Error::malformed_xml()) };
+        let checksum = Algo::ALL.iter().find_map(|a| xml_tags(p, &a.xml_tag()).first().map(|v| v.trim().to_owned()));
+        if chosen.last().is_some_and(|c| c.number == number) {
+            chosen.pop();
+        }
+        chosen.push(store::ChosenPart { number, etag: etag.trim().trim_matches('"').to_owned(), checksum });
+    }
+    Ok(chosen)
 }
 
 async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
@@ -2915,6 +2924,10 @@ async fn list_parts(st: &State, bucket: String, key: String, q: &Query, owner: &
     let max: usize = q.get("max-parts").map(|m| m.parse().map_err(|_| bad())).transpose()?.unwrap_or(1000).min(1000);
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     let (parts, truncated) = db(st, move |s| s.list_parts(&i, &b, &k, marker, max)).await?;
+    let i = id.clone();
+    // Uploads started anonymously, or before initiators were recorded, show the bucket owner.
+    let initiator = db(st, move |s| s.initiator(&i)).await?;
+    let by = initiator.as_deref().unwrap_or(owner);
     let mut x = format!("{XML_DECL}<ListPartsResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);
     tag(&mut x, "Key", &key);
@@ -2936,7 +2949,7 @@ async fn list_parts(st: &State, bucket: String, key: String, q: &Query, owner: &
         }
         x += "</Part>";
     }
-    x += &format!("{}{}<StorageClass>STANDARD</StorageClass></ListPartsResult>", initiator_xml(owner), owner_xml(owner));
+    x += &format!("{}{}<StorageClass>STANDARD</StorageClass></ListPartsResult>", initiator_xml(by), owner_xml(by));
     xml(x)
 }
 
@@ -2959,7 +2972,7 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     let after_marker = |id: &str, key: &str| {
         !(marker_prefix && key.starts_with(key_marker)) && if id_marker.is_empty() { key > key_marker } else { (key, id) > (key_marker, id_marker) }
     };
-    for (id, up) in uploads.iter().filter(|(id, up)| after_marker(id, &up.key)) {
+    for (id, up, initiator) in uploads.iter().filter(|(id, up, _)| after_marker(id, &up.key)) {
         let cp = delimiter.and_then(|d| up.key[prefix.len()..].find(d).map(|i| up.key[..prefix.len() + i + d.len()].to_owned()));
         if cp.as_ref().is_some_and(|cp| prefixes.last() == Some(cp)) {
             continue;
@@ -2979,8 +2992,9 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
                 entries += "<Upload>";
                 tag(&mut entries, "Key", &enc(&up.key));
                 tag(&mut entries, "UploadId", id);
-                entries += &initiator_xml(owner);
-                entries += &owner_xml(owner);
+                let by = initiator.as_deref().unwrap_or(owner);
+                entries += &initiator_xml(by);
+                entries += &owner_xml(by);
                 entries += "<StorageClass>STANDARD</StorageClass>";
                 tag(&mut entries, "Initiated", &iso8601(up.created));
                 entries += "</Upload>";
@@ -3061,5 +3075,16 @@ mod tests {
         let body = "<Delete><Object><Key>a&amp;b&#x41;</Key></Object><Object><Key>c</Key></Object></Delete>";
         let keys: Vec<_> = xml_tags(body, "Object").iter().map(|o| xml_unescape(xml_tags(o, "Key")[0]).unwrap()).collect();
         assert_eq!(keys, ["a&bA", "c"]);
+    }
+
+    #[test]
+    fn a_part_listed_again_counts_with_its_last_etag() {
+        let part = |n: u32, e: &str| format!("<Part><PartNumber>{n}</PartNumber><ETag>\"{e}\"</ETag></Part>");
+        let body = format!("<CompleteMultipartUpload>{}{}{}</CompleteMultipartUpload>", part(1, "old"), part(1, "new"), part(2, "two"));
+        let chosen: Vec<_> = chosen_parts(&body).unwrap().into_iter().map(|c| (c.number, c.etag)).collect();
+        assert_eq!(chosen, [(1, "new".to_owned()), (2, "two".to_owned())]);
+        // Not in a row, it stays out of order for the store to refuse.
+        let body = format!("<CompleteMultipartUpload>{}{}{}</CompleteMultipartUpload>", part(1, "a"), part(2, "b"), part(1, "c"));
+        assert_eq!(chosen_parts(&body).unwrap().len(), 3);
     }
 }
