@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # S3 wire details: huge range ends, an empty multipart part, a part sent again and listed with
 # both ETags, no version id from a suspended bucket, common prefixes in paged upload listings,
-# the location constraint, the declared size of a multipart object, and CopyObject's conditions
-# on its destination.
+# the location constraint, the declared size of a multipart object, CopyObject's conditions on
+# its destination, bucket ownership controls, and non-ASCII metadata.
 #   scripts/wire-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -58,6 +58,28 @@ echo "ok: upload pages do not repeat a common prefix"
 [ "$(code -X PUT -H "x-amz-copy-source: /wire/r" -H "If-None-Match: *" "$URL/wire/s")" = 412 ] || fail "CopyObject ignored If-None-Match on its destination"
 [ "$(code -X PUT -H "x-amz-copy-source: /wire/r" -H "If-None-Match: *" "$URL/wire/new")" = 200 ] || fail "CopyObject to a new key with If-None-Match"
 echo "ok: CopyObject destination conditions"
+
+own() { echo "<OwnershipControls><Rule><ObjectOwnership>$1</ObjectOwnership></Rule></OwnershipControls>"; }
+[ "$(code "$URL/wire?ownershipControls")" = 404 ] || fail "a bucket without ownership controls has some"
+[ "$(code -X PUT "$URL/wire?ownershipControls" -d "$(own ObjectWriter)")" = 400 ] || fail "ObjectWriter was accepted"
+[ "$(code -X PUT "$URL/wire?ownershipControls" -d "$(own BucketOwnerEnforced)")" = 200 ] || fail "PutBucketOwnershipControls"
+s3 "$URL/wire?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerEnforced</ObjectOwnership>" || fail "GetBucketOwnershipControls"
+s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl" | grep -q AccessControlListNotSupported || fail "an object ACL under BucketOwnerEnforced"
+[ "$(code -X PUT -H "x-amz-acl: private" "$URL/wire?acl")" = 400 ] || fail "PutBucketAcl under BucketOwnerEnforced"
+[ "$(code -T "$WORK/ten" -H "x-amz-acl: bucket-owner-full-control" "$URL/wire/acl")" = 200 ] || fail "bucket-owner-full-control under BucketOwnerEnforced"
+[ "$(code -X DELETE "$URL/wire?ownershipControls")" = 204 ] || fail "DeleteBucketOwnershipControls"
+[ "$(code "$URL/wire?ownershipControls")" = 404 ] || fail "ownership controls outlived their delete"
+[ "$(code -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl")" = 200 ] || fail "an object ACL once ownership controls are gone"
+[ "$(code -X PUT -H "x-amz-object-ownership: BucketOwnerEnforced" -H "x-amz-acl: public-read" "$URL/owned")" = 400 ] || fail "a public bucket ACL with BucketOwnerEnforced"
+[ "$(code -X PUT -H "x-amz-object-ownership: BucketOwnerPreferred" "$URL/owned")" = 200 ] || fail "CreateBucket with x-amz-object-ownership"
+s3 "$URL/owned?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerPreferred</ObjectOwnership>" || fail "the ownership CreateBucket set"
+echo "ok: bucket ownership controls"
+
+s3 -T "$WORK/ten" -H "x-amz-meta-word: Hello Worldé" -H "x-amz-meta-plain: AMAZONS3" "$URL/wire/meta" > /dev/null
+H=$(s3 -I "$URL/wire/meta" | tr -d '\r')
+echo "$H" | grep -qi '^x-amz-meta-word: =?UTF-8?B?SGVsbG8gV29ybGTDqQ==?=$' || fail "non-ASCII metadata is not RFC 2047-encoded: $(echo "$H" | grep -i meta-word)"
+echo "$H" | grep -qi '^x-amz-meta-plain: AMAZONS3$' || fail "ASCII metadata changed"
+echo "ok: non-ASCII metadata comes back RFC 2047-encoded"
 
 # Browser POST: the policy's length range, the fields-size cap, and a private bucket.
 policy=$(printf '{"expiration":"2099-01-01T00:00:00Z","conditions":[{"bucket":"wire"},["starts-with","$key","up/"],["content-length-range",0,3]]}' | base64 -w0)

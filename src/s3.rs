@@ -89,7 +89,6 @@ impl State {
 const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 pub(crate) const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
-/// objelith has one user, who owns everything.
 fn owner_xml(id: &str) -> String {
     let mut x = String::from("<Owner>");
     tag(&mut x, "ID", id);
@@ -787,15 +786,15 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
-        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "ownershipControls", "requestPayment",
+        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "requestPayment",
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     // The IAM action and the handler each pick an operation by subresource, in their own order:
     // with two subresources, a request could be authorized as one operation and run as another.
     const SUBRESOURCES: &[&str] = &[
-        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "notification", "object-lock", "policy",
-        "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
+        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "notification", "object-lock", "ownershipControls",
+        "policy", "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
         "versioning", "versions", "website",
     ];
     if q.0.iter().filter(|(k, _)| SUBRESOURCES.contains(&k.as_str()) || UNSERVED.contains(&k.as_str())).count() > 1 {
@@ -933,7 +932,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             }
             Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(db(st, move |s| s.bucket(&bucket)).await?.acl.as_ref(), &owner))),
             Method::PUT if q.has("acl") => {
-                let acl = read_acl(st, &h, payload, block.block_public_acls, &owner).await?;
+                let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, &owner).await?;
                 st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
                 status(StatusCode::OK)
             }
@@ -956,6 +955,19 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
                 let public = b.policy.is_some_and(|p| p.is_public()) || access::is_public(b.acl.as_ref());
                 xml(format!("{XML_DECL}<PolicyStatus{XMLNS}><IsPublic>{public}</IsPublic></PolicyStatus>"))
             }
+            Method::GET if q.has("ownershipControls") => {
+                let o = db(st, move |s| s.ownership(&bucket)).await?;
+                let o = o.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "OwnershipControlsNotFoundError", "The bucket ownership controls were not found"))?;
+                xml(format!("{XML_DECL}<OwnershipControls{XMLNS}><Rule><ObjectOwnership>{}</ObjectOwnership></Rule></OwnershipControls>", o.name()))
+            }
+            Method::PUT if q.has("ownershipControls") => {
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let [rule] = xml_tags(&body, "Rule")[..] else { return Err(S3Error::malformed_xml()) };
+                let o = xml_tags(rule, "ObjectOwnership").first().ok_or_else(S3Error::malformed_xml)?.trim().to_owned();
+                st.store.update_bucket(&bucket, BucketChange::Ownership(Some(store::Ownership::parse(&o)?))).await?;
+                status(StatusCode::OK)
+            }
+            Method::DELETE if q.has("ownershipControls") => st.store.update_bucket(&bucket, BucketChange::Ownership(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("publicAccessBlock") => {
                 let b = db(st, move |s| s.bucket(&bucket)).await?.public_block;
                 let b = b.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"))?;
@@ -1044,7 +1056,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         }
         Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
-            let acl = read_acl(st, &h, payload, block.block_public_acls, &owner).await?;
+            let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, &owner).await?;
             st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
             status(StatusCode::OK)
         }
@@ -1200,7 +1212,8 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, mut payload: P
     let location = format!("/{bucket}");
     let object_lock = h.get("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
     let acl = access::from_headers(h, &user.id)?.map(|a| access::resolve(a, &st.users())).transpose()?;
-    st.store.create_bucket(&bucket, object_lock, &user.id, acl).await?;
+    let ownership = h.get("x-amz-object-ownership").map(|v| store::Ownership::parse(v.to_str().unwrap_or_default())).transpose()?;
+    st.store.create_bucket(&bucket, object_lock, &user.id, acl, ownership).await?;
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
@@ -1208,10 +1221,13 @@ fn header_acl(st: &State, bucket: &str, h: &HeaderMap) -> Result<Option<access::
     if !h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
         return Ok(None);
     }
-    access::from_headers(h, &st.store.bucket(bucket)?.owner)?.map(|a| access::resolve(a, &st.users())).transpose()
+    let owner = st.store.bucket(bucket)?.owner;
+    let Some(acl) = access::from_headers(h, &owner)? else { return Ok(None) };
+    acls_allowed(st, bucket, h, &acl, &owner)?;
+    access::resolve(acl, &st.users()).map(Some)
 }
 
-async fn read_acl(st: &State, h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
+async fn read_acl(st: &State, bucket: &str, h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
     let acl = match access::from_headers(h, owner)? {
         Some(acl) => acl,
         None => access::parse(&String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?)?,
@@ -1219,7 +1235,21 @@ async fn read_acl(st: &State, h: &HeaderMap, mut payload: Payload, block_public:
     if block_public && access::is_public(Some(&acl)) {
         return Err(S3Error::access_denied());
     }
+    acls_allowed(st, bucket, h, &acl, owner)?;
     access::resolve(acl, &st.users())
+}
+
+/// Under BucketOwnerEnforced, ACLs are off: a request may set only the bucket owner's full
+/// control, with the `bucket-owner-full-control` canned ACL or the equivalent grant or XML.
+fn acls_allowed(st: &State, bucket: &str, h: &HeaderMap, acl: &access::Acl, owner: &str) -> Result<(), S3Error> {
+    let owner_only = match h.get("x-amz-acl") {
+        Some(canned) => canned == "bucket-owner-full-control",
+        None => *acl == access::default_acl(owner),
+    };
+    if !owner_only && st.store.ownership(bucket)? == Some(store::Ownership::BucketOwnerEnforced) {
+        return Err(S3Error::new(StatusCode::BAD_REQUEST, "AccessControlListNotSupported", "The bucket does not allow ACLs"));
+    }
+    Ok(())
 }
 
 fn arn(bucket: &str, key: &str) -> String {
@@ -1233,6 +1263,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
     Some(match (method, object) {
         (&Method::GET | &Method::HEAD, false) => pick(&[
             ("acl", "s3:GetBucketAcl"),
+            ("ownershipControls", "s3:GetBucketOwnershipControls"),
             ("policy", "s3:GetBucketPolicy"),
             ("policyStatus", "s3:GetBucketPolicyStatus"),
             ("publicAccessBlock", "s3:GetBucketPublicAccessBlock"),
@@ -1252,6 +1283,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
         .unwrap_or("s3:ListBucket"),
         (&Method::PUT, false) => pick(&[
             ("acl", "s3:PutBucketAcl"),
+            ("ownershipControls", "s3:PutBucketOwnershipControls"),
             ("policy", "s3:PutBucketPolicy"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
@@ -1267,6 +1299,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
         .or(q.0.is_empty().then_some("s3:CreateBucket"))?,
         (&Method::DELETE, false) => pick(&[
             ("policy", "s3:DeleteBucketPolicy"),
+            ("ownershipControls", "s3:PutBucketOwnershipControls"),
             ("replication", "s3:PutReplicationConfiguration"),
             ("publicAccessBlock", "s3:PutBucketPublicAccessBlock"),
             ("cors", "s3:PutBucketCORS"),
@@ -1388,7 +1421,8 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
     let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl))).await?;
     let allowed = match object_acl {
-        Some(acl) => access::granted(acl.as_ref(), r.user, perm, public),
+        // Under BucketOwnerEnforced, object ACLs grant nothing.
+        Some(acl) => access::granted(acl.as_ref(), r.user, perm, public) && st.store.ownership(bucket)? != Some(store::Ownership::BucketOwnerEnforced),
         // The handler reports a missing object to whoever may list its key, as S3 does.
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
@@ -1842,7 +1876,13 @@ fn stored_headers(h: &HeaderMap) -> Vec<(String, String)> {
         if !STORED_HEADERS.contains(&name) && !name.starts_with("x-amz-meta-") {
             continue;
         }
-        let Ok(mut value) = String::from_utf8(value.as_bytes().to_vec()) else { continue };
+        // Bytes that are not UTF-8 are read as ISO-8859-1, HTTP's old header charset, rather
+        // than dropped. (S3 reads every value that way, so it returns UTF-8 metadata encoded
+        // twice; objelith keeps UTF-8 as sent.)
+        let mut value = String::from_utf8(value.as_bytes().to_vec()).unwrap_or_else(|_| value.as_bytes().iter().map(|&b| char::from(b)).collect());
+        if name.starts_with("x-amz-meta-") {
+            value = decode_word(value);
+        }
         if name == "content-encoding" {
             // aws-chunked is transport framing, not a property of the object.
             let kept: Vec<&str> = value.split(',').map(str::trim).filter(|e| *e != "aws-chunked").collect();
@@ -1856,6 +1896,50 @@ fn stored_headers(h: &HeaderMap) -> Vec<(String, String)> {
         out.push((name.to_owned(), value));
     }
     out
+}
+
+/// A metadata value sent as one RFC 2047 encoded word in UTF-8, decoded, as S3 stores it; any
+/// other value as it is.
+// A single UTF-8 word only; decode runs of words and other charsets if clients send them.
+fn decode_word(value: String) -> String {
+    let decoded = || {
+        let inner = value.trim().strip_prefix("=?")?.strip_suffix("?=")?;
+        let (charset, rest) = inner.split_once('?')?;
+        let (encoding, text) = rest.split_once('?')?;
+        if !charset.eq_ignore_ascii_case("utf-8") || text.contains('?') {
+            return None;
+        }
+        let bytes = match encoding {
+            "B" | "b" => base64::engine::general_purpose::STANDARD.decode(text).ok()?,
+            "Q" | "q" => {
+                let (b, mut out, mut i) = (text.as_bytes(), Vec::new(), 0);
+                while i < b.len() {
+                    match b[i] {
+                        b'_' => out.push(b' '),
+                        b'=' => {
+                            out.push(text.get(i + 1..i + 3).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok())?);
+                            i += 2;
+                        }
+                        c => out.push(c),
+                    }
+                    i += 1;
+                }
+                out
+            }
+            _ => return None,
+        };
+        String::from_utf8(bytes).ok()
+    };
+    decoded().unwrap_or(value)
+}
+
+/// A stored header's value as it goes out: non-ASCII metadata RFC 2047-encoded, as S3 returns
+/// it, and anything else as its UTF-8 bytes.
+pub(crate) fn stored_header_value(name: &str, value: &str) -> Result<header::HeaderValue, header::InvalidHeaderValue> {
+    if name.starts_with("x-amz-meta-") && !value.is_ascii() {
+        return header::HeaderValue::from_str(&format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(value)));
+    }
+    header::HeaderValue::from_bytes(value.as_bytes())
 }
 
 fn content_md5(h: &HeaderMap) -> Result<Option<[u8; 16]>, S3Error> {
@@ -2484,8 +2568,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         res = res.header(header::CONTENT_TYPE, "binary/octet-stream");
     }
     for (k, v) in &meta.headers {
-        // Raw bytes: metadata may hold UTF-8, which from_str (visible ASCII only) rejects.
-        res = res.header(k, header::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+        res = res.header(k, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
     }
     if b.versioned() {
         res = res.header("x-amz-version-id", meta.version_id());
@@ -2949,7 +3032,7 @@ async fn list_parts(st: &State, bucket: String, key: String, q: &Query, owner: &
         }
         x += "</Part>";
     }
-    x += &format!("{}{}<StorageClass>STANDARD</StorageClass></ListPartsResult>", initiator_xml(by), owner_xml(by));
+    x += &format!("{}{}<StorageClass>STANDARD</StorageClass></ListPartsResult>", initiator_xml(by), owner_xml(owner));
     xml(x)
 }
 
@@ -2994,7 +3077,7 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
                 tag(&mut entries, "UploadId", id);
                 let by = initiator.as_deref().unwrap_or(owner);
                 entries += &initiator_xml(by);
-                entries += &owner_xml(by);
+                entries += &owner_xml(owner);
                 entries += "<StorageClass>STANDARD</StorageClass>";
                 tag(&mut entries, "Initiated", &iso8601(up.created));
                 entries += "</Upload>";
@@ -3075,6 +3158,28 @@ mod tests {
         let body = "<Delete><Object><Key>a&amp;b&#x41;</Key></Object><Object><Key>c</Key></Object></Delete>";
         let keys: Vec<_> = xml_tags(body, "Object").iter().map(|o| xml_unescape(xml_tags(o, "Key")[0]).unwrap()).collect();
         assert_eq!(keys, ["a&bA", "c"]);
+    }
+
+    #[test]
+    fn non_ascii_metadata_goes_out_rfc2047_encoded() {
+        let mut h = HeaderMap::new();
+        h.insert("x-amz-meta-utf8", header::HeaderValue::from_bytes("Hello Worldé".as_bytes()).unwrap());
+        h.insert("x-amz-meta-latin1", header::HeaderValue::from_bytes(b"caf\xe9").unwrap());
+        h.insert("x-amz-meta-word", "=?UTF-8?B?w6k=?=".parse().unwrap());
+        h.insert("x-amz-meta-q", "=?utf-8?Q?a_=C3=A9?=".parse().unwrap());
+        h.insert("x-amz-meta-bad", "=?UTF-8?Q?=ZZ?=".parse().unwrap());
+        h.insert("x-amz-meta-plain", "AMAZONS3".parse().unwrap());
+        let stored: std::collections::HashMap<String, String> = stored_headers(&h).into_iter().collect();
+        assert_eq!(stored["x-amz-meta-utf8"], "Hello Worldé");
+        assert_eq!(stored["x-amz-meta-latin1"], "café", "bytes that are not UTF-8 are kept as ISO-8859-1");
+        assert_eq!(stored["x-amz-meta-word"], "é");
+        assert_eq!(stored["x-amz-meta-q"], "a é");
+        assert_eq!(stored["x-amz-meta-bad"], "=?UTF-8?Q?=ZZ?=", "a malformed word is kept as sent");
+        let out = |k: &str| stored_header_value(k, &stored[k]).unwrap();
+        assert_eq!(out("x-amz-meta-utf8"), "=?UTF-8?B?SGVsbG8gV29ybGTDqQ==?=");
+        assert_eq!(out("x-amz-meta-word"), "=?UTF-8?B?w6k=?=");
+        assert_eq!(out("x-amz-meta-plain"), "AMAZONS3");
+        assert_eq!(stored_header_value("content-disposition", "é").unwrap().as_bytes(), "é".as_bytes(), "only metadata is encoded");
     }
 
     #[test]

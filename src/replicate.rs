@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use hyper::{
     HeaderMap, Method, header,
-    header::{HeaderName, HeaderValue},
+    header::HeaderName,
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -233,7 +233,7 @@ impl Replica {
         let data_key = self.state.keys.open(meta.sse.as_ref(), None).map_err(|e| e.message)?;
         let mut headers = HeaderMap::new();
         for (k, v) in &meta.headers {
-            headers.insert(HeaderName::from_bytes(k.as_bytes())?, HeaderValue::from_bytes(v.as_bytes())?);
+            headers.insert(HeaderName::from_bytes(k.as_bytes())?, crate::s3::stored_header_value(k, v)?);
         }
         if !meta.tags.is_empty() {
             let enc = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();

@@ -435,7 +435,7 @@ mod tests {
         use md5::{Digest, Md5};
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
             let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };

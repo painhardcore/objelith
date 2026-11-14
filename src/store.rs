@@ -128,6 +128,49 @@ const PARKED: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("parked
 /// upload id -> id of the user who started it; apart from `uploads` to keep that table's format.
 /// Uploads started anonymously, or before this table, have no entry.
 const INITIATORS: TableDefinition<&str, &str> = TableDefinition::new("upload_initiators");
+/// bucket -> Ownership, for buckets given ownership controls; apart from `buckets` to keep that
+/// table's format.
+const OWNERSHIP: TableDefinition<&str, &[u8]> = TableDefinition::new("ownership");
+
+/// A bucket's object ownership setting. Either way the bucket owner owns every object; under
+/// BucketOwnerEnforced, ACLs are also off. (AWS's ObjectWriter, where writers own their
+/// objects, is not supported.)
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Ownership {
+    BucketOwnerEnforced,
+    BucketOwnerPreferred,
+}
+
+impl Ownership {
+    pub fn name(self) -> &'static str {
+        match self {
+            Ownership::BucketOwnerEnforced => "BucketOwnerEnforced",
+            Ownership::BucketOwnerPreferred => "BucketOwnerPreferred",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Ownership, S3Error> {
+        match s {
+            "BucketOwnerEnforced" => Ok(Ownership::BucketOwnerEnforced),
+            "BucketOwnerPreferred" => Ok(Ownership::BucketOwnerPreferred),
+            "ObjectWriter" => Err(S3Error::invalid_request("ObjectWriter is not supported: the bucket owner owns every object; use BucketOwnerEnforced or BucketOwnerPreferred")),
+            _ => Err(S3Error::invalid_argument("Invalid object ownership")),
+        }
+    }
+}
+
+/// Refuses BucketOwnerEnforced for a bucket whose ACL grants anything beyond its owner's full
+/// control, as S3 does.
+fn check_ownership(ownership: Option<Ownership>, acl: Option<&Acl>, owner: &str) -> Result<(), S3Error> {
+    if ownership == Some(Ownership::BucketOwnerEnforced) && acl.is_some_and(|a| *a != crate::access::default_acl(owner)) {
+        return Err(S3Error::new(
+            hyper::StatusCode::BAD_REQUEST,
+            "InvalidBucketAclWithObjectOwnership",
+            "Bucket cannot have ACLs set with ObjectOwnership's BucketOwnerEnforced setting",
+        ));
+    }
+    Ok(())
+}
 
 /// A queued event record or replication job set aside after its target refused it again and
 /// again; see [`notify::PARK_AFTER`].
@@ -269,6 +312,7 @@ pub enum BucketChange {
     Replication(Vec<replicate::Rule>),
     Quota(Option<u64>),
     Website(Option<crate::website::Website>),
+    Ownership(Option<Ownership>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -538,6 +582,7 @@ impl Replica {
             tx.open_table(WEBSITES)?;
             tx.open_table(PARKED)?;
             tx.open_table(INITIATORS)?;
+            tx.open_table(OWNERSHIP)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -606,6 +651,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, WEBSITES)?;
     copy_table(&src, &tx, PARKED)?;
     copy_table(&src, &tx, INITIATORS)?;
+    copy_table(&src, &tx, OWNERSHIP)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -1219,8 +1265,13 @@ impl Store {
     }
 
     /// With `object_lock`, the bucket starts versioned and lock-enabled.
-    pub async fn create_bucket(&self, bucket: &str, object_lock: bool, owner: &str, acl: Option<Acl>) -> Result<(), S3Error> {
-        self.run(Op::CreateBucket { bucket: bucket.to_owned(), created: unix_ms(), object_lock, owner: owner.to_owned(), acl }, None).await.map(drop)
+    pub async fn create_bucket(&self, bucket: &str, object_lock: bool, owner: &str, acl: Option<Acl>, ownership: Option<Ownership>) -> Result<(), S3Error> {
+        let (bucket, created, owner) = (bucket.to_owned(), unix_ms(), owner.to_owned());
+        let op = match ownership {
+            Some(ownership) => Op::CreateBucketOwned { bucket, created, object_lock, owner, acl, ownership },
+            None => Op::CreateBucket { bucket, created, object_lock, owner, acl },
+        };
+        self.run(op, None).await.map(drop)
     }
 
     pub async fn delete_bucket(&self, bucket: &str) -> Result<(), S3Error> {
@@ -1371,6 +1422,13 @@ impl Store {
     pub fn usage(&self) -> Result<Vec<(String, u64, u64)>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         tx.open_table(USAGE)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().0, v.value().1)).map_err(S3Error::from)).collect()
+    }
+
+    /// A bucket's ownership controls; NoSuchBucket if there is no bucket.
+    pub fn ownership(&self, bucket: &str) -> Result<Option<Ownership>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        tx.open_table(OWNERSHIP)?.get(bucket)?.map(|g| decode(g.value())).transpose()
     }
 
     /// A bucket's website configuration; NoSuchBucket if there is no bucket.
@@ -1755,6 +1813,8 @@ enum Op {
     Unpark { arn: Option<String>, number: Option<u64>, retry: bool },
     /// `CreateUpload`, recording the user who started it.
     CreateUploadBy { id: String, upload: Upload, initiator: String },
+    /// `CreateBucket`, with ownership controls.
+    CreateBucketOwned { bucket: String, created: i64, object_lock: bool, owner: String, acl: Option<Acl>, ownership: Ownership },
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1818,7 +1878,10 @@ impl Outcome {
 /// client error before its first write, so a failed op changes nothing.
 fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error> {
     Ok(match op {
-        Op::CreateBucket { bucket, created, object_lock, owner, acl } => create_bucket(tx, &bucket, created, object_lock, owner, acl).map(|()| Outcome::Done)?,
+        Op::CreateBucket { bucket, created, object_lock, owner, acl } => create_bucket(tx, &bucket, created, object_lock, owner, acl, None).map(|()| Outcome::Done)?,
+        Op::CreateBucketOwned { bucket, created, object_lock, owner, acl, ownership } => {
+            create_bucket(tx, &bucket, created, object_lock, owner, acl, Some(ownership)).map(|()| Outcome::Done)?
+        }
         Op::DeleteBucket { bucket } => Outcome::Garbage(delete_bucket(tx, &bucket)?),
         Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
         Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
@@ -2223,10 +2286,14 @@ fn retire(tx: &WriteTransaction, seg: u64) -> Result<bool, S3Error> {
     Ok(true)
 }
 
-fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock: bool, owner: String, acl: Option<Acl>) -> Result<(), S3Error> {
+fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock: bool, owner: String, acl: Option<Acl>, ownership: Option<Ownership>) -> Result<(), S3Error> {
     let mut t = tx.open_table(BUCKETS)?;
     if t.get(bucket)?.is_some() {
         return Err(S3Error::bucket_exists());
+    }
+    check_ownership(ownership, acl.as_ref(), &owner)?;
+    if let Some(o) = ownership {
+        tx.open_table(OWNERSHIP)?.insert(bucket, encode(&o)?.as_slice())?;
     }
     t.insert(bucket, encode(&BucketMeta {
         created,
@@ -2275,7 +2342,12 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<Vec<Blob>, S3Err
     tx.open_table(BUCKETS)?.remove(bucket)?;
     tx.open_table(USAGE)?.remove(bucket)?;
     tx.open_table(WEBSITES)?.remove(bucket)?;
+    tx.open_table(OWNERSHIP)?.remove(bucket)?;
     Ok(garbage)
+}
+
+fn ownership(tx: &WriteTransaction, bucket: &str) -> Result<Option<Ownership>, S3Error> {
+    tx.open_table(OWNERSHIP)?.get(bucket)?.map(|g| decode(g.value())).transpose()
 }
 
 fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
@@ -2296,6 +2368,10 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Lifecycle(rules) => meta.lifecycle = rules,
         BucketChange::Encryption(e) => meta.encryption = e,
         BucketChange::Cors(rules) => meta.cors = rules,
+        // Checked again here, should the bucket have gone BucketOwnerEnforced since.
+        BucketChange::Acl(Some(acl)) if acl != crate::access::default_acl(&meta.owner) && ownership(tx, bucket)? == Some(Ownership::BucketOwnerEnforced) => {
+            return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "AccessControlListNotSupported", "The bucket does not allow ACLs"));
+        }
         BucketChange::Acl(acl) => meta.acl = acl,
         BucketChange::Policy(p) => meta.policy = p,
         BucketChange::PublicBlock(b) => meta.public_block = b,
@@ -2309,6 +2385,15 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
             let mut t = tx.open_table(WEBSITES)?;
             match w {
                 Some(w) => t.insert(bucket, encode(&w)?.as_slice())?,
+                None => t.remove(bucket)?,
+            };
+            return Ok(());
+        }
+        BucketChange::Ownership(o) => {
+            check_ownership(o, meta.acl.as_ref(), &meta.owner)?;
+            let mut t = tx.open_table(OWNERSHIP)?;
+            match o {
+                Some(o) => t.insert(bucket, encode(&o)?.as_slice())?,
                 None => t.remove(bucket)?,
             };
             return Ok(());
@@ -2981,7 +3066,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_commit_holds_a_bucket_to_its_quota() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         store.update_bucket("b", BucketChange::Quota(Some(10))).await.unwrap();
         put_small(&store, "b", "k".into(), vec![1; 8]).await.unwrap();
         put_small(&store, "b", "k".into(), vec![2; 9]).await.expect("an overwrite frees the bytes it replaces");
@@ -2996,7 +3081,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn uploads_end_with_their_bucket_and_refuse_object_lock_without_it() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         let upload = |legal_hold| Upload { bucket: "b".into(), key: "k".into(), headers: vec![], tags: vec![], retention: None, legal_hold, created: 0, checksum: None, sse: None, acl: None };
         assert_eq!(store.create_upload(upload(true), None).await.unwrap_err().code, "InvalidRequest");
         let id = store.create_upload(upload(false), Some("alt")).await.unwrap();
@@ -3007,10 +3092,34 @@ mod tests {
         let part = Part { blob: Blob { id: 9, len: 5, stored: 5, compressed: false }, md5: [0; 16], mtime: 0, checksum: None };
         store.put_part(&id, "b", "k", 1, part).await.unwrap();
         store.delete_bucket("b").await.unwrap();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
         assert_eq!(store.initiator(&id).unwrap(), None, "an upload's initiator outlived it");
         assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enforced_ownership_keeps_acls_off() {
+        let (dir, store) = temp_store();
+        let public = || crate::access::canned("public-read", "o").ok();
+        let code = |r: Result<(), S3Error>| r.unwrap_err().code;
+        let enforced = Some(Ownership::BucketOwnerEnforced);
+        assert_eq!(code(store.create_bucket("p", false, "o", public(), enforced).await), "InvalidBucketAclWithObjectOwnership");
+        assert!(store.bucket("p").is_err_and(|e| e.code == "NoSuchBucket"), "a refused create wrote the bucket");
+        store.create_bucket("b", false, "o", public(), None).await.unwrap();
+        assert_eq!(store.ownership("b").unwrap(), None);
+        assert_eq!(code(store.update_bucket("b", BucketChange::Ownership(enforced)).await), "InvalidBucketAclWithObjectOwnership");
+        store.update_bucket("b", BucketChange::Acl(Some(crate::access::default_acl("o")))).await.unwrap();
+        store.update_bucket("b", BucketChange::Ownership(enforced)).await.unwrap();
+        assert_eq!(store.ownership("b").unwrap(), enforced);
+        assert_eq!(code(store.update_bucket("b", BucketChange::Acl(public())).await), "AccessControlListNotSupported");
+        store.update_bucket("b", BucketChange::Ownership(None)).await.unwrap();
+        assert_eq!(store.ownership("b").unwrap(), None);
+        store.update_bucket("b", BucketChange::Ownership(Some(Ownership::BucketOwnerPreferred))).await.unwrap();
+        store.delete_bucket("b").await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        assert_eq!(store.ownership("b").unwrap(), None, "ownership controls outlived their bucket");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3032,7 +3141,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repeated_rehome_keeps_the_copy() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         let blob = |id: u128| Blob { id, len: 5, stored: 5, compressed: false };
         let seq = store.next_seq();
         let meta = ObjectMeta { size: 5, data: Data::Blobs(vec![blob(1)]), ..ObjectMeta::new(seq, vec![]) };
@@ -3048,7 +3157,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn batched_writes_fail_independently() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
 
         // Every 10th write targets a missing bucket; the others share its batches and must land.
         let writes: Vec<_> = (0..200)
@@ -3069,7 +3178,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_reclaims_overwritten_records() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
         // ~200 KiB of records over 64 KiB test segments, then overwrite 9 in 10 objects.
@@ -3096,7 +3205,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn compaction_moves_older_versions() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let key = |i: u32| format!("k{i:03}");
         // Two versions per key; then delete the older version of 9 in 10 keys, leaving the
@@ -3126,7 +3235,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn versioning_lifecycle() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         assert_eq!(put_small(&store, "b", "k".into(), b"v0".to_vec()).await.unwrap(), None);
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let v1 = put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap().unwrap();
@@ -3168,7 +3277,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn object_lock_protects_versions() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", true, "o", None).await.unwrap();
+        store.create_bucket("b", true, "o", None, None).await.unwrap();
         let until = unix_ms() + 3_600_000;
         let put = |mode| {
             let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, retention: Some(Retention { mode, until }), ..ObjectMeta::new(store.next_seq(), vec![]) };
@@ -3216,7 +3325,7 @@ mod tests {
         let open = |paths: &[PathBuf]| Store::open(Arc::new(Disks::open(paths.to_vec(), None).unwrap()), 1 << 20).unwrap();
         let store = open(&paths);
         assert_eq!((store.disks.pools[0].data, store.disks.pools[0].parity), (2, 1));
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         put_small(&store, "b", "early".into(), b"1".to_vec()).await.unwrap();
         // A copy of disk 2 as it was now, as if it went away and came back.
         let stale = crash_copy(&paths[2]);
@@ -3249,7 +3358,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn replay_restores_acknowledged_writes() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         for i in 0..50 {
             put_small(&store, "b", format!("k{i:02}"), vec![i; 100]).await.unwrap();
         }
@@ -3302,7 +3411,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn snapshot_holds_the_state_at_its_index() {
         let (dir, store) = temp_store();
-        store.create_bucket("b", false, "o", None).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
         let key = |i: u64| format!("k{i:03}");
         let data = |i: u64| vec![i as u8; 1000];
         // As in a cluster: each write is followed by the Raft entry that carried it, so entry i
