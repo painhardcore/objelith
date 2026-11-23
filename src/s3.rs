@@ -1772,7 +1772,7 @@ async fn get_object_lock(st: &State, bucket: String) -> Result<Response<Body>, S
 }
 
 /// PutBucketLogging: only the bucket owner's account may turn its logging on or off, as on AWS.
-/// A bucket that receives logs keeps none of its own, and none goes into itself.
+/// As there, the target may be the source bucket or log itself: deliveries make no records.
 async fn put_logging(st: &State, bucket: &str, mut payload: Payload, who: Option<&str>, users: &auth::Users) -> Result<Response<Body>, S3Error> {
     let meta = st.store.bucket(bucket)?;
     if who.is_none_or(|u| users.account(u) != users.account(&meta.owner)) {
@@ -1781,13 +1781,6 @@ async fn put_logging(st: &State, bucket: &str, mut payload: Payload, who: Option
     let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
     let config = crate::logging::parse(&body, unix_ms())?;
     if let Some(c) = &config {
-        if c.target == bucket {
-            return Err(S3Error::invalid_argument("The target bucket for logging cannot be the bucket being logged"));
-        }
-        let no_target = |e: S3Error| if e.code == "NoSuchBucket" { S3Error::new(StatusCode::BAD_REQUEST, "InvalidTargetBucketForLogging", "The target bucket for logging does not exist") } else { e };
-        if st.store.logging(&c.target).map_err(no_target)?.is_some() {
-            return Err(S3Error::invalid_argument("The target bucket for logging has logging configured itself"));
-        }
         crate::logging::allowed(st, bucket, &meta.owner, c)?;
     }
     st.store.update_bucket(bucket, BucketChange::Logging(config)).await?;

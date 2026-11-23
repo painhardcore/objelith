@@ -4,7 +4,8 @@
 //! `OBJELITH_ACCESS_LOG_SECS` (default 300), or sooner once 1 MiB has gathered, named as AWS
 //! names log objects. Delivery is best effort, as on AWS: a restart loses the records gathered,
 //! and records the target refuses, because its policy no longer allows delivery or the write
-//! fails, are dropped, counted in `objelith_access_log_dropped_total`, and logged once per outage.
+//! fails, are dropped, counted in `objelith_access_log_dropped_total`, and logged once per outage;
+//! so are records beyond 64 MiB waiting in memory.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -29,11 +30,11 @@ use crate::{
     store::Logging,
 };
 
-/// Records dropped because their target refused them.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// A batch this big goes out at the next tick rather than at the end of its interval.
 const MAX_BATCH: usize = 1 << 20;
+const MAX_BUFFERED: usize = 64 << 20;
 
 struct Batch {
     started: Instant,
@@ -45,8 +46,35 @@ struct Batch {
     lines: String,
 }
 
-/// By source bucket and its configuration, without `changed`.
-static BATCHES: Mutex<BTreeMap<(String, Logging), Batch>> = Mutex::new(BTreeMap::new());
+struct Batches {
+    /// By source bucket and its configuration, without `changed`.
+    by_source: BTreeMap<(String, Logging), Batch>,
+    /// Bytes of the records waiting here or being delivered.
+    bytes: usize,
+    /// Whether the last record found `bytes` at the cap, so a full buffer is logged once.
+    full: bool,
+}
+
+static BATCHES: Mutex<Batches> = Mutex::new(Batches { by_source: BTreeMap::new(), bytes: 0, full: false });
+
+impl Batches {
+    /// Adds a record's line to its batch, unless that would hold more than `cap` bytes.
+    fn add(&mut self, key: (String, Logging), r: &Record, line: &str, cap: usize) -> bool {
+        if self.bytes + line.len() + 1 > cap {
+            if !std::mem::replace(&mut self.full, true) {
+                eprintln!("objelith: server access log records fill their {cap}-byte buffer, so new ones are dropped until deliveries catch up; drops are counted");
+            }
+            return false;
+        }
+        self.full = false;
+        self.bytes += line.len() + 1;
+        let b = self.by_source.entry(key).or_insert_with(|| Batch { started: Instant::now(), owner: r.owner.clone(), first: r.time, records: 0, lines: String::new() });
+        b.lines.push_str(line);
+        b.lines.push('\n');
+        b.records += 1;
+        true
+    }
+}
 
 pub fn start(st: Arc<State>) -> Result<(), String> {
     let secs = match std::env::var("OBJELITH_ACCESS_LOG_SECS") {
@@ -64,15 +92,17 @@ async fn deliver_loop(st: Arc<State>, every: Duration) {
         tokio::time::sleep(Duration::from_secs(1).min(every)).await;
         let due = {
             let mut batches = BATCHES.lock().expect("log batches lock poisoned");
-            let (due, keep): (BTreeMap<_, _>, _) = std::mem::take(&mut *batches).into_iter().partition(|(_, b)| b.started.elapsed() >= every || b.lines.len() >= MAX_BATCH);
-            *batches = keep;
+            let (due, keep): (BTreeMap<_, _>, _) = std::mem::take(&mut batches.by_source).into_iter().partition(|(_, b)| b.started.elapsed() >= every || b.lines.len() >= MAX_BATCH);
+            batches.by_source = keep;
             due
         };
         // One delivery at a time, so a slow target delays the others; deliver per
         // target in parallel if many buckets log.
         for ((source, config), batch) in due {
-            let records = batch.records;
-            match deliver(&st, &source, &config, batch).await {
+            let (records, bytes) = (batch.records, batch.lines.len());
+            let delivered = deliver(&st, &source, &config, batch).await;
+            BATCHES.lock().expect("log batches lock poisoned").bytes -= bytes;
+            match delivered {
                 Ok(()) => {
                     refused.remove(&source);
                 }
@@ -89,11 +119,9 @@ async fn deliver_loop(st: Arc<State>, every: Duration) {
 
 pub fn record(config: Logging, r: &Record) {
     let (config, line) = (Logging { changed: 0, ..config }, r.line());
-    let mut batches = BATCHES.lock().expect("log batches lock poisoned");
-    let b = batches.entry((r.bucket.clone(), config)).or_insert_with(|| Batch { started: Instant::now(), owner: r.owner.clone(), first: r.time, records: 0, lines: String::new() });
-    b.lines.push_str(&line);
-    b.lines.push('\n');
-    b.records += 1;
+    if !BATCHES.lock().expect("log batches lock poisoned").add((r.bucket.clone(), config), r, &line, MAX_BUFFERED) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 async fn deliver(st: &State, source: &str, config: &Logging, batch: Batch) -> Result<(), S3Error> {
@@ -398,6 +426,18 @@ mod tests {
         r.sent = 0;
         let f = fields(&r.line());
         assert_eq!((f[10].as_str(), f[11].as_str(), f[25].as_str()), ("NoSuchKey", "-", "Yes"));
+    }
+
+    #[test]
+    fn records_beyond_the_buffer_cap_are_dropped() {
+        let mut b = Batches { by_source: BTreeMap::new(), bytes: 0, full: false };
+        let r = Record { bucket: "src".into(), ..Record::default() };
+        let key = || ("src".to_owned(), config("log/", None));
+        assert!(b.add(key(), &r, "123456789", 25) && b.add(key(), &r, "123456789", 25), "two 10-byte lines fit in 25");
+        assert!(!b.add(key(), &r, "123456789", 25) && b.full, "a third does not");
+        assert_eq!((b.bytes, b.by_source[&key()].records), (20, 2));
+        b.bytes -= 20; // delivered
+        assert!(b.add(key(), &r, "1", 25) && !b.full, "room again once deliveries catch up");
     }
 
     #[test]

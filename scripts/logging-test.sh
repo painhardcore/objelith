@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Server access logging on three nodes. PutBucketLogging is refused until the target bucket's
-# policy lets the logging service write, and for a target that logs itself. Requests served by
+# policy lets the logging service write. Requests served by
 # two nodes land, within OBJELITH_ACCESS_LOG_SECS, in log objects each node writes into the
 # target bucket, as lines of AWS's 26 fields. Records the target's policy no longer allows are
 # dropped and counted. Once the configuration is removed, nothing more is logged.
@@ -27,7 +27,7 @@ for n in 1 2 3; do
 done
 log_keys() { s3 "$(ep 1)/logs?list-type=2&prefix=log/" | grep -o '<Key>[^<]*</Key>' | sed 's:</*Key>::g'; }
 
-for b in src logs other; do expect 200 "$(code -X PUT "$(ep 1)/$b")" "create $b"; done
+for b in src logs; do expect 200 "$(code -X PUT "$(ep 1)/$b")" "create $b"; done
 enable() { echo "<BucketLoggingStatus><LoggingEnabled><TargetBucket>$1</TargetBucket><TargetPrefix>log/</TargetPrefix></LoggingEnabled></BucketLoggingStatus>"; }
 expect 403 "$(code -X PUT "$(ep 1)/src?logging" -d "$(enable logs)")" "logging to a bucket whose policy says nothing"
 # The policy AWS documents for log delivery; root's account is its id, objelith.
@@ -39,8 +39,7 @@ expect 204 "$(code -X PUT "$(ep 1)/logs?policy" -d "$(policy src)")" "the log de
 expect 200 "$(code -X PUT "$(ep 1)/src?logging" -d "$(enable logs)")" "PutBucketLogging"
 s3 "$(ep 2)/src?logging" | grep -q "<TargetBucket>logs</TargetBucket><TargetPrefix>log/</TargetPrefix><TargetObjectKeyFormat><SimplePrefix></SimplePrefix>" ||
   fail "GetBucketLogging on another node: $(s3 "$(ep 2)/src?logging")"
-expect 400 "$(code -X PUT "$(ep 1)/other?logging" -d "$(enable src)")" "logging into a bucket that logs itself"
-echo "ok: PutBucketLogging needs the target's policy, and a target that keeps no logs"
+echo "ok: PutBucketLogging needs the target's policy"
 
 echo hello > "$WORK/body"
 expect 200 "$(code -T "$WORK/body" "$(ep 1)/src/a")" "PUT on node 1"
