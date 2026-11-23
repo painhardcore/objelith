@@ -70,6 +70,10 @@ pub fn granted(acl: Option<&Acl>, user: Option<&str>, perm: Perm, public: bool) 
     })
 }
 
+pub fn grants_log_delivery(acl: Option<&Acl>) -> bool {
+    acl.is_some_and(|a| a.iter().any(|g| matches!(g.perm, Perm::Write | Perm::FullControl) && matches!(&g.grantee, Grantee::Group(u) if u == LOG_DELIVERY)))
+}
+
 pub fn is_public(acl: Option<&Acl>) -> bool {
     acl.is_some_and(|a| a.iter().any(|g| matches!(&g.grantee, Grantee::Group(u) if u == ALL_USERS || u == AUTHENTICATED_USERS)))
 }

@@ -68,6 +68,7 @@ impl Metrics {
         counter(&mut out, "scrubs_total", "Completed scrubs.", &self.scrubs);
         counter(&mut out, "requests_throttled_total", "S3 requests answered 503 SlowDown by the OBJELITH_MAX_REQUESTS limit.", &crate::s3::THROTTLED);
         counter(&mut out, "audit_dropped_total", "Audit records dropped because the audit webhook fell 10,000 records behind.", &crate::audit::DROPPED);
+        counter(&mut out, "access_log_dropped_total", "Server access log records dropped because their target bucket refused them.", &crate::logging::DROPPED);
         // A family's samples go together under one HELP and TYPE, or Prometheus refuses the
         // page; the gauges interleave families, as each pool's shards and each bucket's usage do.
         let mut families: Vec<(&str, &str)> = Vec::new();

@@ -131,6 +131,32 @@ const INITIATORS: TableDefinition<&str, &str> = TableDefinition::new("upload_ini
 /// bucket -> Ownership, for buckets given ownership controls; apart from `buckets` to keep that
 /// table's format.
 const OWNERSHIP: TableDefinition<&str, &[u8]> = TableDefinition::new("ownership");
+/// bucket -> Logging, for buckets with server access logging on; apart from `buckets` to keep
+/// that table's format.
+const LOGGING: TableDefinition<&str, &[u8]> = TableDefinition::new("logging");
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Logging {
+    pub target: String,
+    pub prefix: String,
+    /// For PartitionedPrefix keys, whether their date is the records' (EventTime) rather than
+    /// the delivery's; none for SimplePrefix keys.
+    pub partitioned: Option<bool>,
+    /// Unix ms of the last change to the configuration.
+    pub changed: i64,
+}
+
+/// Every bucket's logging configuration, cached for requests and reloaded when one changes.
+#[derive(Default)]
+struct LogConfigs {
+    /// Counts applied changes to logging configurations, on any node.
+    applied: AtomicU64,
+    /// The `applied` count `map` was loaded at, plus one: 0 before the first load.
+    loaded: AtomicU64,
+    /// Whether `map` has anything, so requests skip its lock when no bucket logs.
+    any: AtomicBool,
+    map: std::sync::RwLock<HashMap<String, Logging>>,
+}
 
 /// A bucket's object ownership setting. Either way the bucket owner owns every object; under
 /// BucketOwnerEnforced, ACLs are also off. (AWS's ObjectWriter, where writers own their
@@ -313,6 +339,8 @@ pub enum BucketChange {
     Quota(Option<u64>),
     Website(Option<crate::website::Website>),
     Ownership(Option<Ownership>),
+    /// Server access logging; a configuration that differs only in `changed` keeps the old one.
+    Logging(Option<Logging>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -583,6 +611,7 @@ impl Replica {
             tx.open_table(PARKED)?;
             tx.open_table(INITIATORS)?;
             tx.open_table(OWNERSHIP)?;
+            tx.open_table(LOGGING)?;
         };
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
@@ -652,6 +681,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, PARKED)?;
     copy_table(&src, &tx, INITIATORS)?;
     copy_table(&src, &tx, OWNERSHIP)?;
+    copy_table(&src, &tx, LOGGING)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -689,6 +719,7 @@ pub struct Store {
     seq: Arc<AtomicU64>,
     /// Counts applied changes to users and policies, so every node reloads them.
     iam: Arc<AtomicU64>,
+    logs: Arc<LogConfigs>,
     /// (this node's place, the node count): version sequence numbers are unique per node.
     node: (u64, u64),
     /// Whether this node runs the cluster's background work: lifecycle rules, webhook
@@ -898,7 +929,8 @@ impl Store {
         let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
-        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), seq: seq.clone() };
+        let logs = Arc::new(LogConfigs::default());
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let node = match cluster {
             Some(c) => {
@@ -923,7 +955,7 @@ impl Store {
                 d.remove(id);
             }
         })?;
-        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq, iam, node, leads, grace, doomed };
+        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
         store.remove_blobs(&garbage);
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
@@ -1422,6 +1454,43 @@ impl Store {
     pub fn usage(&self) -> Result<Vec<(String, u64, u64)>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         tx.open_table(USAGE)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().0, v.value().1)).map_err(S3Error::from)).collect()
+    }
+
+    /// A bucket's server access logging; NoSuchBucket if there is no bucket.
+    pub fn logging(&self, bucket: &str) -> Result<Option<Logging>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
+        tx.open_table(LOGGING)?.get(bucket)?.map(|g| decode(g.value())).transpose()
+    }
+
+    /// A bucket's server access logging, from a cache: on every request, so with no lock
+    /// unless some bucket logs.
+    pub fn logging_of(&self, bucket: &str) -> Option<Logging> {
+        if let Err(e) = self.reload_logs() {
+            eprintln!("objelith: cannot read server access logging configurations: {}", e.message);
+            return None;
+        }
+        if !self.logs.any.load(Ordering::Acquire) {
+            return None;
+        }
+        self.logs.map.read().expect("logging lock poisoned").get(bucket).cloned()
+    }
+
+    fn reload_logs(&self) -> Result<(), S3Error> {
+        let logs = &self.logs;
+        let applied = logs.applied.load(Ordering::Acquire);
+        if logs.loaded.load(Ordering::Acquire) == applied + 1 {
+            return Ok(());
+        }
+        let mut map = logs.map.write().expect("logging lock poisoned");
+        if logs.loaded.load(Ordering::Acquire) == applied + 1 {
+            return Ok(()); // another request reloaded it meanwhile
+        }
+        let tx = self.primary().db.begin_read()?;
+        *map = tx.open_table(LOGGING)?.iter()?.map(|e| e.map_err(S3Error::from).and_then(|(k, v)| Ok((k.value().to_owned(), decode(v.value())?)))).collect::<Result<_, S3Error>>()?;
+        logs.any.store(!map.is_empty(), Ordering::Release);
+        logs.loaded.store(applied + 1, Ordering::Release);
+        Ok(())
     }
 
     /// A bucket's ownership controls; NoSuchBucket if there is no bucket.
@@ -2343,6 +2412,7 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<Vec<Blob>, S3Err
     tx.open_table(USAGE)?.remove(bucket)?;
     tx.open_table(WEBSITES)?.remove(bucket)?;
     tx.open_table(OWNERSHIP)?.remove(bucket)?;
+    tx.open_table(LOGGING)?.remove(bucket)?;
     Ok(garbage)
 }
 
@@ -2396,6 +2466,21 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
                 Some(o) => t.insert(bucket, encode(&o)?.as_slice())?,
                 None => t.remove(bucket)?,
             };
+            return Ok(());
+        }
+        BucketChange::Logging(l) => {
+            let mut t = tx.open_table(LOGGING)?;
+            match l {
+                Some(l) => {
+                    let old: Option<Logging> = t.get(bucket)?.map(|g| decode(g.value())).transpose()?;
+                    if old.is_none_or(|o| Logging { changed: l.changed, ..o } != l) {
+                        t.insert(bucket, encode(&l)?.as_slice())?;
+                    }
+                }
+                None => {
+                    t.remove(bucket)?;
+                }
+            }
             return Ok(());
         }
     }
@@ -2715,6 +2800,7 @@ pub(crate) struct Applier {
     last_checkpoint: Instant,
     dirty: bool,
     iam: Arc<AtomicU64>,
+    logs: Arc<LogConfigs>,
     seq: Arc<AtomicU64>,
 }
 
@@ -2754,9 +2840,12 @@ impl Applier {
         if let Err(e) = self.disks.check_meta() {
             return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
         }
-        let (outcomes, iam, seq) = outcomes.expect("a quorum of disks applied the batch");
+        let (outcomes, iam, logs, seq) = outcomes.expect("a quorum of disks applied the batch");
         if iam {
             self.iam.fetch_add(1, Ordering::Release);
+        }
+        if logs {
+            self.logs.applied.fetch_add(1, Ordering::Release);
         }
         // Versions other nodes created raise this node's sequence too.
         self.seq.fetch_max(seq, Ordering::Relaxed);
@@ -2858,7 +2947,7 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
 }
 
 pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
-type DiskApply = (Results, bool, u64);
+type DiskApply = (Results, bool, bool, u64);
 
 /// The log record that starts a node's apply of Raft entries through `index` (of `term`),
 /// followed by `ops` records, and the length of its op.
@@ -2874,10 +2963,11 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
     let mut out = Vec::with_capacity(ops.len());
-    let mut iam = false;
+    let (mut iam, mut logs) = (false, false);
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. });
+        logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
         // An op that fails with a client error keeps what it wrote before failing, as the batch
         // commits: ops check everything before they write. (redb has no savepoint to roll one
         // op back to once a table is open.)
@@ -2895,7 +2985,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok((out, iam, seq))
+    Ok((out, iam, logs, seq))
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {
@@ -3096,6 +3186,28 @@ mod tests {
         assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
         assert_eq!(store.initiator(&id).unwrap(), None, "an upload's initiator outlived it");
         assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn logging_configurations_keep_their_time_and_end_with_their_bucket() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        assert_eq!(store.logging_of("b"), None);
+        let config = |prefix: &str, changed| Logging { target: "t".into(), prefix: prefix.into(), partitioned: None, changed };
+        store.update_bucket("b", BucketChange::Logging(Some(config("log/", 1)))).await.unwrap();
+        assert_eq!(store.logging_of("b"), Some(config("log/", 1)), "the cache missed a change");
+        store.update_bucket("b", BucketChange::Logging(Some(config("log/", 2)))).await.unwrap();
+        assert_eq!(store.logging("b").unwrap(), Some(config("log/", 1)), "the same configuration took a new time");
+        store.update_bucket("b", BucketChange::Logging(Some(config("other/", 3)))).await.unwrap();
+        assert_eq!(store.logging_of("b"), Some(config("other/", 3)));
+        store.update_bucket("b", BucketChange::Logging(None)).await.unwrap();
+        assert_eq!((store.logging("b").unwrap(), store.logging_of("b")), (None, None));
+        store.update_bucket("b", BucketChange::Logging(Some(config("log/", 4)))).await.unwrap();
+        store.delete_bucket("b").await.unwrap();
+        assert_eq!(store.logging_of("b"), None, "the cache kept a deleted bucket's configuration");
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        assert_eq!(store.logging("b").unwrap(), None, "logging outlived its bucket");
         fs::remove_dir_all(dir).unwrap();
     }
 

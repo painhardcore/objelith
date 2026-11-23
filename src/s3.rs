@@ -240,7 +240,7 @@ pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -489,6 +489,11 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
         (bucket.clone().unwrap_or_default(), key, ip, access_key, header(header::USER_AGENT))
     });
+    let mut access_log = bucket.as_deref().and_then(|b| {
+        let config = st.store.logging_of(b)?;
+        let owner = st.store.bucket(b).ok()?.owner;
+        Some((config, crate::logging::Record::begin(&req, b, owner, site.is_some(), &request_id)))
+    });
     let permit = match LIMIT.get().and_then(Option::as_ref) {
         Some(l) if api != "Admin" => {
             let got = match l.slots.clone().try_acquire_owned() {
@@ -508,7 +513,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         _ => Ok(None),
     };
     // In a cluster, a node first catches up with every write committed so far.
-    let (res, principal) = PRINCIPAL.scope(std::cell::RefCell::new(None), async {
+    let (res, code, caller) = CALLER.scope(std::cell::RefCell::default(), async {
         let res = if let Err(e) = &permit {
             THROTTLED.fetch_add(1, Ordering::Relaxed);
             Err(e.clone())
@@ -532,9 +537,10 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
                 }
             }
             res
-        }
-        .unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
-        (res, PRINCIPAL.with(|p| p.borrow_mut().take()))
+        };
+        let code = res.as_ref().err().map(|e| e.code);
+        let res = res.unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
+        (res, code, CALLER.with(|c| c.take()))
     })
     .await;
     let mut res = res;
@@ -544,6 +550,15 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     let permit = permit.ok().flatten();
     let (status, declared) = (res.status().as_u16(), res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()));
     let to_head = began.elapsed();
+    if let Some((_, r)) = &mut access_log {
+        (r.status, r.error, r.turnaround_ms) = (status, code, to_head.as_millis());
+        (r.requester, r.acl_required) = (caller.principal.clone(), caller.acl_required);
+        r.version_id = res.headers().get("x-amz-version-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        if r.key.is_some() && matches!(method, "GET" | "HEAD") {
+            r.object_size = declared;
+        }
+    }
+    let principal = caller.principal;
     // Bytes sent and the request's time are counted when its body ends, or the client leaves.
     let report = move |sent: u64| {
         drop(permit);
@@ -551,6 +566,10 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         m.received_bytes.fetch_add(received, Ordering::Relaxed);
         m.sent_bytes.fetch_add(sent, Ordering::Relaxed);
         m.request(api, method, status, began.elapsed());
+        if let Some((config, mut r)) = access_log {
+            (r.sent, r.total_ms) = (sent, began.elapsed().as_millis());
+            crate::logging::record(config, &r);
+        }
         if let Some((bucket, key, ip, access_key, user_agent)) = audit {
             crate::audit::record(serde_json::json!({
                 "time": iso8601(unix_ms()),
@@ -589,14 +608,24 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     Ok(res)
 }
 
-tokio::task_local! {
-    /// The user a request's signature proved, set where it is verified, for the audit log.
-    static PRINCIPAL: std::cell::RefCell<Option<String>>;
+#[derive(Default)]
+struct Caller {
+    principal: Option<String>,
+    /// Whether an ACL grant let it through.
+    acl_required: bool,
 }
 
-/// Records who a request's signature proved, for its audit record.
+tokio::task_local! {
+    static CALLER: std::cell::RefCell<Caller>;
+}
+
+/// Records who a request's signature proved. Outside a request (tests) there is no record.
 fn proved(user: Option<&str>) {
-    let _ = PRINCIPAL.try_with(|p| *p.borrow_mut() = user.map(str::to_owned)); // outside a request (tests) there is no record
+    let _ = CALLER.try_with(|c| c.borrow_mut().principal = user.map(str::to_owned));
+}
+
+fn acl_required() {
+    let _ = CALLER.try_with(|c| c.borrow_mut().acl_required = true);
 }
 
 struct OnDrop<F: FnOnce(u64)> {
@@ -786,14 +815,14 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
-        "accelerate", "analytics", "intelligent-tiering", "inventory", "logging", "metrics", "requestPayment",
+        "accelerate", "analytics", "intelligent-tiering", "inventory", "metrics", "requestPayment",
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     // The IAM action and the handler each pick an operation by subresource, in their own order:
     // with two subresources, a request could be authorized as one operation and run as another.
     const SUBRESOURCES: &[&str] = &[
-        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "notification", "object-lock", "ownershipControls",
+        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "logging", "notification", "object-lock", "ownershipControls",
         "policy", "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
         "versioning", "versions", "website",
     ];
@@ -806,7 +835,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             _ => Err(S3Error::access_denied()),
         };
     }
-    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None };
+    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None, source: None };
     // DeleteObjects authorizes each key.
     let mut meta = None;
     if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
@@ -968,6 +997,16 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
                 status(StatusCode::OK)
             }
             Method::DELETE if q.has("ownershipControls") => st.store.update_bucket(&bucket, BucketChange::Ownership(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
+            Method::GET if q.has("logging") => {
+                let config = db(st, move |s| s.logging(&bucket)).await?;
+                let res = Response::builder().header(header::CONTENT_TYPE, "application/xml");
+                let res = match &config {
+                    Some(c) => res.header(header::LAST_MODIFIED, http_date(c.changed)),
+                    None => res,
+                };
+                Ok(res.body(full(crate::logging::render(config.as_ref())))?)
+            }
+            Method::PUT if q.has("logging") => put_logging(st, &bucket, payload, who, &users).await,
             Method::GET if q.has("publicAccessBlock") => {
                 let b = db(st, move |s| s.bucket(&bucket)).await?.public_block;
                 let b = b.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"))?;
@@ -1156,7 +1195,7 @@ async fn list_buckets(st: &State, users: &auth::Users, user: &auth::User, h: &He
     let visible = |name: &str, owner: &str| match &identity {
         None => user.is_root() || owner == user.id,
         Some(policies) => {
-            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None, tags: None };
+            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None, tags: None, source: None };
             policies.iter().any(|p| p.evaluate(&r) == Effect::Allow) && !policies.iter().any(|p| p.evaluate(&r) == Effect::Deny)
         }
     };
@@ -1191,7 +1230,7 @@ fn valid_bucket_name(b: &str) -> bool {
         && b.parse::<std::net::Ipv4Addr>().is_err()
 }
 
-fn region() -> Option<String> {
+pub(crate) fn region() -> Option<String> {
     std::env::var("OBJELITH_REGION").ok().filter(|r| !r.is_empty())
 }
 
@@ -1277,6 +1316,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("tagging", "s3:GetBucketTagging"),
             ("object-lock", "s3:GetBucketObjectLockConfiguration"),
             ("location", "s3:GetBucketLocation"),
+            ("logging", "s3:GetBucketLogging"),
             ("versions", "s3:ListBucketVersions"),
             ("uploads", "s3:ListBucketMultipartUploads"),
         ])
@@ -1295,6 +1335,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("versioning", "s3:PutBucketVersioning"),
             ("tagging", "s3:PutBucketTagging"),
             ("object-lock", "s3:PutBucketObjectLockConfiguration"),
+            ("logging", "s3:PutBucketLogging"),
         ])
         .or(q.0.is_empty().then_some("s3:CreateBucket"))?,
         (&Method::DELETE, false) => pick(&[
@@ -1388,7 +1429,10 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
         (Effect::Allow, _) if !(block.restrict_public_buckets && policy.is_some_and(Policy::is_public)) || r.user.zip(bucket).is_some_and(|(u, b)| users.account(u) == users.account(&b.owner)) => Verdict::Allow,
         _ if iam == Some(Effect::Allow) => Verdict::Allow,
         (_, Some((perm, true))) => Verdict::ObjectAcl(perm),
-        (_, Some((perm, false))) if access::granted(bucket.and_then(|b| b.acl.as_ref()), r.user, perm, !block.ignore_public_acls) => Verdict::Allow,
+        (_, Some((perm, false))) if access::granted(bucket.and_then(|b| b.acl.as_ref()), r.user, perm, !block.ignore_public_acls) => {
+            acl_required();
+            Verdict::Allow
+        }
         _ => Verdict::Deny,
     }
 }
@@ -1407,7 +1451,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     let r = if uses_tags && !key.is_empty() {
         let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
         tags = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags))).await?;
-        with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref() };
+        with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref(), source: None };
         &with_tags
     } else {
         r
@@ -1422,11 +1466,17 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl))).await?;
     let allowed = match object_acl {
         // Under BucketOwnerEnforced, object ACLs grant nothing.
-        Some(acl) => access::granted(acl.as_ref(), r.user, perm, public) && st.store.ownership(bucket)? != Some(store::Ownership::BucketOwnerEnforced),
+        Some(acl) => {
+            let granted = access::granted(acl.as_ref(), r.user, perm, public) && st.store.ownership(bucket)? != Some(store::Ownership::BucketOwnerEnforced);
+            if granted {
+                acl_required();
+            }
+            granted
+        }
         // The handler reports a missing object to whoever may list its key, as S3 does.
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
-            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None };
+            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None, source: None };
             verdict(meta.as_ref(), &list, identity.as_deref(), &users) == Verdict::Allow
         }
     };
@@ -1719,6 +1769,29 @@ async fn get_object_lock(st: &State, bucket: String) -> Result<Response<Body>, S
         x += &format!("<Rule><DefaultRetention><Mode>{}</Mode>{period}</DefaultRetention></Rule>", lock_mode_name(d.mode));
     }
     xml(x + "</ObjectLockConfiguration>")
+}
+
+/// PutBucketLogging: only the bucket owner's account may turn its logging on or off, as on AWS.
+/// A bucket that receives logs keeps none of its own, and none goes into itself.
+async fn put_logging(st: &State, bucket: &str, mut payload: Payload, who: Option<&str>, users: &auth::Users) -> Result<Response<Body>, S3Error> {
+    let meta = st.store.bucket(bucket)?;
+    if who.is_none_or(|u| users.account(u) != users.account(&meta.owner)) {
+        return Err(S3Error::access_denied());
+    }
+    let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+    let config = crate::logging::parse(&body, unix_ms())?;
+    if let Some(c) = &config {
+        if c.target == bucket {
+            return Err(S3Error::invalid_argument("The target bucket for logging cannot be the bucket being logged"));
+        }
+        let no_target = |e: S3Error| if e.code == "NoSuchBucket" { S3Error::new(StatusCode::BAD_REQUEST, "InvalidTargetBucketForLogging", "The target bucket for logging does not exist") } else { e };
+        if st.store.logging(&c.target).map_err(no_target)?.is_some() {
+            return Err(S3Error::invalid_argument("The target bucket for logging has logging configured itself"));
+        }
+        crate::logging::allowed(st, bucket, &meta.owner, c)?;
+    }
+    st.store.update_bucket(bucket, BucketChange::Logging(config)).await?;
+    status(StatusCode::OK)
 }
 
 async fn put_object_lock(st: &State, bucket: String, mut payload: Payload) -> Result<Response<Body>, S3Error> {
@@ -2159,7 +2232,7 @@ fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result
     Ok(())
 }
 
-async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
+pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let b = bucket.clone();
     let bm = db(st, move |s| s.bucket(&b)).await?; // fails before receiving the body
     check_quota(st, &bucket, &bm, declared_len(h))?;
@@ -2274,7 +2347,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
         let tags: Vec<String> = parse_tagging(xml, 10)?.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
     }
-    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None };
+    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
     let meta = authorize(st, &r, &bucket, &key, &Query(Vec::new())).await?;
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
