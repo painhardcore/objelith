@@ -2226,8 +2226,8 @@ fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result
 }
 
 pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
-    let b = bucket.clone();
-    let bm = db(st, move |s| s.bucket(&b)).await?; // fails before receiving the body
+    // Before the body comes; from the cached bucket table, so without the blocking pool.
+    let bm = st.store.bucket(&bucket)?;
     check_quota(st, &bucket, &bm, declared_len(h))?;
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;

@@ -2254,8 +2254,9 @@ fn set_older(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) 
 
 /// Adds a version as the newest one, replacing the null version if `meta` is one. Returns the
 /// blobs of a replaced version.
-fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
-    check_quota(tx, bucket, key, meta)?;
+/// `quota`: the bucket's, as the caller read it in this transaction.
+fn add_version(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
+    check_quota(tx, quota, bucket, key, meta)?;
     let mut garbage = Vec::new();
     count_live(tx, bucket, key, meta, true)?;
     count_usage(tx, bucket, meta, true)?;
@@ -2291,8 +2292,8 @@ fn add_version(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta
 /// Refuses a version that would take its bucket past its quota, counting the bytes of the
 /// null version it replaces as freed. A version that adds no bytes, as a delete marker, always
 /// passes. Checked in the commit, so concurrent writes cannot overshoot together.
-fn check_quota(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
-    let Some(quota) = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?.quota else { return Ok(()) };
+fn check_quota(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
+    let Some(quota) = quota else { return Ok(()) };
     let freed = match meta.null_version {
         true => match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
             Some(l) if l.null_version => l.size,
@@ -2533,7 +2534,7 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
     }
     expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
-    let garbage = add_version(tx, bucket, key, &meta)?;
+    let garbage = add_version(tx, b.quota, bucket, key, &meta)?;
     Ok((garbage, (versioning == Versioning::Enabled).then(|| meta.version_id())))
 }
 
@@ -2578,7 +2579,7 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
         }
         (None, _) => {
             let marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), ..ObjectMeta::new(seq, vec![]) };
-            let garbage = add_version(tx, bucket, key, &marker)?;
+            let garbage = add_version(tx, b.quota, bucket, key, &marker)?;
             Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage })
         }
     }

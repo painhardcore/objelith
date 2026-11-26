@@ -232,10 +232,19 @@ pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Er
 }
 
 pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
-    let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let k = hmac(&k, region.as_bytes());
-    let k = hmac(&k, b"s3");
-    hmac(&k, b"aws4_request")
+    thread_local! {
+        static LAST: std::cell::RefCell<(String, String, String, [u8; 32])> = std::cell::RefCell::default();
+    }
+    LAST.with_borrow_mut(|(s, d, r, key)| {
+        if s != secret || d != date || r != region {
+            let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+            let k = hmac(&k, region.as_bytes());
+            let k = hmac(&k, b"s3");
+            *key = hmac(&k, b"aws4_request");
+            (*s, *d, *r) = (secret.to_owned(), date.to_owned(), region.to_owned());
+        }
+        *key
+    })
 }
 
 fn parse_amz_date(s: &str) -> Option<i64> {
@@ -372,15 +381,27 @@ pub fn verify<'a>(
     query.sort();
     let query: Vec<String> = query.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut canonical = format!("{method}\n{}\n{}\n", percent_encode(&raw_path, PATH), query.join("&"));
+    // `name:values`, values joined by commas, runs of whitespace in each as one space; written in
+    // place, as this runs for every signed header of every request.
     for name in &signed {
-        let values: Vec<String> = headers
-            .get_all(*name)
-            .iter()
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
-        canonical += &format!("{name}:{}\n", values.join(","));
+        canonical.push_str(name);
+        canonical.push(':');
+        for (i, v) in headers.get_all(*name).iter().enumerate() {
+            if i > 0 {
+                canonical.push(',');
+            }
+            for (j, word) in String::from_utf8_lossy(v.as_bytes()).split_whitespace().enumerate() {
+                if j > 0 {
+                    canonical.push(' ');
+                }
+                canonical.push_str(word);
+            }
+        }
+        canonical.push('\n');
     }
-    canonical += &format!("\n{signed_headers}\n{payload_hash}");
+    for part in ["\n", signed_headers, "\n", payload_hash] {
+        canonical.push_str(part);
+    }
 
     let scope = format!("{date}/{region}/s3/aws4_request");
     let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical)));
