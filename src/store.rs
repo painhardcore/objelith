@@ -1266,6 +1266,11 @@ impl Store {
         rx.await.map_err(|_| stopped())?
     }
 
+    /// Whether this node is one of several, whose requests wait for the leader's log.
+    pub fn clustered(&self) -> bool {
+        self.node.1 > 1
+    }
+
     /// [`Store::barrier`], for threads outside the async runtime.
     fn barrier_blocking(&self) -> Result<(), S3Error> {
         if self.node.1 == 1 {
@@ -1326,12 +1331,23 @@ impl Store {
     /// Stores a new version if the current one meets `expect`; with `body`, in the log record.
     /// Returns the blobs of a replaced null version and the version id to report, if versioning
     /// is enabled.
-    pub async fn put(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+    pub async fn put(&self, bucket: &str, key: &str, meta: ObjectMeta, body: Option<&[u8]>, expect: Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+        self.put_checking_sse(bucket, key, meta, body, expect, false).await
+    }
+
+    /// [`Store::put`]; with `check_sse`, for a version without encryption from a request that
+    /// skipped the read barrier, logged as an op that fails, for a retry, if the bucket encrypts
+    /// by default by the time it applies.
+    pub async fn put_checking_sse(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect, check_sse: bool) -> Result<(Vec<Blob>, Option<String>), S3Error> {
         let seq = meta.seq;
         if body.is_some() {
             meta.data = Data::Segment(Loc { seg: 0, offset: 0 }); // the record's own location, once logged
         }
-        let op = Op::Put { bucket: bucket.to_owned(), key: key.to_owned(), meta, expect };
+        let (b, k) = (bucket.to_owned(), key.to_owned());
+        let op = match check_sse {
+            true => Op::PutEncryptionChecked { bucket: b, key: k, meta, expect },
+            false => Op::Put { bucket: b, key: k, meta, expect },
+        };
         let Outcome::Put(garbage, version_id) = self.run(op, body.map(|b| (bucket, key, seq, b))).await? else { unreachable!("puts report a put") };
         Ok((garbage, version_id))
     }
@@ -1884,6 +1900,9 @@ enum Op {
     CreateUploadBy { id: String, upload: Upload, initiator: String },
     /// `CreateBucket`, with ownership controls.
     CreateBucketOwned { bucket: String, created: i64, object_lock: bool, owner: String, acl: Option<Acl>, ownership: Ownership },
+    /// A `Put` of a version without encryption, from a node that took the request without
+    /// catching up first: refused, for a retry, if the bucket encrypts by default.
+    PutEncryptionChecked { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1954,13 +1973,8 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::DeleteBucket { bucket } => Outcome::Garbage(delete_bucket(tx, &bucket)?),
         Op::UpdateBucket { bucket, change } => update_bucket(tx, &bucket, change).map(|()| Outcome::Done)?,
         Op::UpdateVersion { bucket, key, version, change } => Outcome::Version(update_version(tx, &bucket, &key, version, change)?),
-        Op::Put { bucket, key, mut meta, expect } => {
-            if let Data::Segment(_) = meta.data {
-                meta.data = Data::Segment(loc);
-            }
-            let (garbage, version_id) = put(tx, &bucket, &key, meta, &expect)?;
-            Outcome::Put(garbage, version_id)
-        }
+        Op::Put { bucket, key, meta, expect } => apply_put(tx, &bucket, &key, meta, &expect, loc, false)?,
+        Op::PutEncryptionChecked { bucket, key, meta, expect } => apply_put(tx, &bucket, &key, meta, &expect, loc, true)?,
         Op::Delete { bucket, targets, now } => {
             let mut results = Vec::with_capacity(targets.len());
             for t in targets {
@@ -2523,8 +2537,23 @@ fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Optio
     Ok(meta.version_id())
 }
 
-fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+/// A put's op; a body in the record is at `loc`.
+fn apply_put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect, loc: Loc, default_sse: bool) -> Result<Outcome, S3Error> {
+    if let Data::Segment(_) = meta.data {
+        meta.data = Data::Segment(loc);
+    }
+    let (garbage, version_id) = put(tx, bucket, key, meta, expect, default_sse)?;
+    Ok(Outcome::Put(garbage, version_id))
+}
+
+/// With `default_sse`, a version without encryption is refused when the bucket encrypts by
+/// default: the node that took the request skipped the read barrier and may not have seen that
+/// setting yet; on retry it has.
+fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect, default_sse: bool) -> Result<(Vec<Blob>, Option<String>), S3Error> {
     let b = require_bucket(tx, bucket)?;
+    if default_sse && b.encryption.is_some() && meta.sse.is_none() {
+        return Err(S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "The bucket's default encryption changed; retry"));
+    }
     let versioning = b.versioning;
     if (meta.retention.is_some() || meta.legal_hold) && !b.object_lock {
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
@@ -2735,7 +2764,9 @@ fn complete_upload(
     let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(seq, up.headers) };
     // The object first: an op that fails leaves what it wrote before, so a put that failed
     // after the upload went would lose it.
-    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default())?;
+    // An upload keeps the encryption it began with, as on S3: default encryption applies when
+    // it is created, and that request waits for the barrier.
+    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default(), false)?;
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     garbage.extend(replaced);
@@ -3191,6 +3222,26 @@ mod tests {
         assert!(store.list_uploads("b", "").unwrap().is_empty(), "an upload outlived its bucket");
         assert_eq!(store.initiator(&id).unwrap(), None, "an upload's initiator outlived it");
         assert!(store.blob_refs().unwrap().is_empty(), "a part outlived its upload");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unbarriered_put_that_missed_default_encryption_is_refused_for_a_retry() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        // As if the node that took the put had not yet applied the change.
+        store.update_bucket("b", BucketChange::Encryption(Some(crate::sse::Mode::S3))).await.unwrap();
+        let put = |key: &'static str, check_sse| {
+            let meta = ObjectMeta { size: 5, etag: hex::encode(Md5::digest(b"plain")), ..ObjectMeta::new(store.next_seq(), vec![]) };
+            store.put_checking_sse("b", key, meta, Some(b"plain"), Expect::default(), check_sse)
+        };
+        let e = put("k", true).await.unwrap_err();
+        assert_eq!(e.code, "ServiceUnavailable", "{e:?}");
+        assert!(store.get("b", "k", None, false).is_err_and(|e| e.code == "NoSuchKey"), "a refused put wrote its version");
+        assert_eq!(store.bucket_usage("b").unwrap(), (0, 0), "a refused put counted towards usage");
+        // A plain Put keeps the meaning it had when it was logged, on replay too.
+        put("k", false).await.unwrap();
+        assert_eq!(body(&store, "k", None).unwrap(), b"plain");
         fs::remove_dir_all(dir).unwrap();
     }
 

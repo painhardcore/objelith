@@ -519,12 +519,15 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         }
         _ => Ok(None),
     };
-    // In a cluster, a node first catches up with every write committed so far.
-    let (res, code, caller) = CALLER.scope(std::cell::RefCell::default(), async {
+    // In a cluster, a node first catches up with every write committed so far; object writes
+    // to a bucket it knows need not (see `skips_barrier`).
+    let unbarriered = st.store.clustered() && skips_barrier(req.method(), target, req.uri().query().unwrap_or(""), req.headers()) && bucket.as_deref().is_some_and(|b| st.store.bucket(b).is_ok());
+    let skip_barrier = diagnostic || unbarriered;
+    let (res, code, caller) = CALLER.scope(std::cell::RefCell::new(Caller { unbarriered, ..Caller::default() }), async {
         let res = if let Err(e) = &permit {
             THROTTLED.fetch_add(1, Ordering::Relaxed);
             Err(e.clone())
-        } else if !diagnostic && let Err(e) = st.store.barrier().await {
+        } else if !skip_barrier && let Err(e) = st.store.barrier().await {
             Err(e)
         } else if site.is_some() {
             website(&st, req.map(BodyExt::boxed_unsync), request_id).await
@@ -621,6 +624,7 @@ struct Caller {
     principal: Option<String>,
     /// Whether an ACL grant let it through.
     acl_required: bool,
+    unbarriered: bool,
 }
 
 tokio::task_local! {
@@ -630,6 +634,10 @@ tokio::task_local! {
 /// Records who a request's signature proved. Outside a request (tests) there is no record.
 fn proved(user: Option<&str>) {
     let _ = CALLER.try_with(|c| c.borrow_mut().principal = user.map(str::to_owned));
+}
+
+fn unbarriered() -> bool {
+    CALLER.try_with(|c| c.borrow().unbarriered).unwrap_or(false)
 }
 
 fn acl_required() {
@@ -657,6 +665,33 @@ fn api_name(req: &Request<Incoming>) -> &'static str {
         _ if bucket.is_empty() => "ListBuckets",
         _ if bucket == admin::PREFIX => "Admin",
         _ => action(req.method(), !key.is_empty(), &Query::parse(req.uri().query().unwrap_or(""))).map_or("Other", |a| a.trim_start_matches("s3:")),
+    }
+}
+
+/// Whether a request is an object write that may skip the cluster's read barrier: PutObject,
+/// UploadPart, CompleteMultipartUpload, DeleteObject and DeleteObjects. The store checks what
+/// decides their outcome when it applies them, in the leader's order: the bucket, its
+/// versioning, object lock and quota, the upload and its parts, `If-Match`/`If-None-Match`, and
+/// for a PutObject without encryption, the bucket's default encryption.
+/// What the handler checks before proposing comes from this node's state, which may lag the
+/// cluster by about one commit round (milliseconds): a bucket policy, ACL, public access block,
+/// ownership, notification or replication rules, or an IAM user or policy
+/// changed through another node may not be seen yet. AWS documents bucket configuration and
+/// policy changes as eventually consistent too. Copies read their source, and every other
+/// request reads or changes configuration, so they keep the barrier.
+fn skips_barrier(method: &Method, path: &str, query: &str, h: &HeaderMap) -> bool {
+    let path = path.trim_start_matches('/');
+    let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+    let (has_key, q) = (!key.is_empty(), Query::parse(query));
+    if bucket.is_empty() || bucket == admin::PREFIX {
+        return false;
+    }
+    match *method {
+        Method::PUT => has_key && !h.contains_key("x-amz-copy-source") && (q.0.is_empty() || q.has("uploadId") && q.has("partNumber") && q.only(&["uploadId", "partNumber"])),
+        Method::POST if has_key => q.has("uploadId") && q.only(&["uploadId"]),
+        Method::POST => q.has("delete") && q.only(&["delete"]),
+        Method::DELETE => has_key && q.only(&["versionId"]),
+        _ => false,
     }
 }
 
@@ -2252,11 +2287,13 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     let checksum = payload.checksum().cloned();
     let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl: header_acl(st, &bucket, h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
     let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
+    // Without the barrier, `bm` may predate the bucket's default encryption: apply checks again.
+    let check_sse = sse.is_none() && unbarriered();
     let (old, version_id) = match data {
-        Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
+        Received::Small(body) => st.store.put_checking_sse(&bucket, &key, meta, Some(&body), expect, check_sse).await?,
         Received::Blob(blob) => {
             let meta = ObjectMeta { data: store::Data::Blobs(vec![blob]), ..meta };
-            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|e| discard_failed(st, vec![blob], e))?
+            st.store.put_checking_sse(&bucket, &key, meta, None, expect, check_sse).await.inspect_err(|e| discard_failed(st, vec![blob], e))?
         }
     };
     discard(st, old);
@@ -2851,8 +2888,7 @@ fn upload_compressible(headers: &[(String, String)], key: &str) -> bool {
 async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let n = part_number(q)?;
-    let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
-    let up = db(st, move |s| s.upload(&i, &b, &k)).await?; // fail before receiving the body
+    let up = upload_known(st, &id, &bucket, &key).await?; // fail before receiving the body
     check_quota(st, &bucket, &st.store.bucket(&bucket)?, declared_len(h))?;
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
@@ -2874,6 +2910,22 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     Ok(with_sse(res, up.sse.as_ref().map(|s| &s.mode), sse_req.as_ref()).body(empty())?)
 }
 
+/// An upload, after catching up with the cluster if this node doesn't know it yet: object
+/// writes skip the barrier, and the upload may have been created through another node.
+async fn upload_known(st: &State, id: &str, bucket: &str, key: &str) -> Result<store::Upload, S3Error> {
+    let read = || {
+        let (i, b, k) = (id.to_owned(), bucket.to_owned(), key.to_owned());
+        db(st, move |s| s.upload(&i, &b, &k))
+    };
+    match read().await {
+        Err(e) if e.code == "NoSuchUpload" && st.store.clustered() => {
+            st.store.barrier().await?;
+            read().await
+        }
+        r => r,
+    }
+}
+
 async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: &HeaderMap, mut payload: Payload, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let expect = expect(h)?;
@@ -2881,8 +2933,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m);
     let declared_size = h.get("x-amz-mp-object-size").map(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()).ok_or_else(|| invalid("Invalid x-amz-mp-object-size"))).transpose()?;
     // An SSE-C upload completes only with its key, and with the checksum type it began with.
-    let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
-    let open = match db(st, move |s| s.upload(&i, &b, &k)).await {
+    let open = match upload_known(st, &id, &bucket, &key).await {
         Ok(up) => {
             st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
             if let Some(kind) = h.get("x-amz-checksum-type")
@@ -3195,6 +3246,50 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_writes_skip_the_barrier() {
+        let (none, mut copy) = (HeaderMap::new(), HeaderMap::new());
+        copy.insert("x-amz-copy-source", "/b/src".parse().unwrap());
+        let skips = |m: Method, path: &str, query: &str, h: &HeaderMap| skips_barrier(&m, path, query, h);
+        assert!(skips(Method::PUT, "/b/k", "", &none));
+        assert!(skips(Method::PUT, "/b/dir/k", "", &none));
+        assert!(skips(Method::PUT, "/b/k", "partNumber=1&uploadId=u", &none));
+        assert!(skips(Method::POST, "/b/k", "uploadId=u", &none));
+        assert!(skips(Method::DELETE, "/b/k", "", &none));
+        assert!(skips(Method::DELETE, "/b/k", "versionId=v", &none));
+        assert!(skips(Method::POST, "/b", "delete", &none));
+        assert!(skips(Method::POST, "/b/", "delete", &none));
+        for (m, path, query, h) in [
+            (Method::GET, "/b/k", "", &none),
+            (Method::HEAD, "/b/k", "", &none),
+            (Method::GET, "/b", "", &none),
+            (Method::GET, "/", "", &none),
+            (Method::PUT, "/b/k", "", &copy),
+            (Method::PUT, "/b/k", "partNumber=1&uploadId=u", &copy),
+            (Method::POST, "/b/k", "uploads", &none),
+            (Method::DELETE, "/b/k", "uploadId=u", &none),
+            (Method::POST, "/b/k", "select&select-type=2", &none),
+            (Method::POST, "/b", "", &none),
+            (Method::PUT, "/b/k", "acl", &none),
+            (Method::PUT, "/b/k", "tagging", &none),
+            (Method::DELETE, "/b/k", "tagging", &none),
+            (Method::PUT, "/b/k", "retention", &none),
+            (Method::PUT, "/b/k", "legal-hold", &none),
+            (Method::PUT, "/b", "", &none),
+            (Method::DELETE, "/b", "", &none),
+            (Method::DELETE, "/b/", "", &none),
+            (Method::PUT, "/b", "policy", &none),
+            (Method::PUT, "/b", "versioning", &none),
+            (Method::PUT, "/b", "encryption", &none),
+            (Method::PUT, "/b", "acl", &none),
+            (Method::PUT, "/_admin/v1/users/alice", "", &none),
+            (Method::DELETE, "/_admin/v1/users/alice", "", &none),
+            (Method::OPTIONS, "/b/k", "", &none),
+        ] {
+            assert!(!skips(m.clone(), path, query, h), "{m} {path}?{query}");
+        }
+    }
 
     #[test]
     fn dates() {
