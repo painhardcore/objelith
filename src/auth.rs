@@ -165,11 +165,12 @@ impl ChunkSigner {
             self.amz_date,
             self.scope,
             self.prev,
-            hex::encode(Sha256::digest(data))
+            sha256_hex(data, &mut [0; 64])
         );
         let sig = sig.ok_or_else(mismatch)?;
         check_mac(&self.key, &sts, sig)?;
-        self.prev = sig.to_owned();
+        self.prev.clear();
+        self.prev.push_str(sig);
         Ok(())
     }
 
@@ -225,10 +226,16 @@ pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 
 /// Constant-time comparison of a hex signature against HMAC(key, msg).
 pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Error> {
-    let sig = hex::decode(sig_hex).map_err(|_| mismatch())?;
+    let mut sig = [0; 32];
+    hex::decode_to_slice(sig_hex, &mut sig).map_err(|_| mismatch())?;
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(msg.as_bytes());
     mac.verify_slice(&sig).map_err(|_| mismatch())
+}
+
+fn sha256_hex(data: impl AsRef<[u8]>, out: &mut [u8; 64]) -> &str {
+    hex::encode_to_slice(Sha256::digest(data), out).expect("32 bytes are 64 hex digits");
+    std::str::from_utf8(out).expect("hex digits are ASCII")
 }
 
 pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
@@ -404,7 +411,7 @@ pub fn verify<'a>(
     }
 
     let scope = format!("{date}/{region}/s3/aws4_request");
-    let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical)));
+    let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", sha256_hex(canonical, &mut [0; 64]));
     let key = signing_key(&creds.secret_key, date, region);
     check_mac(&key, &sts, signature)?;
 

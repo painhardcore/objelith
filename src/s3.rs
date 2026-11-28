@@ -475,24 +475,31 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Unique per process, across nodes too: a random part drawn at start, and a counter.
     static RUN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u32);
-    let request_id = format!("{:08X}{:08X}", *RUN, REQUESTS.fetch_add(1, Ordering::Relaxed));
+    let mut id = [0; 24];
+    let request_id = {
+        let mut w = &mut id[..];
+        std::io::Write::write_fmt(&mut w, format_args!("{:08X}{:08X}", *RUN, REQUESTS.fetch_add(1, Ordering::Relaxed))).expect("24 bytes hold a u32 and a u64 in hex");
+        let n = 24 - w.len();
+        std::str::from_utf8(&id[..n]).expect("hex digits are ASCII")
+    };
     let head = req.method() == Method::HEAD;
-    let target = req.uri().path().to_owned();
+    let uri = req.uri().clone();
+    let target = uri.path();
     // What an operator reads to find out why the cluster is stuck needs no leader to answer.
-    let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace"].contains(&target.as_str());
+    let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace"].contains(&target);
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
-    let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().map(|b| b.into_owned()).filter(|b| !b.is_empty());
+    let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().filter(|b| !b.is_empty());
     let audit = crate::audit::wanted().then(|| {
         let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
         let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
         let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
-        (bucket.clone().unwrap_or_default(), key, ip, access_key, header(header::USER_AGENT))
+        (bucket.as_deref().unwrap_or_default().to_owned(), key, ip, access_key, header(header::USER_AGENT), request_id.to_owned())
     });
     let mut access_log = bucket.as_deref().and_then(|b| {
         let config = st.store.logging_of(b)?;
         let owner = st.store.bucket(b).ok()?.owner;
-        Some((config, crate::logging::Record::begin(&req, b, owner, site.is_some(), &request_id)))
+        Some((config, crate::logging::Record::begin(&req, b, owner, site.is_some(), request_id)))
     });
     let permit = match LIMIT.get().and_then(Option::as_ref) {
         Some(l) if api != "Admin" => {
@@ -520,14 +527,15 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         } else if !diagnostic && let Err(e) = st.store.barrier().await {
             Err(e)
         } else if site.is_some() {
-            website(&st, req.map(BodyExt::boxed_unsync), &request_id).await
+            website(&st, req.map(BodyExt::boxed_unsync), request_id).await
         } else if req.method() == Method::OPTIONS {
-            preflight(&st, bucket, origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
+            preflight(&st, bucket.map(|b| b.into_owned()), origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
         } else {
             // A cross-origin request gets the headers of the rule allowing its method, errors included.
             let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
-            let mut res = route(&st, req.map(BodyExt::boxed_unsync), &request_id).await;
-            if let (Some(origin), Some(bucket)) = (origin, bucket)
+            let mut res = route(&st, req.map(BodyExt::boxed_unsync), request_id).await;
+            if let Some(origin) = origin
+                && let Some(bucket) = bucket.map(|b| b.into_owned())
                 && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
                 && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
             {
@@ -539,12 +547,12 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
             res
         };
         let code = res.as_ref().err().map(|e| e.code);
-        let res = res.unwrap_or_else(|e| e.into_response(head, &target, &request_id, site.is_some()));
+        let res = res.unwrap_or_else(|e| e.into_response(head, target, request_id, site.is_some()));
         (res, code, CALLER.with(|c| c.take()))
     })
     .await;
     let mut res = res;
-    if let Ok(v) = header::HeaderValue::from_str(&request_id) {
+    if let Ok(v) = header::HeaderValue::from_str(request_id) {
         res.headers_mut().insert("x-amz-request-id", v);
     }
     let permit = permit.ok().flatten();
@@ -570,7 +578,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
             (r.sent, r.total_ms) = (sent, began.elapsed().as_millis());
             crate::logging::record(config, &r);
         }
-        if let Some((bucket, key, ip, access_key, user_agent)) = audit {
+        if let Some((bucket, key, ip, access_key, user_agent, request_id)) = audit {
             crate::audit::record(serde_json::json!({
                 "time": iso8601(unix_ms()),
                 "requestID": request_id,
@@ -2032,10 +2040,11 @@ enum Received {
 
 /// Reads the body, keeping it in memory if it fits in `inline_max` bytes and otherwise streaming
 /// it into a new durable blob, sealed with `key` if given, else compressed if `compress`. Returns
-/// the data as stored, its MD5 and its plaintext size.
-async fn receive(store: &Store, payload: &mut Payload, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>, compress: bool) -> Result<(Received, [u8; 16], u64), S3Error> {
+/// the data as stored, its MD5 and its plaintext size. `declared` is the length the request
+/// declares, for sizing the buffer up front; a client can't make it hold more than `inline_max`.
+async fn receive(store: &Store, payload: &mut Payload, declared: u64, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>, compress: bool) -> Result<(Received, [u8; 16], u64), S3Error> {
     let mut md5 = Md5::new();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(declared.min(inline_max as u64 + 1) as usize);
     while let Some(chunk) = payload.next().await? {
         md5.update(&chunk);
         buf.extend_from_slice(&chunk);
@@ -2228,16 +2237,20 @@ fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result
 pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
     // Before the body comes; from the cached bucket table, so without the blocking pool.
     let bm = st.store.bucket(&bucket)?;
-    check_quota(st, &bucket, &bm, declared_len(h))?;
+    let declared = declared_len(h);
+    check_quota(st, &bucket, &bm, declared)?;
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
     let compress = compress::wanted(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &key);
-    let (data, md5, size) = receive(&st.store, &mut payload, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
-    let etag = hex::encode(md5);
+    let (data, md5, size) = receive(&st.store, &mut payload, declared, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
+    // The ETag header, quoted; the stored ETag is the hex between the quotes.
+    let mut quoted = [b'"'; 34];
+    hex::encode_to_slice(md5, &mut quoted[1..33]).expect("16 bytes are 32 hex digits");
+    let etag = std::str::from_utf8(&quoted[1..33]).expect("hex digits are ASCII");
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let meta = ObjectMeta { etag: etag.clone(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl: header_acl(st, &bucket, h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
+    let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl: header_acl(st, &bucket, h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
     let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
     let (old, version_id) = match data {
         Received::Small(body) => st.store.put(&bucket, &key, meta, Some(&body), expect).await?,
@@ -2247,8 +2260,8 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
         }
     };
     discard(st, old);
-    notify(st, &bucket, &bm, origin, &[Event { name: event, key: &key, created: Some((size, &etag)), version_id: version_id.as_deref(), seq }]).await?;
-    let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{etag}\"")), checksum.as_ref());
+    notify(st, &bucket, &bm, origin, &[Event { name: event, key: &key, created: Some((size, etag)), version_id: version_id.as_deref(), seq }]).await?;
+    let res = with_checksum(Response::builder().header(header::ETAG, &quoted[..]), checksum.as_ref());
     let mut res = with_sse(res, sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
         res = res.header("x-amz-version-id", v);
