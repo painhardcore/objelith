@@ -2817,8 +2817,12 @@ impl Applier {
         let replicas = &self.replicas;
         let run = |d: usize, w: &mut Writer| apply_on(&replicas[d].as_ref().expect("disks with writers have replicas").db, w, records, ops, durable, sync);
         let results: Vec<(usize, Result<DiskApply, S3Error>)> = match self.writers.as_mut_slice() {
+            // Without an fsync, a disk's apply is a write to the page cache and a commit in
+            // memory: in parallel, spawning the threads would cost more than it saves. Raft
+            // applies are like that, except at checkpoints.
+            many if !sync && !durable => many.iter_mut().map(|(d, w)| (*d, run(*d, w))).collect(),
             [(d, w)] => vec![(*d, run(*d, w))],
-            // A thread per disk per batch; keep threads per disk if spawning shows in profiles.
+            // A thread per disk per synced batch; keep threads per disk if spawning shows in profiles.
             many => std::thread::scope(|s| {
                 let run = &run;
                 let handles: Vec<_> = many.iter_mut().map(|(d, w)| (*d, s.spawn(move || run(*d, w)))).collect();

@@ -61,7 +61,7 @@ impl Metrics {
         };
         counter(&mut out, "received_bytes_total", "Request body bytes, by Content-Length.", &self.received_bytes);
         counter(&mut out, "sent_bytes_total", "Response body bytes, by Content-Length.", &self.sent_bytes);
-        counter(&mut out, "commit_batches_total", "Batches of metadata changes committed: one log fsync per disk each.", &self.commit_batches);
+        counter(&mut out, "commit_batches_total", "Batches of metadata changes committed: on a single node, one log fsync per disk each.", &self.commit_batches);
         counter(&mut out, "commit_ops_total", "Metadata changes committed.", &self.commit_ops);
         counter(&mut out, "shards_rebuilt_total", "Erasure-coded shards rebuilt by healing and scrubbing.", &self.shards_rebuilt);
         counter(&mut out, "blobs_beyond_repair_total", "Blobs healing or scrubbing found too damaged to rebuild.", &self.blobs_beyond_repair);
