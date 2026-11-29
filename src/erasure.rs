@@ -397,8 +397,9 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
 /// upload streams and the closing sync has little left to do. It must be from the first byte:
 /// leaving even the first 1 MiB in the page cache lost the whole gain. Writes are staged in a 4
 /// KiB-aligned 1 MiB buffer, as O_DIRECT needs, and the unaligned tail goes through the page
-/// cache at `finish`. Where the file system refuses O_DIRECT (tmpfs), or the device rejects a
-/// write, it writes through the page cache.
+/// cache at `finish`. Staging buffers are reused, not zeroed: only staged bytes are written.
+/// Where the file system refuses O_DIRECT (tmpfs), or the device rejects a write, it writes
+/// through the page cache.
 pub struct Direct {
     file: File,
     pos: u64,
@@ -414,11 +415,22 @@ impl Direct {
     pub fn new(file: File) -> Direct {
         let refused = set_direct(&file, true).is_err();
         let stage = (!refused).then(|| {
-            let buf = vec![0u8; Self::SIZE + Self::ALIGN];
+            let idle = STAGES.lock().expect("no panics under the lock").pop();
+            let buf = idle.unwrap_or_else(|| vec![0u8; Self::SIZE + Self::ALIGN]);
             let start = buf.as_ptr().align_offset(Self::ALIGN);
             (buf, start, 0)
         });
         Direct { file, pos: 0, stage }
+    }
+
+    /// Returns a staging buffer for the next `Direct` to reuse.
+    fn recycle(buf: Vec<u8>) {
+        let mut stages = STAGES.lock().expect("no panics under the lock");
+        // At most 32 idle buffers (32 MiB) kept, enough for 32 shard writes at once;
+        // more concurrent writes allocate and free their own.
+        if stages.len() < 32 {
+            stages.push(buf);
+        }
     }
 
     pub fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
@@ -463,7 +475,9 @@ impl Direct {
     fn leave_direct(&mut self) -> io::Result<()> {
         set_direct(&self.file, false)?;
         let (buf, start, len) = self.stage.take().expect("staging while O_DIRECT is on");
-        self.write_through(&buf[start..start + len])
+        let res = self.write_through(&buf[start..start + len]);
+        Direct::recycle(buf);
+        res
     }
 
     pub fn finish(&mut self) -> io::Result<()> {
@@ -479,6 +493,17 @@ impl Direct {
         self.file.sync_data()
     }
 }
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        if let Some((buf, _, _)) = self.stage.take() {
+            Direct::recycle(buf);
+        }
+    }
+}
+
+/// Idle staging buffers of `Direct`, each `Direct::SIZE + Direct::ALIGN` bytes.
+static STAGES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 fn set_direct(f: &File, on: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1339,6 +1364,20 @@ mod tests {
             w.finish().unwrap();
             assert!(fs::read(&path).unwrap() == data, "{} {len}", dir.display());
             fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn reused_staging_buffers_write_only_their_own_bytes() {
+        let path = |n: &str| PathBuf::from("/var/tmp").join(format!("objelith-stage-{n}-{}", uuid::Uuid::new_v4().simple()));
+        let (a, b) = (vec![0xAAu8; (1 << 20) + 5000], (0..300_001u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        for (p, data) in [(path("a"), &a), (path("b"), &b)] {
+            let mut w = Direct::new(File::create(&p).unwrap());
+            w.write(data).unwrap();
+            w.finish().unwrap();
+            drop(w);
+            assert!(fs::read(&p).unwrap() == *data, "{}", p.display());
+            fs::remove_file(&p).unwrap();
         }
     }
 
