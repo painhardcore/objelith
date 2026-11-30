@@ -415,22 +415,11 @@ impl Direct {
     pub fn new(file: File) -> Direct {
         let refused = set_direct(&file, true).is_err();
         let stage = (!refused).then(|| {
-            let idle = STAGES.lock().expect("no panics under the lock").pop();
-            let buf = idle.unwrap_or_else(|| vec![0u8; Self::SIZE + Self::ALIGN]);
+            let buf = pooled();
             let start = buf.as_ptr().align_offset(Self::ALIGN);
             (buf, start, 0)
         });
         Direct { file, pos: 0, stage }
-    }
-
-    /// Returns a staging buffer for the next `Direct` to reuse.
-    fn recycle(buf: Vec<u8>) {
-        let mut stages = STAGES.lock().expect("no panics under the lock");
-        // At most 32 idle buffers (32 MiB) kept, enough for 32 shard writes at once;
-        // more concurrent writes allocate and free their own.
-        if stages.len() < 32 {
-            stages.push(buf);
-        }
     }
 
     pub fn write(&mut self, mut data: &[u8]) -> io::Result<()> {
@@ -476,7 +465,7 @@ impl Direct {
         set_direct(&self.file, false)?;
         let (buf, start, len) = self.stage.take().expect("staging while O_DIRECT is on");
         let res = self.write_through(&buf[start..start + len]);
-        Direct::recycle(buf);
+        recycle(buf);
         res
     }
 
@@ -497,13 +486,72 @@ impl Direct {
 impl Drop for Direct {
     fn drop(&mut self) {
         if let Some((buf, _, _)) = self.stage.take() {
-            Direct::recycle(buf);
+            recycle(buf);
         }
     }
 }
 
-/// Idle staging buffers of `Direct`, each `Direct::SIZE + Direct::ALIGN` bytes.
-static STAGES: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Length of every pooled buffer: a staging buffer of `Direct`, or a block read with its last
+/// CRC, `k * s + 4` bytes, for K up to 63 (`s` is rounded up to 64 bytes, so `k * s < BLOCK +
+/// 64 * k`).
+const POOLED: usize = BLOCK + 4096;
+const _: () = assert!(Direct::SIZE + Direct::ALIGN <= POOLED);
+
+/// Idle buffers of `POOLED` bytes. They are reused, not zeroed: users overwrite what they use.
+static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn pooled() -> Vec<u8> {
+    let idle = POOL.lock().expect("no panics under the lock").pop();
+    idle.unwrap_or_else(|| vec![0; POOLED])
+}
+
+fn recycle(buf: Vec<u8>) {
+    if buf.len() != POOLED {
+        return;
+    }
+    let mut pool = POOL.lock().expect("no panics under the lock");
+    // At most 32 idle buffers (32 MiB) kept, shared by shard writes and block reads;
+    // more at once allocate and free their own.
+    if pool.len() < 32 {
+        pool.push(buf);
+    }
+}
+
+/// `len` bytes to read into, from the pool when they fit; back to the pool when dropped, as
+/// when the last `Bytes` made from it with `Bytes::from_owner` is.
+pub struct ReadBuf {
+    buf: Vec<u8>,
+    len: usize,
+}
+
+/// Reads under 64 KiB, as of small objects, get their own buffer rather than tie up a pooled 1 MiB.
+pub fn read_buf(n: usize) -> ReadBuf {
+    ReadBuf { buf: if (64 << 10..=POOLED).contains(&n) { pooled() } else { vec![0; n] }, len: n }
+}
+
+impl ReadBuf {
+    pub fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
+    }
+}
+
+impl AsRef<[u8]> for ReadBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl AsMut<[u8]> for ReadBuf {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for ReadBuf {
+    fn drop(&mut self) {
+        recycle(std::mem::take(&mut self.buf));
+    }
+}
 
 fn set_direct(f: &File, on: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1282,10 +1330,10 @@ impl ShardReader {
             // The data shards, in order, are the block: read each into its place. A shard's CRC
             // lands where the next shard then goes. Remote ones are fetched while the local ones
             // are read.
-            let mut block = vec![0; k * s + 4];
+            let mut block = read_buf(k * s + 4);
             let disks: Vec<usize> = (0..k + pool.parity).map(|i| pool.disk_of(self.id, i)).collect();
             let mut fetches: Vec<Option<Fetch>> = (0..k).map(|i| self.fetch(disks[i], b, s + 4)).collect();
-            let intact: Vec<bool> = (0..k).map(|i| self.shard_into(disks[i], b, &mut block[i * s..(i + 1) * s + 4], fetches[i].take())).collect();
+            let intact: Vec<bool> = (0..k).map(|i| self.shard_into(disks[i], b, &mut block.as_mut()[i * s..(i + 1) * s + 4], fetches[i].take())).collect();
             let missing = intact.iter().filter(|ok| !**ok).count();
             if missing > 0 {
                 let mut parity = Vec::new();
@@ -1300,14 +1348,14 @@ impl ShardReader {
                 if parity.len() < missing {
                     return Err(io::Error::new(ErrorKind::InvalidData, format!("blob {:032x}: block {b} has only {} of the {k} intact shards it needs", self.id, k - missing + parity.len())));
                 }
-                let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block[d * s..(d + 1) * s]));
+                let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block.as_ref()[d * s..(d + 1) * s]));
                 let restored = reed_solomon_simd::decode(k, pool.parity, present, parity.iter().map(|(p, x)| (*p, x))).map_err(io::Error::other)?;
                 for (d, shard) in restored {
-                    block[d * s..(d + 1) * s].copy_from_slice(&shard);
+                    block.as_mut()[d * s..(d + 1) * s].copy_from_slice(&shard);
                 }
             }
             block.truncate(block_len);
-            self.cache = Some((b, block.into()));
+            self.cache = Some((b, Bytes::from_owner(block)));
         }
         Ok(self.cache.as_ref().expect("cached above").1.clone())
     }
@@ -1379,6 +1427,29 @@ mod tests {
             assert!(fs::read(&p).unwrap() == *data, "{}", p.display());
             fs::remove_file(&p).unwrap();
         }
+    }
+
+    #[test]
+    fn reused_read_buffers_hold_only_the_new_bytes() {
+        let path = PathBuf::from("/var/tmp").join(format!("objelith-readbuf-{}", uuid::Uuid::new_v4().simple()));
+        let data: Vec<u8> = (0..BLOCK as u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let read = |at: usize, n: usize| {
+            let mut buf = read_buf(n);
+            File::open(&path).unwrap().read_exact_at(buf.as_mut(), at as u64).unwrap();
+            Bytes::from_owner(buf)
+        };
+        let mut long = read_buf(BLOCK);
+        long.as_mut().fill(0xEE);
+        drop(long);
+        for (at, n) in [(0, BLOCK), (7, 1000), (BLOCK - 3, 3), (100, 0)] {
+            assert_eq!(read(at, n), data[at..at + n], "{at} {n}");
+        }
+        let mut cut = read_buf(10);
+        cut.as_mut().copy_from_slice(b"0123456789");
+        cut.truncate(4);
+        assert_eq!(Bytes::from_owner(cut), &b"0123"[..]);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

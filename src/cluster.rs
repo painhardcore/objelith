@@ -566,9 +566,9 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
             let n = (b + 1).checked_sub(a).ok_or_else(|| bad("empty range"))? as usize;
             let buf = tokio::task::spawn_blocking(move || {
                 use std::os::unix::fs::FileExt;
-                let mut buf = vec![0; n];
-                std::fs::File::open(&path)?.read_exact_at(&mut buf, a)?;
-                Ok::<_, io::Error>(buf)
+                let mut buf = crate::erasure::read_buf(n);
+                std::fs::File::open(&path)?.read_exact_at(buf.as_mut(), a)?;
+                Ok::<_, io::Error>(Bytes::from_owner(buf))
             })
             .await
             .map_err(io::Error::other)??;
