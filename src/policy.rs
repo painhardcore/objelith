@@ -79,6 +79,8 @@ const SERVICE: &str = "service:";
 pub const LOG_DELIVERY: &str = "service:logging.s3.amazonaws.com";
 
 const OBJECT_TAG: &str = "s3:existingobjecttag/";
+/// The tags a request sets in `x-amz-tagging` (PutObject, CopyObject, CreateMultipartUpload).
+const REQUEST_TAG: &str = "s3:requestobjecttag/";
 
 /// Whether requests come over TLS: the server speaks HTTPS only, or HTTP only.
 pub static SECURE_TRANSPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -129,9 +131,20 @@ impl Request<'_> {
             "aws:username" | "aws:userid" => self.user.map(str::to_owned),
             "aws:sourcearn" => self.source.map(|s| s.0.to_owned()),
             "aws:sourceaccount" => self.source.map(|s| s.1.to_owned()),
-            // The stored key is lowercased, so tag keys match ignoring case; keep
-            // the key's case in `Condition` if tags differing only in case must be told apart.
-            _ => key.strip_prefix(OBJECT_TAG).and_then(|t| self.tags?.iter().find(|(k, _)| k.eq_ignore_ascii_case(t))).map(|(_, v)| v.clone()),
+            _ => {
+                // The stored key is lowercased, so tag keys match ignoring case; keep
+                // the key's case in `Condition` if tags differing only in case must be told apart.
+                let tag = |tags: &[(String, String)], t: &str| tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(t)).map(|(_, v)| v.clone());
+                if let Some(t) = key.strip_prefix(OBJECT_TAG) {
+                    tag(self.tags?, t)
+                } else if let Some(t) = key.strip_prefix(REQUEST_TAG) {
+                    // PutObjectTagging's tags, in its body, are not seen here, so the key
+                    // is absent for it; read the body before authorizing to support that.
+                    tag(&crate::auth::decode_query(&header("x-amz-tagging")?.replace('+', "%20")), t)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
@@ -481,6 +494,42 @@ mod tests {
         assert_eq!(get(Some(&tags(&[("Security1", "public")]))), Effect::None, "another key");
         assert_eq!(get(None), Effect::None, "no tags");
         assert!(!parse(&raw.replace("ExistingObjectTag/Security", "x-amz-acl"), "b1").unwrap().uses_object_tags());
+    }
+
+    #[test]
+    fn request_object_tags() {
+        let policy = |key: &str, value: &str| {
+            parse(&format!(r#"{{"Statement":{{"Effect":"Allow","Principal":"*","Action":"s3:PutObject","Resource":"arn:aws:s3:::b1/*","Condition":{{"StringEquals":{{"s3:RequestObjectTag/{key}":"{value}"}}}}}}}}"#), "b1").unwrap()
+        };
+        let put = |p: &Policy, tagging: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(t) = tagging {
+                h.insert("x-amz-tagging", t.parse().unwrap());
+            }
+            p.evaluate(&Request { action: "s3:PutObject", resource: "arn:aws:s3:::b1/k".into(), user: Some("alt"), headers: &h, query: &[], ip: None, tags: None, source: None })
+        };
+        let p = policy("security", "public");
+        assert_eq!(put(&p, Some("security=public")), Effect::Allow);
+        assert_eq!(put(&p, Some("a=b&security=public")), Effect::Allow, "among other tags");
+        assert_eq!(put(&p, Some("security=private")), Effect::None);
+        assert_eq!(put(&p, Some("securityx=public")), Effect::None, "another key");
+        assert_eq!(put(&p, None), Effect::None, "no tags");
+        assert_eq!(put(&policy("s k", "a b"), Some("s%20k=a+b")), Effect::Allow, "matched decoded");
+    }
+
+    #[test]
+    fn if_exists_matches_an_absent_key_and_checks_a_present_one() {
+        let p = parse(r#"{"Statement":{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::b1/*","Condition":{"StringLikeIfExists":{"aws:Referer":"http://www.example.com/*"}}}}"#, "b1").unwrap();
+        let get = |referer: Option<&str>| {
+            let mut h = HeaderMap::new();
+            if let Some(r) = referer {
+                h.insert("referer", r.parse().unwrap());
+            }
+            p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: None, source: None })
+        };
+        assert_eq!(get(Some("http://www.example.com/index.html")), Effect::Allow);
+        assert_eq!(get(Some("http://example.com")), Effect::None);
+        assert_eq!(get(None), Effect::Allow, "no referer");
     }
 
     #[test]
