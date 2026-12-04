@@ -105,7 +105,7 @@ impl Metrics {
     }
 }
 
-pub fn label(v: &str) -> String {
+pub fn escape_label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
@@ -119,7 +119,7 @@ mod tests {
         m.request("GetObject", "GET", 200, Duration::from_millis(3));
         m.request("GetObject", "GET", 404, Duration::from_secs(20));
         m.received_bytes.fetch_add(5, Ordering::Relaxed);
-        let text = m.render(&[("disk_online", "Whether a disk is online.", format!("{{disk=\"{}\"}}", label("/d\"1")), 1.0)]);
+        let text = m.render(&[("disk_online", "Whether a disk is online.", format!("{{disk=\"{}\"}}", escape_label("/d\"1")), 1.0)]);
         for line in [
             "objelith_received_bytes_total 5",
             r#"objelith_disk_online{disk="/d\"1"} 1"#,

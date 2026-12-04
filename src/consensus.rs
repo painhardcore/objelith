@@ -276,10 +276,17 @@ async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Bytes>) -> io::Re
 }
 
 /// Receives a snapshot `stream_dir` sent into `<raft dir>/snapshot/`, durably.
+async fn clear(dir: &Path) -> io::Result<()> {
+    match tokio::fs::remove_dir_all(dir).await {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 async fn receive_snapshot(raft: &Path, body: Incoming) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let tmp = raft.join("snapshot.tmp");
-    let _ = tokio::fs::remove_dir_all(&tmp).await;
+    clear(&tmp).await?;
     tokio::fs::create_dir_all(tmp.join("segments")).await?;
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, format!("snapshot: {m}"));
     let (mut body, mut buf) = (body, Vec::<u8>::new());
@@ -327,7 +334,7 @@ async fn receive_snapshot(raft: &Path, body: Incoming) -> io::Result<()> {
     }
     tokio::fs::File::open(tmp.join("segments")).await?.sync_all().await?;
     let dest = raft.join("snapshot");
-    let _ = tokio::fs::remove_dir_all(&dest).await;
+    clear(&dest).await?;
     tokio::fs::rename(&tmp, &dest).await?;
     tokio::fs::File::open(raft).await?.sync_all().await
 }
@@ -629,7 +636,7 @@ impl Driver {
         let (peer, tx, build) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot());
         self.rt.spawn(async move {
             let send = async {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
+                clear(&dir).await?;
                 let to = dir.clone();
                 let index = tokio::task::spawn_blocking(move || build(&to)).await?.map_err(|e| io::Error::other(e.message))?;
                 let (chunks, rx) = tokio::sync::mpsc::channel(4);
@@ -637,7 +644,9 @@ impl Driver {
                 read.and(sent).map(|()| index)
             };
             let through = send.await.inspect_err(|e| eprintln!("objelith: cannot send node {} a snapshot: {e}", peer.base)).ok();
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+            if let Err(e) = clear(&dir).await {
+                eprintln!("objelith: cannot remove {}: {e}", dir.display());
+            }
             let _ = tx.send(Input::SnapshotSent(p, through));
         });
     }

@@ -38,12 +38,12 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
     match (method.clone(), parts.as_slice()) {
         (Method::GET, ["users"]) => users(st),
         (Method::PUT, ["users", id]) => put_user(st, id, &body(&mut payload).await?).await,
-        (Method::DELETE, ["users", id]) => change(st, async { st.store.delete_user(id).await }, |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
+        (Method::DELETE, ["users", id]) => delete_if_allowed(st, async { st.store.delete_user(id).await }, |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
         (Method::GET, ["policies"]) => policies(st),
         (Method::PUT, ["policies", name]) => put_policy(st, name, &body(&mut payload).await?).await,
         (Method::DELETE, ["policies", name]) => {
             let builtin = policy::BUILTIN.iter().any(|(n, _)| n == name);
-            change(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
+            delete_if_allowed(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
         }
         (Method::GET, ["usage"]) => usage(st),
         (Method::GET, ["pools"]) => pools(st).await,
@@ -262,7 +262,7 @@ async fn put_policy(st: &State, name: &str, raw: &str) -> Result<Response<Body>,
     Ok(Response::new(full("")))
 }
 
-async fn change(st: &State, apply: impl Future<Output = Result<(), S3Error>>, allowed: impl Fn(&auth::Users) -> bool, what: &str) -> Result<Response<Body>, S3Error> {
+async fn delete_if_allowed(st: &State, apply: impl Future<Output = Result<(), S3Error>>, allowed: impl Fn(&auth::Users) -> bool, what: &str) -> Result<Response<Body>, S3Error> {
     let _guard = CHANGES.lock().await;
     if !allowed(&st.users()) {
         return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("The {what} can't be deleted through the admin API")));

@@ -2876,11 +2876,11 @@ impl Applier {
         if let Err(e) = self.disks.check_meta() {
             return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
         }
-        let (outcomes, iam, logs, seq) = outcomes.expect("a quorum of disks applied the batch");
-        if iam {
+        let DiskApply { results: outcomes, iam_changed, logs_changed, seq } = outcomes.expect("a quorum of disks applied the batch");
+        if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
         }
-        if logs {
+        if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
         }
         // Versions other nodes created raise this node's sequence too.
@@ -2983,7 +2983,12 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
 }
 
 pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
-type DiskApply = (Results, bool, bool, u64);
+struct DiskApply {
+    results: Results,
+    iam_changed: bool,
+    logs_changed: bool,
+    seq: u64,
+}
 
 /// The log record that starts a node's apply of Raft entries through `index` (of `term`),
 /// followed by `ops` records, and the length of its op.
@@ -3021,7 +3026,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok((out, iam, logs, seq))
+    Ok(DiskApply { results: out, iam_changed: iam, logs_changed: logs, seq })
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {

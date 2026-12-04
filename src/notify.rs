@@ -81,14 +81,14 @@ impl Rule {
 
 pub fn parse(xml: &str, targets: &Targets, new_id: impl Fn() -> String) -> Result<Vec<Rule>, S3Error> {
     if !xml_tags(xml, "TopicConfiguration").is_empty() || !xml_tags(xml, "CloudFunctionConfiguration").is_empty() {
-        return Err(S3Error::invalid_argument("Only QueueConfiguration is supported, with webhook ARNs"));
+        return Err(S3Error::invalid_argument("Only QueueConfiguration is supported"));
     }
     let mut rules = Vec::new();
     for q in xml_tags(xml, "QueueConfiguration") {
         let all = |name| xml_tags(q, name).into_iter().map(|v| xml_unescape(v).map(|v| v.trim().to_owned())).collect::<Result<Vec<_>, _>>();
         let arn = all("Queue")?.pop().ok_or_else(S3Error::malformed_xml)?;
         if !targets.0.contains_key(&arn) {
-            return Err(S3Error::invalid_argument(&format!("A webhook with ARN {arn} is not configured")));
+            return Err(S3Error::invalid_argument(&format!("A target with ARN {arn} is not configured")));
         }
         let events = all("Event")?;
         if events.is_empty() {

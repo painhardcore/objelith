@@ -723,7 +723,7 @@ pub(crate) async fn metrics_response(st: &State, detailed: bool) -> Result<Respo
     let mut gauges = Vec::new();
     for (d, e) in disks.endpoints.iter().enumerate() {
         let disk = if detailed { e.to_string() } else { d.to_string() };
-        let labels = format!("{{disk=\"{}\"}}", metrics::label(&disk));
+        let labels = format!("{{disk=\"{}\"}}", metrics::escape_label(&disk));
         gauges.push(("disk_online", "Whether a disk is online (1) or offline (0).", labels, if disks.is_online(d) { 1.0 } else { 0.0 }));
     }
     gauges.push(("leader", "Whether this node leads the cluster: runs lifecycle rules, webhook delivery and scrubs (always 1 alone).", String::new(), if st.store.leads() { 1.0 } else { 0.0 }));
@@ -739,7 +739,7 @@ pub(crate) async fn metrics_response(st: &State, detailed: bool) -> Result<Respo
     gauges.push(("events_parked", "Event records and replication jobs set aside after their target refused them; see GET /_admin/v1/queue.", String::new(), parked as f64));
     gauges.push(("buckets", "Buckets.", String::new(), buckets as f64));
     for (bucket, bytes, versions) in if detailed { db(st, |s| s.usage()).await? } else { Vec::new() } {
-        let labels = format!("{{bucket=\"{}\"}}", metrics::label(&bucket));
+        let labels = format!("{{bucket=\"{}\"}}", metrics::escape_label(&bucket));
         gauges.push(("bucket_usage_bytes", "Bytes in a bucket's object versions, noncurrent ones included.", labels.clone(), bytes as f64));
         gauges.push(("bucket_objects", "Object versions in a bucket, delete markers included.", labels, versions as f64));
     }
