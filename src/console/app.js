@@ -810,15 +810,19 @@ async function route() {
   }
 }
 
-async function start(c) {
-  client = c;
+async function proveKeysAndRoot(c) {
   try {
-    await client.admin('GET', 'usage');
-    root = true;
+    await c.admin('GET', 'cluster');
+    return true;
   } catch (e) {
-    if (!(e instanceof ApiError && e.status === 403)) throw e;
-    root = false;
+    if (e instanceof ApiError && e.code === 'AccessDenied') return false;
+    throw e;
   }
+}
+
+async function start(c, keysAreRoot) {
+  client = c;
+  root = keysAreRoot ?? (await proveKeysAndRoot(c));
   for (const a of document.querySelectorAll('[data-admin]')) a.hidden = !root;
   $('#host').textContent = location.host;
   $('#who').textContent = root ? `${c.credentials.accessKey} (root)` : c.credentials.accessKey;
@@ -845,14 +849,10 @@ $('#login-form').addEventListener('submit', async (e) => {
   const button = form.querySelector('[type=submit]');
   button.disabled = true;
   try {
-    // ListBuckets proves the keys before anything is stored. AccessDenied proves them too: the
-    // signature was good, the policy just doesn't list buckets.
-    await c.buckets().catch((err) => {
-      if (err.code !== 'AccessDenied') throw err;
-    });
+    const keysAreRoot = await proveKeysAndRoot(c);
     c.remember();
     form.reset();
-    await start(c);
+    await start(c, keysAreRoot);
   } catch (err) {
     const { title, detail } = explain(err);
     showLogin(`${title} ${detail}`);
