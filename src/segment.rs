@@ -28,6 +28,7 @@ use crate::checksum::Crc32c;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"OBJ2");
 const HEADER: u64 = 28;
+const MAX_KEPT_BUF: usize = 4 << 20;
 #[cfg(not(test))]
 const SEGMENT_MAX: u64 = 256 << 20;
 #[cfg(test)]
@@ -231,6 +232,7 @@ pub struct Writer {
     seg: u64,
     len: u64,
     unsynced: bool,
+    buf: Vec<u8>,
 }
 
 impl Writer {
@@ -239,7 +241,7 @@ impl Writer {
         File::open(&segments.dir)?.sync_all()?;
         segments.files.write().expect("segment map lock").insert(seg, file.clone());
         segments.active.store(seg, Ordering::Release);
-        Ok(Writer { segments, file, seg, len: 0, unsynced: false })
+        Ok(Writer { segments, file, seg, len: 0, unsynced: false, buf: Vec::new() })
     }
 
     pub fn position(&self) -> Loc {
@@ -254,14 +256,20 @@ impl Writer {
             self.sync()?;
             *self = Writer::create(self.segments.clone(), self.seg + 1)?;
         }
-        let mut buf = Vec::with_capacity(total as usize);
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        buf.reserve(total as usize);
         let mut locs = Vec::with_capacity(records.len());
         for r in records {
             locs.push(Loc { seg: self.seg, offset: self.len + buf.len() as u64 });
             buf.extend_from_slice(r);
         }
         // A failed write leaves `len` unchanged, so the next append overwrites the partial bytes.
-        self.file.write_all_at(&buf, self.len)?;
+        let written = self.file.write_all_at(&buf, self.len);
+        if buf.capacity() <= MAX_KEPT_BUF {
+            self.buf = buf;
+        }
+        written?;
         self.unsynced = true;
         if sync {
             self.sync()?;
