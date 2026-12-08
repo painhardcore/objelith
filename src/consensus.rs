@@ -110,7 +110,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
     }
     let keep = std::env::var("OBJELITH_RAFT_KEEP_MIB").ok().map(|v| v.parse::<usize>()).transpose().map_err(|e| io::Error::other(format!("OBJELITH_RAFT_KEEP_MIB: {e}")))?.unwrap_or(KEEP_MIB) << 20;
-    check_voters(&dir, node.voters)?;
+    check_voters(&dir, &node)?;
     let seed = uuid::Uuid::new_v4().as_u128() as u64;
     let raft = Raft::new(node.id, node.peers.len(), node.voters, hard, applied, applied_term, entries, seed);
     let rt = tokio::runtime::Handle::current();
@@ -143,19 +143,29 @@ fn random_start() -> u64 {
     uuid::Uuid::new_v4().as_u64_pair().0
 }
 
-/// Refuses to start with another number of voters than the node had: a changed quorum could
-/// elect a leader that lacks committed entries.
-fn check_voters(dir: &Path, voters: usize) -> io::Result<()> {
+/// Refuses to start with other voting nodes than the node had: a changed quorum could elect a
+/// leader that lacks committed entries.
+fn check_voters(dir: &Path, node: &Node) -> io::Result<()> {
+    let voters_by_id = node.peers[..node.voters].iter().map(|p| p.as_ref().map_or("this node", |p| p.base.as_str())).collect::<Vec<_>>().join("\n");
     let path = dir.join("voters");
+    let save = || -> io::Result<()> {
+        let tmp = dir.join("voters.tmp");
+        let mut f = File::create(&tmp)?;
+        f.write_all(voters_by_id.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(dir)?.sync_all()
+    };
+    let count_only_format = node.voters.to_string();
     match fs::read_to_string(&path) {
-        Ok(v) if v.trim() == voters.to_string() => Ok(()),
-        Ok(v) => Err(io::Error::other(format!("this node ran with {} voting nodes, now {voters} (OBJELITH_VOTERS, or the first pool's nodes); the voters cannot change", v.trim()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut f = File::create(&path)?;
-            f.write_all(voters.to_string().as_bytes())?;
-            f.sync_all()?;
-            File::open(dir)?.sync_all()
-        }
+        Ok(v) if v == voters_by_id => Ok(()),
+        Ok(v) if v.trim() == count_only_format => save(),
+        Ok(v) => Err(io::Error::other(format!(
+            "this node ran with the voting nodes [{}], now [{}] (OBJELITH_VOTERS, or the first pool's nodes, in endpoint order); the voters and their order cannot change",
+            v.replace('\n', ", "),
+            voters_by_id.replace('\n', ", ")
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => save(),
         Err(e) => Err(e),
     }
 }
@@ -855,6 +865,25 @@ impl Log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voters_and_their_order_cannot_change() {
+        let dir = std::env::temp_dir().join(format!("objelith-voters-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let node = |pools: &[&str]| {
+            let args: Vec<String> = pools.iter().map(|p| p.to_string()).collect();
+            Node::new(&crate::cluster::endpoints(&args, "127.0.0.1:9001".parse().unwrap(), "nodesecret", None).unwrap(), None, None).unwrap()
+        };
+        let a = "http://127.0.0.1:9001/a http://127.0.0.1:9002/a";
+        let b = "http://127.0.0.1:9003/b http://127.0.0.1:9004/b";
+        let c = "http://127.0.0.1:9005/c http://127.0.0.1:9006/c";
+        fs::write(dir.join("voters"), "2").unwrap();
+        check_voters(&dir, &node(&[a, b])).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("voters")).unwrap(), "this node\nhttp://127.0.0.1:9002");
+        check_voters(&dir, &node(&[a, b, c])).unwrap();
+        assert!(check_voters(&dir, &node(&[b, a])).is_err(), "swapped pools of equal size");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn log_survives_reopen_overwrite_and_compaction() {
