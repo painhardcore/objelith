@@ -1523,6 +1523,12 @@ impl Store {
         tx.open_table(WEBSITES)?.get(bucket)?.map(|g| decode(g.value())).transpose()
     }
 
+    /// The bytes of `key`'s null version, which a new null version replaces.
+    pub fn null_size(&self, bucket: &str, key: &str) -> Result<u64, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        Ok(find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, VersionRef::Null)?.map_or(0, |o| o.size))
+    }
+
     pub fn bucket_usage(&self, bucket: &str) -> Result<(u64, u64), S3Error> {
         let tx = self.primary().db.begin_read()?;
         Ok(tx.open_table(USAGE)?.get(bucket)?.map_or((0, 0), |g| g.value()))
@@ -2309,10 +2315,7 @@ fn add_version(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &st
 fn check_quota(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
     let Some(quota) = quota else { return Ok(()) };
     let freed = match meta.null_version {
-        true => match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
-            Some(l) if l.null_version => l.size,
-            _ => older_in(&tx.open_table(VERSIONS)?, bucket, key)?.into_iter().find(|o| o.null_version).map_or(0, |o| o.size),
-        },
+        true => find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, VersionRef::Null)?.map_or(0, |o| o.size),
         false => 0,
     };
     let used = tx.open_table(USAGE)?.get(bucket)?.map_or(0, |g| g.value().0);

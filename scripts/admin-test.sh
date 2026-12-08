@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The admin API through `objelith admin`: users with IAM policies get exactly what the policies
 # allow, users without keep their own buckets, built-in and attached policies can't be deleted,
-# quotas refuse writes past them and usage follows writes and deletes. Everything survives a
-# restart; a deleted user's keys stop working. The console has a port of its own, where
-# objects are sandboxed.
+# quotas refuse writes past them, not overwrites that fit, and usage follows writes and deletes.
+# Everything survives a restart; a deleted user's keys stop working. The console has a port of
+# its own, where objects are sandboxed, and its address leads to the page.
 #   scripts/admin-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -128,6 +128,7 @@ echo "ok: built-in, attached and startup entries are protected"
 printf '<script>alert(1)</script>' > "$WORK/page.html"
 expect 200 "$(root -T "$WORK/page.html" -H "content-type: text/html" "$EP/logs/page.html")" "PUT an HTML object"
 expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$CONSOLE/_console/")" "console page on the console port"
+[ "$(curl -s -o /dev/null -w '%{redirect_url}' "$CONSOLE/")" = "$CONSOLE/_console/" ] || fail "the console's address does not lead to the page"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$EP/_console/")" = 200 ] && fail "the S3 port serves the console"
 headers() { curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$1" | tr -d '\r'; }
 headers "$CONSOLE/logs/page.html" | grep -qix "content-security-policy: sandbox" || fail "an object on the console port is not sandboxed"
@@ -140,6 +141,10 @@ expect 400 "$(root -H "Expect: 100-continue" -T "$WORK/body" "$EP/data/y")" "PUT
 admin usage | tr -d ' \n' | grep -q '"bucket":"data","bytes":600000,"objects":1,"quota":1000000' || fail "usage: $(admin usage)"
 expect 204 "$(root -X DELETE "$EP/data/x")" "DELETE"
 expect 200 "$(root -T "$WORK/body" "$EP/data/y")" "PUT after freeing space"
+admin quota data 600000 > /dev/null
+printf x > "$WORK/one"
+expect 200 "$(root -T "$WORK/one" "$EP/data/y")" "an overwrite that frees space in a full bucket"
+expect 200 "$(root -T "$WORK/body" "$EP/data/y")" "an overwrite that fills the bucket"
 admin quota data none > /dev/null
 expect 200 "$(root -T "$WORK/body" "$EP/data/z")" "PUT with the quota removed"
 echo "ok: quotas refuse writes past them; usage follows writes and deletes"

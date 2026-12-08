@@ -38,5 +38,6 @@ sleep 0.5
 
 cd "$WORK/s3-tests"
 S3TEST_CONF="$WORK/s3tests.conf" "$WORK/venv/bin/python" -m pytest s3tests/functional/test_s3.py -q -p no:cacheprovider \
-  --timeout 180 --junitxml="$WORK/results.xml" ${2:+-k "$2"} > "$WORK/results.log" 2>&1 || true
+  --timeout 180 --junitxml="$WORK/results.xml" ${2:+-k "$2"} > "$WORK/results.log" 2>&1 || status=$?
 tail -1 "$WORK/results.log"
+exit "${status:-0}"

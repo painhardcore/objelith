@@ -576,7 +576,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
         let m = &metrics::METRICS;
         m.received_bytes.fetch_add(received, Ordering::Relaxed);
         m.sent_bytes.fetch_add(sent, Ordering::Relaxed);
-        m.request(api, method, status, began.elapsed());
+        m.request(api, method, status, to_head);
         if let Some((config, mut r)) = access_log {
             (r.sent, r.total_ms) = (sent, began.elapsed().as_millis());
             crate::logging::record(config, &r);
@@ -2259,10 +2259,16 @@ fn declared_len(h: &HeaderMap) -> u64 {
 }
 
 /// Refuses early a write of `size` more bytes that would take the bucket past its quota, before
-/// its body comes. The commit checks the bytes actually written (see `add_version`).
-fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, size: u64) -> Result<(), S3Error> {
+/// its body comes. A write to `key` in a bucket without versioning enabled frees the null version
+/// it replaces. The commit checks the bytes actually written (see `add_version`).
+fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, key: Option<&str>, size: u64) -> Result<(), S3Error> {
     let Some(quota) = meta.quota else { return Ok(()) };
     let (used, _) = st.store.bucket_usage(bucket)?;
+    let freed = match key {
+        Some(key) if meta.versioning != Versioning::Enabled => st.store.null_size(bucket, key)?,
+        _ => 0,
+    };
+    let used = used.saturating_sub(freed);
     if used.saturating_add(size) > quota || used >= quota {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "QuotaExceeded", format!("The bucket's quota of {quota} bytes would be exceeded")));
     }
@@ -2273,7 +2279,7 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     // Before the body comes; from the cached bucket table, so without the blocking pool.
     let bm = st.store.bucket(&bucket)?;
     let declared = declared_len(h);
-    check_quota(st, &bucket, &bm, declared)?;
+    check_quota(st, &bucket, &bm, Some(&key), declared)?;
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
@@ -2569,7 +2575,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     if matches!(src.data, store::Data::Remote(_)) {
         return Err(S3Error::new(StatusCode::FORBIDDEN, "InvalidObjectState", "The operation is not valid for the object's storage class"));
     }
-    check_quota(st, &bucket, &dest_b, src.size)?;
+    check_quota(st, &bucket, &dest_b, Some(&key), src.size)?;
     let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (sse, data_key, sse_req) = new_key(st, want_sse, dest_b.encryption.as_ref())?;
@@ -2889,7 +2895,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let n = part_number(q)?;
     let up = upload_known(st, &id, &bucket, &key).await?; // fail before receiving the body
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, declared_len(h))?;
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, None, declared_len(h))?;
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
     }
@@ -3093,7 +3099,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
             (a, b + 1)
         }
     };
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, end - start)?;
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, None, end - start)?;
     let algo = up.checksum.map(|(a, _)| a);
     let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, checksum) = match body {

@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         let addr: SocketAddr = addr.parse().map_err(|e| format!("OBJELITH_CONSOLE_LISTEN: {e}"))?;
         let console = TcpListener::bind(addr).await.map_err(|e| format!("OBJELITH_CONSOLE_LISTEN {addr}: {e}"))?;
-        eprintln!("objelith: web console on {scheme}://{addr}/");
+        eprintln!("objelith: web console on {scheme}://{addr}/_console/");
         tokio::spawn(accept(console, tls.clone(), state.clone(), node.clone(), true));
     }
     accept(listener, tls, state, node, false).await;
@@ -153,7 +153,9 @@ async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: S
         let (state, node) = (state.clone(), node.clone());
         async move {
             if console {
-                if let Some(res) = console::serve(req.uri().path()) {
+                // A browser opening the console's address, unsigned, gets the page rather than S3's answer.
+                let entry = req.method() == hyper::Method::GET && req.uri() == "/" && !req.headers().contains_key(hyper::header::AUTHORIZATION);
+                if let Some(res) = console::serve(if entry { "/_console" } else { req.uri().path() }) {
                     return Ok(res);
                 }
             } else if req.uri().path().starts_with("/_node/") {
