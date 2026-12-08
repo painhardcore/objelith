@@ -270,7 +270,7 @@ pub fn render(rules: &[Rule]) -> String {
 #[derive(Debug, PartialEq)]
 enum Action {
     Expire(Expiry),
-    Transition(String, VersionRef, String),
+    Transition { key: String, seq: u64, tags: Tags, class: String },
     Abort(String, String),
 }
 
@@ -298,9 +298,9 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
         for a in actions {
             match a {
                 Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
-                Action::Transition(key, v, class) => {
+                Action::Transition { key, seq, tags, class } => {
                     // One failure, such as the tier being down, ends this bucket's transitions until the next scan.
-                    if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, v, &class).await {
+                    if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, seq, &tags, &class).await {
                         eprintln!("objelith: lifecycle: transitioning {bucket}/{key} to {class}: {e}");
                         tier_down = true;
                     }
@@ -362,7 +362,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
                 } else if meta.tierable()
                     && let Some(t) = rule_hits.filter_map(|r| r.transition.as_ref()).find(|t| t.due(meta.mtime, now, day))
                 {
-                    out.push(Action::Transition(key.clone(), VersionRef::parse(&meta.version_id()).expect("own version id"), t.class.clone()));
+                    out.push(Action::Transition { key: key.clone(), seq: meta.seq, tags: meta.tags.clone(), class: t.class.clone() });
                 }
             } else {
                 noncurrent_index += 1;
@@ -370,13 +370,12 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
                 let expired = rules.iter().filter(|r| r.matches(key, meta)).any(|r| {
                     r.noncurrent_days.is_some_and(|d| after_days(since, d, day) <= now) && noncurrent_index > r.newer_noncurrent.unwrap_or(0)
                 });
-                let version = || VersionRef::parse(&meta.version_id()).expect("own version id");
                 if expired {
                     out.push(seen(key, meta, false));
                 } else if meta.tierable()
                     && let Some(t) = rules.iter().filter(|r| r.matches(key, meta)).filter_map(|r| r.noncurrent_transition.as_ref()).find(|t| t.due(since, now, day))
                 {
-                    out.push(Action::Transition(key.clone(), version(), t.class.clone()));
+                    out.push(Action::Transition { key: key.clone(), seq: meta.seq, tags: meta.tags.clone(), class: t.class.clone() });
                 }
             }
         }

@@ -13,16 +13,15 @@ use md5::{Digest, Md5};
 use crate::{
     import::{self, Conn},
     s3::{self, Body, S3Error, State},
-    store::{Tiered, VersionRef},
+    store::{Tags, Tiered},
 };
 
-pub async fn transition(st: &State, bucket: &str, key: &str, version: VersionRef, class: &str) -> Result<(), String> {
+pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Tags, class: &str) -> Result<(), String> {
     let (remote, tier_bucket) = st.remotes.tiers.get(class).ok_or_else(|| format!("storage class {class} is not configured"))?;
     let server = &st.remotes.servers[remote];
     let (b, k, store) = (bucket.to_owned(), key.to_owned(), st.store.clone());
-    let meta = match tokio::task::spawn_blocking(move || store.get(&b, &k, Some(version), false)).await.map_err(|e| e.to_string())? {
-        Ok((meta, _, _)) if meta.tierable() => meta,
-        // Deleted or moved since the scan.
+    let meta = match tokio::task::spawn_blocking(move || store.version_by_seq(&b, &k, seq)).await.map_err(|e| e.to_string())?.map_err(|e| e.message)? {
+        Some(meta) if meta.tierable() && meta.tags == *tags => meta,
         _ => return Ok(()),
     };
     let remote_key = format!("{bucket}/{}", uuid::Uuid::new_v4().simple());

@@ -1593,6 +1593,11 @@ impl Store {
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
     /// segment-stored object, verified against its ETag, and the bucket's configuration. Delete
     /// markers come back as errors, as S3 reports them.
+    pub fn version_by_seq(&self, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        find_seq(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, seq)
+    }
+
     pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, BucketMeta), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
