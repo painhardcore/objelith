@@ -60,6 +60,7 @@ use crate::{
     notify, replicate,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
+    threads,
     sse::{self, Sse},
     segment::{self, Loc, Segments, Writer},
 };
@@ -2983,19 +2984,33 @@ impl Applier {
     pub(crate) fn apply(&mut self, records: &[&[u8]], ops: &[&[u8]], durable: bool, sync: bool) -> Result<Results, S3Error> {
         let durable = durable || self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
         let replicas = &self.replicas;
-        let run = |d: usize, w: &mut Writer| apply_on(&replicas[d].as_ref().expect("disks with writers have replicas").db, w, records, ops, durable, sync);
-        let results: Vec<(usize, Result<DiskApply, S3Error>)> = match self.writers.as_mut_slice() {
-            // Without an fsync, a disk's apply is a write to the page cache and a commit in
-            // memory: in parallel, spawning the threads would cost more than it saves. Raft
-            // applies are like that, except at checkpoints.
-            many if !sync && !durable => many.iter_mut().map(|(d, w)| (*d, run(*d, w))).collect(),
-            [(d, w)] => vec![(*d, run(*d, w))],
-            // A thread per disk per synced batch; keep threads per disk if spawning shows in profiles.
-            many => std::thread::scope(|s| {
-                let run = &run;
-                let handles: Vec<_> = many.iter_mut().map(|(d, w)| (*d, s.spawn(move || run(*d, w)))).collect();
-                handles.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))).collect()
-            }),
+        let db = |d: usize| &replicas[d].as_ref().expect("disks with writers have replicas").db;
+        let waits_on_fsync = sync || durable;
+        let results: Vec<(usize, Result<DiskApply, S3Error>)> = if self.writers.len() > 1 && waits_on_fsync {
+            let owned = |parts: &[&[u8]]| Arc::new(parts.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
+            let (records, ops) = (owned(records), owned(ops));
+            let jobs: Vec<_> = std::mem::take(&mut self.writers)
+                .into_iter()
+                .map(|(d, mut w)| {
+                    let (replicas, records, ops) = (replicas.clone(), records.clone(), ops.clone());
+                    let job = threads::run(move || {
+                        let (records, ops): (Vec<&[u8]>, Vec<&[u8]>) = (records.iter().map(Vec::as_slice).collect(), ops.iter().map(Vec::as_slice).collect());
+                        let db = &replicas[d].as_ref().expect("disks with writers have replicas").db;
+                        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_on(db, &mut w, &records, &ops, durable, sync)));
+                        (w, applied.unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))
+                    });
+                    (d, job)
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|(d, job)| {
+                    let (w, applied) = job.recv().expect("a disk's apply catches its panic");
+                    self.writers.push((d, w));
+                    (d, applied)
+                })
+                .collect()
+        } else {
+            self.writers.iter_mut().map(|(d, w)| (*d, apply_on(db(*d), w, records, ops, durable, sync))).collect()
         };
         let (mut outcomes, mut failure) = (None, None);
         for (d, r) in results {

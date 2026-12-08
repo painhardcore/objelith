@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     checksum::Crc32c,
     cluster::{Endpoint, Peer},
+    threads,
 };
 
 /// Bytes of blob per block. Shards of a block are read and written whole.
@@ -913,21 +914,19 @@ impl Disks {
             }
         }
         let (local, remote): (Vec<_>, Vec<_>) = sinks.into_iter().partition(|(_, s)| matches!(s, Sink::Local(_)));
-        let mut out: Vec<(usize, io::Result<()>)> = std::thread::scope(|s| {
-            let synced: Vec<_> = local
-                .into_iter()
-                .map(|(d, sink)| {
-                    let Sink::Local(mut l) = sink else { unreachable!("partitioned") };
-                    (d, s.spawn(move || {
-                        l.dio.finish()?;
-                        fs::rename(&l.tmp, &l.path)?;
-                        l.done = true;
-                        sync_parent(&l.path)
-                    }))
-                })
-                .collect();
-            synced.into_iter().map(|(d, h)| (d, h.join().unwrap_or_else(|_| Err(io::Error::other("shard sync panicked"))))).collect()
-        });
+        let synced: Vec<_> = local
+            .into_iter()
+            .map(|(d, sink)| {
+                let Sink::Local(mut l) = sink else { unreachable!("partitioned") };
+                (d, threads::run(move || {
+                    l.dio.finish()?;
+                    fs::rename(&l.tmp, &l.path)?;
+                    l.done = true;
+                    sync_parent(&l.path)
+                }))
+            })
+            .collect();
+        let mut out: Vec<(usize, io::Result<()>)> = synced.into_iter().map(|(d, rx)| (d, rx.recv().unwrap_or_else(|_| Err(io::Error::other("shard sync panicked"))))).collect();
         for (d, sink) in remote {
             let Sink::Remote { task, .. } = sink else { unreachable!("partitioned") };
             // A node found hung on one disk is not waited for again on its others.

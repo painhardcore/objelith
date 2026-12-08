@@ -19,6 +19,7 @@ mod replicate;
 mod s3;
 mod segment;
 mod select;
+mod threads;
 mod policy;
 mod post;
 mod sse;
