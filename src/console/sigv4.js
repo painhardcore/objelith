@@ -22,8 +22,7 @@ export function uriEncode(s) {
 
 const amzDate = (date) => date.toISOString().replace(/[-:]|\.\d{3}/g, '');
 
-// The server decodes the path and query and encodes them again, so the URL may carry either form.
-const canonicalUri = (path) => path.split('/').map((s) => uriEncode(decodeURIComponent(s))).join('/');
+const serverCanonicalUri = (path) => decodeURIComponent(path).split('/').map(uriEncode).join('/');
 
 // Split by hand: URLSearchParams would read '+' as a space, which S3 does not.
 function canonicalQuery(search) {
@@ -46,7 +45,7 @@ async function signature({ method, url, headers, payloadHash, credentials, regio
   const names = Object.keys(headers).sort();
   const canonical = [
     method,
-    canonicalUri(url.pathname),
+    serverCanonicalUri(url.pathname),
     canonicalQuery(url.search),
     names.map((n) => `${n}:${String(headers[n]).trim().replace(/\s+/g, ' ')}\n`).join(''),
     names.join(';'),

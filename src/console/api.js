@@ -22,7 +22,12 @@ export function forget() {
 }
 
 const bucketPath = (bucket) => '/' + uriEncode(bucket);
-const objectPath = (bucket, key) => `${bucketPath(bucket)}/${key.split('/').map(uriEncode).join('/')}`;
+// One segment, slashes encoded: URL parsing would resolve a key's '.' and '..' segments (even
+// encoded ones) and address another object. A key of only one of them stays such a segment.
+function objectPath(bucket, key) {
+  if (key === '.' || key === '..') throw new ApiError(0, 'UnaddressableKey', `A browser cannot address the key "${key}": use an S3 client for it.`);
+  return `${bucketPath(bucket)}/${uriEncode(key)}`;
+}
 
 function url(path, query = {}) {
   const q = Object.entries(query).filter(([, v]) => v != null).map(([k, v]) => `${uriEncode(k)}=${uriEncode(String(v))}`);
