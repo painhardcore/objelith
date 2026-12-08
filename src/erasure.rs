@@ -769,10 +769,8 @@ impl Disks {
         Some(least.saturating_mul(p.data as u64))
     }
 
-    /// Copies blob `id` of `len` stored bytes into a pool that takes new blobs, and returns
-    /// its id there. The low bits stay, so sealed blobs, whose nonces use them, still open.
     pub fn move_blob(self: &Arc<Self>, id: u128, len: u64) -> io::Result<u128> {
-        let to = self.pool(self.new_id())?.id(id);
+        let to = self.new_id() & !crate::sse::NONCE_BITS | id & crate::sse::NONCE_BITS;
         if to >> 112 == id >> 112 {
             return Err(io::Error::other("no other pool takes new blobs"));
         }
@@ -1611,6 +1609,11 @@ mod tests {
         assert!((2..6).all(|d| shard_path(disks.local(d).unwrap(), new).exists()));
         disks.set_draining(vec![tag]);
         assert!((0..64).all(|_| disks.pool(disks.new_id()).unwrap().tag != tag));
+        let len = body.len() as u64;
+        let (a, b) = (disks.move_blob(old, len).unwrap(), disks.move_blob(old, len).unwrap());
+        assert!(a != b && a as u64 == old as u64 && b as u64 == old as u64, "{a:032x} {b:032x}");
+        disks.remove(a);
+        assert_eq!(ShardReader::new(disks.clone(), b, len).read_at(0, body.len()).unwrap(), body);
         drop(disks);
         let disks = Arc::new(Disks::open_set(vec![(paths("b", 4), None)], None).unwrap());
         assert_eq!(ShardReader::new(disks.clone(), old, body.len() as u64).read_at(0, 10).unwrap_err().kind(), ErrorKind::NotFound);

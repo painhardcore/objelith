@@ -193,13 +193,15 @@ impl Keys {
     }
 }
 
+pub const NONCE_BITS: u128 = u64::MAX as u128;
+
 #[derive(Clone)]
 pub struct DataKey(Aes256Gcm);
 
 impl DataKey {
     fn nonce(blob: u128, chunk: u64) -> Nonce<aes_gcm::aead::consts::U12> {
         let mut n = [0; 12];
-        n[..8].copy_from_slice(&(blob as u64).to_be_bytes());
+        n[..8].copy_from_slice(&((blob & NONCE_BITS) as u64).to_be_bytes());
         // A blob is at most 5 GiB, far below 2^32 chunks.
         n[8..].copy_from_slice(&(chunk as u32).to_be_bytes());
         n.into()
