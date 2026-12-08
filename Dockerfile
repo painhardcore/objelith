@@ -21,8 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /objelith /usr/local/bin/objelith
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV OBJELITH_LISTEN=0.0.0.0:9000 \
-    OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001 \
-    OBJELITH_ENDPOINT=http://127.0.0.1:9000
+    OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001
 # Runs as root, as Silo's and MinIO's images do, so any volume or host directory works as a
 # disk; `--user` runs it as another user whose disks are writable to it.
 VOLUME /data

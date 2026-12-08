@@ -24,7 +24,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     auth::{self, Credentials, PATH, STRICT},
-    s3::{iso8601, parse_iso8601, unix_ms, xml_tags, xml_unescape},
+    s3::{iso8601, parse_iso8601_ms, unix_ms, xml_tags, xml_unescape},
     tls,
 };
 
@@ -227,18 +227,10 @@ fn object_headers(src: &HeaderMap) -> HeaderMap {
         }
     }
     // An expired retention date cannot be set again; the copy is unlocked, as the original now is.
-    let expired = h.get("x-amz-object-lock-retain-until-date").and_then(|v| v.to_str().ok()).and_then(parse_iso8601).is_some_and(|t| t * 1000 <= unix_ms());
+    let expired = h.get("x-amz-object-lock-retain-until-date").and_then(|v| v.to_str().ok()).and_then(parse_iso8601_ms).is_some_and(|t| t <= unix_ms());
     if expired {
         h.remove("x-amz-object-lock-mode");
         h.remove("x-amz-object-lock-retain-until-date");
-    }
-    // objelith keeps whole seconds: round up, so that the copy is not unlocked before the original.
-    let until = h.get("x-amz-object-lock-retain-until-date").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    if let Some(until) = until
-        && let Some(t) = parse_iso8601(&until)
-        && until.split_once('.').is_some_and(|(_, frac)| frac.trim_end_matches('Z').bytes().any(|b| b != b'0'))
-    {
-        h.insert("x-amz-object-lock-retain-until-date", iso8601((t + 1) * 1000).parse().expect("ISO 8601 dates are valid header values"));
     }
     h
 }
@@ -317,13 +309,21 @@ impl Worker {
         if n < have.len() {
             return Err(format!("the target's {} versions differ from the source's oldest after the first {n}; not copied, as that would reorder its history", have.len()).into());
         }
+        for (a, b) in versions.iter().rev().zip(have.iter().rev()).filter(|(a, _)| !a.delete_marker) {
+            let (Some(va), Some(vb)) = (&a.version, &b.version) else { continue };
+            if !self.same_object(bucket, key, &a.etag, Some(va), Some(vb)).await? {
+                return Err(format!("version {va} differs from the target's copy {vb} in metadata or tags; not copied again, as that would reorder its history").into());
+            }
+        }
         Ok(n)
     }
 
     /// Whether the target's `key` is the source's: the same ETag, stored headers and tags. Only
     /// an object whose ETag matches costs requests to the source.
-    async fn same_object(&mut self, bucket: &str, key: &str, etag: &str) -> Res<bool> {
-        let dst = match self.dst.send(Method::HEAD, bucket, key, &[], HeaderMap::new(), empty()).await {
+    async fn same_object(&mut self, bucket: &str, key: &str, etag: &str, src_version: Option<&str>, dst_version: Option<&str>) -> Res<bool> {
+        let version = |v: Option<&str>| -> Vec<(&str, String)> { v.map(|v| ("versionId", v.to_owned())).into_iter().collect() };
+        let (src_q, dst_q) = (version(src_version), version(dst_version));
+        let dst = match self.dst.send(Method::HEAD, bucket, key, &dst_q, HeaderMap::new(), empty()).await {
             Ok(r) => r,
             Err(err) if status_of(err.as_ref()) == Some(StatusCode::NOT_FOUND) => return Ok(false),
             Err(err) => return Err(err),
@@ -331,7 +331,7 @@ impl Worker {
         if dst.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|v| v.trim_matches('"')) != Some(etag) {
             return Ok(false);
         }
-        let src = self.src.send(Method::HEAD, bucket, key, &[], HeaderMap::new(), empty()).await?;
+        let src = self.src.send(Method::HEAD, bucket, key, &src_q, HeaderMap::new(), empty()).await?;
         let kept = |h: &HeaderMap| {
             let tags = h.get("x-amz-tagging-count").and_then(|v| v.to_str().ok()).unwrap_or("0").to_owned();
             let mut kept: Vec<(String, Vec<u8>)> = object_headers(h).iter().map(|(k, v)| (k.to_string(), v.as_bytes().to_vec())).collect();
@@ -346,8 +346,11 @@ impl Worker {
             return Ok(true);
         }
         // Tagged: the same number of tags may still be other tags.
-        let tagging = [("tagging", String::new())];
-        let (src_tags, dst_tags) = (self.src.text(Method::GET, bucket, key, &tagging).await?, self.dst.text(Method::GET, bucket, key, &tagging).await?);
+        let tagging = |mut q: Vec<(&'static str, String)>| {
+            q.push(("tagging", String::new()));
+            q
+        };
+        let (src_tags, dst_tags) = (self.src.text(Method::GET, bucket, key, &tagging(src_q)).await?, self.dst.text(Method::GET, bucket, key, &tagging(dst_q)).await?);
         let set = |xml: &str| -> Res<Vec<(Option<String>, Option<String>)>> {
             let mut v = xml_tags(xml, "Tag").into_iter().map(|t| Ok((field(t, "Key")?, field(t, "Value")?))).collect::<Res<Vec<_>>>()?;
             v.sort();
@@ -359,7 +362,7 @@ impl Worker {
     async fn copy_version(&mut self, bucket: &str, e: &Entry, stats: &Stats) -> Res<()> {
         let key = e.key.as_str();
         // Unversioned buckets resume: an object the same in ETag, metadata and tags was copied before.
-        if e.version.is_none() && self.same_object(bucket, key, &e.etag).await? {
+        if e.version.is_none() && self.same_object(bucket, key, &e.etag, None, None).await? {
             stats.skipped.fetch_add(1, Relaxed);
             return Ok(());
         }

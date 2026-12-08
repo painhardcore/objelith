@@ -20,7 +20,9 @@ start_src() {
   up "$EP"
 }
 start_dst() {
-  OBJELITH_LISTEN=127.0.0.1:$DST_PORT OBJELITH_ACCESS_KEY=dstkey OBJELITH_SECRET_KEY=dstsecret123 "$BIN" "$WORK/dst" >> "$WORK/dst.log" 2>&1 & REMOTE=$!
+  OBJELITH_LISTEN=127.0.0.1:$DST_PORT OBJELITH_ACCESS_KEY=dstkey OBJELITH_SECRET_KEY=dstsecret123 \
+    OBJELITH_REMOTE_ENDPOINT_R1=$EP OBJELITH_REMOTE_ACCESS_KEY_R1=srckey OBJELITH_REMOTE_SECRET_KEY_R1=srcsecret123 \
+    "$BIN" "$WORK/dst" >> "$WORK/dst.log" 2>&1 & REMOTE=$!
   up "$DST"
 }
 arrived() { # key file
@@ -80,3 +82,12 @@ kill -9 "$SERVER"; wait "$SERVER" 2>/dev/null
 start_src; start_dst
 for i in $(seq 20); do arrived "later/$i" "$WORK/small"; done
 echo "ok: writes made while the remote was down arrived after a source crash and restart"
+
+dst -X PUT "$DST/dst?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null || fail "versioning on the remote"
+dst -X PUT "$DST/dst?replication" -d "${CONF/R1:dst/R1:bkt}" > /dev/null || fail "PUT replication back"
+src -T "$WORK/small" "$EP/bkt/both" > /dev/null || fail "PUT both"
+arrived both "$WORK/small"
+sleep 3
+versions() { "$@" | grep -o "<Key>both</Key>" | wc -l; }
+[ "$(versions src "$EP/bkt?versions&prefix=both")" = 1 ] && [ "$(versions dst "$DST/dst?versions&prefix=both")" = 1 ] || fail "replicas went back and forth between the buckets"
+echo "ok: with replication both ways, a replica is not replicated back"

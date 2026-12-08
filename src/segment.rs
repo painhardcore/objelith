@@ -80,6 +80,7 @@ pub struct Record {
 /// and an error.
 pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record) -> Result<(), E>) -> Result<(), E> {
     let mut file = File::open(path)?;
+    let end = file.metadata()?.len();
     file.seek(SeekFrom::Start(from))?;
     let mut r = BufReader::with_capacity(1 << 20, file);
     let mut offset = from;
@@ -95,11 +96,12 @@ pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record
         }
         let (crc, version, body_len, op_len) = (int(4, 8) as u32, int(8, 16), int(16, 20) as usize, int(20, 24) as usize);
         let (bucket_len, key_len) = (int(24, 26) as usize, int(26, 28) as usize);
-        let mut rest = vec![0; bucket_len + key_len + body_len + op_len];
-        match r.read_exact(&mut rest) {
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(()),
-            res => res?,
+        let rest_len = bucket_len + key_len + body_len + op_len;
+        if offset + HEADER + rest_len as u64 > end {
+            return torn(path, offset);
         }
+        let mut rest = vec![0; rest_len];
+        r.read_exact(&mut rest)?;
         let mut check = Crc32c::new();
         check.update(&h[8..]);
         check.update(&rest);
@@ -327,15 +329,19 @@ mod tests {
         let first = (0, "k1".into(), 0, b"hello".to_vec(), b"op1".to_vec());
         let second = (locs[1].offset, "key/2".into(), 7, vec![], vec![]);
         assert_eq!(seen(0), [first.clone(), second.clone()]);
-        assert_eq!(seen(locs[1].offset), [second], "scan resumes at a record boundary");
+        assert_eq!(seen(locs[1].offset), std::slice::from_ref(&second), "scan resumes at a record boundary");
 
         // A flipped byte in the last whole record makes it part of the torn tail.
         let file = segs.files.read().unwrap()[&locs[0].seg].clone();
         file.write_all_at(b"X", locs[1].offset + 9).unwrap();
-        assert_eq!(seen(0), [first]);
+        assert_eq!(seen(0), std::slice::from_ref(&first));
         // One in a record with a whole one after it is corruption: an error, not an end.
         file.write_all_at(&b, locs[1].offset).unwrap();
         file.write_all_at(b"X", 30).unwrap();
+        assert_eq!(scanned(0).unwrap_err().kind(), ErrorKind::InvalidData);
+        file.write_all_at(&a, 0).unwrap();
+        assert_eq!(seen(0), [first, second]);
+        file.write_all_at(&u32::MAX.to_le_bytes(), 16).unwrap();
         assert_eq!(scanned(0).unwrap_err().kind(), ErrorKind::InvalidData);
         fs::remove_dir_all(dir).unwrap();
     }

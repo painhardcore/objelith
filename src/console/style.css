@@ -209,6 +209,7 @@ progress { width: 100%; max-width: 40rem; height: 0.6rem; accent-color: var(--co
 .grid tbody tr:hover { background: var(--sunk); }
 .grid td.end .ghost { padding: 0.25rem 0.6rem; min-height: 2rem; }
 
+.view { display: contents; }
 .state { padding: 1.5rem; border: 1px dashed var(--line); border-radius: 4px; display: grid; gap: 0.5rem; justify-items: start; }
 .state-title { font-family: var(--display); font-size: 1.2rem; font-weight: 600; }
 .state.fault { border: 0; border-left: 3px solid var(--fault); background: var(--fault-wash); }

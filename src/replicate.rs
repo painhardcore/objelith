@@ -38,6 +38,14 @@ pub struct Rule {
     pub delete_markers: bool,
 }
 
+/// Marks the writes replication makes, so that a server replicating back does not send them
+/// on again; honored from callers allowed `s3:ReplicateObject`.
+pub const REPLICA: &str = "x-objelith-replica";
+
+fn replica_headers() -> HeaderMap {
+    HeaderMap::from_iter([(HeaderName::from_static(REPLICA), "true".parse().expect("a valid header value"))])
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Job {
     bucket: String,
@@ -209,7 +217,7 @@ impl Replica {
                 }
             }
             if versions.is_empty() {
-                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], HeaderMap::new(), import::empty()).await?;
+                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], replica_headers(), import::empty()).await?;
                 import::body_text(res).await?;
             }
             for id in versions {
@@ -231,7 +239,7 @@ impl Replica {
             return Ok(());
         }
         let data_key = self.state.keys.open(meta.sse.as_ref(), None).map_err(|e| e.message)?;
-        let mut headers = HeaderMap::new();
+        let mut headers = replica_headers();
         for (k, v) in &meta.headers {
             headers.insert(HeaderName::from_bytes(k.as_bytes())?, crate::s3::stored_header_value(k, v)?);
         }
@@ -278,7 +286,7 @@ impl Replica {
             done += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
         }
         done += "</CompleteMultipartUpload>";
-        let mut h = HeaderMap::new();
+        let mut h = replica_headers();
         h.insert(header::CONTENT_LENGTH, done.len().into());
         let res = self.conn.send(Method::POST, &job.dest, &job.key, &[("uploadId", id.to_owned())], h, import::full(done)).await?;
         // CompleteMultipartUpload can fail after a 200, in its body.

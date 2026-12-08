@@ -65,3 +65,10 @@ import
 history() { "$1" "$2/hist?versions" | grep -o "<ETag>[^<]*" | tr '\n' ' '; }
 [ "$(history dst "$DST")" = "$(history src "$SRC")" ] || fail "history after a failed import's rerun: $(history dst "$DST"), want $(history src "$SRC")"
 echo "ok: a key's newer versions wait for its older ones; the rerun gives the source's history"
+
+OLDEST=$(src "$SRC/ver?versions" | grep -o "<Version><Key>k</Key><VersionId>[^<]*" | tail -1 | sed 's/.*<VersionId>//')
+src -X PUT "$SRC/ver/k?tagging&versionId=$OLDEST" -d "<Tagging><TagSet><Tag><Key>k</Key><Value>late</Value></Tag></TagSet></Tagging>" > /dev/null || fail "tag an old version"
+OBJELITH_SOURCE_ACCESS_KEY=srckey OBJELITH_SOURCE_SECRET_KEY=srcsecret123 OBJELITH_ACCESS_KEY=dstkey OBJELITH_SECRET_KEY=dstsecret123 \
+  "$BIN" import "$SRC" "$DST" > "$WORK/import.log" 2>&1 && fail "a rerun took a version whose tags changed for copied"
+grep -q "version $OLDEST differs" "$WORK/import.log" || fail "the rerun did not name the changed version"
+echo "ok: a rerun reports a version whose tags changed"

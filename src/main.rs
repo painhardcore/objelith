@@ -41,6 +41,22 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be set"))
 }
 
+const USAGE: &str = "usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command>";
+
+fn raise_open_files_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit and setrlimit only read and write the struct passed in.
+    let raised = unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && {
+            lim.rlim_cur = lim.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim) == 0
+        }
+    };
+    if !raised {
+        eprintln!("objelith: warning: cannot raise the open files limit: {}", std::io::Error::last_os_error());
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -59,11 +75,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             return Ok(());
         }
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
         _ => {}
     }
     if args.len() < 2 {
-        return Err("usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command>".into());
+        return Err(USAGE.into());
     }
+    raise_open_files_limit();
     let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
     let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };

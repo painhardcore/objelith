@@ -131,7 +131,7 @@ async fn deliver(st: &State, source: &str, config: &Logging, batch: Batch) -> Re
     let key = key_name(config, &account, source, if config.partitioned == Some(true) { batch.first } else { now }, now, &unique);
     let h = HeaderMap::from_iter([(header::CONTENT_TYPE, header::HeaderValue::from_static("text/plain"))]);
     let body = Full::new(Bytes::from(batch.lines)).map_err(|never| match never {}).boxed_unsync();
-    let origin = Origin { request_id: String::new(), ip: None, principal: policy::LOG_DELIVERY.to_owned() };
+    let origin = Origin { request_id: String::new(), ip: None, principal: policy::LOG_DELIVERY.to_owned(), replica: false };
     crate::s3::put_object(st, config.target.clone(), key, &h, auth::Payload::new(body, auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", &origin).await.map(drop)
 }
 

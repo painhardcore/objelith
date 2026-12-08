@@ -145,6 +145,8 @@ pub struct Origin {
     pub ip: Option<IpAddr>,
     /// A user id; empty for anonymous requests.
     pub principal: String,
+    #[serde(skip)]
+    pub replica: bool,
 }
 
 pub struct Event<'a> {
@@ -505,6 +507,9 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         }
         let (mut sent, mut failed, mut park) = (None, false, None);
         for (n, body) in batch {
+            if !store.leads() {
+                break;
+            }
             match sink.send(body).await {
                 Ok(()) => sent = Some(n),
                 Err(e) if strikes.fail(n, &e) => {
@@ -614,7 +619,7 @@ mod tests {
     #[test]
     fn record_keys_decode() {
         let rules = [Rule { id: "r".into(), arn: "a".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: String::new(), suffix: String::new() }];
-        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into() };
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), replica: false };
         let ev = Event { name: "s3:ObjectCreated:Put", key: "dir/a b+c", created: None, version_id: None, seq: 1 };
         assert_eq!(record_key(&records(&rules, "bkt", "o", &origin, &ev, 0)[0].1).as_deref(), Some("bkt/dir/a b+c"));
         assert_eq!(record_key(b"not json"), None);
@@ -631,7 +636,7 @@ mod tests {
         assert!(parse(&xml.replace("::1:", "::2:"), &targets, || "gen".to_owned()).is_err());
         assert!(parse(&xml.replace("Created:*", "Created:Nope"), &targets, || "gen".to_owned()).is_err());
 
-        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into() };
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), replica: false };
         let ev = |name, key| Event { name, key, created: Some((5, "e")), version_id: None, seq: 1 };
         assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectRemoved:Delete", "img/a"), 0).is_empty());
         assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectCreated:Put", "doc/a"), 0).is_empty());

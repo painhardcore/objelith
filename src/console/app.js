@@ -81,7 +81,7 @@ function explain(e) {
     InvalidAccessKeyId: 'This server has no such access key. Check it.',
     RequestTimeTooSkewed: "This computer's clock is more than 15 minutes off the server's. Set it right and try again.",
     QuotaExceeded: 'The bucket is at its quota. Raise the quota or delete objects.',
-    BucketNotEmpty: 'Delete every object in the bucket first, earlier versions included.',
+    BucketNotEmpty: 'Delete every object in the bucket first. In a versioned bucket, deleting an object here leaves its earlier versions and a delete marker: remove those with an S3 client, as with aws s3api list-object-versions, then delete-object with each --version-id.',
   };
   return { title: e.message, detail: hints[e.code] ?? `The server answered ${e.status ? e.status + ' ' : ''}${e.code}.` };
 }
@@ -504,16 +504,18 @@ async function buckets(main) {
   h('p', { id: 'bucket-rule', class: 'quiet' }, '3 to 63 lowercase letters, digits, dots and hyphens.'));
 
   main.replaceChildren(head('Buckets', root ? null : 'Usage and quotas show for the root user only.'), form);
+  const open = h('input', { name: 'open', required: true, spellcheck: 'false' });
+  const opener = h('form', { class: 'inline-form', onsubmit: (e) => {
+    e.preventDefault();
+    location.hash = `#/browse/${encodeURIComponent(open.value)}/`;
+  } }, h('label', {}, 'Bucket', open), h('button', { type: 'submit' }, 'Open bucket'));
   if (!list) {
-    const open = h('input', { name: 'open', required: true, spellcheck: 'false' });
     return main.append(h('div', { class: 'state' },
       h('p', { class: 'state-title' }, 'These keys may not list buckets'),
       h('p', {}, 'Their policies may still allow some buckets. Open one by name.'),
-      h('form', { class: 'inline-form', onsubmit: (e) => {
-        e.preventDefault();
-        location.hash = `#/browse/${encodeURIComponent(open.value)}/`;
-      } }, h('label', {}, 'Bucket', open), h('button', { type: 'submit' }, 'Open bucket'))));
+      opener));
   }
+  if (!root) main.append(h('div', { class: 'state' }, h('p', {}, 'A bucket shared with these keys is not listed here. Open it by name.'), opener));
   if (!list.length) return main.append(empty('No buckets yet', 'Create one above, then open it to upload objects.'));
   main.append(h('table', { class: 'grid' },
     h('thead', {}, h('tr', {},
@@ -536,18 +538,21 @@ async function buckets(main) {
 const UNITS = [['MiB', 2 ** 20], ['GiB', 2 ** 30], ['TiB', 2 ** 40]];
 
 function quotaEditor(bucket, u) {
-  const amount = h('input', { type: 'number', min: '0', step: 'any', required: true, 'aria-label': 'Quota', value: u.quota ? String(+(u.quota / 2 ** 30).toFixed(3)) : '' });
+  const hasQuota = u.quota != null;
+  const amount = h('input', { type: 'number', min: '0', step: 'any', required: true, 'aria-label': 'Quota', value: hasQuota ? String(+(u.quota / 2 ** 30).toFixed(3)) : '' });
+  const shownGiB = amount.value;
   const unit = h('select', { 'aria-label': 'Unit' }, UNITS.map(([n, v]) => h('option', { value: v, selected: n === 'GiB' }, n)));
   const save = (quota, button, done) => act(button, () => client.admin('PUT', `buckets/${encodeURIComponent(bucket)}/quota`, { quota }), done).then((ok) => ok && route());
-  const used = u.quota ? Math.min(u.bytes / u.quota, 1) : 0;
-  const meter = u.quota && h('div', { class: `meter small${used > 0.9 ? ' hot' : ''}`, role: 'img', 'aria-label': `${Math.round(used * 100)}% of the quota used` }, h('span'));
+  const used = u.quota ? Math.min(u.bytes / u.quota, 1) : 1;
+  const meter = hasQuota && h('div', { class: `meter small${used > 0.9 ? ' hot' : ''}`, role: 'img', 'aria-label': `${Math.round(used * 100)}% of the quota used` }, h('span'));
   if (meter) meter.firstChild.style.width = `${(used * 100).toFixed(1)}%`;
   const form = h('form', { class: 'quota-form', onsubmit: (e) => {
     e.preventDefault();
-    save(Math.round(Number(amount.value) * Number(unit.value)), form.querySelector('[type=submit]'), `Quota of ${bucket} set.`);
+    const unchanged = hasQuota && amount.value === shownGiB && Number(unit.value) === 2 ** 30;
+    save(unchanged ? u.quota : Math.round(Number(amount.value) * Number(unit.value)), form.querySelector('[type=submit]'), `Quota of ${bucket} set.`);
   } }, amount, unit, h('button', { type: 'submit' }, 'Set quota'),
-  u.quota && h('button', { type: 'button', class: 'ghost', onclick: (e) => save(null, e.currentTarget, `Quota of ${bucket} cleared.`) }, 'Clear quota'));
-  return h('details', { class: 'quota' }, h('summary', {}, u.quota ? `${bytes(u.quota)}` : 'None', meter), form);
+  hasQuota && h('button', { type: 'button', class: 'ghost', onclick: (e) => save(null, e.currentTarget, `Quota of ${bucket} cleared.`) }, 'Clear quota'));
+  return h('details', { class: 'quota' }, h('summary', {}, hasQuota ? `${bytes(u.quota)}` : 'None', meter), form);
 }
 
 async function browse(main, [bucket, prefix = '']) {
@@ -618,6 +623,7 @@ async function browse(main, [bucket, prefix = '']) {
     panel.replaceChildren(h('p', { class: 'quiet' }, 'Reading metadata…'));
     try {
       const headers = await client.head(bucket, o.key);
+      if (panel.dataset.key !== o.key) return;
       const close = h('button', { type: 'button', class: 'ghost', onclick: () => (panel.hidden = true) }, 'Close');
       panel.replaceChildren(
         h('div', { class: 'section-head' }, h('h2', { class: 'mono' }, o.key.split('/').at(-1)), close),
@@ -629,7 +635,7 @@ async function browse(main, [bucket, prefix = '']) {
       );
       close.focus();
     } catch (e) {
-      panel.replaceChildren(failure(e, () => details(o)));
+      if (panel.dataset.key === o.key) panel.replaceChildren(failure(e, () => details(o)));
     }
   };
 
@@ -641,11 +647,21 @@ async function browse(main, [bucket, prefix = '']) {
       const item = h('li', {}, h('span', { class: 'mono' }, file.name), bar, note);
       uploads.append(item);
       try {
-        await client.upload(bucket, key, file, (sent, total) => {
+        const send = (replace) => client.upload(bucket, key, file, (sent, total) => {
           bar.max = total || 1;
           bar.value = sent;
           note.textContent = `${bytes(sent)} of ${bytes(total)}`;
-        });
+        }, replace);
+        try {
+          await send(false);
+        } catch (e) {
+          if (!(e instanceof ApiError && e.code === 'PreconditionFailed')) throw e;
+          if (!(await confirmAction(`${key} exists. Replace it? Without versioning, its contents are lost.`, 'Replace'))) {
+            note.textContent = 'Not uploaded: the object exists';
+            continue;
+          }
+          await send(true);
+        }
         bar.value = bar.max;
         note.textContent = 'Uploaded';
         item.classList.add('done');
@@ -683,7 +699,7 @@ async function browse(main, [bucket, prefix = '']) {
     e.preventDefault();
     drop.classList.remove('dropping');
     // Files only; dropped folders are skipped. Walk webkitGetAsEntry() to upload trees.
-    const files = [...e.dataTransfer.files].filter((f) => f.type || f.size);
+    const files = [...e.dataTransfer.items].filter((i) => i.kind === 'file' && (i.webkitGetAsEntry?.()?.isFile ?? true)).map((i) => i.getAsFile());
     if (files.length) upload(files);
   });
 
@@ -723,7 +739,7 @@ async function access(main) {
   const addUser = h('form', { class: 'stack', onsubmit: async (e) => {
     e.preventDefault();
     const f = new FormData(addUser);
-    const body = { access_key: f.get('access'), secret_key: f.get('secret'), policies: picked(addUser) };
+    const body = { access_key: f.get('access'), secret_key: f.get('secret'), policies: picked(addUser), create: true };
     if (f.get('email')) body.email = f.get('email');
     if (!(await act(addUser.querySelector('[type=submit]'), () => client.admin('PUT', `users/${encodeURIComponent(f.get('id'))}`, body), `Added user ${f.get('id')}.`))) return;
     // The secret is shown this once, so it stays until the admin is done with it.
@@ -802,13 +818,13 @@ async function route() {
     if (a.dataset.page === (page === 'browse' ? 'buckets' : page)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   }
-  const main = $('#main');
-  main.replaceChildren(h('p', { class: 'quiet loading' }, 'Loading…'));
+  const view = h('div', { class: 'view' }, h('p', { class: 'quiet loading' }, 'Loading…'));
+  $('#main').replaceChildren(view);
   document.title = `objelith: ${page === 'browse' ? decodeURIComponent(args[0] ?? '') : page[0].toUpperCase() + page.slice(1)}`;
   try {
-    await PAGES[page](main, args.map(decodeURIComponent));
+    await PAGES[page](view, args.map(decodeURIComponent));
   } catch (e) {
-    main.replaceChildren(failure(e, () => route()));
+    view.replaceChildren(failure(e, () => route()));
   }
 }
 

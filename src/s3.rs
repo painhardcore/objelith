@@ -259,19 +259,36 @@ pub(crate) fn iso8601(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
 }
 
-pub(crate) fn parse_iso8601(s: &str) -> Option<i64> {
-    let s = s.trim().trim_end_matches('Z');
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
-    let (y, m, dd) = (d.next()??, d.next()??, d.next()??);
-    let time = time.split(['.', '+']).next()?;
-    let mut t = time.splitn(3, ':').map(|p| p.parse::<i64>().ok());
-    let (hh, mm, ss) = (t.next()??, t.next()??, t.next()??);
-    Some(days_from_civil(y, m, dd) * 86_400 + hh * 3600 + mm * 60 + ss)
+pub(crate) fn parse_iso8601_ms(s: &str) -> Option<i64> {
+    let num = |s: &str, len: usize, max: i64| (s.len() == len && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok()).flatten().filter(|n| *n <= max);
+    let (date, time) = s.trim().split_once('T')?;
+    let (time, zone) = time.split_at(time.find(['Z', 'z', '+', '-']).unwrap_or(time.len()));
+    let offset = match zone {
+        "" | "Z" | "z" => 0,
+        _ => {
+            let hm = zone[1..].replacen(':', "", 1);
+            let minutes = num(hm.get(..2)?, 2, 23)? * 60 + num(hm.get(2..)?, 2, 59)?;
+            if zone.starts_with('-') { -minutes } else { minutes }
+        }
+    };
+    let (hms, frac) = time.split_once('.').unwrap_or((time, "0"));
+    if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms = format!("{frac:0<3}")[..3].parse::<i64>().ok()?;
+    let mut d = date.splitn(3, '-');
+    let (y, m, dd) = (num(d.next()?, 4, 9999)?, num(d.next()?, 2, 12)?, num(d.next()?, 2, 31)?);
+    let mut t = hms.splitn(3, ':');
+    let (hh, mm, ss) = (num(t.next()?, 2, 23)?, num(t.next()?, 2, 59)?, num(t.next()?, 2, 59)?);
+    let days = days_from_civil(y, m, dd);
+    if civil_from_days(days) != (y, m, dd) {
+        return None;
+    }
+    Some(((days * 86_400 + hh * 3600 + mm * 60 + ss - offset * 60) * 1000) + ms)
 }
 
 fn parse_time(s: &str) -> Option<i64> {
-    httpdate::parse_http_date(s).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).or_else(|| parse_iso8601(s))
+    httpdate::parse_http_date(s).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).or_else(|| parse_iso8601_ms(s).map(|ms| ms.div_euclid(1000)))
 }
 
 pub(crate) fn http_date(ms: i64) -> String {
@@ -855,7 +872,7 @@ async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<R
 async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
-    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned() };
+    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), replica: false };
     let (method, uri, h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
@@ -873,7 +890,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     };
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
     proved(who);
-    let origin = origin(who);
+    let mut origin = origin(who);
     let mut payload = Payload::new(body, mode, &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
@@ -915,19 +932,9 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         // Only owners may make requests objelith has no action name for; the handlers refuse most.
         let a = action(&method, !key.is_empty(), &q).unwrap_or("s3:Unknown");
         meta = authorize(st, &request(a, &bucket, &key), &bucket, &key, &q).await?;
-        let identity = who.and_then(|u| users.identity(u));
-        for a in side_actions(&method, !key.is_empty(), &q, &h) {
-            // A new object has no ACL yet: its writer will own it, which lets a user of its own
-            // account set one, but not an IAM user or an anonymous caller.
-            let allowed = match verdict(meta.as_ref(), &request(a, &bucket, &key), identity.as_deref(), &users) {
-                Verdict::Allow => true,
-                Verdict::ObjectAcl(_) => who.is_some() && identity.is_none(),
-                Verdict::Deny => false,
-            };
-            if !allowed {
-                return Err(S3Error::access_denied());
-            }
-        }
+        authorize_side_actions(meta.as_ref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
+        origin.replica = h.contains_key(replicate::REPLICA)
+            && matches!(verdict(meta.as_ref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow);
         if method == Method::PUT && h.contains_key("x-amz-copy-source") {
             if anonymous {
                 return Err(S3Error::access_denied());
@@ -1195,7 +1202,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             let field = |name| xml_tags(&body, name).first().map(|v| v.trim().to_owned());
             let change = if q.has("retention") {
                 let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
-                let until = field("RetainUntilDate").and_then(|d| parse_iso8601(&d)).ok_or_else(S3Error::malformed_xml)? * 1000;
+                let until = field("RetainUntilDate").and_then(|d| parse_iso8601_ms(&d)).ok_or_else(S3Error::malformed_xml)?;
                 VersionChange::Retention { retention: Retention { mode, until }, bypass: bypass_governance(&h), now: unix_ms() }
             } else {
                 match field("Status").as_deref() {
@@ -1793,6 +1800,23 @@ fn side_actions(method: &Method, object: bool, q: &Query, h: &HeaderMap) -> Vec<
     out
 }
 
+fn authorize_side_actions(meta: Option<&BucketMeta>, mut r: policy::Request, actions: Vec<&'static str>, users: &auth::Users) -> Result<(), S3Error> {
+    let identity = r.user.and_then(|u| users.identity(u));
+    let account_owner = r.user.is_some() && identity.is_none();
+    for a in actions {
+        r.action = a;
+        let allowed = match verdict(meta, &r, identity.as_deref(), users) {
+            Verdict::Allow => true,
+            Verdict::ObjectAcl(_) => account_owner,
+            Verdict::Deny => false,
+        };
+        if !allowed {
+            return Err(S3Error::access_denied());
+        }
+    }
+    Ok(())
+}
+
 fn bypass_governance(h: &HeaderMap) -> bool {
     h.get("x-amz-bypass-governance-retention").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
 }
@@ -1810,7 +1834,7 @@ fn lock_headers(h: &HeaderMap) -> Result<(Option<Retention>, bool), S3Error> {
         (None, None) => None,
         (Some(mode), Some(until)) => Some(Retention {
             mode: parse_lock_mode(mode).ok_or_else(|| S3Error::invalid_argument("Unknown wormMode directive."))?,
-            until: parse_iso8601(until).ok_or_else(|| S3Error::invalid_argument("Invalid retain-until date"))? * 1000,
+            until: parse_iso8601_ms(until).ok_or_else(|| S3Error::invalid_argument("Invalid retain-until date"))?,
         }),
         _ => return Err(S3Error::invalid_argument("x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied")),
     };
@@ -2193,7 +2217,18 @@ async fn spill(
         let mut packer = matches!(enc, Encoding::Compressed).then(Compressor::default);
         let (mut len, mut stored) = (0, 0);
         let mut block = Vec::with_capacity(erasure::BLOCK);
+        async fn write_each_whole_block_once(pipe: &mut Pipeline, block: &mut Vec<u8>) -> io::Result<()> {
+            let whole = block.len() / erasure::BLOCK * erasure::BLOCK;
+            for b in block[..whole].chunks(erasure::BLOCK) {
+                pipe.write(b.to_vec()).await?;
+            }
+            block.drain(..whole);
+            Ok(())
+        }
         async fn flush(pipe: &mut Pipeline, block: &mut Vec<u8>, all: bool) -> io::Result<()> {
+            if block.len() >= 2 * erasure::BLOCK {
+                write_each_whole_block_once(pipe, block).await?;
+            }
             while block.len() >= erasure::BLOCK || (all && !block.is_empty()) {
                 // Not reused: uploads to remote disks may still hold slices of the last block.
                 let mut next = Vec::with_capacity(erasure::BLOCK);
@@ -2403,6 +2438,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     }
     let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
     let meta = authorize(st, &r, &bucket, &key, &Query(Vec::new())).await?;
+    authorize_side_actions(meta.as_ref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
     }
@@ -2566,6 +2602,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         Some(_) => return Err(S3Error::invalid_argument("Unknown metadata directive.")),
     };
     let want_sse = sse::for_write(h)?;
+    let (retention, legal_hold) = lock_headers(h)?;
     let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
     if (&src_bucket, &src_key) == (&bucket, &key) && src_version.is_none() && !replace && want_sse.is_none() {
         return Err(S3Error::new(
@@ -2591,7 +2628,18 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         Some(b"REPLACE") => header_tags(h)?,
         Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
     };
-    let meta = ObjectMeta { size: src.size, etag: src.etag.clone(), checksum: src.checksum.clone(), tags, sse: sse.clone(), acl: header_acl(st, &bucket, h)?, ..ObjectMeta::new(seq, headers) };
+    let meta = ObjectMeta {
+        size: src.size,
+        etag: src.etag.clone(),
+        checksum: src.checksum.clone(),
+        part_checksums: src.part_checksums.clone(),
+        tags,
+        retention,
+        legal_hold,
+        sse: sse.clone(),
+        acl: header_acl(st, &bucket, h)?,
+        ..ObjectMeta::new(seq, headers)
+    };
     let mtime = meta.mtime;
     let (old, version_id) = match body {
         Some(body) => {
@@ -2899,7 +2947,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let n = part_number(q)?;
     let up = upload_known(st, &id, &bucket, &key).await?; // fail before receiving the body
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, None, declared_len(h))?;
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, Some(&key), declared_len(h))?;
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
     }
@@ -3033,20 +3081,20 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
         x += "</Checksum>";
     }
     if has("ObjectParts") && meta.etag.contains('-') {
-        let blobs = meta.blobs();
-        let page: Vec<usize> = (marker..blobs.len()).take(max).collect();
+        let parts = meta.part_lens();
+        let page: Vec<usize> = (marker..parts.len()).take(max).collect();
         x += "<ObjectParts>";
-        tag(&mut x, "PartsCount", &blobs.len().to_string());
+        tag(&mut x, "PartsCount", &parts.len().to_string());
         tag(&mut x, "PartNumberMarker", &marker.to_string());
         if let Some(last) = page.last() {
             tag(&mut x, "NextPartNumberMarker", &(last + 1).to_string());
         }
         tag(&mut x, "MaxParts", &max.to_string());
-        tag(&mut x, "IsTruncated", if page.last().is_some_and(|l| l + 1 < blobs.len()) { "true" } else { "false" });
+        tag(&mut x, "IsTruncated", if page.last().is_some_and(|l| l + 1 < parts.len()) { "true" } else { "false" });
         for i in page {
             x += "<Part>";
             tag(&mut x, "PartNumber", &(i + 1).to_string());
-            tag(&mut x, "Size", &blobs[i].len.to_string());
+            tag(&mut x, "Size", &parts[i].to_string());
             if let (Some(c), Some(v)) = (&meta.checksum, meta.part_checksums.get(i)) {
                 tag(&mut x, &c.algo.xml_tag(), &Checksum { value: v.clone(), parts: None, ..c.clone() }.encoded());
             }
@@ -3097,7 +3145,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
             (a, b + 1)
         }
     };
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, None, end - start)?;
+    check_quota(st, &bucket, &st.store.bucket(&bucket)?, Some(&key), end - start)?;
     let algo = up.checksum.map(|(a, _)| a);
     let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, checksum) = match body {
@@ -3267,6 +3315,19 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso8601_times_keep_their_instant() {
+        let t = parse_iso8601_ms("2030-01-02T03:04:05Z").unwrap();
+        assert_eq!(iso8601(t), "2030-01-02T03:04:05.000Z");
+        assert_eq!(parse_iso8601_ms("2030-01-02T03:04:05.678Z"), Some(t + 678));
+        assert_eq!(parse_iso8601_ms("2030-01-02T03:04:05.6789"), Some(t + 678));
+        assert_eq!(parse_iso8601_ms("2030-01-02T05:04:05+02:00"), Some(t));
+        assert_eq!(parse_iso8601_ms("2030-01-01T22:04:05-0500"), Some(t));
+        for bad in ["2030-13-02T03:04:05Z", "2030-02-30T03:04:05Z", "2030-01-02T24:04:05Z", "2030-01-02T03:04:05.Z", "2030-01-02T03:04:05+2:00", "2030-1-02T03:04:05Z", "2030-01-02"] {
+            assert_eq!(parse_iso8601_ms(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn disk_blocks_read_counts_disk_reads_only() {

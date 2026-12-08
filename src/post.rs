@@ -12,7 +12,7 @@ use serde_json::Value;
 use sha1::Sha1;
 
 use crate::auth::{self, User, Users};
-use crate::s3::{S3Error, parse_iso8601};
+use crate::s3::{S3Error, parse_iso8601_ms};
 
 // The file is buffered whole (after authorization); stream it if large browser
 // uploads matter.
@@ -142,7 +142,7 @@ pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> R
 
     let doc: Value = B64.decode(policy).ok().and_then(|d| serde_json::from_slice(&d).ok()).ok_or_else(|| invalid_policy("cannot decode the policy document"))?;
     let expiration = doc.get("expiration").and_then(Value::as_str).ok_or_else(|| invalid_policy("missing or malformed expiration"))?;
-    if parse_iso8601(expiration).ok_or_else(|| invalid_policy("invalid expiration"))? < now {
+    if parse_iso8601_ms(expiration).ok_or_else(|| invalid_policy("invalid expiration"))? < now * 1000 {
         return Err(policy_denied("Policy expired.".into()));
     }
     let conditions = doc.get("conditions").and_then(Value::as_array).ok_or_else(|| invalid_policy("missing conditions"))?;

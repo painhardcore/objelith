@@ -111,6 +111,10 @@ export class Client {
     return [...(await this.request('HEAD', objectPath(bucket, key))).headers];
   }
 
+  exists(bucket, key) {
+    return this.head(bucket, key).then(() => true, (e) => (e.status === 404 ? false : Promise.reject(e)));
+  }
+
   deleteObject(bucket, key) {
     return this.request('DELETE', objectPath(bucket, key));
   }
@@ -126,9 +130,13 @@ export class Client {
    * Uploads a file, reporting progress as (sent, total) bytes: with one PUT, or in parts of
    * 64 MiB when larger, so that no request is huge and no single-PUT size limit applies.
    */
-  async upload(bucket, key, file, onProgress) {
+  async upload(bucket, key, file, onProgress, replace = false) {
     const path = objectPath(bucket, key);
-    if (file.size <= PART) return this.put(url(path), file, file.type, (sent) => onProgress(sent, file.size));
+    const condition = replace ? {} : { 'if-none-match': '*' };
+    if (file.size <= PART) return this.put(url(path), file, file.type, (sent) => onProgress(sent, file.size), condition);
+    if (!replace && (await this.exists(bucket, key))) {
+      throw new ApiError(412, 'PreconditionFailed', `${key} exists`);
+    }
     const headers = file.type ? { 'content-type': file.type } : {};
     const id = text(xml(await (await this.request('POST', path, { query: { uploads: '' }, headers })).text()), 'UploadId');
     try {
@@ -137,7 +145,7 @@ export class Client {
         const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(start, start + PART), null, (sent) => onProgress(start + sent, file.size));
         parts.push(`<Part><PartNumber>${n}</PartNumber><ETag>${etag}</ETag></Part>`);
       }
-      await this.request('POST', path, { query: { uploadId: id }, body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>` });
+      await this.request('POST', path, { query: { uploadId: id }, headers: condition, body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>` });
     } catch (e) {
       // The upload's own failure is the one to report; a failed abort leaves parts that the
       // bucket's lifecycle rules or a later abort clean up.
@@ -146,14 +154,15 @@ export class Client {
     }
   }
 
-  /** One PUT of `body` to the URL `u`, reporting the bytes sent; resolves to the ETag. */
-  async put(u, body, type, onProgress) {
+  /** One PUT of `body` to the URL `u` with `extra` headers, reporting the bytes sent; resolves to the ETag. */
+  async put(u, body, type, onProgress, extra = {}) {
     const headers = await sign({ method: 'PUT', url: u, payloadHash: UNSIGNED, credentials: this.credentials, region: this.credentials.region });
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('PUT', u);
       for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
       if (type) xhr.setRequestHeader('content-type', type);
+      for (const [k, v] of Object.entries(extra)) xhr.setRequestHeader(k, v);
       xhr.upload.onprogress = (e) => onProgress(e.loaded);
       xhr.onload = async () => (xhr.status < 300 ? resolve(xhr.getResponseHeader('etag')) : reject(await failure(xhr.status, xhr.statusText, xhr.responseText)));
       xhr.onerror = () => reject(new ApiError(0, 'NetworkError', 'The upload was cut off before the server answered.'));

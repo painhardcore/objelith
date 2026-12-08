@@ -107,6 +107,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             hard.term
         )));
     }
+    let kept: VecDeque<(u64, usize)> = entries.iter().filter(|e| e.index <= applied).map(|e| (e.index, e.data.len())).collect();
     let entries: Vec<Entry> = entries.into_iter().filter(|e| e.index > applied).collect();
     if entries.first().is_some_and(|e| e.index != applied + 1) {
         return Err(io::Error::other(format!("{}: the Raft log starts after entry {}, the last this node applied", dir.display(), applied + 1)));
@@ -134,7 +135,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             std::thread::sleep(TICK);
         }
     })?;
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept: VecDeque::new(), keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
@@ -229,7 +230,13 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
     let stopped = || io::Error::other("the Raft driver stopped");
     if path == "/_node/v1/snapshot" {
         let dir = node.local.first().expect("a node has a local disk").join("raft");
+        static RECEIVED: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(false);
+        let Ok(mut received) = RECEIVED.try_lock() else { return Ok(reply(StatusCode::SERVICE_UNAVAILABLE, "already receiving a snapshot")) };
+        if *received {
+            return Ok(reply(StatusCode::SERVICE_UNAVAILABLE, "restarting to install a received snapshot"));
+        }
         receive_snapshot(&dir, req.into_body()).await?;
+        *received = true;
         eprintln!("objelith: received a metadata snapshot; restarting to install it");
         // Restart in place once the leader has the answer: the same program and arguments.
         tokio::spawn(async {

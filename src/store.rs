@@ -799,6 +799,10 @@ fn older_in(versions: &impl ReadableTable<(&'static str, &'static str, u64), &'s
     Ok(out)
 }
 
+fn newest_older(versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str) -> Result<Option<ObjectMeta>, S3Error> {
+    versions.range((bucket, key, 0)..=(bucket, key, u64::MAX))?.next().transpose()?.map(|(_, g)| decode(g.value())).transpose()
+}
+
 fn find_version(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>, versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str, v: VersionRef) -> Result<Option<ObjectMeta>, S3Error> {
     if let Some(l) = latest_in(objs, bucket, key)?
         && l.is(v)
@@ -1129,8 +1133,15 @@ impl Store {
             eprintln!("objelith: checked {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
         }
         if let Some(shards) = shards {
-            let (n, bytes) = self.disks.remove_orphans(shards, &blobs.iter().map(|b| b.id).collect());
-            eprintln!("objelith: removed {n} orphaned shards, {bytes} bytes");
+            let referenced: std::collections::HashSet<u128> = blobs.iter().map(|b| b.id).collect();
+            if self.grace.is_zero() {
+                let (n, bytes) = self.disks.remove_orphans(shards, &referenced);
+                eprintln!("objelith: removed {n} orphaned shards, {bytes} bytes");
+            } else {
+                let orphans: std::collections::HashSet<u128> = shards.into_iter().map(|(_, id, _)| id).filter(|id| !referenced.contains(id)).collect();
+                orphans.iter().for_each(|&id| self.remove_after_grace(id));
+                eprintln!("objelith: removing {} orphaned blobs once their grace is over", orphans.len());
+            }
         }
     }
 
@@ -1411,7 +1422,7 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_upload(&self, id: &str, bucket: &str, key: &str, parts: Vec<ChosenPart>, want_checksum: Option<String>, expect: Expect, notice: Option<Notice>) -> Result<Completed, S3Error> {
-        let op = Op::CompleteUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want_checksum, proposed_seq: self.next_seq(), expect };
+        let op = Op::CompleteUploadAt { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want_checksum, proposed_seq: self.next_seq(), expect, mtime: unix_ms() };
         let Outcome::Completed(done) = self.run(notified(op, notice), None).await? else { unreachable!("completions report completion") };
         Ok(done)
     }
@@ -1581,9 +1592,13 @@ impl Store {
             if self.grace.is_zero() {
                 self.disks.remove(b.id);
             } else {
-                self.doomed.send((Instant::now() + self.grace, b.id)).expect("the remover thread runs while the store does");
+                self.remove_after_grace(b.id);
             }
         }
+    }
+
+    fn remove_after_grace(&self, id: u128) {
+        self.doomed.send((Instant::now() + self.grace, id)).expect("the remover thread runs while the store does");
     }
 
     /// Names, creation times and owners.
@@ -1632,20 +1647,17 @@ impl Store {
                 return Ok((meta, None, b));
             }
             // Every disk has the body; the first intact copy wins.
-            let mut failure = None;
+            let (mut failure, mut missing_maybe_compacted) = (None, false);
             for (d, r) in self.replicas.iter().enumerate() {
                 let Some(r) = r.as_ref().filter(|_| self.disks.meta_current(d)) else { continue };
                 match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
                     Ok(body) => return Ok((meta, Some(body), b)),
-                    Err(e) if e.kind() == ErrorKind::NotFound => {
-                        failure = None;
-                        break;
-                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => missing_maybe_compacted = true,
                     Err(e) => failure = Some(e.into()),
                 }
             }
             // A corrupt or unreadable copy is skipped, not repaired.
-            if let Some(e) = failure {
+            if let (false, Some(e)) = (missing_maybe_compacted, failure) {
                 return Err(e);
             }
         }
@@ -1977,13 +1989,16 @@ enum Op {
     /// A `Put` of a version without encryption, from a node that took the request without
     /// catching up first: refused, for a retry, if the bucket encrypts by default.
     PutEncryptionChecked { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
-    /// `op`, a `Put`, `PutEncryptionChecked`, `Delete` or `CompleteUpload`, with the event
+    /// `op`, a `Put`, `PutEncryptionChecked`, `Delete` or `CompleteUploadAt`, with the event
     /// records and replication jobs it makes queued in the same transaction.
     Notified { op: Box<Op>, notice: Notice },
+    NotifiedWithoutReplication { op: Box<Op>, notice: Notice },
+    CompleteUploadAt { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want_checksum: Option<String>, proposed_seq: u64, expect: Expect, mtime: i64 },
 }
 
 fn notified(op: Op, notice: Option<Notice>) -> Op {
     match notice {
+        Some(notice) if notice.origin.replica => Op::NotifiedWithoutReplication { op: Box::new(op), notice },
         Some(notice) => Op::Notified { op: Box::new(op), notice },
         None => op,
     }
@@ -2081,7 +2096,10 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::CreateUploadBy { id, upload, initiator } => create_upload(tx, &id, &upload, Some(&initiator)).map(|()| Outcome::Done)?,
         Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
         Op::CompleteUpload { id, bucket, key, parts, want_checksum, proposed_seq, expect } => {
-            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want_checksum.as_deref(), proposed_seq, &expect)?)
+            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want_checksum.as_deref(), proposed_seq, &expect, unix_ms())?)
+        }
+        Op::CompleteUploadAt { id, bucket, key, parts, want_checksum, proposed_seq, expect, mtime } => {
+            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want_checksum.as_deref(), proposed_seq, &expect, mtime)?)
         }
         Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
@@ -2105,7 +2123,8 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             Outcome::Done
         }
         Op::Rehome { at, from, to } => Outcome::Garbage(rehome(tx, &at, from, to)?),
-        Op::Notified { op, notice } => apply_notified(tx, *op, &notice, loc)?,
+        Op::Notified { op, notice } => apply_notified(tx, *op, &notice, loc, true)?,
+        Op::NotifiedWithoutReplication { op, notice } => apply_notified(tx, *op, &notice, loc, false)?,
         Op::Applied { index, term } | Op::Entry { index, term, .. } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
@@ -2166,7 +2185,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
     })
 }
 
-fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc) -> Result<Outcome, S3Error> {
+fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc, replicate: bool) -> Result<Outcome, S3Error> {
     enum About<'a> {
         Created { key: String, size: u64, etag: String, event: &'a str },
         Completed { key: String, event: &'a str },
@@ -2177,7 +2196,7 @@ fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc) -> R
         Op::Put { bucket, key, meta, .. } | Op::PutEncryptionChecked { bucket, key, meta, .. } => {
             (bucket.clone(), About::Created { key: key.clone(), size: meta.size, etag: meta.etag.clone(), event: created_event()? })
         }
-        Op::CompleteUpload { bucket, key, .. } => (bucket.clone(), About::Completed { key: key.clone(), event: created_event()? }),
+        Op::CompleteUpload { bucket, key, .. } | Op::CompleteUploadAt { bucket, key, .. } => (bucket.clone(), About::Completed { key: key.clone(), event: created_event()? }),
         Op::Delete { bucket, targets, .. } => (bucket.clone(), About::Deleted(targets.iter().map(|t| (t.key.clone(), t.version.is_some())).collect())),
         _ => return Err(S3Error::internal("only version changes are notified")),
     };
@@ -2194,7 +2213,9 @@ fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc) -> R
     };
     let b = bucket_meta(&tx.open_table(BUCKETS)?, &bucket)?;
     let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&b.notification, &bucket, &b.owner, &notice.origin, e, notice.at)).collect();
-    records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
+    if replicate {
+        records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
+    }
     queue_events(tx, records)?;
     Ok(outcome)
 }
@@ -2459,11 +2480,12 @@ fn check_quota(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &st
 /// Removes one version; if it was the newest, the next newer one takes its place.
 fn remove_version(tx: &WriteTransaction, bucket: &str, key: &str, v: VersionRef) -> Result<Option<ObjectMeta>, S3Error> {
     let Some(latest) = latest_in(&tx.open_table(OBJECTS)?, bucket, key)? else { return Ok(None) };
-    let older = older_in(&tx.open_table(VERSIONS)?, bucket, key)?;
+    let mut versions = tx.open_table(VERSIONS)?;
     if latest.is(v) {
-        match older.into_iter().next() {
+        match newest_older(&versions, bucket, key)? {
             Some(next) => {
-                tx.open_table(VERSIONS)?.remove((bucket, key, vkey(next.seq)))?;
+                versions.remove((bucket, key, vkey(next.seq)))?;
+                drop(versions);
                 set_latest(tx, bucket, key, &next)?;
             }
             None => {
@@ -2472,9 +2494,9 @@ fn remove_version(tx: &WriteTransaction, bucket: &str, key: &str, v: VersionRef)
         }
         return Ok(Some(latest));
     }
-    let found = older.into_iter().find(|m| m.is(v));
+    let found = find_version(&tx.open_table(OBJECTS)?, &versions, bucket, key, v)?;
     if let Some(m) = &found {
-        tx.open_table(VERSIONS)?.remove((bucket, key, vkey(m.seq)))?;
+        versions.remove((bucket, key, vkey(m.seq)))?;
     }
     Ok(found)
 }
@@ -2742,7 +2764,7 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
             Ok(Deleted { version_id: None, delete_marker: false, garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, _) => {
-            let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), ..ObjectMeta::new(proposed_seq, vec![]) };
+            let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), mtime: now, ..ObjectMeta::new(proposed_seq, vec![]) };
             let garbage = add_version(tx, b.quota, bucket, key, &mut marker)?;
             Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage, seq: marker.seq })
         }
@@ -2759,9 +2781,10 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
     let mut out = Vec::new();
     for t in targets {
         let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
-        let seen = match t.current {
-            true => latest_in(&objs, bucket, &t.key)?,
-            false => find_version(&objs, &versions, bucket, &t.key, t.version)?,
+        let seen = match latest_in(&objs, bucket, &t.key)? {
+            l if t.current => l,
+            Some(l) if l.is(t.version) => (l.delete_marker && newest_older(&versions, bucket, &t.key)?.is_none()).then_some(l),
+            _ => find_version(&objs, &versions, bucket, &t.key, t.version)?,
         };
         drop((objs, versions));
         if !seen.is_some_and(|m| m.seq == t.seq && m.tags == t.tags) {
@@ -2846,6 +2869,7 @@ fn complete_upload(
     want_checksum: Option<&str>,
     proposed_seq: u64,
     expect: &Expect,
+    mtime: i64,
 ) -> Result<Completed, S3Error> {
     if chosen.is_empty() {
         return Err(S3Error::malformed_xml());
@@ -2899,7 +2923,7 @@ fn complete_upload(
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(proposed_seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, mtime, ..ObjectMeta::new(proposed_seq, up.headers) };
     // The object first: an op that fails leaves what it wrote before, so a put that failed
     // after the upload went would lose it.
     // An upload keeps the encryption it began with, as on S3: default encryption applies when

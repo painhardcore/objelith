@@ -12,11 +12,12 @@ use md5::{Digest, Md5};
 
 use crate::{
     import::{self, Conn},
+    notify::{self, Failure},
     s3::{self, Body, S3Error, State},
     store::{Tags, Tiered},
 };
 
-pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Tags, class: &str) -> Result<(), String> {
+pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Tags, class: &str) -> Result<(), Failure> {
     let (remote, tier_bucket) = st.remotes.tiers.get(class).ok_or_else(|| format!("storage class {class} is not configured"))?;
     let server = &st.remotes.servers[remote];
     let (b, k, store) = (bucket.to_owned(), key.to_owned(), st.store.clone());
@@ -54,7 +55,10 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
         }
     };
     // A crash between this upload and the commit below leaves the copy orphaned on the tier.
-    put.await.map_err(|e| format!("copying {bucket}/{key} to {tier_bucket}/{remote_key}: {e}"))?;
+    put.await.map_err(|e| {
+        let msg = format!("copying {bucket}/{key} to {tier_bucket}/{remote_key}: {e}");
+        if import::status_of(e.as_ref()).is_some_and(notify::refuses) { Failure::Refused(msg) } else { Failure::Down(msg) }
+    })?;
     let tiered = Tiered { class: class.to_owned(), remote: remote.clone(), bucket: tier_bucket.clone(), key: remote_key, parts: meta.part_lens() };
     let garbage = st.store.transition(bucket, key, meta.seq, tiered).await.map_err(|e| e.message)?;
     st.store.remove_blobs(&garbage);

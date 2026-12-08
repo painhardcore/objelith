@@ -13,7 +13,7 @@ use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    s3::{S3Error, State, iso8601, parse_iso8601, tag, unix_ms, xml_tags, xml_unescape},
+    s3::{S3Error, State, iso8601, parse_iso8601_ms, tag, unix_ms, xml_tags, xml_unescape},
     store::{Expiry, ObjectMeta, Store, Tags, VersionEntry, VersionRef},
     tier,
 };
@@ -109,9 +109,19 @@ fn first<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     xml_tags(xml, name).first().copied()
 }
 
+fn only_plain_tags_below_root(xml: &str) -> bool {
+    xml.split('<').skip(1).all(|t| {
+        let tag = t[..t.find('>').unwrap_or(t.len())].trim_end_matches('/').trim_end();
+        tag.starts_with(['/', '?', '!']) || tag.starts_with("LifecycleConfiguration ") || tag.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 /// Parses a LifecycleConfiguration. Rules without an ID get `new_id()`; transitions must name
 /// one of `tiers`.
 pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<String, (String, String)>) -> Result<Vec<Rule>, S3Error> {
+    if !only_plain_tags_below_root(xml) {
+        return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Only the root element of a lifecycle configuration may have attributes or a namespace prefix"));
+    }
     let mut rules: Vec<Rule> = Vec::new();
     for r in xml_tags(xml, "Rule") {
         let id = first(r, "ID").map(xml_unescape).transpose()?.unwrap_or_else(&mut new_id);
@@ -143,7 +153,7 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<Str
             None => (Filter { prefix: first(r, "Prefix").map(xml_unescape).transpose()?.unwrap_or_default(), ..Filter::default() }, true),
         };
         // S3 only takes dates at midnight UTC.
-        let date = |s: &str| parse_iso8601(s).map(|t| t * 1000).filter(|t| t % DAY_MS == 0).ok_or_else(|| invalid("Invalid date in lifecycle configuration"));
+        let date = |s: &str| parse_iso8601_ms(s).filter(|t| t % DAY_MS == 0).ok_or_else(|| invalid("Invalid date in lifecycle configuration"));
         let days = |s: &str| number::<u32>(s).and_then(|d| if d == 0 { Err(invalid("Days must be a positive integer")) } else { Ok(d) });
         let transition = |name, days_tag| -> Result<Option<Transition>, S3Error> {
             let all = xml_tags(r, name);
@@ -299,10 +309,9 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
             match a {
                 Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
                 Action::Transition { key, seq, tags, class } => {
-                    // One failure, such as the tier being down, ends this bucket's transitions until the next scan.
                     if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, seq, &tags, &class).await {
                         eprintln!("objelith: lifecycle: transitioning {bucket}/{key} to {class}: {e}");
-                        tier_down = true;
+                        tier_down = matches!(e, crate::notify::Failure::Down(_));
                     }
                 }
                 Action::Abort(id, key) => match store.abort_upload(&id, &bucket, &key).await {
@@ -426,6 +435,11 @@ mod tests {
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Days>0</Days></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>20200101</Date></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>1970-08-23T03:28:21Z</Date></Expiration>"), "InvalidArgument", "not midnight");
+        let expire = |filter: &str| bad(&format!("<Filter>{filter}</Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration>"));
+        assert_eq!(expire("<Prefix xml:space=\"preserve\">logs/</Prefix>"), "NotImplemented");
+        assert_eq!(expire("<s3:Prefix>logs/</s3:Prefix>"), "NotImplemented");
+        let ok = format!("<LifecycleConfiguration xmlns=\"{}\"><Rule><Filter><Prefix/></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>", "http://s3.amazonaws.com/doc/2006-03-01/");
+        assert!(parse(&ok, String::new, &tiers).is_ok());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -477,6 +491,24 @@ mod tests {
         let (meta, ..) = store.get("b", "logs/a", None, false).unwrap();
         assert_eq!(meta.version_id(), latest);
         assert!(store.get("b", "logs/a", VersionRef::parse(&versions[0]), false).is_err());
+        let oldest = put("logs/b").await.unwrap().1.unwrap();
+        let mut newer = Vec::new();
+        for _ in 0..2 {
+            newer.push(put("logs/b").await.unwrap().1.unwrap());
+        }
+        let (b_rules, actions) = at(1);
+        let targets: Vec<Expiry> = actions
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Expire(e) if e.key == "logs/b" => Some(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(targets.iter().map(|t| t.version).collect::<Vec<_>>(), [VersionRef::parse(&oldest).unwrap()]);
+        let removals = newer.iter().map(|v| crate::store::DeleteTarget { key: "logs/b".into(), version: VersionRef::parse(v), proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false });
+        store.delete("b", removals.collect(), None).await.unwrap();
+        assert!(store.expire("b", b_rules, targets).await.unwrap().is_empty());
+        assert_eq!(store.get("b", "logs/b", None, false).unwrap().0.version_id(), oldest);
         // Rules that changed since the scan expire nothing.
         let (_, actions) = at(3);
         store.update_bucket("b", BucketChange::Lifecycle(Vec::new())).await.unwrap();

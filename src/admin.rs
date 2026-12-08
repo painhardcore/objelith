@@ -100,8 +100,21 @@ fn json(v: Value) -> Result<Response<Body>, S3Error> {
 async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let draining = st.store.draining()?;
-    let store = st.store.clone();
-    let usage = tokio::task::spawn_blocking(move || store.pool_usage()).await??;
+    let usage = {
+        type Usage = Arc<HashMap<u16, (u64, u64)>>;
+        static SHARED_SCAN: tokio::sync::Mutex<Option<(std::time::Instant, Usage)>> = tokio::sync::Mutex::const_new(None);
+        const SHARED_FOR: Duration = Duration::from_secs(4);
+        let mut last = SHARED_SCAN.lock().await;
+        match &*last {
+            Some((at, usage)) if at.elapsed() < SHARED_FOR => usage.clone(),
+            _ => {
+                let store = st.store.clone();
+                let usage = Arc::new(tokio::task::spawn_blocking(move || store.pool_usage()).await??);
+                *last = Some((std::time::Instant::now(), usage.clone()));
+                usage
+            }
+        }
+    };
     let mut removal = HashMap::new();
     for &tag in &draining {
         let blobs = usage.get(&tag).map_or(0, |u| u.0);
@@ -226,17 +239,23 @@ struct UserBody {
     secret_key: Option<String>,
     email: Option<String>,
     policies: Option<Vec<String>>,
+    /// Only adds: refuses an id that exists.
+    #[serde(default)]
+    create: bool,
 }
 
 /// Adds or changes a user. A change keeps the keys, email and policies it doesn't send.
 async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3Error> {
-    let b: UserBody = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"access_key\", \"secret_key\", \"email\", \"policies\"}}: {e}")))?;
+    let b: UserBody = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"access_key\", \"secret_key\", \"email\", \"policies\", \"create\"}}: {e}")))?;
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._@-".contains(&c)) {
         return Err(bad("User ids are 1-64 letters, digits and . _ @ -"));
     }
     let _guard = CHANGES.lock().await;
     let users = st.users();
     let old = users.by_id(id);
+    if b.create && old.is_some() {
+        return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("User {id} exists")));
+    }
     if old.is_some_and(|u| !u.stored) {
         return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("User {id} is defined at startup, not through the admin API")));
     }
@@ -293,10 +312,10 @@ async fn delete_if_allowed(st: &State, apply: impl Future<Output = Result<(), S3
 }
 
 fn usage(st: &State) -> Result<Response<Body>, S3Error> {
-    let usage = st.store.usage()?;
+    let usage: HashMap<_, _> = st.store.usage()?.into_iter().map(|(b, bytes, objects)| (b, (bytes, objects))).collect();
     let mut out = Vec::new();
     for (name, ..) in st.store.list_buckets()? {
-        let (bytes, objects) = usage.iter().find(|(b, ..)| *b == name).map_or((0, 0), |(_, b, o)| (*b, *o));
+        let (bytes, objects) = usage.get(&name).copied().unwrap_or_default();
         out.push(json!({"bucket": name, "bytes": bytes, "objects": objects, "quota": st.store.bucket(&name)?.quota}));
     }
     json(Value::Array(out))
@@ -325,12 +344,19 @@ const USAGE: &str = "usage: objelith admin <command>
   queue-drop [target [number]]                delete jobs set aside: all, a target's, or one
   trace                                       every request as it is answered, as JSON lines,
                                               until interrupted
-The server is OBJELITH_ENDPOINT (default http://127.0.0.1:9000); requests are signed with
+The server is OBJELITH_ENDPOINT (default 127.0.0.1 at the port of OBJELITH_LISTEN, 9000 without
+it, over https with OBJELITH_TLS_CERT set); requests are signed with
 OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
+
+fn local_endpoint() -> String {
+    let port = std::env::var("OBJELITH_LISTEN").ok().and_then(|l| l.parse::<std::net::SocketAddr>().ok()).map_or(9000, |a| a.port());
+    let scheme = if std::env::var_os("OBJELITH_TLS_CERT").is_some() { "https" } else { "http" };
+    format!("{scheme}://127.0.0.1:{port}")
+}
 
 pub async fn run(args: &[String]) -> Res<()> {
     let var = |n: &str| std::env::var(n).map_err(|_| format!("{n} must be set"));
-    let endpoint = std::env::var("OBJELITH_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:9000".into());
+    let endpoint = std::env::var("OBJELITH_ENDPOINT").unwrap_or_else(|_| local_endpoint());
     let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // Unauthenticated, so it works without the keys, as in a container health check.
