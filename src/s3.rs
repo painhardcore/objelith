@@ -359,6 +359,35 @@ async fn db<T: Send + 'static>(st: &State, f: impl FnOnce(&Store) -> Result<T, S
     tokio::task::spawn_blocking(move || f(&store)).await?
 }
 
+const POOL_AFTER_DISK: Duration = Duration::from_secs(1);
+static LOOKUP_CLOCK: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static POOLED_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+async fn lookup_inline_unless_cold<T: Send + 'static>(st: &State, f: impl FnOnce(&Store) -> Result<T, S3Error> + Send + 'static) -> Result<T, S3Error> {
+    let start = LOOKUP_CLOCK.elapsed();
+    let before = disk_blocks_read();
+    if before.is_none() || pooled_at(start) {
+        return db(st, f).await;
+    }
+    let out = f(&st.store);
+    if disk_blocks_read() != before {
+        POOLED_UNTIL_MS.store((start + POOL_AFTER_DISK).as_millis() as u64, Ordering::Relaxed);
+    }
+    out
+}
+
+fn pooled_at(t: Duration) -> bool {
+    (t.as_millis() as u64) < POOLED_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+fn disk_blocks_read() -> Option<i64> {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: getrusage writes the calling thread's usage into `ru`, which has room for it.
+    let ok = unsafe { libc::getrusage(libc::RUSAGE_THREAD, ru.as_mut_ptr()) } == 0;
+    // SAFETY: zeroed is a valid rusage, and on success getrusage filled it in.
+    ok.then(|| unsafe { ru.assume_init() }.ru_inblock)
+}
+
 fn discard_failed(st: &State, blobs: Vec<Blob>, e: &S3Error) {
     if !e.outcome_unknown {
         discard(st, blobs);
@@ -2619,7 +2648,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
     let sse_req = sse::supplied(h)?;
     let k = key.clone();
-    let (meta, small, b) = db(st, move |s| s.get(&bucket, &k, version, !head)).await?;
+    let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bucket, &k, version, !head)).await?;
     preconditions(h, "", &meta)?;
     // Multipart objects keep one blob per part, so a part is a range of the object.
     let multipart = meta.etag.contains('-');
@@ -3238,6 +3267,26 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_blocks_read_counts_disk_reads_only() {
+        use std::os::{fd::AsRawFd, unix::fs::FileExt};
+        // /var/tmp is usually a disk file system; the temp dir may be tmpfs, which reads no blocks.
+        let path = std::path::Path::new("/var/tmp").join(format!("objelith-blocks-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::write(&path, vec![7u8; 1 << 20]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: fadvise only hints the kernel about an open descriptor's cached pages.
+        assert_eq!(unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) }, 0);
+        let mut buf = [0u8; 4096];
+        let before = disk_blocks_read().unwrap();
+        file.read_exact_at(&mut buf, 300 << 10).unwrap();
+        let cold = disk_blocks_read().unwrap();
+        file.read_exact_at(&mut buf, 300 << 10).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(cold > before, "a read the page cache misses reads blocks");
+        assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
+    }
 
     #[test]
     fn object_writes_skip_the_barrier() {
