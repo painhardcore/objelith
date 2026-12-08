@@ -44,7 +44,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// How long a batch may wait for its entry to commit before the writes fail with an unknown
 /// outcome.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPS: usize = 1024;
+const MAX_INPUTS: usize = 1024;
 const MAX_BYTES: usize = 16 << 20;
 /// Default MiB of applied entries kept for followers that fall behind
 /// (`OBJELITH_RAFT_KEEP_MIB`); compaction keeps half.
@@ -405,6 +407,14 @@ fn trim_log(raft: &Path, index: u64, term: u64) -> io::Result<bool> {
     Ok(true)
 }
 
+type ReadReply = oneshot::Sender<Result<(), S3Error>>;
+
+struct CatchUp {
+    index: u64,
+    since: Instant,
+    reply: ReadReply,
+}
+
 struct Driver {
     raft: Raft,
     log: Log,
@@ -426,10 +436,9 @@ struct Driver {
     snapshots: HashMap<Id, Option<Instant>>,
     applied: u64,
     /// Reads waiting for a read index request to start, and those whose request is out.
-    reads: Vec<oneshot::Sender<Result<(), S3Error>>>,
-    asked: Option<Vec<oneshot::Sender<Result<(), S3Error>>>>,
-    /// Reads waiting for this node to apply through an index.
-    catching_up: Vec<(u64, oneshot::Sender<Result<(), S3Error>>)>,
+    reads: Vec<ReadReply>,
+    asked: Option<Vec<ReadReply>>,
+    catching_up: Vec<CatchUp>,
     tx: mpsc::Sender<Input>,
     rt: tokio::runtime::Handle,
     leads: Arc<AtomicBool>,
@@ -450,7 +459,9 @@ impl Driver {
             };
             let (mut jobs, mut local) = (Vec::new(), Vec::new());
             let mut input = Some(first);
+            let mut taken = 0;
             while let Some(i) = input.take() {
+                taken += 1;
                 match i {
                     Input::Tick => {
                         self.raft.tick();
@@ -484,12 +495,12 @@ impl Driver {
                     Input::LeaderIndex(index) => {
                         let asked = self.asked.take().unwrap_or_default();
                         match index {
-                            Some(i) => self.catching_up.extend(asked.into_iter().map(|r| (i, r))),
+                            Some(index) => self.catching_up.extend(asked.into_iter().map(|reply| CatchUp { index, since: Instant::now(), reply })),
                             None => asked.into_iter().for_each(|r| drop(r.send(Err(no_leader())))),
                         }
                     }
                 }
-                if jobs.len() + local.len() < MAX_OPS {
+                if taken < MAX_INPUTS {
                     input = queue.try_recv().ok();
                 }
             }
@@ -525,15 +536,15 @@ impl Driver {
     /// those that wait, one request at a time. A leader without a lease fails them.
     fn serve_reads(&mut self) {
         let applied = self.applied;
-        let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|(i, _)| *i <= applied);
+        let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|c| c.index <= applied);
         self.catching_up = wait;
-        done.into_iter().for_each(|(_, r)| drop(r.send(Ok(()))));
+        done.into_iter().for_each(|c| drop(c.reply.send(Ok(()))));
         if self.reads.is_empty() || self.asked.is_some() {
             return;
         }
         if let Some(i) = self.leased_index() {
             // The leader has applied all it committed: its reads go ahead.
-            self.catching_up.extend(std::mem::take(&mut self.reads).into_iter().map(|r| (i, r)));
+            self.catching_up.extend(std::mem::take(&mut self.reads).into_iter().map(|reply| CatchUp { index: i, since: Instant::now(), reply }));
             return self.serve_reads();
         }
         let Some(peer) = self.raft.leader.and_then(|l| self.node.peers[l].clone()) else {
@@ -594,7 +605,7 @@ impl Driver {
     }
 
     /// Fails batches whose entry did not commit in time: they may still, so their outcome is
-    /// unknown.
+    /// unknown. Fails reads this node did not catch up for in time, and drops abandoned ones.
     fn expire(&mut self) {
         let late: Vec<u64> = self.inflight.iter().filter(|(_, (at, _))| at.elapsed() > COMMIT_TIMEOUT).map(|(id, _)| *id).collect();
         for id in late {
@@ -602,6 +613,10 @@ impl Driver {
             let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "the write did not commit in time; it may still").unknown_outcome();
             jobs.into_iter().for_each(|j| j.reply(Err(e.clone())));
         }
+        let (late, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|c| c.reply.is_closed() || c.since.elapsed() > CATCH_UP_TIMEOUT);
+        self.catching_up = waiting;
+        let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this node did not catch up with the leader in time");
+        late.into_iter().for_each(|c| drop(c.reply.send(Err(e.clone()))));
     }
 
     /// Does the Raft core's work until it has none: persist, send, apply.
