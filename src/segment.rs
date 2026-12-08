@@ -68,7 +68,7 @@ pub struct Record {
     pub offset: u64,
     pub bucket: String,
     pub key: String,
-    pub version: u64,
+    pub proposed_seq: u64,
     pub body: Vec<u8>,
     pub op: Vec<u8>,
 }
@@ -110,7 +110,7 @@ pub fn scan<E: From<io::Error>>(path: &Path, from: u64, mut f: impl FnMut(Record
         let key = rest.split_off(bucket_len);
         let (Ok(bucket), Ok(key)) = (String::from_utf8(rest), String::from_utf8(key)) else { return torn(path, offset) };
         let len = record_len(&bucket, &key, body.len() as u64) + op.len() as u64;
-        f(Record { offset, bucket, key, version, body, op })?;
+        f(Record { offset, bucket, key, proposed_seq: version, body, op })?;
         offset += len;
     }
 }
@@ -279,7 +279,7 @@ mod tests {
         let scanned = |from| {
             let mut seen = Vec::new();
             scan::<io::Error>(&segs.path(locs[0].seg), from, |r| {
-                seen.push((r.offset, r.key, r.version, r.body, r.op));
+                seen.push((r.offset, r.key, r.proposed_seq, r.body, r.op));
                 Ok(())
             })
             .map(|()| seen)

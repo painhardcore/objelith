@@ -30,7 +30,7 @@ use crate::{
     compress::{self, Compressor, FRAME, Frames},
     erasure::{self, ShardReader, ShardWriter},
     metrics,
-    notify::{self, Event, Origin},
+    notify::{self, Origin},
     replicate, select, tier,
     access::{self, Perm},
     admin,
@@ -1201,12 +1201,9 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
         }
         Method::DELETE if q.only(&["versionId"]) => {
             let (version, expect) = (version_param(&q)?, expect(&h)?);
-            let seq = st.store.next_seq();
-            let target = store::DeleteTarget { key: key.clone(), version, seq, expect, bypass_governance: bypass_governance(&h) };
-            let deleted = st.store.delete(&bucket, vec![target]).await?.pop().expect("one result per target")?;
-            if let Some(m) = &meta {
-                notify(st, &bucket, m, &origin, &[deleted_event(&key, version.is_some(), &deleted, seq)]).await?;
-            }
+            let target = store::DeleteTarget { key: key.clone(), version, proposed_seq: st.store.next_seq(), expect, bypass_governance: bypass_governance(&h) };
+            let notice = meta.as_ref().and_then(|m| notice(m, &origin, None));
+            let deleted = st.store.delete(&bucket, vec![target], notice).await?.pop().expect("one result per target")?;
             discard(st, deleted.garbage);
             let mut res = Response::builder().status(StatusCode::NO_CONTENT);
             if deleted.delete_marker {
@@ -1654,15 +1651,12 @@ async fn delete_objects(
             denied.push((Err(S3Error::access_denied()), key, version));
             continue;
         }
-        targets.push(store::DeleteTarget { key, version, seq: st.store.next_seq(), expect, bypass_governance: bypass });
+        targets.push(store::DeleteTarget { key, version, proposed_seq: st.store.next_seq(), expect, bypass_governance: bypass });
     }
     // Each delete fails before writing or succeeds, so client errors are reported per key; an
     // internal error fails the whole request.
-    let names: Vec<(String, Option<VersionRef>, u64)> = targets.iter().map(|t| (t.key.clone(), t.version, t.seq)).collect();
-    let done = if targets.is_empty() { Vec::new() } else { st.store.delete(bucket, targets).await? };
-    let events: Vec<Event> = done.iter().zip(&names).filter_map(|(r, (key, version, seq))| Some(deleted_event(key, version.is_some(), r.as_ref().ok()?, *seq))).collect();
-    notify(st, bucket, bm, origin, &events).await?;
-    let names = names.into_iter().map(|(key, version, _)| (key, version));
+    let names: Vec<(String, Option<VersionRef>)> = targets.iter().map(|t| (t.key.clone(), t.version)).collect();
+    let done = if targets.is_empty() { Vec::new() } else { st.store.delete(bucket, targets, notice(bm, origin, None)).await? };
     let results = denied.into_iter().chain(done.into_iter().zip(names).map(|(r, (key, version))| (r, key, version)));
     let mut x = format!("{XML_DECL}<DeleteResult{XMLNS}>");
     for (result, key, requested) in results {
@@ -2296,14 +2290,13 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     // Without the barrier, `bm` may predate the bucket's default encryption: apply checks again.
     let check_sse = sse.is_none() && unbarriered();
     let (old, version_id) = match data {
-        Received::Small(body) => st.store.put_checking_sse(&bucket, &key, meta, Some(&body), expect, check_sse).await?,
+        Received::Small(body) => st.store.put_checking_sse(&bucket, &key, meta, Some(&body), expect, check_sse, notice(&bm, origin, Some(event))).await?,
         Received::Blob(blob) => {
             let meta = ObjectMeta { data: store::Data::Blobs(vec![blob]), ..meta };
-            st.store.put_checking_sse(&bucket, &key, meta, None, expect, check_sse).await.inspect_err(|e| discard_failed(st, vec![blob], e))?
+            st.store.put_checking_sse(&bucket, &key, meta, None, expect, check_sse, notice(&bm, origin, Some(event))).await.inspect_err(|e| discard_failed(st, vec![blob], e))?
         }
     };
     discard(st, old);
-    notify(st, &bucket, &bm, origin, &[Event { name: event, key: &key, created: Some((size, etag)), version_id: version_id.as_deref(), seq }]).await?;
     let res = with_checksum(Response::builder().header(header::ETAG, &quoted[..]), checksum.as_ref());
     let mut res = with_sse(res, sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
@@ -2315,19 +2308,8 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     Ok(res.body(empty())?)
 }
 
-/// Queues the event records a bucket's notification rules ask for, before the write is
-/// acknowledged: a crash loses no records of acknowledged writes.
-async fn notify(st: &State, bucket: &str, bm: &BucketMeta, origin: &Origin, events: &[Event<'_>]) -> Result<(), S3Error> {
-    if !bm.queues_events() {
-        return Ok(());
-    }
-    let now = unix_ms();
-    let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&bm.notification, bucket, &bm.owner, origin, e, now)).collect();
-    records.extend(events.iter().filter_map(|e| replicate::records(&bm.replication, bucket, e)));
-    if records.is_empty() {
-        return Ok(());
-    }
-    st.store.queue_events(records).await
+fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
+    bm.queues_events().then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
 }
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
@@ -2352,13 +2334,6 @@ fn health(st: &State, write: bool) -> Response<Body> {
         false => (StatusCode::SERVICE_UNAVAILABLE, problems.join("\n") + "\n"),
     };
     Response::builder().status(code).header(header::CONTENT_TYPE, "text/plain").body(full(text)).expect("a valid response")
-}
-
-/// The event for a delete of `key`, of one version if `versioned`. Removing a delete marker
-/// is a Delete, as on S3: it creates none, and replication must not delete the key for it.
-fn deleted_event<'a>(key: &'a str, versioned: bool, d: &'a store::Deleted, seq: u64) -> Event<'a> {
-    let name = if d.delete_marker && !versioned { "s3:ObjectRemoved:DeleteMarkerCreated" } else { "s3:ObjectRemoved:Delete" };
-    Event { name, key, created: None, version_id: d.version_id.as_deref(), seq }
 }
 
 /// A browser upload: a POST of a form to a bucket. It runs as a PUT of the form's file, with
@@ -2591,7 +2566,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let (old, version_id) = match body {
         Some(body) => {
             let body = seal(data_key.as_ref(), unseal(src_data_key.as_ref(), body)?);
-            st.store.put(&bucket, &key, meta, Some(&body), expect.clone()).await?
+            st.store.put_checking_sse(&bucket, &key, meta, Some(&body), expect.clone(), false, notice(&dest_b, origin, Some("s3:ObjectCreated:Copy"))).await?
         }
         None => {
             let blobs = match (&src_data_key, &data_key) {
@@ -2599,12 +2574,10 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
                 _ => reseal_blobs(&st.store, src.blobs(), src_data_key, data_key.as_ref()).await?,
             };
             let meta = ObjectMeta { data: store::Data::Blobs(blobs.clone()), ..meta };
-            st.store.put(&bucket, &key, meta, None, expect).await.inspect_err(|e| discard_failed(st, blobs, e))?
+            st.store.put_checking_sse(&bucket, &key, meta, None, expect, false, notice(&dest_b, origin, Some("s3:ObjectCreated:Copy"))).await.inspect_err(|e| discard_failed(st, blobs, e))?
         }
     };
     discard(st, old);
-    let event = Event { name: "s3:ObjectCreated:Copy", key: &key, created: Some((src.size, &src.etag)), version_id: version_id.as_deref(), seq };
-    notify(st, &bucket, &dest_b, origin, &[event]).await?;
     let mut x = format!("{XML_DECL}<CopyObjectResult{XMLNS}>");
     tag(&mut x, "LastModified", &iso8601(mtime));
     tag(&mut x, "ETag", &format!("\"{}\"", src.etag));
@@ -2969,17 +2942,11 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         }
     }
     let want = Algo::ALL.iter().find_map(|a| h.get(a.header()).and_then(|v| v.to_str().ok()).map(str::to_owned));
-    let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect).await?;
+    let b = bucket.clone();
+    let notice = notice(&db(st, move |s| s.bucket(&b)).await?, origin, Some("s3:ObjectCreated:CompleteMultipartUpload"));
+    let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect, notice).await?;
     let (etag, version_id) = (done.etag, done.version_id);
     discard(st, done.garbage);
-    let b = bucket.clone();
-    let bm = db(st, move |s| s.bucket(&b)).await?;
-    if bm.queues_events() {
-        let (k, b) = (key.clone(), bucket.clone());
-        let (meta, _, _) = db(st, move |s| s.get(&b, &k, None, false)).await?;
-        let event = Event { name: "s3:ObjectCreated:CompleteMultipartUpload", key: &key, created: Some((meta.size, &etag)), version_id: version_id.as_deref(), seq: meta.seq };
-        notify(st, &bucket, &bm, origin, &[event]).await?;
-    }
     let mut x = format!("{XML_DECL}<CompleteMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Location", &format!("/{bucket}/{key}"));
     tag(&mut x, "Bucket", &bucket);

@@ -571,6 +571,7 @@ pub struct Deleted {
     pub version_id: Option<String>,
     pub delete_marker: bool,
     pub garbage: Vec<Blob>,
+    pub seq: u64,
 }
 
 /// One disk's copy of the metadata.
@@ -1328,33 +1329,29 @@ impl Store {
         Ok(id)
     }
 
-    /// Stores a new version if the current one meets `expect`; with `body`, in the log record.
-    /// Returns the blobs of a replaced null version and the version id to report, if versioning
-    /// is enabled.
+    #[cfg(test)]
     pub async fn put(&self, bucket: &str, key: &str, meta: ObjectMeta, body: Option<&[u8]>, expect: Expect) -> Result<(Vec<Blob>, Option<String>), S3Error> {
-        self.put_checking_sse(bucket, key, meta, body, expect, false).await
+        self.put_checking_sse(bucket, key, meta, body, expect, false, None).await
     }
 
-    /// [`Store::put`]; with `check_sse`, for a version without encryption from a request that
-    /// skipped the read barrier, logged as an op that fails, for a retry, if the bucket encrypts
-    /// by default by the time it applies.
-    pub async fn put_checking_sse(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect, check_sse: bool) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_checking_sse(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect, refuse_if_bucket_encrypts: bool, notice: Option<Notice>) -> Result<(Vec<Blob>, Option<String>), S3Error> {
         let seq = meta.seq;
         if body.is_some() {
             meta.data = Data::Segment(Loc { seg: 0, offset: 0 }); // the record's own location, once logged
         }
         let (b, k) = (bucket.to_owned(), key.to_owned());
-        let op = match check_sse {
+        let op = match refuse_if_bucket_encrypts {
             true => Op::PutEncryptionChecked { bucket: b, key: k, meta, expect },
             false => Op::Put { bucket: b, key: k, meta, expect },
         };
-        let Outcome::Put(garbage, version_id) = self.run(op, body.map(|b| (bucket, key, seq, b))).await? else { unreachable!("puts report a put") };
+        let Outcome::Put(garbage, version_id, _) = self.run(notified(op, notice), body.map(|b| (bucket, key, seq, b))).await? else { unreachable!("puts report a put") };
         Ok((garbage, version_id))
     }
 
-    /// Deletes keys or versions of a bucket. Client errors come per target.
-    pub async fn delete(&self, bucket: &str, targets: Vec<DeleteTarget>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
-        let Outcome::Deleted(results) = self.run(Op::Delete { bucket: bucket.to_owned(), targets, now: unix_ms() }, None).await? else { unreachable!("deletes report deletions") };
+    pub async fn delete(&self, bucket: &str, targets: Vec<DeleteTarget>, notice: Option<Notice>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
+        let op = Op::Delete { bucket: bucket.to_owned(), targets, now: unix_ms() };
+        let Outcome::Deleted(results) = self.run(notified(op, notice), None).await? else { unreachable!("deletes report deletions") };
         Ok(results)
     }
 
@@ -1382,14 +1379,15 @@ impl Store {
         Ok(garbage)
     }
 
-    /// Turns the chosen parts into a new version. `want` is the object checksum the client expects.
-    pub async fn complete_upload(&self, id: &str, bucket: &str, key: &str, parts: Vec<ChosenPart>, want: Option<String>, expect: Expect) -> Result<Completed, S3Error> {
-        let op = Op::CompleteUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want, seq: self.next_seq(), expect };
-        let Outcome::Completed(done) = self.run(op, None).await? else { unreachable!("completions report completion") };
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_upload(&self, id: &str, bucket: &str, key: &str, parts: Vec<ChosenPart>, want_checksum: Option<String>, expect: Expect, notice: Option<Notice>) -> Result<Completed, S3Error> {
+        let op = Op::CompleteUpload { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want_checksum, proposed_seq: self.next_seq(), expect };
+        let Outcome::Completed(done) = self.run(notified(op, notice), None).await? else { unreachable!("completions report completion") };
         Ok(done)
     }
 
     /// Queues event records, as (webhook ARN, record), for delivery.
+    #[cfg(test)]
     pub async fn queue_events(&self, events: Vec<(String, Vec<u8>)>) -> Result<(), S3Error> {
         self.run(Op::QueueEvents { events }, None).await.map(drop)
     }
@@ -1781,15 +1779,14 @@ impl Store {
             let old = Loc { seg, offset: rec.offset };
             let tx = self.primary().db.begin_read()?;
             let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
-            let Some(current) = find_seq(&objs, &versions, &rec.bucket, &rec.key, rec.version)? else { return Ok(()) };
-            if current.data != Data::Segment(old) {
+            let Some(current) = body_at(&objs, &versions, &rec.bucket, &rec.key, rec.proposed_seq, old)? else {
                 return Ok(()); // garbage: deleted, or a record whose write never committed
-            }
+            };
             // Refuse to propagate a corrupt body; the segment stays until someone looks at it.
             check_body(&rec.bucket, &rec.key, &current, &rec.body)?;
             pending_bytes += rec.body.len();
-            let op = Op::Relocate { bucket: rec.bucket.clone(), key: rec.key.clone(), seq: rec.version, from: old };
-            pending.push(self.submit(op, Some((&rec.bucket, &rec.key, rec.version, &rec.body)))?);
+            let op = Op::Relocate { bucket: rec.bucket.clone(), key: rec.key.clone(), seq: current.seq, from: old };
+            pending.push(self.submit(op, Some((&rec.bucket, &rec.key, current.seq, &rec.body)))?);
             if pending_bytes > COMPACT_CHUNK {
                 wait_all(&mut pending)?;
                 pending_bytes = 0;
@@ -1817,7 +1814,27 @@ impl Store {
     }
 }
 
-/// The version with sequence number `seq`, null or not.
+fn body_at(
+    objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
+    versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>,
+    bucket: &str,
+    key: &str,
+    seq: u64,
+    loc: Loc,
+) -> Result<Option<ObjectMeta>, S3Error> {
+    let here = |m: &ObjectMeta| m.data == Data::Segment(loc);
+    if let Some(l) = latest_in(objs, bucket, key)?.filter(here) {
+        return Ok(Some(l));
+    }
+    for e in versions.range((bucket, key, 0)..=(bucket, key, vkey(seq)))? {
+        let m: ObjectMeta = decode(e?.1.value())?;
+        if here(&m) {
+            return Ok(Some(m));
+        }
+    }
+    Ok(None)
+}
+
 fn find_seq(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>, versions: &impl ReadableTable<(&'static str, &'static str, u64), &'static [u8]>, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
     if let Some(l) = latest_in(objs, bucket, key)?
         && l.seq == seq
@@ -1866,7 +1883,7 @@ enum Op {
     Delete { bucket: String, targets: Vec<DeleteTarget>, now: i64 },
     CreateUpload { id: String, upload: Upload },
     PutPart { id: String, bucket: String, key: String, number: u32, part: Part },
-    CompleteUpload { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want: Option<String>, seq: u64, expect: Expect },
+    CompleteUpload { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want_checksum: Option<String>, proposed_seq: u64, expect: Expect },
     AbortUpload { id: String, bucket: String, key: String },
     /// Compaction copied the body of version `seq` from `from` into this op's record.
     Relocate { bucket: String, key: String, seq: u64, from: Loc },
@@ -1909,6 +1926,24 @@ enum Op {
     /// A `Put` of a version without encryption, from a node that took the request without
     /// catching up first: refused, for a retry, if the bucket encrypts by default.
     PutEncryptionChecked { bucket: String, key: String, meta: ObjectMeta, expect: Expect },
+    /// `op`, a `Put`, `PutEncryptionChecked`, `Delete` or `CompleteUpload`, with the event
+    /// records and replication jobs it makes queued in the same transaction.
+    Notified { op: Box<Op>, notice: Notice },
+}
+
+fn notified(op: Op, notice: Option<Notice>) -> Op {
+    match notice {
+        Some(notice) => Op::Notified { op: Box::new(op), notice },
+        None => op,
+    }
+}
+
+/// The request a version change came from, for its event records.
+#[derive(Serialize, Deserialize)]
+pub struct Notice {
+    pub event: Option<String>,
+    pub origin: notify::Origin,
+    pub at: i64,
 }
 
 /// A version lifecycle rules expire, as the scan saw it.
@@ -1923,8 +1958,7 @@ pub struct Expiry {
     /// Seen current: expiring it deletes the key (adds a delete marker, if versioned), and only
     /// while it stays current.
     pub current: bool,
-    /// The sequence number of that delete marker.
-    pub marker: u64,
+    pub proposed_marker_seq: u64,
 }
 
 /// Where the metadata references a blob.
@@ -1939,7 +1973,7 @@ pub enum BlobAt {
 pub struct DeleteTarget {
     pub key: String,
     pub version: Option<VersionRef>,
-    pub seq: u64,
+    pub proposed_seq: u64,
     pub expect: Expect,
     /// x-amz-bypass-governance-retention: GOVERNANCE retention does not protect the version.
     pub bypass_governance: bool,
@@ -1947,7 +1981,7 @@ pub struct DeleteTarget {
 
 pub(crate) enum Outcome {
     Done,
-    Put(Vec<Blob>, Option<String>),
+    Put(Vec<Blob>, Option<String>, u64),
     Deleted(Vec<Result<Deleted, S3Error>>),
     Garbage(Vec<Blob>),
     Completed(Completed),
@@ -1960,7 +1994,7 @@ impl Outcome {
     /// Blobs the op stopped referencing.
     fn garbage(self) -> Vec<Blob> {
         match self {
-            Outcome::Put(g, _) | Outcome::Garbage(g) => g,
+            Outcome::Put(g, ..) | Outcome::Garbage(g) => g,
             Outcome::Completed(c) => c.garbage,
             Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
             Outcome::Done | Outcome::Retired(_) | Outcome::Version(_) | Outcome::Count(_) => Vec::new(),
@@ -1984,7 +2018,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::Delete { bucket, targets, now } => {
             let mut results = Vec::with_capacity(targets.len());
             for t in targets {
-                match delete(tx, &bucket, &t.key, t.version, t.seq, &t.expect, t.bypass_governance, now) {
+                match delete(tx, &bucket, &t.key, t.version, t.proposed_seq, &t.expect, t.bypass_governance, now) {
                     Err(e) if e.is_internal() => return Err(e),
                     r => results.push(r),
                 }
@@ -1995,8 +2029,8 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload, None).map(|()| Outcome::Done)?,
         Op::CreateUploadBy { id, upload, initiator } => create_upload(tx, &id, &upload, Some(&initiator)).map(|()| Outcome::Done)?,
         Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
-        Op::CompleteUpload { id, bucket, key, parts, want, seq, expect } => {
-            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want.as_deref(), seq, &expect)?)
+        Op::CompleteUpload { id, bucket, key, parts, want_checksum, proposed_seq, expect } => {
+            Outcome::Completed(complete_upload(tx, &id, &bucket, &key, &parts, want_checksum.as_deref(), proposed_seq, &expect)?)
         }
         Op::AbortUpload { id, bucket, key } => Outcome::Garbage(abort_upload(tx, &id, &bucket, &key)?),
         Op::Relocate { bucket, key, seq, from } => relocate(tx, &bucket, &key, seq, from, loc).map(|()| Outcome::Done)?,
@@ -2020,6 +2054,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             Outcome::Done
         }
         Op::Rehome { at, from, to } => Outcome::Garbage(rehome(tx, &at, from, to)?),
+        Op::Notified { op, notice } => apply_notified(tx, *op, &notice, loc)?,
         Op::Applied { index, term } | Op::Entry { index, term, .. } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
@@ -2080,7 +2115,46 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
     })
 }
 
-/// Numbers the records from the "events" counter, which every disk's copy advances alike.
+fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc) -> Result<Outcome, S3Error> {
+    enum About<'a> {
+        Created { key: String, size: u64, etag: String, event: &'a str },
+        Completed { key: String, event: &'a str },
+        Deleted(Vec<(String, bool)>),
+    }
+    let created_event = || notice.event.as_deref().ok_or_else(|| S3Error::internal("a notice of a created version names no event"));
+    let (bucket, about) = match &op {
+        Op::Put { bucket, key, meta, .. } | Op::PutEncryptionChecked { bucket, key, meta, .. } => {
+            (bucket.clone(), About::Created { key: key.clone(), size: meta.size, etag: meta.etag.clone(), event: created_event()? })
+        }
+        Op::CompleteUpload { bucket, key, .. } => (bucket.clone(), About::Completed { key: key.clone(), event: created_event()? }),
+        Op::Delete { bucket, targets, .. } => (bucket.clone(), About::Deleted(targets.iter().map(|t| (t.key.clone(), t.version.is_some())).collect())),
+        _ => return Err(S3Error::internal("only version changes are notified")),
+    };
+    let outcome = apply_op(tx, op, loc)?;
+    let events: Vec<notify::Event> = match (&about, &outcome) {
+        (About::Created { key, size, etag, event }, Outcome::Put(_, version_id, seq)) => {
+            vec![notify::Event { name: event, key, created: Some((*size, etag)), version_id: version_id.as_deref(), seq: *seq }]
+        }
+        (About::Completed { key, event }, Outcome::Completed(c)) => {
+            c.new_version_seq.map(|seq| notify::Event { name: event, key, created: Some((c.size, &c.etag)), version_id: c.version_id.as_deref(), seq }).into_iter().collect()
+        }
+        (About::Deleted(keys), Outcome::Deleted(results)) => keys.iter().zip(results).filter_map(|((key, versioned), r)| Some(deleted_event(key, *versioned, r.as_ref().ok()?))).collect(),
+        _ => unreachable!("each op reports its own kind of outcome"),
+    };
+    let b = bucket_meta(&tx.open_table(BUCKETS)?, &bucket)?;
+    let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&b.notification, &bucket, &b.owner, &notice.origin, e, notice.at)).collect();
+    records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
+    queue_events(tx, records)?;
+    Ok(outcome)
+}
+
+/// Removing a delete marker is a Delete, as on S3: it creates none, and replication must not
+/// delete the key for it.
+fn deleted_event<'a>(key: &'a str, versioned: bool, d: &'a Deleted) -> notify::Event<'a> {
+    let name = if d.delete_marker && !versioned { "s3:ObjectRemoved:DeleteMarkerCreated" } else { "s3:ObjectRemoved:Delete" };
+    notify::Event { name, key, created: None, version_id: d.version_id.as_deref(), seq: d.seq }
+}
+
 fn queue_events(tx: &WriteTransaction, events: Vec<(String, Vec<u8>)>) -> Result<(), S3Error> {
     let mut meta = tx.open_table(META)?;
     let mut n = meta.get("events")?.map_or(0, |g| g.value());
@@ -2272,18 +2346,23 @@ fn set_older(tx: &WriteTransaction, bucket: &str, key: &str, meta: &ObjectMeta) 
     Ok(())
 }
 
+fn in_apply_order(tx: &WriteTransaction, seq: u64) -> Result<u64, S3Error> {
+    let mut m = tx.open_table(META)?;
+    let highest = m.get("seq")?.map_or(0, |g| g.value());
+    let seq = if seq > highest { seq } else { highest + 1 };
+    m.insert("seq", seq)?;
+    Ok(seq)
+}
+
 /// Adds a version as the newest one, replacing the null version if `meta` is one. Returns the
 /// blobs of a replaced version.
 /// `quota`: the bucket's, as the caller read it in this transaction.
-fn add_version(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &str, meta: &ObjectMeta) -> Result<Vec<Blob>, S3Error> {
+fn add_version(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &str, meta: &mut ObjectMeta) -> Result<Vec<Blob>, S3Error> {
     check_quota(tx, quota, bucket, key, meta)?;
+    meta.seq = in_apply_order(tx, meta.seq)?;
     let mut garbage = Vec::new();
     count_live(tx, bucket, key, meta, true)?;
     count_usage(tx, bucket, meta, true)?;
-    let mut m = tx.open_table(META)?;
-    let highest = m.get("seq")?.map_or(0, |g| g.value());
-    m.insert("seq", highest.max(meta.seq))?;
-    drop(m);
 
     let mut old = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
     if meta.null_version {
@@ -2298,8 +2377,6 @@ fn add_version(tx: &WriteTransaction, quota: Option<u64>, bucket: &str, key: &st
         }
     }
     match old {
-        // A write with a higher seq committed first (concurrent PUTs): it stays the newest.
-        Some(o) if o.seq > meta.seq => set_older(tx, bucket, key, meta)?,
         Some(o) => {
             set_older(tx, bucket, key, &o)?;
             set_latest(tx, bucket, key, meta)?;
@@ -2545,14 +2622,14 @@ fn apply_put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMet
     if let Data::Segment(_) = meta.data {
         meta.data = Data::Segment(loc);
     }
-    let (garbage, version_id) = put(tx, bucket, key, meta, expect, default_sse)?;
-    Ok(Outcome::Put(garbage, version_id))
+    let (garbage, version_id, seq) = put(tx, bucket, key, meta, expect, default_sse)?;
+    Ok(Outcome::Put(garbage, version_id, seq))
 }
 
 /// With `default_sse`, a version without encryption is refused when the bucket encrypts by
 /// default: the node that took the request skipped the read barrier and may not have seen that
 /// setting yet; on retry it has.
-fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect, default_sse: bool) -> Result<(Vec<Blob>, Option<String>), S3Error> {
+fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, expect: &Expect, default_sse: bool) -> Result<(Vec<Blob>, Option<String>, u64), S3Error> {
     let b = require_bucket(tx, bucket)?;
     if default_sse && b.encryption.is_some() && meta.sse.is_none() {
         return Err(S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "The bucket's default encryption changed; retry"));
@@ -2566,15 +2643,15 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
     }
     expect.check_replace(tx, bucket, key)?;
     meta.null_version = versioning != Versioning::Enabled;
-    let garbage = add_version(tx, b.quota, bucket, key, &meta)?;
-    Ok((garbage, (versioning == Versioning::Enabled).then(|| meta.version_id())))
+    let garbage = add_version(tx, b.quota, bucket, key, &mut meta)?;
+    Ok((garbage, (versioning == Versioning::Enabled).then(|| meta.version_id()), meta.seq))
 }
 
 /// Deletes one version, or without `version`, the key: outright in an unversioned bucket, by
-/// adding a delete marker (with sequence number `seq`) otherwise. With conditions, the target
+/// adding a delete marker (numbered `proposed_seq` or later) otherwise. With conditions, the target
 /// must meet them, and a missing target makes the delete a no-op.
 #[allow(clippy::too_many_arguments)]
-fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, seq: u64, expect: &Expect, bypass: bool, now: i64) -> Result<Deleted, S3Error> {
+fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, proposed_seq: u64, expect: &Expect, bypass: bool, now: i64) -> Result<Deleted, S3Error> {
     let b = require_bucket(tx, bucket)?;
     let versioning = b.versioning;
     // Object lock protects versions; deletes without a version only add a delete marker.
@@ -2590,7 +2667,7 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
         };
         match target {
             Some(t) => expect.check(&t)?,
-            None => return Ok(Deleted { version_id: None, delete_marker: false, garbage: Vec::new() }),
+            None => return Ok(Deleted { version_id: None, delete_marker: false, garbage: Vec::new(), seq: proposed_seq }),
         }
     }
     let mut garbage = Vec::new();
@@ -2601,18 +2678,18 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
                 release(tx, bucket, key, m, &mut garbage)?;
             }
             let version_id = removed.as_ref().map_or_else(|| if v == VersionRef::Null { "null".into() } else { format!("{:016x}", seq_of(v)) }, ObjectMeta::version_id);
-            Ok(Deleted { version_id: Some(version_id), delete_marker: removed.is_some_and(|m| m.delete_marker), garbage })
+            Ok(Deleted { version_id: Some(version_id), delete_marker: removed.is_some_and(|m| m.delete_marker), garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, Versioning::Unversioned) => {
             if let Some(m) = remove_version(tx, bucket, key, VersionRef::Null)? {
                 release(tx, bucket, key, &m, &mut garbage)?;
             }
-            Ok(Deleted { version_id: None, delete_marker: false, garbage })
+            Ok(Deleted { version_id: None, delete_marker: false, garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, _) => {
-            let marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), ..ObjectMeta::new(seq, vec![]) };
-            let garbage = add_version(tx, b.quota, bucket, key, &marker)?;
-            Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage })
+            let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), ..ObjectMeta::new(proposed_seq, vec![]) };
+            let garbage = add_version(tx, b.quota, bucket, key, &mut marker)?;
+            Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage, seq: marker.seq })
         }
     }
 }
@@ -2635,7 +2712,7 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
         if !seen.is_some_and(|m| m.seq == t.seq && m.tags == t.tags) {
             continue;
         }
-        match delete(tx, bucket, &t.key, (!t.current).then_some(t.version), t.marker, &Expect::default(), false, now) {
+        match delete(tx, bucket, &t.key, (!t.current).then_some(t.version), t.proposed_marker_seq, &Expect::default(), false, now) {
             Err(e) if e.is_internal() => return Err(e),
             r => out.push(r),
         }
@@ -2692,6 +2769,8 @@ pub struct ChosenPart {
 
 pub struct Completed {
     pub etag: String,
+    pub size: u64,
+    pub new_version_seq: Option<u64>,
     /// Blobs no longer referenced.
     pub garbage: Vec<Blob>,
     pub version_id: Option<String>,
@@ -2699,8 +2778,8 @@ pub struct Completed {
     pub sse: Option<sse::Mode>,
 }
 
-/// Turns the chosen parts into a new version (sequence number `seq`) without copying data: it
-/// references the part blobs directly. `want` is the object checksum the client expects.
+/// Turns the chosen parts into a new version (numbered `proposed_seq` or later) without copying
+/// data: it references the part blobs directly.
 #[allow(clippy::too_many_arguments)]
 fn complete_upload(
     tx: &WriteTransaction,
@@ -2708,8 +2787,8 @@ fn complete_upload(
     bucket: &str,
     key: &str,
     chosen: &[ChosenPart],
-    want: Option<&str>,
-    seq: u64,
+    want_checksum: Option<&str>,
+    proposed_seq: u64,
     expect: &Expect,
 ) -> Result<Completed, S3Error> {
     if chosen.is_empty() {
@@ -2723,7 +2802,7 @@ fn complete_upload(
             let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
             return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
                 Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => {
-                    Ok(Completed { etag, garbage: Vec::new(), version_id: None, checksum: cur.checksum, sse: cur.sse.map(|s| s.mode) })
+                    Ok(Completed { etag, size: cur.size, new_version_seq: None, garbage: Vec::new(), version_id: None, checksum: cur.checksum, sse: cur.sse.map(|s| s.mode) })
                 }
                 _ => Err(e),
             };
@@ -2757,23 +2836,23 @@ fn complete_upload(
     }
     let etag = multipart_etag(md5s.iter().map(|m| m.as_slice()));
     let checksum = up.checksum.map(|(algo, full_object)| Checksum::of_parts(algo, full_object, &sums));
-    if let Some(want) = want
+    if let Some(want) = want_checksum
         && checksum.as_ref().is_none_or(|c| c.encoded() != want)
     {
         return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
     }
     let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, ..ObjectMeta::new(proposed_seq, up.headers) };
     // The object first: an op that fails leaves what it wrote before, so a put that failed
     // after the upload went would lose it.
     // An upload keeps the encryption it began with, as on S3: default encryption applies when
     // it is created, and that request waits for the barrier.
-    let (replaced, version_id) = put(tx, bucket, key, meta, &Expect::default(), false)?;
+    let (replaced, version_id, seq) = put(tx, bucket, key, meta, &Expect::default(), false)?;
     remove_upload(tx, id, part_numbers.into_iter())?;
     let mut garbage: Vec<Blob> = parts.into_values().map(|p| p.blob).collect();
     garbage.extend(replaced);
-    Ok(Completed { etag, garbage, version_id, checksum, sse: mode })
+    Ok(Completed { etag, size, new_version_seq: Some(seq), garbage, version_id, checksum, sse: mode })
 }
 
 /// Returns the blobs of all uploaded parts.
@@ -3146,8 +3225,8 @@ mod tests {
     }
 
     async fn delete_one(store: &Store, key: &str, version: Option<VersionRef>) -> Deleted {
-        let target = DeleteTarget { key: key.to_owned(), version, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
-        store.delete("b", vec![target]).await.unwrap().pop().unwrap().unwrap()
+        let target = DeleteTarget { key: key.to_owned(), version, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        store.delete("b", vec![target], None).await.unwrap().pop().unwrap().unwrap()
     }
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
@@ -3241,7 +3320,7 @@ mod tests {
         store.update_bucket("b", BucketChange::Encryption(Some(crate::sse::Mode::S3))).await.unwrap();
         let put = |key: &'static str, check_sse| {
             let meta = ObjectMeta { size: 5, etag: hex::encode(Md5::digest(b"plain")), ..ObjectMeta::new(store.next_seq(), vec![]) };
-            store.put_checking_sse("b", key, meta, Some(b"plain"), Expect::default(), check_sse)
+            store.put_checking_sse("b", key, meta, Some(b"plain"), Expect::default(), check_sse, None)
         };
         let e = put("k", true).await.unwrap_err();
         assert_eq!(e.code, "ServiceUnavailable", "{e:?}");
@@ -3409,6 +3488,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn versions_take_the_order_they_apply_in() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        store.create_bucket("c", false, "o", None, None).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        let first = put_small(&store, "b", "k".into(), b"first".to_vec()).await.unwrap().unwrap();
+        let lagging = ObjectMeta { size: 4, etag: hex::encode(Md5::digest(b"late")), ..ObjectMeta::new(1, vec![]) };
+        let late = store.put("b", "k", lagging, Some(b"late"), Expect::default()).await.unwrap().1.unwrap();
+        assert!(late > first, "{late} after {first}");
+        assert_eq!(body(&store, "k", None).unwrap(), b"late");
+        let target = DeleteTarget { key: "k".into(), version: None, proposed_seq: 2, expect: Expect::default(), bypass_governance: false };
+        let marker = store.delete("b", vec![target], None).await.unwrap().pop().unwrap().unwrap();
+        assert!(marker.version_id.unwrap() > late);
+        assert!(store.get("b", "k", None, false).is_err(), "the delete left a version current");
+
+        for generation in 0..2 {
+            for i in 0..100 {
+                put_small(&store, "c", format!("f{i:03}"), vec![generation; 1000]).await.unwrap();
+            }
+        }
+        let oldest = store.primary().segments.ids().unwrap()[0];
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
+        assert!(!store.primary().segments.ids().unwrap().contains(&oldest), "the oldest segment was not compacted");
+        assert_eq!(body(&store, "k", Some(&late)).unwrap(), b"late");
+        assert_eq!(body(&store, "k", Some(&first)).unwrap(), b"first");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn versioning_lifecycle() {
         let (dir, store) = temp_store();
         store.create_bucket("b", false, "o", None, None).await.unwrap();
@@ -3460,8 +3569,8 @@ mod tests {
             store.put("b", "k", meta, Some(b"x"), Expect::default())
         };
         let delete = |v: &str, bypass| {
-            let target = DeleteTarget { key: "k".into(), version: VersionRef::parse(v), seq: store.next_seq(), expect: Expect::default(), bypass_governance: bypass };
-            store.delete("b", vec![target])
+            let target = DeleteTarget { key: "k".into(), version: VersionRef::parse(v), proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: bypass };
+            store.delete("b", vec![target], None)
         };
         let governed = put(LockMode::Governance).await.unwrap().1.unwrap();
         let compliant = put(LockMode::Compliance).await.unwrap().1.unwrap();
@@ -3474,8 +3583,8 @@ mod tests {
         let extend = VersionChange::Retention { retention: Retention { mode: LockMode::Compliance, until: until + 1 }, bypass: false, now: unix_ms() };
         store.update_version("b", "k", VersionRef::parse(&compliant), extend).await.unwrap();
         // A delete without a version only adds a delete marker, which locks do not prevent.
-        let marker = DeleteTarget { key: "k".into(), version: None, seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
-        assert!(store.delete("b", vec![marker]).await.unwrap()[0].as_ref().unwrap().delete_marker);
+        let marker = DeleteTarget { key: "k".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        assert!(store.delete("b", vec![marker], None).await.unwrap()[0].as_ref().unwrap().delete_marker);
         assert_eq!(code(delete(&governed, true).await.unwrap()), Ok(()));
         let suspend = store.update_bucket("b", BucketChange::Versioning(Versioning::Suspended)).await;
         assert_eq!(suspend.unwrap_err().code, "InvalidBucketState");

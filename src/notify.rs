@@ -139,6 +139,7 @@ pub fn render(rules: &[Rule]) -> String {
     x + "</NotificationConfiguration>"
 }
 
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Origin {
     pub request_id: String,
     pub ip: Option<IpAddr>,
@@ -148,7 +149,7 @@ pub struct Origin {
 
 pub struct Event<'a> {
     /// One of [`EVENTS`].
-    pub name: &'static str,
+    pub name: &'a str,
     pub key: &'a str,
     /// Size and ETag of a created object.
     pub created: Option<(u64, &'a str)>,

@@ -297,7 +297,7 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
         let mut tier_down = false;
         for a in actions {
             match a {
-                Action::Expire(e) => targets.push(Expiry { marker: store.next_seq(), ..e }),
+                Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
                 Action::Transition(key, v, class) => {
                     // One failure, such as the tier being down, ends this bucket's transitions until the next scan.
                     if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, v, &class).await {
@@ -332,7 +332,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
     }
     let seen = |key: &str, meta: &ObjectMeta, current: bool| {
         let version = VersionRef::parse(&meta.version_id()).expect("own version id");
-        Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, marker: 0 })
+        Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, proposed_marker_seq: 0 })
     };
     // Versions come newest first per key; a noncurrent version became noncurrent when the
     // version above it was written.
@@ -471,7 +471,7 @@ mod tests {
         let (rules, actions) = at(3);
         let latest = put("logs/a").await.unwrap().1.unwrap();
         let targets = actions.into_iter().map(|a| match a {
-            Action::Expire(e) => Expiry { marker: store.next_seq(), ..e },
+            Action::Expire(e) => Expiry { proposed_marker_seq: store.next_seq(), ..e },
             a => panic!("unexpected {a:?}"),
         });
         assert_eq!(store.expire("b", rules.clone(), targets.collect()).await.unwrap().len(), 2);
