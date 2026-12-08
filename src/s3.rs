@@ -3148,44 +3148,61 @@ async fn list_uploads(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     let id_marker = q.get("upload-id-marker").filter(|_| !key_marker.is_empty()).unwrap_or("");
     let max: usize = q.get("max-uploads").map(|m| m.parse().map_err(|_| S3Error::invalid_argument("Invalid max-uploads"))).transpose()?.unwrap_or(1000).min(1000);
     let url = q.get("encoding-type") == Some("url");
-    let (b, p) = (bucket.clone(), prefix.clone());
-    let uploads = db(st, move |s| s.list_uploads(&b, &p)).await?;
+    enum Row {
+        Prefix(String),
+        Upload(String, Box<store::Upload>, Option<String>),
+    }
+    let (b, p, d, km, im) = (bucket.clone(), prefix.clone(), delimiter.map(str::to_owned), key_marker.to_owned(), id_marker.to_owned());
+    let (rows, truncated) = db(st, move |s| {
+        // Without an upload id marker, the key marker skips every upload of that key; a marker
+        // that is a common prefix (it ends with the delimiter) skips every key under it.
+        let marker_prefix = d.as_deref().is_some_and(|d| km.ends_with(d));
+        let after_marker = |id: &str, key: &str| !(marker_prefix && key.starts_with(&km)) && if im.is_empty() { key > km.as_str() } else { (key, id) > (km.as_str(), im.as_str()) };
+        let (mut rows, mut truncated, mut last_prefix) = (Vec::new(), false, None::<String>);
+        s.each_upload(&b, &p, (&km, &im), |id, up, initiator| {
+            if !after_marker(id, &up.key) {
+                return true;
+            }
+            let cp = d.as_deref().and_then(|d| up.key[p.len()..].find(d).map(|i| up.key[..p.len() + i + d.len()].to_owned()));
+            if cp.is_some() && cp == last_prefix {
+                return true;
+            }
+            if rows.len() == max {
+                truncated = true;
+                return false;
+            }
+            rows.push(match cp {
+                Some(cp) => {
+                    last_prefix = Some(cp.clone());
+                    Row::Prefix(cp)
+                }
+                None => Row::Upload(id.to_owned(), Box::new(up), initiator),
+            });
+            true
+        })?;
+        Ok((rows, truncated))
+    })
+    .await?;
 
     let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
-    let (mut entries, mut prefixes, mut truncated, mut last) = (String::new(), Vec::<String>::new(), false, None);
-    let mut count = 0;
-    // Without an upload id marker, the key marker skips every upload of that key; a marker that
-    // is a common prefix (it ends with the delimiter) skips every key under it.
-    let marker_prefix = delimiter.is_some_and(|d| key_marker.ends_with(d));
-    let after_marker = |id: &str, key: &str| {
-        !(marker_prefix && key.starts_with(key_marker)) && if id_marker.is_empty() { key > key_marker } else { (key, id) > (key_marker, id_marker) }
-    };
-    for (id, up, initiator) in uploads.iter().filter(|(id, up, _)| after_marker(id, &up.key)) {
-        let cp = delimiter.and_then(|d| up.key[prefix.len()..].find(d).map(|i| up.key[..prefix.len() + i + d.len()].to_owned()));
-        if cp.as_ref().is_some_and(|cp| prefixes.last() == Some(cp)) {
-            continue;
-        }
-        if count == max {
-            truncated = true;
-            break;
-        }
-        count += 1;
-        match cp {
-            Some(cp) => {
+    let (mut entries, mut prefixes, mut last) = (String::new(), Vec::<String>::new(), None);
+    for row in rows {
+        match row {
+            Row::Prefix(cp) => {
                 last = Some((cp.clone(), String::new()));
                 prefixes.push(cp);
             }
-            None => {
-                last = Some((up.key.clone(), id.clone()));
+            Row::Upload(id, up, initiator) => {
                 entries += "<Upload>";
                 tag(&mut entries, "Key", &enc(&up.key));
-                tag(&mut entries, "UploadId", id);
+                tag(&mut entries, "UploadId", &id);
                 let by = initiator.as_deref().unwrap_or(owner);
                 entries += &initiator_xml(by);
                 entries += &owner_xml(owner);
                 entries += "<StorageClass>STANDARD</StorageClass>";
                 tag(&mut entries, "Initiated", &iso8601(up.created));
                 entries += "</Upload>";
+                last = Some((up.key, id));
             }
         }
     }

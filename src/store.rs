@@ -111,6 +111,8 @@ const VERSIONS: TableDefinition<(&str, &str, u64), &[u8]> = TableDefinition::new
 const SEGMENTS: TableDefinition<u64, u64> = TableDefinition::new("segments");
 /// upload id -> Upload
 const UPLOADS: TableDefinition<&str, &[u8]> = TableDefinition::new("uploads");
+/// (bucket, key, upload id)
+const UPLOAD_KEYS: TableDefinition<(&str, &str, &str), ()> = TableDefinition::new("upload_keys");
 /// (upload id, part number) -> Part
 const PARTS: TableDefinition<(&str, u32), &[u8]> = TableDefinition::new("parts");
 /// (webhook ARN, number) -> event record to deliver
@@ -615,6 +617,16 @@ impl Replica {
             tx.open_table(OWNERSHIP)?;
             tx.open_table(LOGGING)?;
         };
+        let unindexed = tx.open_table(UPLOAD_KEYS)?.len()? != tx.open_table(UPLOADS)?.len()?;
+        if unindexed {
+            tx.delete_table(UPLOAD_KEYS)?;
+            let mut keys = tx.open_table(UPLOAD_KEYS)?;
+            for e in tx.open_table(UPLOADS)?.iter()? {
+                let (id, up) = e?;
+                let up: Upload = decode(up.value()).map_err(|e| e.message)?;
+                keys.insert((up.bucket.as_str(), up.key.as_str(), id.value()), ())?;
+            }
+        }
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
         let garbage = replay(&db, &segments, start).map_err(|e| format!("replaying the log: {e:?}"))?;
@@ -674,6 +686,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, VERSIONS)?;
     copy_table(&src, &tx, SEGMENTS)?;
     copy_table(&src, &tx, UPLOADS)?;
+    copy_table(&src, &tx, UPLOAD_KEYS)?;
     copy_table(&src, &tx, PARTS)?;
     copy_table(&src, &tx, EVENTS)?;
     copy_table(&src, &tx, IAM_USERS)?;
@@ -1706,17 +1719,23 @@ impl Store {
                 }
                 Item::Key(key, meta) => (key, meta),
             };
-            let all = std::iter::once(latest).chain(older_in(&versions, bucket, &key)?.into_iter().map(Box::new));
-            for (i, meta) in all.enumerate() {
-                if key == key_marker && resume_below.is_some_and(|below| meta.seq >= below) {
-                    continue;
-                }
+            let resume_below = resume_below.filter(|_| key == key_marker);
+            if !resume_below.is_some_and(|below| latest.seq >= below) {
                 if count == max {
                     out.truncated = true;
                     return Ok(false);
                 }
                 count += 1;
-                out.entries.push(VersionEntry::Version { key: key.clone(), meta, latest: i == 0 });
+                out.entries.push(VersionEntry::Version { key: key.clone(), meta: latest, latest: true });
+            }
+            let Some(older_from) = resume_below.map_or(Some(0), |below| vkey(below).checked_add(1)) else { return Ok(true) };
+            for e in versions.range((bucket, key.as_str(), older_from)..=(bucket, key.as_str(), u64::MAX))? {
+                if count == max {
+                    out.truncated = true;
+                    return Ok(false);
+                }
+                count += 1;
+                out.entries.push(VersionEntry::Version { key: key.clone(), meta: Box::new(decode(e?.1.value())?), latest: false });
             }
             Ok(true)
         })?;
@@ -1751,22 +1770,35 @@ impl Store {
 
     /// In-progress uploads of a bucket under `prefix`, with who started them if known, ordered by
     /// key, then upload id.
-    // Scans every upload in the store; index uploads by (bucket, key) if many stay open.
     pub fn list_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<(String, Upload, Option<String>)>, S3Error> {
+        let mut out = Vec::new();
+        self.each_upload(bucket, prefix, ("", ""), |id, up, initiator| {
+            out.push((id.to_owned(), up, initiator));
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Calls `f` with the bucket's uploads under `prefix`, by key and id from `from` on, with
+    /// who started each, until it returns false.
+    pub fn each_upload(&self, bucket: &str, prefix: &str, from: (&str, &str), mut f: impl FnMut(&str, Upload, Option<String>) -> bool) -> Result<(), S3Error> {
         let tx = self.primary().db.begin_read()?;
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
-        let initiators = tx.open_table(INITIATORS)?;
-        let mut out = Vec::new();
-        for e in tx.open_table(UPLOADS)?.iter()? {
-            let (k, v) = e?;
-            let up: Upload = decode(v.value())?;
-            if up.bucket == bucket && up.key.starts_with(prefix) {
-                let initiator = initiators.get(k.value())?.map(|i| i.value().to_owned());
-                out.push((k.value().to_owned(), up, initiator));
+        let (uploads, initiators) = (tx.open_table(UPLOADS)?, tx.open_table(INITIATORS)?);
+        let start = if from.0 >= prefix { from } else { (prefix, "") };
+        for e in tx.open_table(UPLOAD_KEYS)?.range((bucket, start.0, start.1)..)? {
+            let (k, _) = e?;
+            let (b, key, id) = k.value();
+            if b != bucket || !key.starts_with(prefix) {
+                break;
+            }
+            let up = uploads.get(id)?.ok_or_else(|| S3Error::internal(format!("upload {id} is indexed but missing")))?;
+            let initiator = initiators.get(id)?.map(|i| i.value().to_owned());
+            if !f(id, decode(up.value())?, initiator) {
+                break;
             }
         }
-        out.sort_by(|a, b| (&a.1.key, &a.0).cmp(&(&b.1.key, &b.0)));
-        Ok(out)
+        Ok(())
     }
 
     /// Rewrites every immutable segment that is less than half live, then deletes it.
@@ -2250,7 +2282,10 @@ fn parts(tx: &WriteTransaction, id: &str) -> Result<BTreeMap<u32, Part>, S3Error
 }
 
 fn remove_upload(tx: &WriteTransaction, id: &str, part_numbers: impl Iterator<Item = u32>) -> Result<(), S3Error> {
-    tx.open_table(UPLOADS)?.remove(id)?;
+    let mut uploads = tx.open_table(UPLOADS)?;
+    if let Some(up) = uploads.remove(id)?.map(|v| decode::<Upload>(v.value())).transpose()? {
+        tx.open_table(UPLOAD_KEYS)?.remove((up.bucket.as_str(), up.key.as_str(), id))?;
+    }
     tx.open_table(INITIATORS)?.remove(id)?;
     let mut t = tx.open_table(PARTS)?;
     for n in part_numbers {
@@ -2502,7 +2537,6 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
 
 /// Removes `bucket`, which must hold no objects, and aborts its multipart uploads, so none
 /// lives on in a bucket of the same name; returns the blobs of their parts.
-// Scans every upload; index them by bucket if there are many.
 fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<Vec<Blob>, S3Error> {
     require_bucket(tx, bucket)?;
     let objs = tx.open_table(OBJECTS)?;
@@ -2512,11 +2546,13 @@ fn delete_bucket(tx: &WriteTransaction, bucket: &str) -> Result<Vec<Blob>, S3Err
         return Err(S3Error::bucket_not_empty());
     }
     let mut uploads = Vec::new();
-    for e in tx.open_table(UPLOADS)?.iter()? {
-        let (id, up) = e?;
-        if decode::<Upload>(up.value())?.bucket == bucket {
-            uploads.push(id.value().to_owned());
+    for e in tx.open_table(UPLOAD_KEYS)?.range((bucket, "", "")..)? {
+        let (k, _) = e?;
+        let (b, _, id) = k.value();
+        if b != bucket {
+            break;
         }
+        uploads.push(id.to_owned());
     }
     let mut garbage = Vec::new();
     for id in uploads {
@@ -2755,6 +2791,7 @@ fn create_upload(tx: &WriteTransaction, id: &str, up: &Upload, initiator: Option
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
     }
     tx.open_table(UPLOADS)?.insert(id, encode(up)?.as_slice())?;
+    tx.open_table(UPLOAD_KEYS)?.insert((up.bucket.as_str(), up.key.as_str(), id), ())?;
     if let Some(initiator) = initiator {
         tx.open_table(INITIATORS)?.insert(id, initiator)?;
     }
@@ -3679,6 +3716,76 @@ mod tests {
         assert_eq!(store.list("b", "", None, "", 100).unwrap().objects.len(), 22);
         assert!(put_small(&store, "b", "lost".into(), b"3".to_vec()).await.is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn listings_page_from_their_markers() {
+        let (_, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        store.create_bucket("c", false, "o", None, None).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        for i in 0..7 {
+            put_small(&store, "b", "k".into(), vec![i]).await.unwrap();
+        }
+        put_small(&store, "b", "l".into(), vec![9]).await.unwrap();
+        let ids = |entries: Vec<VersionEntry>| -> Vec<(String, String, bool)> {
+            entries.into_iter().filter_map(|e| if let VersionEntry::Version { key, meta, latest } = e { Some((key, meta.version_id(), latest)) } else { None }).collect()
+        };
+        let all = ids(store.list_versions("b", "", None, "", None, 1000).unwrap().entries);
+        assert_eq!(all.len(), 8);
+        let (mut paged, mut key_marker, mut version_marker) = (Vec::new(), String::new(), None);
+        loop {
+            let page = ids(store.list_versions("b", "", None, &key_marker, version_marker, 3).unwrap().entries);
+            let Some((key, version, _)) = page.last().cloned() else { break };
+            paged.extend(page);
+            (key_marker, version_marker) = (key, VersionRef::parse(&version));
+        }
+        assert_eq!(paged, all);
+
+        let upload = |bucket: &str, key: &str| Upload { bucket: bucket.into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None };
+        let mut want = Vec::new();
+        for (bucket, key) in [("b", "y"), ("c", "a"), ("b", "x"), ("b", "x"), ("b", "z")] {
+            let id = store.create_upload(upload(bucket, key), None).await.unwrap();
+            if bucket == "b" {
+                want.push((key.to_owned(), id));
+            }
+        }
+        let (gone_key, gone_id) = want.pop().unwrap();
+        store.abort_upload(&gone_id, "b", &gone_key).await.unwrap();
+        want.sort();
+        let listed = |store: &Store, prefix| store.list_uploads("b", prefix).unwrap().into_iter().map(|(id, up, _)| (up.key, id)).collect::<Vec<_>>();
+        assert_eq!(listed(&store, ""), want);
+        assert_eq!(listed(&store, "x"), want[..2]);
+        let mut from = Vec::new();
+        store.each_upload("b", "", (&want[1].0, &want[1].1), |id, up, _| {
+            from.push((up.key, id.to_owned()));
+            true
+        })
+        .unwrap();
+        assert_eq!(from, want[1..]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_rebuilds_a_missing_upload_index() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        let upload = |key: &str| Upload { bucket: "b".into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None };
+        let mut want = Vec::new();
+        for key in ["y", "x", "x"] {
+            want.push((key.to_owned(), store.create_upload(upload(key), None).await.unwrap()));
+        }
+        want.sort();
+        let (s, snap) = (store.clone(), dir.join("snap"));
+        let to = snap.clone();
+        tokio::task::spawn_blocking(move || write_snapshot(s.primary(), &to)).await.unwrap().unwrap();
+        let raw = Database::open(snap.join("meta.redb")).unwrap();
+        let tx = raw.begin_write().unwrap();
+        tx.delete_table(UPLOAD_KEYS).unwrap();
+        tx.commit().unwrap();
+        drop(raw);
+        let reopened = Store::open(Arc::new(Disks::open(vec![snap], None).unwrap()), 1 << 20).unwrap();
+        let listed: Vec<_> = reopened.list_uploads("b", "").unwrap().into_iter().map(|(id, up, _)| (up.key, id)).collect();
+        assert_eq!(listed, want);
     }
 
     #[tokio::test(flavor = "multi_thread")]
