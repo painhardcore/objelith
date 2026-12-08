@@ -1635,10 +1635,7 @@ impl Store {
             for (d, r) in self.replicas.iter().enumerate() {
                 let Some(r) = r.as_ref().filter(|_| self.disks.meta_current(d)) else { continue };
                 match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
-                    Ok(body) => match check_body(bucket, key, &meta, &body) {
-                        Ok(()) => return Ok((meta, Some(body), b)),
-                        Err(e) => failure = Some(e),
-                    },
+                    Ok(body) => return Ok((meta, Some(body), b)),
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         failure = None;
                         break;

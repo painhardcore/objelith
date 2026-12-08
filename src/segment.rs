@@ -178,7 +178,9 @@ impl Segments {
         Ok(ids)
     }
 
-    /// Reads a record's body. NotFound means compaction removed the segment: re-read the metadata.
+    /// Reads a record's body, checked against the record's CRC, bucket, key and body length:
+    /// a mismatch is InvalidData. NotFound means compaction removed the segment: re-read the
+    /// metadata.
     pub fn read_body(&self, loc: Loc, bucket: &str, key: &str, len: u64) -> io::Result<Vec<u8>> {
         let cached = self.files.read().expect("segment map lock").get(&loc.seg).cloned();
         let file = match cached {
@@ -188,9 +190,26 @@ impl Segments {
                 self.files.write().expect("segment map lock").entry(loc.seg).or_insert(f).clone()
             }
         };
-        let mut body = vec![0; len as usize];
-        file.read_exact_at(&mut body, loc.offset + record_len(bucket, key, 0))?;
-        Ok(body)
+        let head = record_len(bucket, key, 0) as usize;
+        let mut rec = vec![0; head + len as usize];
+        file.read_exact_at(&mut rec, loc.offset)?;
+        let int = |a: usize, b: usize| rec[a..b].iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x));
+        let op_len = int(20, 24);
+        let (b, k) = rec[HEADER as usize..head].split_at(bucket.len());
+        let fits = int(0, 4) == u64::from(MAGIC) && int(16, 20) == len && int(24, 26) == bucket.len() as u64 && int(26, 28) == key.len() as u64;
+        if !fits || b != bucket.as_bytes() || k != key.as_bytes() || op_len > SEGMENT_MAX {
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("segment {:x} offset {}: not the record of {bucket}/{key}", loc.seg, loc.offset)));
+        }
+        let mut op = vec![0; op_len as usize];
+        file.read_exact_at(&mut op, loc.offset + rec.len() as u64)?;
+        let mut crc = Crc32c::new();
+        crc.update(&rec[8..]);
+        crc.update(&op);
+        if u64::from(crc.value()) != int(4, 8) {
+            return Err(io::Error::new(ErrorKind::InvalidData, format!("segment {:x} offset {}: {bucket}/{key} fails its CRC", loc.seg, loc.offset)));
+        }
+        rec.drain(..head);
+        Ok(rec)
     }
 
     /// Deletes a segment. Readers that already hold its handle can still finish.
@@ -271,6 +290,18 @@ mod tests {
         let mut w = segs.writer_at(1).unwrap();
         let (a, b) = (encode("b", "k1", 0, b"hello", b"op1"), encode("b", "key/2", 7, b"", b""));
         let locs = w.append(&[&a, &b], true).unwrap();
+        assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
+        let bad = |r: io::Result<Vec<u8>>| r.unwrap_err().kind() == ErrorKind::InvalidData;
+        assert!(bad(segs.read_body(locs[0], "b", "k2", 5)), "another key's record");
+        assert!(bad(segs.read_body(locs[0], "b", "k1", 4)), "another length");
+        let file = segs.files.read().unwrap()[&locs[0].seg].clone();
+        for at in [HEADER + 4, a.len() as u64 - 1] {
+            let mut byte = [0];
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+            assert!(bad(segs.read_body(locs[0], "b", "k1", 5)), "a flipped byte at {at}");
+            file.write_all_at(&byte, at).unwrap();
+        }
         assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
 
         // A torn tail (crash mid-append) ends the scan without an error.
