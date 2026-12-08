@@ -271,35 +271,51 @@ impl Worker {
                 }
                 Err(err) => {
                     stats.failed.fetch_add(versions.len() as u64, Relaxed);
-                    return eprintln!("objelith import: {bucket}/{}: listing the target's versions: {err}", versions[0].key);
+                    return eprintln!("objelith import: {bucket}/{}: {err}", versions[0].key);
                 }
             }
         }
-        for e in versions.into_iter().rev() {
+        self.copy_oldest_first_until_failure(bucket, versions, stats).await;
+    }
+
+    async fn copy_oldest_first_until_failure(&mut self, bucket: &str, versions: Vec<Entry>, stats: &Stats) {
+        let total = versions.len();
+        for (i, e) in versions.into_iter().rev().enumerate() {
             let result = if e.delete_marker {
                 self.dst.send(Method::DELETE, bucket, &e.key, &[], HeaderMap::new(), empty()).await.map(drop)
             } else {
                 self.copy_version(bucket, &e, stats).await
             };
             if let Err(err) = result {
-                stats.failed.fetch_add(1, Relaxed);
-                eprintln!("objelith import: {bucket}/{} (version {}): {err}", e.key, e.version.as_deref().unwrap_or("-"));
+                let left = total - i;
+                stats.failed.fetch_add(left as u64, Relaxed);
+                return eprintln!("objelith import: {bucket}/{} (version {}): {err}; {} newer versions not copied, to keep the history in order", e.key, e.version.as_deref().unwrap_or("-"), left - 1);
             }
         }
     }
 
     /// How many of a versioned key's oldest versions (`versions` is newest first) the target
     /// already has, in the same order: delete markers, and versions with the same ETag.
-    // Reads one page of the target's versions, 1000; a key with more is compared on those.
     async fn copied(&mut self, bucket: &str, versions: &[Entry]) -> Res<usize> {
         let key = &versions[0].key;
-        let q = [("versions", String::new()), ("prefix", key.clone()), ("encoding-type", "url".to_owned())];
-        let page = self.dst.text(Method::GET, bucket, "", &q).await?;
-        let have: Vec<Entry> = entries(&page, true)?.into_iter().filter(|e| e.key == *key).collect();
+        let mut have = Vec::new();
+        let mut markers = Vec::new();
+        loop {
+            let mut q = vec![("versions", String::new()), ("prefix", key.clone()), ("encoding-type", "url".to_owned())];
+            q.extend(markers);
+            let page = self.dst.text(Method::GET, bucket, "", &q).await?;
+            let listed = entries(&page, true)?;
+            let listed_beyond_key = listed.last().is_some_and(|e| e.key != *key);
+            have.extend(listed.into_iter().filter(|e| e.key == *key));
+            match next_markers(&page, true)? {
+                Some(m) if !listed_beyond_key => markers = m,
+                _ => break,
+            }
+        }
         let same = |a: &Entry, b: &Entry| a.delete_marker == b.delete_marker && (a.delete_marker || a.etag == b.etag);
         let n = versions.iter().rev().zip(have.iter().rev()).take_while(|(a, b)| same(a, b)).count();
         if n < have.len() {
-            eprintln!("objelith import: {bucket}/{key}: the target has {} versions the source has not, in this order; copying the source's after them", have.len() - n);
+            return Err(format!("the target's {} versions differ from the source's oldest after the first {n}; not copied, as that would reorder its history", have.len()).into());
         }
         Ok(n)
     }
@@ -508,6 +524,20 @@ async fn import_bucket(src: &Arc<Server>, dst: &Arc<Server>, bucket: &str, jobs:
     Ok(n(&stats.failed) == 0 && !config_failed)
 }
 
+fn next_markers(page: &str, versioned: bool) -> Res<Option<Vec<(&'static str, String)>>> {
+    if field(page, "IsTruncated")?.as_deref() != Some("true") {
+        return Ok(None);
+    }
+    Ok(Some(if versioned {
+        let key = url_field(page, "NextKeyMarker")?.ok_or("truncated listing without NextKeyMarker")?;
+        let mut m = vec![("key-marker", key)];
+        m.extend(field(page, "NextVersionIdMarker")?.map(|v| ("version-id-marker", v)));
+        m
+    } else {
+        vec![("continuation-token", field(page, "NextContinuationToken")?.ok_or("truncated listing without NextContinuationToken")?)]
+    }))
+}
+
 async fn list(s: &mut Conn, bucket: &str, versioned: bool, tx: &tokio::sync::mpsc::Sender<Job>) -> Res<()> {
     let mut group: Option<Job> = None;
     let mut markers: Vec<(&str, String)> = Vec::new();
@@ -527,17 +557,10 @@ async fn list(s: &mut Conn, bucket: &str, versioned: bool, tx: &tokio::sync::mps
                 }
             }
         }
-        if field(&page, "IsTruncated")?.as_deref() != Some("true") {
-            break;
+        match next_markers(&page, versioned)? {
+            Some(m) => markers = m,
+            None => break,
         }
-        markers = if versioned {
-            let key = url_field(&page, "NextKeyMarker")?.ok_or("truncated listing without NextKeyMarker")?;
-            let mut m = vec![("key-marker", key)];
-            m.extend(field(&page, "NextVersionIdMarker")?.map(|v| ("version-id-marker", v)));
-            m
-        } else {
-            vec![("continuation-token", field(&page, "NextContinuationToken")?.ok_or("truncated listing without NextContinuationToken")?)]
-        };
     }
     if let Some(done) = group {
         tx.send(done).await?;

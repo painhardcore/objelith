@@ -51,3 +51,17 @@ src -X PUT "$SRC/plain/tagged?tagging" -d "<Tagging><TagSet><Tag><Key>k</Key><Va
 import
 dst "$DST/plain/tagged?tagging" | grep -q "<Value>changed</Value>" || fail "a rerun missed a changed tag (same ETag)"
 echo "ok: a rerun copies an object whose tags changed"
+
+src -X PUT "$SRC/hist" > /dev/null
+src -X PUT "$SRC/hist?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null
+head -c 100 /dev/urandom > "$WORK/old100b"; src -T "$WORK/old100b" "$SRC/hist/k" > /dev/null; src -T "$WORK/one" "$SRC/hist/k" > /dev/null
+dst -X PUT "$DST/hist" > /dev/null
+quota() { OBJELITH_ENDPOINT=$DST OBJELITH_ACCESS_KEY=dstkey OBJELITH_SECRET_KEY=dstsecret123 "$BIN" admin quota hist "$1" > /dev/null || fail "quota $1"; }
+quota 50
+OBJELITH_SOURCE_ACCESS_KEY=srckey OBJELITH_SOURCE_SECRET_KEY=srcsecret123 OBJELITH_ACCESS_KEY=dstkey OBJELITH_SECRET_KEY=dstsecret123 \
+  "$BIN" import "$SRC" "$DST" > "$WORK/import.log" 2>&1 && fail "an import that could not copy a version succeeded"
+quota none
+import
+history() { "$1" "$2/hist?versions" | grep -o "<ETag>[^<]*" | tr '\n' ' '; }
+[ "$(history dst "$DST")" = "$(history src "$SRC")" ] || fail "history after a failed import's rerun: $(history dst "$DST"), want $(history src "$SRC")"
+echo "ok: a key's newer versions wait for its older ones; the rerun gives the source's history"
