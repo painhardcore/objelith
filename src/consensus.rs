@@ -50,6 +50,7 @@ const MAX_BYTES: usize = 16 << 20;
 /// (`OBJELITH_RAFT_KEEP_MIB`); compaction keeps half.
 const KEEP_MIB: usize = 64;
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often a node with nothing to do makes what it applied durable.
 const IDLE: Duration = Duration::from_secs(1);
 /// How long after sending an append that a quorum answered the leader answers reads alone.
@@ -175,7 +176,7 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
         let body = postcard::to_allocvec(&msgs).expect("messages serialize");
         let mut h = HeaderMap::new();
         h.insert("x-objelith-node", from.into());
-        let res = tokio::time::timeout(Duration::from_secs(2), peer.post("/_node/v1/raft", h, body)).await;
+        let res = tokio::time::timeout(SEND_TIMEOUT, peer.post("/_node/v1/raft", h, body)).await;
         let err = match res {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
@@ -197,6 +198,13 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
             _ => {}
         }
     }
+}
+
+async fn answers_raft(peer: &crate::cluster::Peer, from: Id) -> bool {
+    let mut h = HeaderMap::new();
+    h.insert("x-objelith-node", from.into());
+    let empty = postcard::to_allocvec(&Vec::<Msg>::new()).expect("messages serialize");
+    matches!(tokio::time::timeout(SEND_TIMEOUT, peer.post("/_node/v1/raft", h, empty)).await, Ok(Ok(_)))
 }
 
 /// Answers the other nodes' Raft requests: `/_node/v1/raft` delivers messages, with the sender
@@ -609,9 +617,7 @@ impl Driver {
                 self.apply(rd.committed)?;
             }
             for p in rd.snapshots {
-                let reachable = self.node.peers[p].as_ref().is_some_and(|n| n.reachable.load(Ordering::Relaxed));
                 match self.snapshots.get(&p) {
-                    _ if !reachable => {}
                     Some(None) => {}
                     Some(Some(failed)) if failed.elapsed() < SNAPSHOT_RETRY => {}
                     _ => self.send_snapshot(p),
@@ -630,11 +636,15 @@ impl Driver {
     /// Copies this node's metadata, on another thread while writes go on, and sends it to node
     /// `p`.
     fn send_snapshot(&mut self, p: Id) {
-        eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot", self.base(p));
         self.snapshots.insert(p, None);
         let dir = self.dir.join(format!("snapshot-{p}"));
-        let (peer, tx, build) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot());
+        let (peer, tx, build, from) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot(), self.node.id);
         self.rt.spawn(async move {
+            if !answers_raft(&peer, from).await {
+                let _ = tx.send(Input::SnapshotSent(p, None));
+                return;
+            }
+            eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot", peer.base);
             let send = async {
                 clear(&dir).await?;
                 let to = dir.clone();
