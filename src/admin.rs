@@ -3,6 +3,7 @@
 //! `objelith admin ...` is its command-line client.
 
 use std::{
+    collections::HashMap,
     error::Error,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -94,12 +95,30 @@ fn json(v: Value) -> Result<Response<Body>, S3Error> {
 }
 
 /// Each pool: its disks, shards, free space and size (in blob bytes: the smallest of its online
-/// disks, times its data shards), whether it is being emptied, and what it holds.
+/// disks, times its data shards), whether it is being emptied, what it holds, and for one being
+/// emptied, "ready" once it can leave the endpoint list, or why it cannot yet.
 async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let draining = st.store.draining()?;
     let store = st.store.clone();
     let usage = tokio::task::spawn_blocking(move || store.pool_usage()).await??;
+    let mut removal = HashMap::new();
+    for &tag in &draining {
+        let blobs = usage.get(&tag).map_or(0, |u| u.0);
+        let why = if st.pools_whose_removal_changes_voters.contains(&tag) {
+            "without it, other nodes would vote in Raft or be numbered differently, which a start refuses".to_owned()
+        } else if blobs > 0 {
+            format!("{blobs} blobs are left to move")
+        } else {
+            let disks = disks.clone();
+            match tokio::task::spawn_blocking(move || disks.pool_holds_shards(tag)).await? {
+                Ok(false) => "ready".to_owned(),
+                Ok(true) => "shard files remain on its disks: writes that chose it before every node knew it was draining may still be landing".to_owned(),
+                Err(e) => format!("not every disk answered: {e}"),
+            }
+        };
+        removal.insert(tag, why);
+    }
     json(
         disks
             .pools
@@ -115,6 +134,7 @@ async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
                     "free_bytes": disks.pool_free(p),
                     "total_bytes": disks.pool_total(p),
                     "decommissioning": draining.contains(&p.tag),
+                    "removal": removal.get(&p.tag),
                     "blobs": blobs,
                     "blob_bytes": bytes,
                 })

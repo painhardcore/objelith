@@ -90,7 +90,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let targets = notify::Targets::from_env()?;
     let remotes = replicate::Remotes::from_env()?;
     let cluster = (node.peers.len() > 1).then(|| node.clone());
-    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, targets, remotes });
+    let pools_whose_removal_changes_voters = node.pools_whose_removal_changes_voters(&disks, voters);
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, targets, remotes, pools_whose_removal_changes_voters });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));

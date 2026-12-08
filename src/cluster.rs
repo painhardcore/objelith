@@ -222,6 +222,38 @@ impl Node {
     }
 }
 
+impl Node {
+    /// `voters_setting` is OBJELITH_VOTERS.
+    pub fn pools_whose_removal_changes_voters(&self, disks: &crate::erasure::Disks, voters_setting: Option<usize>) -> Vec<u16> {
+        let node_of = |e: &Endpoint| match e {
+            Endpoint::Local(_) => self.id,
+            Endpoint::Remote { node, .. } => self.peers.iter().position(|p| p.as_ref().is_some_and(|p| Arc::ptr_eq(p, node))).expect("every remote disk's node is a peer"),
+        };
+        let pools: Vec<_> = disks.pools.iter().map(|p| (p.tag, p.disks().map(|d| node_of(&disks.endpoints[d])).collect())).collect();
+        removals_changing_voters(&pools, voters_setting)
+    }
+}
+
+/// `pools`: each pool's tag and the node of each of its disks, in endpoint order. Nodes vote in
+/// the order the endpoints first name them; without `voters_setting`, those of the first pool.
+fn removals_changing_voters(pools: &[(u16, Vec<usize>)], voters_setting: Option<usize>) -> Vec<u16> {
+    let voters_without = |removed: Option<u16>| {
+        let (mut order, mut first_pool) = (Vec::new(), None);
+        for (_, nodes) in pools.iter().filter(|(tag, _)| Some(*tag) != removed) {
+            for &n in nodes {
+                if !order.contains(&n) {
+                    order.push(n);
+                }
+            }
+            first_pool.get_or_insert(order.len());
+        }
+        order.truncate(voters_setting.or(first_pool).unwrap_or(0));
+        order
+    };
+    let voters = voters_without(None);
+    pools.iter().map(|(tag, _)| *tag).filter(|&tag| voters_without(Some(tag)) != voters).collect()
+}
+
 /// Whether `host` resolves to an address of this machine: binding to it succeeds only then.
 fn is_local(host: &str) -> Result<bool, String> {
     let addrs = (host, 0).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?;
@@ -775,5 +807,22 @@ mod tests {
         assert_eq!(expand("/d").unwrap(), ["/d"]);
         assert_eq!(expand("http://n{1...2}:9000/d{01...02}").unwrap(), ["http://n1:9000/d01", "http://n1:9000/d02", "http://n2:9000/d01", "http://n2:9000/d02"]);
         assert!(expand("/d{2...1}").is_err() && expand("/d{1..2}").is_err() && expand("/d{1...2").is_err());
+    }
+
+    #[test]
+    fn pool_removals_must_keep_the_voters() {
+        // Nodes 0-2 vote, with all their disks in pool 1; node 3 joined with pool 2.
+        let pools = [(1, vec![0, 1, 2, 0, 1, 2]), (2, vec![3, 3, 3, 3])];
+        assert_eq!(removals_changing_voters(&pools, None), [1]);
+        // Pool 2 names node 1 first: without pool 1, nodes 1 and 0 swap places.
+        let pools = [(1, vec![0, 1, 0, 1]), (2, vec![1, 0, 1, 0]), (3, vec![2, 2, 2, 2])];
+        assert_eq!(removals_changing_voters(&pools, Some(2)), [1]);
+        // The voters have disks in both pools: either can go.
+        let pools = [(1, vec![0, 1, 0, 1]), (2, vec![0, 1, 0, 1])];
+        assert!(removals_changing_voters(&pools, None).is_empty());
+        // The first pool goes and the second, now first, has another node: it would vote too.
+        let pools = [(1, vec![0, 1, 0, 1]), (2, vec![0, 1, 2, 2])];
+        assert_eq!(removals_changing_voters(&pools, None), [1]);
+        assert!(removals_changing_voters(&pools, Some(2)).is_empty());
     }
 }

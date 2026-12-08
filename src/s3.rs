@@ -56,6 +56,7 @@ pub struct State {
     pub started: u64,
     pub targets: notify::Targets,
     pub remotes: replicate::Remotes,
+    pub pools_whose_removal_changes_voters: Vec<u16>,
 }
 
 impl State {

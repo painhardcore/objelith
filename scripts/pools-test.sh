@@ -63,6 +63,7 @@ TAG=$(pools | jq -r '.[0].pool')
 for _ in $(seq 100); do [ "$(pools | jq '.[0].blobs')" = 0 ] && break; sleep 0.5; done
 [ "$(pools | jq '.[0].blobs')" = 0 ] || fail "pool $TAG still holds $(pools | jq '.[0].blobs') blobs"
 [ "$(shards a)" = 0 ] || fail "pool a still has $(shards a) shard files"
+[ "$(pools | jq -r '.[0].removal')" = ready ] || fail "the emptied pool is not ready to leave: $(pools | jq -r '.[0].removal')"
 check "after decommissioning"
 head -c 7 /dev/urandom > "$WORK/part2"
 etag2=$(s3 -D - -o /dev/null -T "$WORK/part2" "$EP/bkt/multi?partNumber=2&uploadId=$id" | tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p')

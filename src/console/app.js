@@ -226,7 +226,9 @@ function drainProgress(p) {
   const moved = first.blobs - p.blobs;
   const speed = moved / Math.max(now - first.t, 1);
   const bar = h('progress', { max: Math.max(first.blobs, 1), value: moved, 'aria-label': `Pool ${p.pool} decommissioning` });
-  const eta = p.blobs === 0 ? 'Empty: restart every node without this pool to remove it.' : speed > 0 ? `About ${duration(p.blobs / speed)} left at ${perSecond(speed)} blobs.` : 'Waiting for the leader to move blobs.';
+  const eta = p.removal === 'ready' ? 'Empty: restart every node without this pool to remove it.'
+    : p.blobs === 0 ? `Not removable yet: ${p.removal}.`
+    : speed > 0 ? `About ${duration(p.blobs / speed)} left at ${perSecond(speed)} blobs.` : 'Waiting for the leader to move blobs.';
   return h('div', { class: 'drain' }, bar, h('p', {}, `${plural(p.blobs, 'blob')} (${bytes(p.blob_bytes)}) left; ${count(moved)} moved since this tab started watching. ${eta}`));
 }
 
