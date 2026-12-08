@@ -82,9 +82,10 @@ const MISSED_EVERY: Duration = Duration::from_secs(5);
 /// removing while offline, or a write that died after its last rename; an old temporary file is
 /// of a write that died or stalled for an hour, which then fails.
 const ORPHAN_AGE: Duration = Duration::from_secs(3600);
-/// Default seconds a removed blob's shards stay (`OBJELITH_REMOVE_GRACE_SECS`): reads that
-/// take longer can still end early.
-const REMOVE_GRACE: u64 = 300;
+/// Default seconds a removed blob's shards stay (`OBJELITH_REMOVE_GRACE_SECS`), and another
+/// grace each time a read that chose the blob before still streams it, on any node. Zero removes
+/// them at once.
+pub const REMOVE_GRACE: u64 = 300;
 /// Compaction copies this many bytes of live records per round of commits.
 const COMPACT_CHUNK: usize = 8 << 20;
 /// How much logged work a crash can make startup replay.
@@ -728,7 +729,6 @@ pub struct Store {
     leads: Arc<AtomicBool>,
     /// How long a removed blob's shards stay, so reads that chose it before can finish.
     grace: Duration,
-    /// Removed blobs, with when their grace ends, to the thread that deletes their shards.
     doomed: std::sync::mpsc::Sender<(Instant, u128)>,
 }
 
@@ -865,12 +865,12 @@ impl Store {
     /// cluster, every node holds all of it, through Raft.
     #[cfg(test)]
     pub fn open(disks: Arc<Disks>, cache_bytes: usize) -> Result<Store, Box<dyn Error>> {
-        Store::open_in(disks, cache_bytes, None)
+        Store::open_in(disks, cache_bytes, None, Duration::ZERO)
     }
 
     /// Opens the store, as one node of `cluster` if given: its metadata log then goes through
     /// Raft, and writes on any node reach every node.
-    pub fn open_in(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>) -> Result<Store, Box<dyn Error>> {
+    pub fn open_in(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>, grace: Duration) -> Result<Store, Box<dyn Error>> {
         if cluster.is_some() {
             crate::consensus::install_snapshot(&disks)?;
         }
@@ -944,16 +944,32 @@ impl Store {
                 (0, 1)
             }
         };
-        let grace = std::env::var("OBJELITH_REMOVE_GRACE_SECS").ok().map(|v| v.parse::<u64>()).transpose().map_err(|e| format!("OBJELITH_REMOVE_GRACE_SECS: {e}"))?;
-        let grace = Duration::from_secs(grace.unwrap_or(if cfg!(test) { 0 } else { REMOVE_GRACE }));
         // Every blob gets the same grace, so they come due in the order they arrive. Shards whose
         // grace a restart cuts short become orphans, which the sweep removes.
         let (doomed, due) = std::sync::mpsc::channel::<(Instant, u128)>();
         let d = disks.clone();
         std::thread::Builder::new().name("remover".into()).spawn(move || {
-            for (at, id) in due {
+            let mut queue = std::collections::VecDeque::new();
+            loop {
+                let Some(&(at, _)) = queue.front() else {
+                    match due.recv() {
+                        Ok(next) => queue.push_back(next),
+                        Err(_) => return,
+                    }
+                    continue;
+                };
                 std::thread::sleep(at.saturating_duration_since(Instant::now()));
-                d.remove(id);
+                queue.extend(due.try_iter());
+                let now = Instant::now();
+                let ids: Vec<u128> = queue.drain(..queue.iter().take_while(|(at, _)| *at <= now).count()).map(|(_, id)| id).collect();
+                let read = d.being_read(&ids);
+                for id in ids {
+                    if read.contains(&id) {
+                        queue.push_back((now + grace, id));
+                    } else {
+                        d.remove(id);
+                    }
+                }
             }
         })?;
         let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
@@ -1544,8 +1560,8 @@ impl Store {
         self.run(Op::Transition { bucket: bucket.to_owned(), key: key.to_owned(), seq, tiered }, None).await.map(Outcome::garbage)
     }
 
-    /// Removes the shards of blobs nothing refers to any more, once their grace is over: a GET
-    /// that chose one before streams its shards for up to that long.
+    /// Removes the shards of blobs nothing refers to any more: at once with a zero grace, else once
+    /// the grace is over and no read that chose one before still streams it.
     pub fn remove_blobs(&self, blobs: &[Blob]) {
         for b in blobs {
             if self.grace.is_zero() {
@@ -3196,25 +3212,45 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_store() -> (PathBuf, Store) {
+        temp_store_with_grace(Duration::ZERO)
+    }
+
+    fn temp_store_with_grace(grace: Duration) -> (PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("objelith-test-{}", uuid::Uuid::new_v4().simple()));
-        let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
+        let store = Store::open_in(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20, None, grace).unwrap();
         (dir, store)
     }
 
     #[test]
     fn removed_blobs_keep_their_shards_for_the_grace() {
-        let (dir, store) = temp_store();
+        let (dir, store) = temp_store_with_grace(Duration::from_millis(300));
         let id = store.disks.new_id();
         let mut w = crate::erasure::ShardWriter::create(store.disks.clone(), id).unwrap();
         w.write_block(bytes::Bytes::from_static(b"shard")).unwrap();
         w.finish().unwrap();
         let shard = crate::erasure::shard_path(&dir, id);
-        let store = Store { grace: Duration::from_millis(300), ..store };
         store.remove_blobs(&[Blob { id, len: 5, stored: 5, compressed: false }]);
         std::thread::sleep(Duration::from_millis(100));
         assert!(shard.exists(), "removed before its grace ended");
         std::thread::sleep(Duration::from_millis(600));
         assert!(!shard.exists(), "kept after its grace ended");
+    }
+
+    #[test]
+    fn blobs_being_read_outlive_their_grace() {
+        let (dir, store) = temp_store_with_grace(Duration::from_millis(200));
+        let id = store.disks.new_id();
+        let mut w = crate::erasure::ShardWriter::create(store.disks.clone(), id).unwrap();
+        w.write_block(bytes::Bytes::from_static(b"shard")).unwrap();
+        w.finish().unwrap();
+        let shard = crate::erasure::shard_path(&dir, id);
+        let reading = crate::erasure::Reading::new(vec![id]);
+        store.remove_blobs(&[Blob { id, len: 5, stored: 5, compressed: false }]);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(shard.exists(), "removed while being read");
+        drop(reading);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!shard.exists(), "kept after the read ended");
     }
 
     async fn put_small(store: &Store, bucket: &'static str, key: String, body: Vec<u8>) -> Result<Option<String>, S3Error> {

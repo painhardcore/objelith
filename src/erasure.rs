@@ -14,7 +14,7 @@
 //! place.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
     os::unix::fs::{FileExt, MetadataExt},
@@ -499,6 +499,41 @@ const _: () = assert!(Direct::SIZE + Direct::ALIGN <= POOLED);
 
 /// Idle buffers of `POOLED` bytes. They are reused, not zeroed: users overwrite what they use.
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+static READING: Mutex<BTreeMap<u128, usize>> = Mutex::new(BTreeMap::new());
+
+/// Keeps the shards of its blobs from removal while it lives, on every node.
+pub struct Reading(Vec<u128>);
+
+impl Reading {
+    pub fn new(ids: Vec<u128>) -> Reading {
+        let mut reading = READING.lock().expect("no panics under the lock");
+        for &id in &ids {
+            *reading.entry(id).or_default() += 1;
+        }
+        Reading(ids)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut reading = READING.lock().expect("no panics under the lock");
+        for id in &self.0 {
+            if let Some(n) = reading.get_mut(id) {
+                *n -= 1;
+                if *n == 0 {
+                    reading.remove(id);
+                }
+            }
+        }
+    }
+}
+
+/// Which of blobs `ids` a read on this node streams.
+pub fn read_here(ids: &[u128]) -> Vec<u128> {
+    let reading = READING.lock().expect("no panics under the lock");
+    ids.iter().copied().filter(|id| reading.contains_key(id)).collect()
+}
 
 fn pooled() -> Vec<u8> {
     let idle = POOL.lock().expect("no panics under the lock").pop();
@@ -993,6 +1028,25 @@ impl Disks {
         // What counts is the disks that did it: one back online meanwhile did nothing.
         p.enough(out.len())?;
         Ok(out)
+    }
+
+    /// Which of blobs `ids` a read on some node still streams. A node that does not answer
+    /// counts as reading none of them: they get only the removal grace.
+    pub fn being_read(&self, ids: &[u128]) -> HashSet<u128> {
+        let mut read: HashSet<u128> = read_here(ids).into_iter().collect();
+        let mut asked: Vec<&Arc<crate::cluster::Peer>> = Vec::new();
+        for e in &self.endpoints {
+            if let Endpoint::Remote { node, .. } = e
+                && !asked.iter().any(|p| Arc::ptr_eq(p, node))
+            {
+                asked.push(node);
+                match self.block_on(node.reading(ids)) {
+                    Ok(r) => read.extend(r),
+                    Err(e) => eprintln!("objelith: removing blobs without knowing whether {} reads them: {e}", node.base),
+                }
+            }
+        }
+        read
     }
 
     /// Removes a blob's shards. Best effort: a shard left behind, such as one on an offline

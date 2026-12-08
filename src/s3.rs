@@ -2752,7 +2752,9 @@ pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64,
 /// truncated rather than wrong.
 fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
+    let reading = crate::erasure::Reading::new(blobs.iter().map(|b| b.id).collect());
     tokio::spawn(async move {
+        let _reading = reading;
         if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx).await {
             eprintln!("objelith: read failed: {e}");
             let _ = tx.send(Err(e)).await;
@@ -2797,7 +2799,6 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
             continue;
         }
         let from = start.max(bs) - bs;
-        // A blob replaced or deleted meanwhile keeps its shards for the store's removal grace.
         // Every block is checked against its shards' CRCs before it is sent.
         let mut reader = ShardReader::new(store.disks.clone(), b.id, b.stored);
         let (mut pos, stop) = (from, end.min(be) - bs);

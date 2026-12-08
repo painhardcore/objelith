@@ -85,13 +85,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
+    let grace = std::env::var("OBJELITH_REMOVE_GRACE_SECS").map_or(Ok(store::REMOVE_GRACE), |v| v.parse()).map_err(|e| format!("OBJELITH_REMOVE_GRACE_SECS: {e}"))?;
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
     let targets = notify::Targets::from_env()?;
     let remotes = replicate::Remotes::from_env()?;
     let cluster = (node.peers.len() > 1).then(|| node.clone());
     let pools_whose_removal_changes_voters = node.pools_whose_removal_changes_voters(&disks, voters);
-    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster)?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, targets, remotes, pools_whose_removal_changes_voters });
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, targets, remotes, pools_whose_removal_changes_voters });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));

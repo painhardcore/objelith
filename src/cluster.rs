@@ -502,6 +502,13 @@ impl Peer {
         std::str::from_utf8(&body).map_err(|_| bad())?.lines().map(|l| parse(l).ok_or_else(bad)).collect()
     }
 
+    /// Which of blobs `ids` a read on the node streams.
+    pub async fn reading(&self, ids: &[u128]) -> io::Result<Vec<u128>> {
+        let res = self.post("/_node/v1/reading", HeaderMap::new(), hex_lines(ids).into_bytes()).await?;
+        let body = res.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+        parse_hex_lines(&body).ok_or_else(|| io::Error::other(format!("{}: bad list of blobs being read", self.base)))
+    }
+
     pub async fn remove(&self, path: &str, id: u128) -> io::Result<()> {
         self.send(Method::DELETE, path, id, "", HeaderMap::new(), empty()).await.map(drop)
     }
@@ -539,6 +546,7 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
+/// `POST /_node/v1/reading` with blob ids, a hex one a line, for those its reads stream,
 /// `GET /_node/v1/df?disk=<path>` for its free bytes (`&total=1`: then a space and its size), `GET /_node/v1/shards?disk=<path>&older=<s>`
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
@@ -551,6 +559,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     }
     let res = match req.uri().path() {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
+        "/_node/v1/reading" => reading(req).await,
         _ => serve(req, &node.local).await,
     };
     match res {
@@ -558,6 +567,20 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
         Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+async fn reading(req: Request<Incoming>) -> io::Result<Response<Body>> {
+    let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    let ids = parse_hex_lines(&body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad blob ids"))?;
+    Ok(reply(StatusCode::OK, hex_lines(&crate::erasure::read_here(&ids))))
+}
+
+fn hex_lines(ids: &[u128]) -> String {
+    ids.iter().map(|id| format!("{id:032x}\n")).collect()
+}
+
+fn parse_hex_lines(body: &[u8]) -> Option<Vec<u128>> {
+    std::str::from_utf8(body).ok()?.lines().map(|l| u128::from_str_radix(l, 16).ok()).collect()
 }
 
 async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response<Body>> {
