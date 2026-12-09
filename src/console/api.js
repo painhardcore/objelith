@@ -47,7 +47,7 @@ const all = (node, tag) => Array.from(node.getElementsByTagName(tag));
 const text = (node, tag) => node.getElementsByTagName(tag)[0]?.textContent ?? '';
 
 export class Client {
-  /** `credentials`: { accessKey, secretKey, region }. */
+  /** `credentials`: { accessKey, secretKey, region }, plus { sessionToken, expires, user } for single sign-on. */
   constructor(credentials) {
     this.credentials = credentials;
   }

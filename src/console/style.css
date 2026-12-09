@@ -97,6 +97,7 @@ summary { cursor: pointer; }
 .login-card { width: min(24rem, 100%); display: grid; gap: 1rem; }
 .login-card h1 { font-size: 2rem; }
 .login-card .mark { width: 3rem; height: 3rem; }
+.sso .button { display: block; text-align: center; }
 .mark rect { fill: var(--ink); }
 .mark rect.parity { fill: var(--ochre); }
 .login details { font-size: 0.92rem; }

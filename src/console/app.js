@@ -79,6 +79,7 @@ function explain(e) {
     AccessDenied: 'These keys are not allowed to do this. Sign in with keys whose policies allow it.',
     SignatureDoesNotMatch: 'The secret key or the region is wrong. Check both.',
     InvalidAccessKeyId: 'This server has no such access key. Check it.',
+    ExpiredToken: 'Your single sign-on session has ended. Sign in again.',
     RequestTimeTooSkewed: "This computer's clock is more than 15 minutes off the server's. Set it right and try again.",
     QuotaExceeded: 'The bucket is at its quota. Raise the quota or delete objects.',
     BucketNotEmpty: 'Delete every object in the bucket first. In a versioned bucket, deleting an object here leaves its earlier versions and a delete marker: remove those with an S3 client, as with aws s3api list-object-versions, then delete-object with each --version-id.',
@@ -843,7 +844,7 @@ async function start(c, keysAreRoot) {
   root = keysAreRoot ?? (await proveKeysAndRoot(c));
   for (const a of document.querySelectorAll('[data-admin]')) a.hidden = !root;
   $('#host').textContent = location.host;
-  $('#who').textContent = root ? `${c.credentials.accessKey} (root)` : c.credentials.accessKey;
+  $('#who').textContent = root ? `${c.credentials.accessKey} (root)` : c.credentials.user ?? c.credentials.accessKey;
   $('#login').hidden = true;
   $('#shell').hidden = false;
   await route();
@@ -901,9 +902,26 @@ window.addEventListener('hashchange', () => {
 const INSECURE = !window.isSecureContext
   ? `This page is on plain HTTP from another host, where browsers do not offer the signing the console needs. Open it over HTTPS (set OBJELITH_TLS_CERT and OBJELITH_TLS_KEY), or through a tunnel to localhost: ssh -L 9001:localhost:9001 ${location.hostname}, then http://localhost:9001/_console/.`
   : null;
-const keys = saved();
+// Single sign-on comes back with temporary keys, or why it failed, in the fragment, which the
+// server never sees; it leaves the address bar and history at once.
+const sso = new URLSearchParams(location.hash.slice(1));
+const ssoError = sso.get('sso-error');
+let keys = saved();
+if (sso.has('sso') || ssoError) {
+  history.replaceState(null, '', location.pathname);
+  if (sso.has('sso')) {
+    const k = JSON.parse(atob(sso.get('sso').replace(/-/g, '+').replace(/_/g, '/')));
+    keys = { ...k, region: 'us-east-1' };
+    new Client(keys).remember();
+  }
+}
+fetch('/_console/oidc.json', { cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : { enabled: false }))
+  .then((o) => ($('#sso').hidden = !o.enabled || Boolean(INSECURE)))
+  .catch(() => {});
 if (INSECURE) {
   showLogin(INSECURE);
   $('#login-form [type=submit]').disabled = true;
-} else if (keys) start(new Client(keys)).catch((e) => showLogin(`${explain(e).title} ${explain(e).detail}`));
+} else if (ssoError) showLogin(`Single sign-on failed: ${ssoError}`);
+else if (keys) start(new Client(keys)).catch((e) => showLogin(`${explain(e).title} ${explain(e).detail}`));
 else showLogin();

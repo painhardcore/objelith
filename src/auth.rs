@@ -8,7 +8,7 @@ use hyper::{HeaderMap, StatusCode};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     checksum::{Algo, Checksum, Hasher},
@@ -65,8 +65,10 @@ impl User {
 
 #[derive(Clone)]
 pub struct Users {
-    users: Vec<User>,
-    policies: BTreeMap<String, Policy>,
+    users: Arc<Vec<User>>,
+    policies: Arc<BTreeMap<String, Policy>>,
+    /// The holder of temporary keys making this request, known to this copy only.
+    session: Option<User>,
 }
 
 impl Users {
@@ -102,6 +104,9 @@ impl Users {
             if users[..i].iter().any(|o| o.id == u.id || o.creds.access_key == u.creds.access_key) {
                 return Err(format!("user {} repeats an id or access key", u.id));
             }
+            if u.id.starts_with(crate::oidc::ID_PREFIX) {
+                return Err(format!("user {}: ids starting with {} name single sign-on sessions", u.id, crate::oidc::ID_PREFIX));
+            }
             if u.is_root() && !u.policies.is_empty() {
                 return Err(format!("user {ROOT} is root and takes no policies"));
             }
@@ -109,7 +114,12 @@ impl Users {
                 return Err(format!("user {} has an unknown policy {p}", u.id));
             }
         }
-        Ok(Users { users, policies })
+        Ok(Users { users: Arc::new(users), policies: Arc::new(policies), session: None })
+    }
+
+    /// These users and `session`, a holder of temporary keys, for one request.
+    pub fn with_session(&self, session: User) -> Users {
+        Users { session: Some(session), ..self.clone() }
     }
 
     pub fn all(&self) -> &[User] {
@@ -126,15 +136,16 @@ impl Users {
     }
 
     pub fn account<'a>(&self, id: &'a str) -> &'a str {
-        if id == ROOT || self.by_id(id).is_some_and(|u| !u.policies.is_empty()) { ROOT } else { id }
+        // Single sign-on sessions always have policies, also on requests other than their own.
+        if id == ROOT || id.starts_with(crate::oidc::ID_PREFIX) || self.by_id(id).is_some_and(|u| !u.policies.is_empty()) { ROOT } else { id }
     }
 
     pub fn get(&self, access_key: &str) -> Option<&User> {
-        self.users.iter().find(|u| u.creds.access_key == access_key)
+        self.session.iter().chain(self.users.iter()).find(|u| u.creds.access_key == access_key)
     }
 
     pub fn by_id(&self, id: &str) -> Option<&User> {
-        self.users.iter().find(|u| u.id == id)
+        self.session.iter().chain(self.users.iter()).find(|u| u.id == id)
     }
 
     pub fn by_email(&self, email: &str) -> Option<&User> {
@@ -459,6 +470,10 @@ fn verify_v2<'a>(users: &'a Users, method: &str, path: &str, pairs: &[(String, S
             (n.to_owned(), values.join(","))
         })
         .collect();
+    // A presigned URL carries its x-amz-* headers, such as a session token, in the query.
+    if !headers.contains_key("authorization") {
+        amz.extend(pairs.iter().filter(|(k, _)| k.to_ascii_lowercase().starts_with("x-amz-")).map(|(k, v)| (k.to_ascii_lowercase(), v.clone())));
+    }
     amz.sort();
     for (n, v) in amz {
         sts += &format!("{n}:{v}\n");

@@ -14,6 +14,7 @@ mod lifecycle;
 mod logging;
 mod metrics;
 mod notify;
+mod oidc;
 mod raft;
 mod replicate;
 mod s3;
@@ -105,6 +106,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
+    oidc::init(&root.secret_key)?;
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
     let grace = std::env::var("OBJELITH_REMOVE_GRACE_SECS").map_or(Ok(store::REMOVE_GRACE), |v| v.parse()).map_err(|e| format!("OBJELITH_REMOVE_GRACE_SECS: {e}"))?;
@@ -176,6 +178,12 @@ async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: S
     let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let (state, node) = (state.clone(), node.clone());
         async move {
+            if console && req.uri().path().starts_with("/_console/oidc") {
+                let users = state.users();
+                if let Some(res) = oidc::console(req.uri().path(), req.uri().query().unwrap_or(""), req.headers(), &users).await {
+                    return Ok(res);
+                }
+            }
             if console {
                 // A browser opening the console's address, unsigned, gets the page rather than S3's answer.
                 let entry = req.method() == hyper::Method::GET && req.uri() == "/" && !req.headers().contains_key(hyper::header::AUTHORIZATION);

@@ -36,7 +36,7 @@ use crate::{
     admin,
     policy::{self, Effect, Policy},
     auth::{self, PATH, Payload},
-    cors, lifecycle, post, website,
+    cors, lifecycle, oidc, post, website,
     checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
@@ -295,7 +295,7 @@ pub(crate) fn http_date(ms: i64) -> String {
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -455,7 +455,7 @@ impl Query {
     fn parse(raw: &str) -> Self {
         // x-id is a hint some SDKs append (`?x-id=PutObject`); it carries no meaning for the server.
         // Presigned URLs carry their signature in the query; it is checked, not routed.
-        const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires"];
+        const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires", "x-amz-security-token"];
         Query(auth::decode_query(raw).into_iter().filter(|(k, _)| !IGNORED.contains(&k.as_str()) && !k.starts_with("X-Amz-")).collect())
     }
     fn get(&self, k: &str) -> Option<&str> {
@@ -883,7 +883,14 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             return post_object(st, bucket.into_owned(), &h, body, ip, origin(None)).await;
         }
     }
-    let users = st.users();
+    let mut users = st.users();
+    if oidc::is_sts(&method, uri.path(), &h) {
+        let form = Payload::new(body, auth::Mode::Unsigned, &h)?.read_all(64 << 10).await?;
+        return oidc::sts(&form, &users, request_id).await;
+    }
+    if let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)? {
+        users = Arc::new(users.with_session(session));
+    }
     let (mode, user) = match auth::verify(&users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
         Some((mode, user)) => (mode, Some(user)),
         None => (auth::Mode::Unsigned, None),
@@ -931,7 +938,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
         // Only owners may make requests objelith has no action name for; the handlers refuse most.
         let a = action(&method, !key.is_empty(), &q).unwrap_or("s3:Unknown");
-        meta = authorize(st, &request(a, &bucket, &key), &bucket, &key, &q).await?;
+        meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
         authorize_side_actions(meta.as_ref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
         origin.replica = h.contains_key(replicate::REPLICA)
             && matches!(verdict(meta.as_ref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow);
@@ -942,7 +949,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             let (b, k, v) = copy_source(&h)?;
             // The version the copy reads, whose ACL and tags decide.
             let source = Query(v.map(|v| ("versionId".to_owned(), version_ref_id(v))).into_iter().collect());
-            authorize(st, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
+            authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
         }
     }
     if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
@@ -1514,14 +1521,14 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
     }
 }
 
-async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<BucketMeta>, S3Error> {
+/// `users` are the request's: with the holder of its temporary keys, if any.
+async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<BucketMeta>, S3Error> {
     // The bucket table is small and stays cached, so this read skips the blocking pool.
     let meta = match st.store.bucket(bucket) {
         Ok(m) => Some(m),
         Err(e) if e.code == "NoSuchBucket" && r.action == "s3:CreateBucket" => None,
         Err(e) => return Err(e),
     };
-    let users = st.users();
     let identity = r.user.and_then(|u| users.identity(u));
     let uses_tags = meta.as_ref().and_then(|m| m.policy.as_ref()).is_some_and(Policy::uses_object_tags) || identity.iter().flatten().any(|p| p.uses_object_tags());
     let (tags, with_tags);
@@ -1533,7 +1540,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
     } else {
         r
     };
-    let perm = match verdict(meta.as_ref(), r, identity.as_deref(), &users) {
+    let perm = match verdict(meta.as_ref(), r, identity.as_deref(), users) {
         Verdict::Allow => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
         Verdict::ObjectAcl(p) => p,
@@ -1554,7 +1561,7 @@ async fn authorize(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str,
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
             let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None, source: None };
-            verdict(meta.as_ref(), &list, identity.as_deref(), &users) == Verdict::Allow
+            verdict(meta.as_ref(), &list, identity.as_deref(), users) == Verdict::Allow
         }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
@@ -2437,7 +2444,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
         fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
     }
     let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
-    let meta = authorize(st, &r, &bucket, &key, &Query(Vec::new())).await?;
+    let meta = authorize(st, &users, &r, &bucket, &key, &Query(Vec::new())).await?;
     authorize_side_actions(meta.as_ref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());

@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 aes-gcm = "0.11.1"
+# Already under rustls; verifies identity providers' RS256/ES256 ID tokens.
+aws-lc-rs = "1.19"
 base64 = "0.23.1"
 bytes = { version = "1.12.2", features = ["serde"] }
 crc-fast = "1.10.0"

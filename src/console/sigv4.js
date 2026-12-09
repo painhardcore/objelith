@@ -68,6 +68,8 @@ export async function sign({ method, url, headers = {}, payloadHash, credentials
   const amz = amzDate(date);
   const all = { host: u.host, 'x-amz-date': amz, 'x-amz-content-sha256': payloadHash };
   for (const [k, v] of Object.entries(headers)) all[k.toLowerCase()] = v;
+  // Temporary keys, as from single sign-on, prove themselves with their session token.
+  if (credentials.sessionToken) all['x-amz-security-token'] = credentials.sessionToken;
   const s = await signature({ method, url: u, headers: all, payloadHash, credentials, region, amz });
   delete all.host;
   all.authorization = `AWS4-HMAC-SHA256 Credential=${credentials.accessKey}/${s.scope}, SignedHeaders=${s.signedHeaders}, Signature=${s.signature}`;
@@ -85,6 +87,7 @@ export async function presign({ method = 'GET', url, credentials, region, date =
     'X-Amz-Expires': String(expires),
     'X-Amz-SignedHeaders': 'host',
   };
+  if (credentials.sessionToken) params['X-Amz-Security-Token'] = credentials.sessionToken;
   const extra = Object.entries(params).map(([k, v]) => `${k}=${uriEncode(v)}`);
   u.search = [u.search.replace(/^\?/, ''), ...extra].filter(Boolean).join('&');
   const s = await signature({ method, url: u, headers: { host: u.host }, payloadHash: UNSIGNED, credentials, region, amz });
