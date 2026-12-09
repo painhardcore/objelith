@@ -165,6 +165,21 @@ fn open(token: &str) -> Option<Claims> {
     serde_json::from_slice(&payload).ok()
 }
 
+/// A bearer token naming user `id` until `expires`, as the Iceberg catalog's OAuth2 token
+/// endpoint hands out: `id.expires.mac`, the id base64url.
+pub fn bearer(id: &str, expires: i64) -> String {
+    let body = format!("{}.{expires}", B64.encode(id));
+    format!("{body}.{}", B64.encode(mac(key(), &[b"bearer\0", body.as_bytes()])))
+}
+
+/// The user a bearer token names, if it is ours and not expired at `now`.
+pub fn bearer_user(token: &str, now: i64) -> Option<String> {
+    let (body, tag) = token.rsplit_once('.')?;
+    HmacSha256::new_from_slice(key()).ok()?.chain_update(b"bearer\0").chain_update(body.as_bytes()).verify_slice(&B64.decode(tag).ok()?).ok()?;
+    let (id, expires) = body.split_once('.')?;
+    (expires.parse::<i64>().ok()? > now).then(|| String::from_utf8(B64.decode(id).ok()?).ok()).flatten()
+}
+
 pub struct Session {
     pub access_key: String,
     pub secret_key: String,
@@ -569,6 +584,16 @@ mod tests {
         let q = format!("X-Amz-Credential=x&{TOKEN_QUERY}={}", utf8_percent_encode(&s.token, NON_ALPHANUMERIC));
         assert!(session_user(&HeaderMap::new(), &q, 1000).unwrap().is_some());
         assert!(session_user(&HeaderMap::new(), "a=b", 1000).unwrap().is_none());
+    }
+
+    #[test]
+    fn bearer_tokens_name_their_user_until_they_expire() {
+        init_key();
+        let t = bearer("alice.x", 2000);
+        assert_eq!(bearer_user(&t, 1999).as_deref(), Some("alice.x"));
+        assert_eq!(bearer_user(&t, 2000), None);
+        let (body, tag) = t.rsplit_once('.').unwrap();
+        assert_eq!(bearer_user(&format!("{}.{tag}", body.replace("2000", "9000")), 1000), None, "a longer life is not ours");
     }
 
     #[test]

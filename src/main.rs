@@ -9,6 +9,7 @@ mod consensus;
 mod console;
 mod cors;
 mod erasure;
+mod iceberg;
 mod import;
 mod lifecycle;
 mod logging;

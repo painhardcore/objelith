@@ -36,7 +36,7 @@ use crate::{
     admin,
     policy::{self, Effect, Policy},
     auth::{self, PATH, Payload},
-    cors, lifecycle, oidc, post, website,
+    cors, iceberg, lifecycle, oidc, post, website,
     checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
@@ -106,7 +106,7 @@ fn initiator_xml(id: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct S3Error {
-    status: StatusCode,
+    pub(crate) status: StatusCode,
     pub(crate) code: &'static str,
     pub(crate) message: String,
     headers: Vec<(&'static str, String)>,
@@ -887,6 +887,10 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     if oidc::is_sts(&method, uri.path(), &h) {
         let form = Payload::new(body, auth::Mode::Unsigned, &h)?.read_all(64 << 10).await?;
         return oidc::sts(&form, &users, request_id).await;
+    }
+    if uri.path().starts_with(iceberg::PREFIX) {
+        let payload = Payload::new(body, auth::Mode::Unsigned, &h)?;
+        return Ok(iceberg::handle(st, &method, uri.path(), raw_query, &h, payload, ip, request_id).await);
     }
     if let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)? {
         users = Arc::new(users.with_session(session));
@@ -2378,6 +2382,58 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
         res = res.header("x-amz-expiration", e);
     }
     Ok(res.body(empty())?)
+}
+
+/// For server features that keep small objects in buckets, such as the Iceberg catalog's: whether
+/// `user` may take `action` on `bucket`/`key`, by the same policies, ACLs and blocks as requests.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn allowed(st: &State, users: &auth::Users, user: &str, action: &'static str, bucket: &str, key: &str, h: &HeaderMap, ip: Option<std::net::IpAddr>) -> Result<(), S3Error> {
+    let r = policy::Request { action, resource: arn(bucket, key), user: Some(user), headers: h, query: &[], ip, tags: None, source: None };
+    authorize(st, users, &r, bucket, key, &Query(Vec::new())).await.map(drop)
+}
+
+/// A whole object of at most `limit` bytes and its ETag, decrypted as a GET would; None if
+/// there is no such object.
+pub(crate) async fn read_small(st: &State, bucket: &str, key: &str, limit: usize) -> Result<Option<(Vec<u8>, String)>, S3Error> {
+    let res = match get_object(st, bucket.to_owned(), key.to_owned(), &HeaderMap::new(), &Query(Vec::new()), false).await {
+        Ok(res) => res,
+        Err(e) if e.code == "NoSuchKey" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let etag = res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).unwrap_or_default().trim_matches('"').to_owned();
+    let body = http_body_util::Limited::new(res.into_body(), limit).collect().await.map_err(|e| S3Error::internal(format!("reading {bucket}/{key}: {e}")))?;
+    Ok(Some((body.to_bytes().to_vec(), etag)))
+}
+
+/// Writes a small object as a PUT would, with `If-Match: etag`, or `If-None-Match: *` for
+/// None: a PreconditionFailed error says another writer came first.
+pub(crate) async fn write_small(st: &State, bucket: &str, key: &str, body: Vec<u8>, if_match: Option<&str>, origin: &Origin) -> Result<(), S3Error> {
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+    h.insert(header::CONTENT_LENGTH, body.len().into());
+    match if_match {
+        Some(etag) => h.insert(header::IF_MATCH, format!("\"{etag}\"").parse().map_err(|_| S3Error::internal("an ETag is a valid header"))?),
+        None => h.insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*")),
+    };
+    let body = Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync();
+    put_object(st, bucket.to_owned(), key.to_owned(), &h, Payload::new(body, auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", origin).await.map(drop)
+}
+
+/// Deletes the latest version of a key as a DELETE would, only while its ETag is `if_match`
+/// if given.
+pub(crate) async fn delete_small(st: &State, bucket: &str, key: &str, if_match: Option<&str>, origin: &Origin) -> Result<(), S3Error> {
+    let bm = st.store.bucket(bucket)?;
+    let expect = Expect { if_match: if_match.map(|e| format!("\"{e}\"")), ..Expect::default() };
+    let target = store::DeleteTarget { key: key.to_owned(), version: None, proposed_seq: st.store.next_seq(), expect, bypass_governance: false };
+    let deleted = st.store.delete(bucket, vec![target], notice(&bm, origin, None)).await?.pop().expect("one result per target")?;
+    discard(st, deleted.garbage);
+    Ok(())
+}
+
+/// Up to 1000 keys under `prefix` after `marker`, and the common prefixes at `delimiter`.
+pub(crate) async fn list_small(st: &State, bucket: &str, prefix: &str, delimiter: Option<&str>, marker: &str) -> Result<store::Listing, S3Error> {
+    let (b, p, d, m) = (bucket.to_owned(), prefix.to_owned(), delimiter.map(str::to_owned), marker.to_owned());
+    db(st, move |s| s.list(&b, &p, d.as_deref(), &m, 1000)).await
 }
 
 fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
