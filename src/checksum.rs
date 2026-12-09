@@ -99,6 +99,7 @@ impl Hasher {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Checksum {
     pub algo: Algo,
+    #[serde(with = "serde_bytes")]
     pub value: Vec<u8>,
     /// For a multipart object's COMPOSITE checksum (a checksum of the part checksums): the part count.
     pub parts: Option<u32>,

@@ -152,19 +152,19 @@ pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, V
         _ => return None,
     };
     let job = Job { bucket: bucket.to_owned(), key: event.key.to_owned(), version, dest: rule.bucket.clone() };
-    Some((queue(&rule.remote), postcard::to_allocvec(&job).expect("a job encodes")))
+    Some((queue(&rule.remote), crate::codec::encode(&job)))
 }
 
 /// A job that deletes `key` from a remote's `bucket`: a tiered copy no version needs anymore.
 pub fn delete_job(remote: &str, bucket: &str, key: &str) -> (String, Vec<u8>) {
     let job = Job { bucket: String::new(), key: key.to_owned(), version: None, dest: bucket.to_owned() };
-    (queue(remote), postcard::to_allocvec(&job).expect("a job encodes"))
+    (queue(remote), crate::codec::encode(&job))
 }
 
 /// The key a job of [`records`] or [`delete_job`] is about, as `bucket/key`: the source bucket's,
 /// or for a tiered copy the remote's.
 pub fn job_key(record: &[u8]) -> Option<String> {
-    let job: Job = postcard::from_bytes(record).ok()?;
+    let job: Job = crate::codec::decode(record).ok()?;
     Some(format!("{}/{}", if job.bucket.is_empty() { &job.dest } else { &job.bucket }, job.key))
 }
 
@@ -186,7 +186,7 @@ struct Replica {
 
 impl Sink for Replica {
     async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
-        let job: Job = postcard::from_bytes(&record).map_err(|e| Failure::Refused(format!("unreadable replication job: {e}")))?;
+        let job: Job = crate::codec::decode(&record).map_err(|e| Failure::Refused(format!("unreadable replication job: {e}")))?;
         let what = if job.version.is_some() { "copying to" } else { "deleting" };
         self.run(&job).await.map_err(|e| {
             // Such as NoSuchBucket, for a remote bucket deleted since.
@@ -317,10 +317,10 @@ mod tests {
         let ev = |name, key| Event { name, key, created: None, version_id: Some("v1"), seq: 1 };
         let (q, rec) = records(&rules, "src", &ev("s3:ObjectCreated:Put", "img/a")).unwrap();
         assert_eq!(q, "arn:objelith:s3::R1");
-        let job: Job = postcard::from_bytes(&rec).unwrap();
+        let job: Job = crate::codec::decode(&rec).unwrap();
         assert_eq!(job, Job { bucket: "src".into(), key: "img/a".into(), version: Some("v1".into()), dest: "dst".into() });
         let (_, rec) = records(&rules, "src", &ev("s3:ObjectRemoved:DeleteMarkerCreated", "img/a")).unwrap();
-        assert_eq!(postcard::from_bytes::<Job>(&rec).unwrap().version, None);
+        assert_eq!(crate::codec::decode::<Job>(&rec).unwrap().version, None);
         assert!(records(&rules, "src", &ev("s3:ObjectRemoved:Delete", "img/a")).is_none());
         assert!(records(&rules, "src", &ev("s3:ObjectCreated:Put", "doc/a")).is_none());
     }

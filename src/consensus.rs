@@ -29,9 +29,11 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Request, Response, StatusCode, body::Incoming};
 use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
 use tokio::sync::oneshot;
 
 use crate::{
+    codec,
     checksum::Crc32c,
     cluster::{Node, reply},
     erasure::Disks,
@@ -83,7 +85,7 @@ pub enum Input {
 struct Batch {
     origin: u32,
     id: u64,
-    records: Vec<(u32, Vec<u8>)>,
+    records: Vec<(u32, ByteBuf)>,
 }
 
 fn no_leader() -> S3Error {
@@ -186,7 +188,7 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
         {
             msgs.push(m);
         }
-        let body = postcard::to_allocvec(&msgs).expect("messages serialize");
+        let body = codec::encode(&msgs);
         let mut h = HeaderMap::new();
         h.insert("x-objelith-node", from.into());
         let res = tokio::time::timeout(SEND_TIMEOUT, peer.post("/_node/v1/raft", h, body)).await;
@@ -216,7 +218,7 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
 async fn answers_raft(peer: &crate::cluster::Peer, from: Id) -> bool {
     let mut h = HeaderMap::new();
     h.insert("x-objelith-node", from.into());
-    let empty = postcard::to_allocvec(&Vec::<Msg>::new()).expect("messages serialize");
+    let empty = codec::encode(&Vec::<Msg>::new());
     matches!(tokio::time::timeout(SEND_TIMEOUT, peer.post("/_node/v1/raft", h, empty)).await, Ok(Ok(_)))
 }
 
@@ -252,7 +254,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
     let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
     if path == "/_node/v1/raft" {
         let from = from.filter(|&f| f < node.peers.len() && f != node.id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad x-objelith-node"))?;
-        let msgs: Vec<Msg> = postcard::from_bytes(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let msgs: Vec<Msg> = codec::decode(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         for m in msgs {
             raft.send(Input::Msg(from, m)).map_err(|_| stopped())?;
         }
@@ -582,8 +584,8 @@ impl Driver {
             let batch: Vec<Pending> = jobs.drain(..n).collect();
             let id = self.next_batch;
             self.next_batch = self.next_batch.wrapping_add(1);
-            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, j.record.clone())).collect() };
-            let data = postcard::to_allocvec(&data).expect("batches serialize");
+            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, ByteBuf::from(j.record.clone()))).collect() };
+            let data = codec::encode(&data);
             match self.raft.leader {
                 Some(l) if l == self.node.id => {
                     self.raft.propose(Bytes::from(data)).expect("the leader proposes");
@@ -716,7 +718,7 @@ impl Driver {
         let mut batches = Vec::new();
         for e in &committed {
             if !e.data.is_empty() {
-                let b: Batch = postcard::from_bytes(&e.data).map_err(|err| io::Error::other(format!("entry {}: {err}", e.index)))?;
+                let b: Batch = codec::decode(&e.data).map_err(|err| io::Error::other(format!("entry {}: {err}", e.index)))?;
                 batches.push(b);
             }
         }
@@ -770,7 +772,7 @@ impl Driver {
 }
 
 /// The Raft log on disk: `log` holds entries as records of length (u32), CRC32C (u32) and the
-/// postcard-encoded entry, all little-endian; `hard` holds the hard state.
+/// encoded entry (see `codec.rs`), all little-endian; `hard` holds the hard state.
 struct Log {
     dir: PathBuf,
     file: File,
@@ -790,7 +792,7 @@ impl Log {
     /// Opens the log, dropping a torn or corrupt tail.
     fn open(dir: &Path) -> io::Result<(Log, HardState, Vec<Entry>)> {
         let hard = match fs::read(dir.join("hard")) {
-            Ok(b) => postcard::from_bytes(&b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}/hard: {e}", dir.display())))?,
+            Ok(b) => codec::decode(&b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}/hard: {e}", dir.display())))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => HardState::default(),
             Err(e) => return Err(e),
         };
@@ -802,7 +804,7 @@ impl Log {
             let len = u32::from_le_bytes(b.get(..4)?.try_into().expect("4 bytes")) as usize;
             let body = b.get(8..8 + len)?;
             (crc(body) == u32::from_le_bytes(b[4..8].try_into().expect("4 bytes"))).then_some(())?;
-            Some((postcard::from_bytes::<Entry>(body).ok()?, 8 + len))
+            Some((codec::decode::<Entry>(body).ok()?, 8 + len))
         };
         let (mut entries, mut starts, mut at) = (Vec::<Entry>::new(), Vec::new(), 0);
         while let Some((e, len)) = whole(&buf[at..]).filter(|(e, _)| entries.last().is_none_or(|l| l.index + 1 == e.index)) {
@@ -827,7 +829,7 @@ impl Log {
     fn save_hard(&self, h: HardState) -> io::Result<()> {
         let tmp = self.dir.join("hard.tmp");
         let mut f = File::create(&tmp)?;
-        f.write_all(&postcard::to_allocvec(&h).expect("hard state serializes"))?;
+        f.write_all(&codec::encode(&h))?;
         f.sync_all()?;
         fs::rename(&tmp, self.dir.join("hard"))?;
         File::open(&self.dir)?.sync_all()
@@ -850,7 +852,7 @@ impl Log {
         }
         let mut buf = Vec::new();
         for e in entries {
-            let body = postcard::to_allocvec(e).expect("entries serialize");
+            let body = codec::encode(e);
             self.starts.push(self.end + buf.len() as u64);
             buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
             buf.extend_from_slice(&crc(&body).to_le_bytes());

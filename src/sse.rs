@@ -39,6 +39,7 @@ pub enum Mode {
 pub struct Sse {
     pub mode: Mode,
     /// A nonce followed by the data key sealed with the key-encryption key.
+    #[serde(with = "serde_bytes")]
     wrapped: Vec<u8>,
 }
 

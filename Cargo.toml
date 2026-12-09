@@ -21,7 +21,6 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
-postcard = { version = "1.2.0", features = ["alloc"] }
 redb = "5.0.1"
 reed-solomon-simd = "3"
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
@@ -33,6 +32,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "f
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 rskafka = { version = "0.6", default-features = false, features = ["transport-tls"] }
+rmp-serde = "1.3"
+serde_bytes = "0.11"
 
 [profile.release]
 lto = true

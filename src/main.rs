@@ -4,6 +4,7 @@ mod audit;
 mod auth;
 mod checksum;
 mod cluster;
+mod codec;
 mod compress;
 mod consensus;
 mod console;

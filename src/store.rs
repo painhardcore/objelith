@@ -52,6 +52,7 @@ use crate::consensus::Input;
 
 use crate::{
     access::Acl,
+    codec,
     checksum::{Algo, Checksum},
     cors,
     erasure::Disks,
@@ -65,9 +66,11 @@ use crate::{
     segment::{self, Loc, Segments, Writer},
 };
 
-/// Bump when the encoding of any table, or where shards go on disks, changes; `open` refuses
-/// versions it does not know.
-const FORMAT_VERSION: u64 = 22;
+/// The storage format, frozen at 1: see docs/format.md. Records grow without a bump (see
+/// `codec.rs`); a change that needs one comes with code in `open` that upgrades older disks,
+/// and scripts/upgrade-test.sh checks that data an older build wrote still opens and reads.
+/// `open` refuses versions it does not know.
+const FORMAT_VERSION: u64 = 1;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
@@ -206,6 +209,7 @@ fn check_ownership(ownership: Option<Ownership>, acl: Option<&Acl>, owner: &str)
 /// again; see [`notify::PARK_AFTER`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Parked {
+    #[serde(with = "serde_bytes")]
     pub record: Vec<u8>,
     pub attempts: u32,
     pub error: String,
@@ -376,7 +380,7 @@ pub struct ObjectMeta {
     /// The additional checksum the client sent or asked for, if any.
     pub checksum: Option<Checksum>,
     /// For multipart objects with a checksum: each part's checksum, raw, in part order.
-    pub part_checksums: Vec<Vec<u8>>,
+    pub part_checksums: Vec<serde_bytes::ByteBuf>,
     /// Encrypted bodies are sealed in chunks; `size` stays the plaintext size.
     pub sse: Option<Sse>,
     /// `None`: the default, owner-only ACL.
@@ -504,6 +508,7 @@ pub struct Upload {
 #[derive(Serialize, Deserialize)]
 pub struct Part {
     pub blob: Blob,
+    #[serde(with = "serde_bytes")]
     pub md5: [u8; 16],
     pub mtime: i64,
     pub checksum: Option<Checksum>,
@@ -747,11 +752,11 @@ pub struct Store {
 }
 
 fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>, S3Error> {
-    Ok(postcard::to_allocvec(v)?)
+    Ok(codec::encode(v))
 }
 
 fn decode<T: DeserializeOwned>(b: &[u8]) -> Result<T, S3Error> {
-    Ok(postcard::from_bytes(b)?)
+    Ok(codec::decode(b)?)
 }
 
 /// VERSIONS keys sort newest first.
@@ -1932,8 +1937,8 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 /// A change to the metadata, as logged and applied. Inputs that are not deterministic (time,
 /// ids, sequence numbers) are chosen before logging, so applying the same ops to the same state
 /// always gives the same result: that is what makes replay after a crash correct.
-/// postcard encodes a variant by its index, so add variants only at the end, here and in every
-/// enum an op carries, or existing logs and snapshots stop decoding.
+/// Variants are encoded by name (see `codec.rs`): new ones may go anywhere, and none is renamed,
+/// here or in any enum an op carries, or existing logs and snapshots stop decoding.
 #[derive(Serialize, Deserialize)]
 enum Op {
     CreateBucket { bucket: String, created: i64, object_lock: bool, owner: String, acl: Option<Acl> },
@@ -2921,7 +2926,7 @@ fn complete_upload(
     {
         return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "BadDigest", "The checksum you specified did not match the calculated checksum."));
     }
-    let part_checksums = sums.into_iter().map(|(v, _)| v).collect();
+    let part_checksums = sums.into_iter().map(|(v, _)| serde_bytes::ByteBuf::from(v)).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
     let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, mtime, ..ObjectMeta::new(proposed_seq, up.headers) };
     // The object first: an op that fails leaves what it wrote before, so a put that failed

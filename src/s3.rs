@@ -223,7 +223,7 @@ internal_from!(
     redb::TableError,
     redb::StorageError,
     redb::CommitError,
-    postcard::Error,
+    crate::codec::Error,
     tokio::task::JoinError,
     hyper::http::Error
 );
@@ -2793,7 +2793,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         res = res.header("x-amz-mp-parts-count", meta.part_lens().len());
         // The part's own checksum, labeled with the object's checksum type.
         if let (Some(sum), Some(value)) = (&meta.checksum, meta.part_checksums.get(n as usize - 1)) {
-            let part_sum = Checksum { value: value.clone(), parts: None, ..sum.clone() };
+            let part_sum = Checksum { value: value.to_vec(), parts: None, ..sum.clone() };
             res = res.header(sum.algo.header(), part_sum.encoded()).header("x-amz-checksum-type", sum.kind());
         }
     }
@@ -3159,7 +3159,7 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
             tag(&mut x, "PartNumber", &(i + 1).to_string());
             tag(&mut x, "Size", &parts[i].to_string());
             if let (Some(c), Some(v)) = (&meta.checksum, meta.part_checksums.get(i)) {
-                tag(&mut x, &c.algo.xml_tag(), &Checksum { value: v.clone(), parts: None, ..c.clone() }.encoded());
+                tag(&mut x, &c.algo.xml_tag(), &Checksum { value: v.to_vec(), parts: None, ..c.clone() }.encoded());
             }
             x += "</Part>";
         }
