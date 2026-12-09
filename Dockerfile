@@ -11,14 +11,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
+COPY docker/third-party-licenses.sh ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked && cp target/release/objelith /objelith
+    cargo build --release --locked && cp target/release/objelith /objelith \
+    && ./third-party-licenses.sh > /THIRD-PARTY-LICENSES
 
 FROM debian:bookworm-slim
 # CA certificates for outgoing TLS: webhooks, Kafka, NATS, replication and import sources.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /objelith /usr/local/bin/objelith
+COPY LICENSE NOTICE /usr/share/doc/objelith/
+COPY --from=build /THIRD-PARTY-LICENSES /usr/share/doc/objelith/
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV OBJELITH_LISTEN=0.0.0.0:9000 \
     OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001
