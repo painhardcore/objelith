@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import { Link } from 'wouter'
 import { ChevronRightIcon, CircleCheckIcon, DownloadIcon, ExternalLinkIcon, TriangleAlertIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Field, FieldLabel } from '@/components/ui/field'
+import { Spinner } from '@/components/ui/spinner'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -141,19 +144,13 @@ export default function Health() {
   const { client } = useSession()
   const { checks, loading, error, refetch, at } = useChecks(10000)
   const level = checks.find((c) => c.level === 'fault') ? 'fault' : checks.find((c) => c.level === 'warn') ? 'warn' : 'ok'
-  // Everything an operator would be asked for when reporting a problem; secrets are already hidden by the server.
+  const [profile, setProfile] = useState(false)
   const download = useAction(
     async () => {
-      const get = (path: string) => client.admin('GET', path).catch((e: Error) => ({ error: e.message }))
-      const probe = (path: string) => fetch(path, { cache: 'no-store' }).then(async (r) => ({ status: r.status, text: await r.text() }))
-      const [config, pools, cluster, queue, usage, metrics, write, read] = await Promise.all([
-        get('config'), get('pools'), get('cluster'), get('queue'), get('usage'),
-        client.metrics().catch((e: Error) => e.message), probe('/_health'), probe('/_health/read'),
-      ])
-      const bundle = { taken: new Date().toISOString(), server: location.host, checks, health: { write, read }, config, pools, cluster, queue, usage, metrics }
+      const res = await client.request('GET', `/_admin/v1/diagnostics${profile ? '/10' : ''}`)
       const a = document.createElement('a')
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }))
-      a.download = `objelith-diagnostics-${location.hostname}-${bundle.taken.slice(0, 19).replaceAll(':', '')}.json`
+      a.href = URL.createObjectURL(await res.blob())
+      a.download = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'objelith-diagnostics.zip'
       a.click()
       setTimeout(URL.revokeObjectURL, 60_000, a.href)
     },
@@ -165,9 +162,17 @@ export default function Health() {
         title={<span className="flex items-center gap-3">Health {!loading && <Status level={level}>{LABEL[level]}</Status>}</span>}
         lead="Everything this node checks about the cluster, worst first. Refreshes every 10 seconds."
         actions={
-          <Button variant="outline" disabled={download.isPending} onClick={() => download.mutate()}>
-            <DownloadIcon /> Download diagnostics
-          </Button>
+          <div className="flex flex-wrap items-center gap-4">
+            <Field orientation="horizontal" className="w-auto">
+              <Checkbox id="diag-profile" checked={profile} onCheckedChange={(v) => setProfile(!!v)} />
+              <FieldLabel htmlFor="diag-profile" className="font-normal">
+                With a 10-second CPU profile
+              </FieldLabel>
+            </Field>
+            <Button variant="outline" disabled={download.isPending} onClick={() => download.mutate()}>
+              {download.isPending ? <Spinner /> : <DownloadIcon />} Download diagnostics
+            </Button>
+          </div>
         }
       />
       {error ? <Problem error={error} retry={refetch} /> : null}

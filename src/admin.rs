@@ -144,6 +144,11 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["watch", bucket @ ..]) if bucket.len() <= 1 => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(notify::watch(bucket.first().map(|b| b.to_string()))).expect("a valid response")),
         (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::cluster(peers(st))).expect("a valid response")),
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
+        (Method::GET, ["diagnostics"]) => diagnostics(st, 0).await,
+        (Method::GET, ["diagnostics", seconds]) => {
+            let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
+            diagnostics(st, seconds).await
+        }
         (Method::GET, ["metrics"]) => {
             crate::s3::metrics_response(st, true).await
         }
@@ -330,6 +335,92 @@ fn peers(st: &State) -> Vec<Arc<Peer>> {
         }
     }
     peers
+}
+
+/// A zip of what an operator is asked for when reporting a problem (see [`crate::diag`]): the
+/// cluster's state as the admin API shows it, secrets hidden, this node's metrics, every node's
+/// report, and with `profile` seconds, a CPU profile of this node over that time.
+async fn diagnostics(st: &State, profile: u64) -> Result<Response<Body>, S3Error> {
+    let taken = unix_ms();
+    let profiling = (profile > 0).then(|| tokio::task::spawn_blocking(move || crate::profile::record(profile)));
+    let mut reports = tokio::task::JoinSet::new();
+    for peer in peers(st) {
+        reports.spawn(async move {
+            let report = tokio::time::timeout(Duration::from_secs(10), peer.diag()).await.unwrap_or_else(|_| Err(std::io::Error::other("no answer in 10 seconds")));
+            (peer.base.clone(), report.map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())))
+        });
+    }
+    let mut zip = crate::diag::Zip::new(taken);
+    let site = site::status(st).map(|v| Response::new(full(v.to_string())));
+    let views = [
+        ("cluster.json", cluster(st).await),
+        ("pools.json", pools(st).await),
+        ("config.json", config(st)),
+        ("queue.json", queue(st).await),
+        ("usage.json", usage(st)),
+        ("encryption.json", encryption(st).await),
+        ("site.json", site),
+        ("metrics.txt", crate::s3::metrics_response(st, true).await),
+        ("health-write.json", Ok(crate::s3::health(st, true))),
+        ("health-read.json", Ok(crate::s3::health(st, false))),
+    ];
+    let mut files = Vec::new();
+    for (name, res) in views {
+        let data = match res {
+            Ok(r) => http_body_util::BodyExt::collect(r.into_body()).await.map(|b| b.to_bytes().to_vec()).unwrap_or_else(|e| format!("reading it failed: {e}").into_bytes()),
+            Err(e) => json!({"error": e.code, "message": e.message}).to_string().into_bytes(),
+        };
+        zip.add(name, crate::diag::without_userinfo(&String::from_utf8_lossy(&data)).as_bytes());
+        files.push(name.to_owned());
+    }
+    let mut nodes = vec![("this-node".to_owned(), Ok(crate::diag::node()))];
+    while let Some(done) = reports.join_next().await {
+        nodes.push(done.map_err(|e| S3Error::internal(e.to_string()))?);
+    }
+    for (node, report) in &nodes {
+        let dir = format!("nodes/{}", node.trim_start_matches("https://").trim_start_matches("http://").replace([':', '/'], "-"));
+        let mut add = |name: &str, data: Vec<u8>| {
+            zip.add(&format!("{dir}/{name}"), crate::diag::without_userinfo(&String::from_utf8_lossy(&data)).as_bytes());
+            files.push(format!("{dir}/{name}"));
+        };
+        match report {
+            Ok(r) => {
+                add("system.json", serde_json::to_vec_pretty(&json!({"system": r["system"], "environment": r["environment"]})).expect("JSON values serialize"));
+                add("logs.jsonl", r["logs"].as_array().into_iter().flatten().map(|l| format!("{l}\n")).collect::<String>().into_bytes());
+                add("history.json", r["history"].to_string().into_bytes());
+            }
+            Err(e) => add("error.txt", format!("{e}\n").into_bytes()),
+        }
+    }
+    if let Some(p) = profiling {
+        match p.await.map_err(|e| S3Error::internal(e.to_string()))? {
+            Ok(mut p) => {
+                if let Some(svg) = p.as_object_mut().and_then(|o| o.remove("flamegraph")).and_then(|s| s.as_str().map(str::to_owned)) {
+                    zip.add("profile.svg", svg.as_bytes());
+                    files.push("profile.svg".into());
+                }
+                zip.add("profile.json", p.to_string().as_bytes());
+            }
+            Err(e) => zip.add("profile.json", json!({"error": e.code, "message": e.message}).to_string().as_bytes()),
+        }
+        files.push("profile.json".into());
+    }
+    let summary = json!({
+        "taken": iso8601(taken),
+        "version": env!("CARGO_PKG_VERSION"),
+        "answered_by": "this-node",
+        "nodes": nodes.iter().map(|(n, r)| json!({"node": n, "reported": r.is_ok()})).collect::<Vec<_>>(),
+        "profile_seconds": (profile > 0).then_some(profile),
+        "files": files,
+        "hidden": "Secret keys, passwords, tokens, and the user and password in URLs",
+    });
+    zip.add("summary.json", &serde_json::to_vec_pretty(&summary).expect("JSON values serialize"));
+    let name = format!("objelith-diagnostics-{}.zip", iso8601(taken)[..19].replace(':', ""));
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .body(full(zip.finish()))
+        .expect("a valid response"))
 }
 
 /// This node's view of the set: whether it leads, which node does, the other nodes, and each
@@ -842,6 +933,10 @@ const USAGE: &str = "usage: objelith admin <command>
   policy-add <name> <file>                    add or replace an IAM policy from a JSON file
   policy-rm <name>
   usage                                       bytes, object versions and quota per bucket
+  diagnostics [seconds]                       write a zip of what to send when reporting a
+                                              problem: every node's system, settings (secrets
+                                              hidden), recent messages and graph data, and the
+                                              cluster's state; with seconds, a CPU profile too
   profile [seconds]                           sample this node's CPU for 10 seconds, or up to 30:
                                               prints the busiest functions and writes a flame
                                               graph to objelith-profile.svg
@@ -931,6 +1026,17 @@ pub async fn run(args: &[String]) -> Res<()> {
                 std::io::Write::flush(&mut out)?;
             }
         }
+        return Ok(());
+    }
+    if let ["diagnostics", rest @ ..] = args.as_slice()
+        && rest.len() <= 1
+    {
+        let path = rest.first().map_or_else(|| "v1/diagnostics".to_owned(), |s| format!("v1/diagnostics/{s}"));
+        let res = Conn::new(&server).send(Method::GET, PREFIX, &path, &[], HeaderMap::new(), import::empty()).await?;
+        let name = res.headers().get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()?.split_once("filename=\"")?.1.strip_suffix('"').map(str::to_owned)).unwrap_or_else(|| "objelith-diagnostics.zip".into());
+        let zip = http_body_util::BodyExt::collect(res.into_body()).await?.to_bytes();
+        std::fs::write(&name, &zip)?;
+        println!("{name}: {} KiB", zip.len().div_ceil(1024));
         return Ok(());
     }
     if let ["profile", rest @ ..] = args.as_slice()

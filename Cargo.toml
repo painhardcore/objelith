@@ -35,6 +35,7 @@ rskafka = { version = "0.6", default-features = false, features = ["transport-tl
 rmp-serde = "1.3"
 serde_bytes = "0.11"
 pprof = { version = "0.15.0", features = ["flamegraph"] }
+flate2 = "1.1.11"
 
 [profile.release]
 lto = true

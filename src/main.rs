@@ -11,6 +11,7 @@ mod compress;
 mod consensus;
 mod console;
 mod cors;
+mod diag;
 mod erasure;
 mod iceberg;
 mod import;

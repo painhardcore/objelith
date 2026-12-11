@@ -2541,7 +2541,7 @@ fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
 /// else 503 and the reasons. Either needs a known leader, through whom a node catches up.
-fn health(st: &State, write: bool) -> Response<Body> {
+pub(crate) fn health(st: &State, write: bool) -> Response<Body> {
     let disks = &st.store.disks;
     let what = if write { "writes" } else { "reads" };
     let mut problems: Vec<String> = disks

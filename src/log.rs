@@ -42,6 +42,11 @@ pub fn line(problem: bool, text: String) {
     drop(LIVE.send(v));
 }
 
+/// This node's kept messages.
+pub fn recent() -> Vec<Value> {
+    RECENT.lock().expect("log lock poisoned").iter().map(|v| (**v).clone()).collect()
+}
+
 /// This node's kept messages, then new ones as they come, as JSON lines, until the client goes
 /// away: `GET /_node/v1/logs`, for the node asked for the cluster's.
 pub fn here() -> crate::s3::Body {

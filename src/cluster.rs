@@ -472,6 +472,11 @@ impl Peer {
         Ok(res.into_body().collect().await.map_err(io::Error::other)?.to_bytes())
     }
 
+    /// The node's part of a diagnostics bundle, as JSON.
+    pub async fn diag(&self) -> io::Result<Bytes> {
+        self.get("/_node/v1/diag").await
+    }
+
     /// Bytes free on disk `path`, and its size; a node of an older version tells only the first.
     pub async fn free(&self, path: &str) -> io::Result<(u64, Option<u64>)> {
         let body = self.get(&format!("/_node/v1/df?disk={}&total=1", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
@@ -557,7 +562,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// `GET /_node/v1/df?disk=<path>` for its free bytes (`&total=1`: then a space and its size),
 /// `GET /_node/v1/speed?disk=<path>&bytes=<n>` for its write and read speeds over a file of `n` bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
-/// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]), and its Raft driver, through
+/// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]),
+/// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
@@ -570,6 +576,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
+        "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node().to_string())),
         _ => serve(req, &node.local).await,
     };
     match res {
