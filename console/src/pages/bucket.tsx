@@ -14,6 +14,7 @@ import { BucketHeader } from '@/components/bucket-header'
 import { Facts, Loading, NativeSelect, RawEditor, Section, TagEditor } from '@/components/kit'
 import { Page } from '@/components/page'
 import { QuotaDialog } from '@/components/quota'
+import { RateDialog } from '@/components/rate'
 import { Status } from '@/components/status'
 import { tagsXml, type BucketSub, type Policy, type Tags, type User } from '@/lib/api'
 import {
@@ -49,7 +50,7 @@ import {
   type Lock,
 } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
-import { bytes, plural } from '@/lib/format'
+import { bytes, plural, rateText } from '@/lib/format'
 import { bucketHref, type BucketTab } from '@/lib/paths'
 import { useSession } from '@/lib/session'
 
@@ -284,6 +285,27 @@ function QuotaSection({ bucket }: { bucket: string }) {
         ]}
       />
       {open && <QuotaDialog usage={u.data} onClose={() => setOpen(false)} />}
+    </Section>
+  )
+}
+
+function RateSection({ bucket }: { bucket: string }) {
+  const u = useUsage(bucket)
+  const [open, setOpen] = useState(false)
+  if (!u.data) return null
+  const rate = u.data.rate
+  return (
+    <Section
+      title="Request rate"
+      description="Requests to the bucket beyond its limit get 503 SlowDown, so one busy application cannot crowd out the others."
+      status={rate == null ? <Status level="off">No limit</Status> : <Status level="ok">{rateText(rate)}</Status>}
+      actions={
+        <Button variant="outline" onClick={() => setOpen(true)}>
+          {rate == null ? 'Set limit' : 'Change limit'}
+        </Button>
+      }
+    >
+      {open && <RateDialog what={bucket} path={`buckets/${encodeURIComponent(bucket)}/rate`} rate={rate} invalidate="usage" onClose={() => setOpen(false)} />}
     </Section>
   )
 }
@@ -599,6 +621,7 @@ function Settings({ bucket }: { bucket: string }) {
       <LockSection bucket={bucket} />
       <EncryptionSection bucket={bucket} />
       <QuotaSection bucket={bucket} />
+      <RateSection bucket={bucket} />
       <TagsSection bucket={bucket} />
       <WebsiteSection bucket={bucket} />
       <LoggingSection bucket={bucket} />

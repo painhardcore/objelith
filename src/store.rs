@@ -256,6 +256,9 @@ pub struct IamUser {
     /// Turned off: none of its keys work, but it keeps them, its policies and its groups.
     #[serde(default)]
     pub disabled: bool,
+    /// Requests per second its own access key may make to each node.
+    #[serde(default)]
+    pub rate: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -271,6 +274,9 @@ pub struct AccessKey {
     /// None for all of them.
     #[serde(default)]
     pub policies: Option<Vec<String>>,
+    /// Requests per second it may make to each node.
+    #[serde(default)]
+    pub rate: Option<u32>,
 }
 
 /// Users whose members get the group's policies, on top of their own.
@@ -315,6 +321,9 @@ pub struct BucketMeta {
     pub quota: Option<u64>,
     #[serde(default)]
     pub versioning_exclusions: Exclusions,
+    /// Requests per second each node serves the bucket.
+    #[serde(default)]
+    pub rate: Option<u32>,
 }
 
 /// Keys that versioning, while enabled, leaves out: each keeps a single null version, as under
@@ -430,6 +439,8 @@ pub enum BucketChange {
     Ownership(Option<Ownership>),
     /// Server access logging; a configuration that differs only in `changed` keeps the old one.
     Logging(Option<Logging>),
+    /// Requests per second each node serves; None for no limit.
+    Rate(Option<u32>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2855,6 +2866,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         replication: Vec::new(),
         quota: None,
         versioning_exclusions: Exclusions::default(),
+        rate: None,
     })?.as_slice())?;
     Ok(())
 }
@@ -2944,6 +2956,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         }
         BucketChange::Replication(rules) => meta.replication = rules,
         BucketChange::Quota(q) => meta.quota = q,
+        BucketChange::Rate(r) => meta.rate = r,
         BucketChange::Website(w) => {
             let mut t = tx.open_table(WEBSITES)?;
             match w {
@@ -3841,7 +3854,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_users_keep_unique_keys_and_known_policies() {
         let (dir, store) = temp_store();
-        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect(), keys: Vec::new(), disabled: false };
+        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect(), keys: Vec::new(), disabled: false, rate: None };
         store.put_user(user("a", "key-a", &["readonly"])).await.unwrap();
         store.put_user(user("a", "key-a", &[])).await.expect("a user keeps its own key");
         assert_eq!(store.put_user(user("b", "key-a", &[])).await.unwrap_err().code, "Conflict");
@@ -3849,7 +3862,7 @@ mod tests {
         store.put_policy("mine", r#"{"Version":"2012-10-17","Statement":[]}"#).await.unwrap();
         store.put_user(user("b", "key-b", &["mine"])).await.unwrap();
         assert_eq!(store.iam().unwrap().users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        let key = |k: &str| AccessKey { access_key: k.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires: None, policies: None };
+        let key = |k: &str| AccessKey { access_key: k.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires: None, policies: None, rate: None };
         assert_eq!(store.put_user(IamUser { keys: vec![key("key-b")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict", "took b's access key as an extra key");
         assert_eq!(store.put_user(IamUser { keys: vec![key("k2"), key("k2")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict");
         store.put_user(IamUser { keys: vec![key("k2")], ..user("a", "key-a", &[]) }).await.unwrap();

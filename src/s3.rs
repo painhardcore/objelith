@@ -514,6 +514,28 @@ static LIMIT: std::sync::OnceLock<Option<Limit>> = std::sync::OnceLock::new();
 
 pub static THROTTLED: AtomicU64 = AtomicU64::new(0);
 
+/// Requests answered 503 SlowDown by a bucket's or an access key's rate limit.
+pub static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+
+/// Takes a turn from the token bucket of a rate-limited bucket or access key, `name`, which
+/// holds up to a second's worth: `rate` requests.
+// ponytail: one lock for every limited name; shard it if it ever shows in a profile.
+fn within_rate(name: String, rate: u32) -> Result<(), S3Error> {
+    static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (f64, Instant)>>> = std::sync::LazyLock::new(Default::default);
+    let now = Instant::now();
+    let rate = f64::from(rate);
+    let mut tokens = TOKENS.lock().expect("rate limit lock poisoned");
+    let (left, at) = tokens.entry(name).or_insert((rate, now));
+    *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(rate);
+    *at = now;
+    if *left < 1.0 {
+        RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
+        return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."));
+    }
+    *left -= 1.0;
+    Ok(())
+}
+
 pub fn limit_from_env() -> Result<(), String> {
     let num = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().map_err(|_| format!("{name} must be a number, not {v}"))).transpose();
     let limit = match num("OBJELITH_MAX_REQUESTS")? {
@@ -950,6 +972,11 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     if bucket == admin::PREFIX {
         return admin::handle(st, &method, &key, payload, user).await;
     }
+    if let Some(u) = user
+        && let Some(rate) = u.rate
+    {
+        within_rate(format!("key/{}", u.creds.access_key), rate)?;
+    }
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
@@ -992,6 +1019,15 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             let source = Query(v.map(|v| ("versionId".to_owned(), version_ref_id(v))).into_iter().collect());
             authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
         }
+    }
+    // DeleteObjects authorizes each key, so it has not read the bucket yet.
+    let rate = match &meta {
+        Some(m) => m.rate,
+        None if method == Method::POST && q.has("delete") => st.store.bucket(&bucket).ok().and_then(|m| m.rate),
+        None => None,
+    };
+    if let Some(rate) = rate {
+        within_rate(format!("bucket/{bucket}"), rate)?;
     }
     if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
         && want.as_bytes() != m.owner.as_bytes()

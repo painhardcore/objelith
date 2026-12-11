@@ -116,6 +116,7 @@ impl Metrics {
         counter(&mut out, "blobs_beyond_repair_total", "Blobs healing or scrubbing found too damaged to rebuild.", &self.blobs_beyond_repair);
         counter(&mut out, "scrubs_total", "Completed scrubs.", &self.scrubs);
         counter(&mut out, "read_events_dropped_total", "Records of reads (s3:ObjectAccessed) dropped: 100,000 were already waiting, or queueing them failed.", &crate::notify::READS_DROPPED);
+        counter(&mut out, "requests_rate_limited_total", "S3 requests answered 503 SlowDown by a bucket's or an access key's rate limit.", &crate::s3::RATE_LIMITED);
         counter(&mut out, "requests_throttled_total", "S3 requests answered 503 SlowDown by the OBJELITH_MAX_REQUESTS limit.", &crate::s3::THROTTLED);
         counter(&mut out, "audit_dropped_total", "Audit records dropped: their webhook or bucket fell 10,000 records behind, or the bucket refused them.", &crate::audit::DROPPED);
         counter(&mut out, "access_log_dropped_total", "Server access log records dropped: their target bucket refused them, or 64 MiB were already waiting.", &crate::logging::DROPPED);

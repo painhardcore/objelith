@@ -38,6 +38,7 @@ export type Usage = {
   bytes: number
   objects: number
   quota: number | null
+  rate: number | null
   versioning: 'Enabled' | 'Suspended' | 'Unversioned'
   object_lock: boolean
   encrypted: boolean
@@ -46,8 +47,8 @@ export type Usage = {
   events: number
   public: boolean
 }
-export type AccessKey = { access_key: string; name: string; created: string; expires: string | null; policies: string[] | null }
-export type User = { id: string; email: string | null; access_key: string; policies: string[]; groups: string[]; keys: AccessKey[]; from: 'admin' | 'startup'; disabled: boolean }
+export type AccessKey = { access_key: string; name: string; created: string; expires: string | null; policies: string[] | null; rate: number | null }
+export type User = { id: string; email: string | null; access_key: string; policies: string[]; groups: string[]; keys: AccessKey[]; from: 'admin' | 'startup'; disabled: boolean; rate: number | null }
 export type Group = { name: string; members: string[]; policies: string[] }
 export type Policy = { name: string; builtin: boolean; policy: unknown }
 export type Version = { key: string; id: string; latest: boolean; marker: boolean; size: number; modified: string; etag: string }

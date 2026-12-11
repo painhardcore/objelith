@@ -201,7 +201,7 @@ mod tests {
     use super::*;
 
     fn users(ids: &[(&str, &str)]) -> Iam {
-        let user = |(id, key): &(&str, &str)| IamUser { id: (*id).into(), email: None, access_key: (*key).into(), secret_key: "s".into(), policies: Vec::new(), keys: Vec::new(), disabled: false };
+        let user = |(id, key): &(&str, &str)| IamUser { id: (*id).into(), email: None, access_key: (*key).into(), secret_key: "s".into(), policies: Vec::new(), keys: Vec::new(), disabled: false, rate: None };
         Iam { users: ids.iter().map(user).collect(), ..Iam::default() }
     }
 

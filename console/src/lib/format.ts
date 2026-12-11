@@ -24,3 +24,5 @@ export function duration(secs: number) {
 }
 
 export const host = (u: string) => u.replace(/^https?:\/\//, '')
+
+export const rateText = (rate: number | null | undefined) => (rate ? `${rate.toLocaleString()} a second` : 'None')

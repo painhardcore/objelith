@@ -2,6 +2,7 @@
 # The request limit: with OBJELITH_MAX_REQUESTS=2, two slow downloads hold both turns until their
 # bodies end, so a third request waits OBJELITH_MAX_REQUESTS_WAIT_MS and gets 503 SlowDown,
 # while admin requests still get through. Once the downloads end, requests pass again.
+# Then rate limits: a bucket's and an access key's, each in requests per second.
 #   scripts/limit-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -33,3 +34,38 @@ cmp -s "$WORK/obj" "$WORK/got1" && cmp -s "$WORK/obj" "$WORK/got2" || fail "down
 [ "$(s3 -o /dev/null -w '%{http_code}' "$EP/bkt?list-type=2")" = 200 ] || fail "request after the downloads"
 curl -s "$EP/_metrics" | grep -q "^objelith_requests_throttled_total 1$" || fail "throttled count: $(curl -s "$EP/_metrics" | grep throttled)"
 echo "ok: turns come back when bodies end; objelith_requests_throttled_total 1"
+
+# Rate limits, without the limit on requests at a time: 20 requests at once against a limit of
+# 5 a second, and about 5 pass.
+kill $SERVER; wait $SERVER 2>/dev/null
+unset OBJELITH_MAX_REQUESTS
+"$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!
+for _ in $(seq 50); do curl -s -o /dev/null "$EP" && break; sleep 0.1; done
+burst() { # url user:secret
+  local pids=; : > "$WORK/codes"
+  for _ in $(seq 20); do curl -s -o /dev/null -w '%{http_code}\n' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$2" "$1" >> "$WORK/codes" & pids="$pids $!"; done
+  wait $pids
+  echo "$(grep -c 200 "$WORK/codes") passed, $(grep -c 503 "$WORK/codes") slowed"
+}
+s3 -o /dev/null -X PUT "$EP/other" || fail "create bucket"
+s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/buckets/bkt/rate" -d '{"rate": 5}' || fail "set bucket rate"
+got=$(burst "$EP/bkt?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
+grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$got" || fail "bucket burst: $got"
+[ "$(s3 -o /dev/null -w '%{http_code}' "$EP/other?list-type=2")" = 200 ] || fail "another bucket was limited"
+echo "ok: a bucket limited to 5 requests a second: $got; other buckets pass"
+sleep 1
+[ "$(s3 -o /dev/null -w '%{http_code}' "$EP/bkt?list-type=2")" = 200 ] || fail "no turn after a second"
+s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/buckets/bkt/rate" -d '{"rate": null}' || fail "remove bucket rate"
+got=$(burst "$EP/bkt?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
+[ "$got" = "20 passed, 0 slowed" ] || fail "after removing the limit: $got"
+echo "ok: turns come back; removing the limit lets every request through"
+
+s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/users/app" -d '{"access_key": "appkey", "secret_key": "appsecret1", "policies": ["readwrite"], "create": true}' || fail "add user"
+"$BIN" admin rate user app 5 > /dev/null || fail "admin rate user"
+s3 -sf "$EP/_admin/v1/users" | grep -q '"rate":5' || fail "rate not listed"
+key=$(burst "$EP/other?list-type=2" "appkey:appsecret1")
+grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$key" || fail "key burst: $key"
+got=$(burst "$EP/other?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
+[ "$got" = "20 passed, 0 slowed" ] || fail "root was limited with app: $got"
+curl -s "$EP/_metrics" | grep -q "^objelith_requests_rate_limited_total [2-3][0-9]$" || fail "rate limited count: $(curl -s "$EP/_metrics" | grep rate_limited)"
+echo "ok: an access key limited to 5 requests a second: $key; other keys pass; the metric counts both"
