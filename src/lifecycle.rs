@@ -484,6 +484,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_delete_marker_goes_once_it_is_alone() {
+        use crate::store::{BucketChange, DeleteTarget, Expect, Versioning};
+        use md5::{Digest, Md5};
+        let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+        let version = store.put("b", "logs/a", meta, Some(b"x"), Expect::default()).await.unwrap().1.unwrap();
+        let marker = DeleteTarget { key: "logs/a".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        store.delete("b", vec![marker], None).await.unwrap();
+        let xml = "<LifecycleConfiguration><Rule><ID>r</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>\
+                   <Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>\
+                   <NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
+        store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new, &BTreeMap::new()).unwrap())).await.unwrap();
+        let day = 1000;
+        let run = async |days: i64| {
+            let (rules, actions) = due(&store, "b", unix_ms() + days * day, day).unwrap();
+            let targets: Vec<Expiry> = actions.into_iter().map(|a| match a {
+                Action::Expire(e) => Expiry { proposed_marker_seq: store.next_seq(), ..e },
+                a => panic!("unexpected {a:?}"),
+            }).collect();
+            let chosen = targets.iter().map(|t| t.version).collect::<Vec<_>>();
+            store.expire("b", rules, targets).await.unwrap();
+            chosen
+        };
+        // The marker stays while the version under it does; once that expires the marker is alone,
+        // and the next scan removes it, leaving no trace of the key.
+        assert_eq!(run(0).await, []);
+        assert_eq!(run(1).await, [VersionRef::parse(&version).unwrap()]);
+        let lone = run(1).await;
+        assert_eq!(lone.len(), 1);
+        assert!(store.get("b", "logs/a", Some(lone[0]), false).is_err());
+        assert_eq!(run(2).await, []);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn scan_finds_due_versions() {
         use crate::store::{BucketChange, Expect, Versioning};
         use md5::{Digest, Md5};
