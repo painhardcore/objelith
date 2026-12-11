@@ -150,7 +150,7 @@ impl Request<'_> {
 }
 
 /// `*` matches any run of characters, `?` any one.
-fn glob(pattern: &str, value: &str) -> bool {
+pub fn glob(pattern: &str, value: &str) -> bool {
     let (p, v): (Vec<char>, Vec<char>) = (pattern.chars().collect(), value.chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < v.len() {

@@ -41,7 +41,7 @@ use crate::{
     checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
-        self, Blob, BucketChange, BucketMeta, DefaultRetention, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
+        self, Blob, BucketChange, BucketMeta, DefaultRetention, Exclusions, Expect, INLINE_MAX, LockMode, ObjectMeta, Part, Period, Retention, Store, Tags, VersionChange, VersionEntry,
         VersionRef, Versioning,
     },
 };
@@ -1783,12 +1783,23 @@ async fn delete_objects(
 
 async fn get_versioning(st: &State, bucket: String) -> Result<Response<Body>, S3Error> {
     let meta = db(st, move |s| s.bucket(&bucket)).await?;
-    let status = match meta.versioning {
-        Versioning::Unversioned => "",
-        Versioning::Enabled => "<Status>Enabled</Status>",
-        Versioning::Suspended => "<Status>Suspended</Status>",
+    let mut x = match meta.versioning {
+        Versioning::Unversioned => String::new(),
+        Versioning::Enabled => "<Status>Enabled</Status>".into(),
+        Versioning::Suspended => "<Status>Suspended</Status>".into(),
     };
-    xml(format!("{XML_DECL}<VersioningConfiguration{XMLNS}>{status}</VersioningConfiguration>"))
+    let ex = &meta.versioning_exclusions;
+    if meta.versioning == Versioning::Enabled {
+        for p in &ex.prefixes {
+            x += "<ExcludedPrefixes>";
+            tag(&mut x, "Prefix", p);
+            x += "</ExcludedPrefixes>";
+        }
+        if ex.folders {
+            x += "<ExcludeFolders>true</ExcludeFolders>";
+        }
+    }
+    xml(format!("{XML_DECL}<VersioningConfiguration{XMLNS}>{x}</VersioningConfiguration>"))
 }
 
 async fn put_versioning(st: &State, bucket: String, mut payload: Payload) -> Result<Response<Body>, S3Error> {
@@ -1801,7 +1812,20 @@ async fn put_versioning(st: &State, bucket: String, mut payload: Payload) -> Res
     if xml_tags(&body, "MfaDelete").first().is_some_and(|m| m.trim() == "Enabled") {
         return Err(S3Error::not_implemented());
     }
-    st.store.update_bucket(&bucket, BucketChange::Versioning(versioning)).await?;
+    let mut prefixes = Vec::new();
+    for e in xml_tags(&body, "ExcludedPrefixes") {
+        let p = xml_tags(e, "Prefix").first().map(|p| xml_unescape(p)).transpose()?.unwrap_or_default();
+        if p.is_empty() {
+            return Err(S3Error::invalid_argument("An excluded prefix cannot be empty"));
+        }
+        prefixes.push(p);
+    }
+    // MinIO's limit.
+    if prefixes.len() > 10 {
+        return Err(S3Error::invalid_argument("At most 10 prefixes can be excluded from versioning"));
+    }
+    let folders = xml_tags(&body, "ExcludeFolders").first().is_some_and(|f| f.trim() == "true");
+    st.store.update_bucket(&bucket, BucketChange::VersioningExcluding(versioning, Exclusions { prefixes, folders })).await?;
     status(StatusCode::OK)
 }
 
@@ -2372,7 +2396,7 @@ fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, key: Option<&str>, s
     let Some(quota) = meta.quota else { return Ok(()) };
     let (used, _) = st.store.bucket_usage(bucket)?;
     let freed = match key {
-        Some(key) if meta.versioning != Versioning::Enabled => st.store.null_size(bucket, key)?,
+        Some(key) if meta.versioning_of(key) != Versioning::Enabled => st.store.null_size(bucket, key)?,
         _ => 0,
     };
     let used = used.saturating_sub(freed);

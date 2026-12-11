@@ -62,7 +62,15 @@ const field = (body: string | null | undefined, tag: string) => {
 
 export type Versioning = 'Enabled' | 'Suspended' | 'Off'
 export const versioning = (body: string | null | undefined): Versioning => (field(body, 'Status') as Versioning) || 'Off'
-export const versioningXml = (on: boolean) => `<VersioningConfiguration><Status>${on ? 'Enabled' : 'Suspended'}</Status></VersioningConfiguration>`
+export type Exclusions = { prefixes: string[]; folders: boolean }
+export function exclusions(body: string | null | undefined): Exclusions {
+  const d = doc(body)
+  return { prefixes: d ? all(d, 'ExcludedPrefixes').map((e) => text(e, 'Prefix')) : [], folders: field(body, 'ExcludeFolders') === 'true' }
+}
+export const versioningXml = (on: boolean, ex?: Exclusions) => {
+  const left = on && ex ? ex.prefixes.map((p) => `<ExcludedPrefixes><Prefix>${escapeXml(p)}</Prefix></ExcludedPrefixes>`).join('') + (ex.folders ? '<ExcludeFolders>true</ExcludeFolders>' : '') : ''
+  return `<VersioningConfiguration><Status>${on ? 'Enabled' : 'Suspended'}</Status>${left}</VersioningConfiguration>`
+}
 
 export type Lock = { enabled: boolean; mode: 'GOVERNANCE' | 'COMPLIANCE' | null; days: number | null; years: number | null }
 export function lock(body: string | null | undefined): Lock {

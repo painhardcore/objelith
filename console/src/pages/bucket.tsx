@@ -8,6 +8,8 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
+import { Textarea } from '@/components/ui/textarea'
+import { Checkbox } from '@/components/ui/checkbox'
 import { BucketHeader } from '@/components/bucket-header'
 import { Facts, Loading, NativeSelect, RawEditor, Section, TagEditor } from '@/components/kit'
 import { Page } from '@/components/page'
@@ -34,6 +36,8 @@ import {
   useUsage,
   versioning,
   versioningXml,
+  exclusions,
+  type Exclusions,
   website,
   websiteXml,
   withAnonymous,
@@ -85,8 +89,43 @@ function VersioningSection({ bucket }: { bucket: string }) {
       }
     >
       {lock(l.data).enabled && <p className="text-sm text-muted-foreground">Object lock needs versioning, so it stays on.</p>}
+      {versioning(q.data) === 'Enabled' && l.data !== undefined && !lock(l.data).enabled && (
+        <LeftOut current={exclusions(q.data)} busy={save.isPending} onSave={(ex) => save.mutateAsync(versioningXml(true, ex))} />
+      )}
       {q.error && <Loading query={q}>{() => null}</Loading>}
     </Section>
+  )
+}
+
+function LeftOut({ current, busy, onSave }: { current: Exclusions; busy: boolean; onSave: (ex: Exclusions) => Promise<unknown> }) {
+  const [draft, setDraft] = useState<Exclusions | null>(null)
+  const d = draft ?? current
+  const clean = { ...d, prefixes: d.prefixes.map((p) => p.trim()).filter(Boolean) }
+  const changed = draft != null && JSON.stringify(clean) !== JSON.stringify(current)
+  return (
+    <div className="flex flex-col gap-3">
+      <Field>
+        <FieldLabel htmlFor="ver-left-out">Prefixes to leave out</FieldLabel>
+        <Textarea id="ver-left-out" rows={3} placeholder={'tmp/\njobs/*/_temporary/'} value={d.prefixes.join('\n')} onChange={(e) => setDraft({ ...d, prefixes: e.target.value.split('\n') })} />
+        <FieldDescription>One per line, up to 10; * matches any characters. Objects under them keep only their latest copy.</FieldDescription>
+      </Field>
+      <Field orientation="horizontal">
+        <Checkbox id="ver-folders" checked={d.folders} onCheckedChange={(v) => setDraft({ ...d, folders: !!v })} />
+        <FieldLabel htmlFor="ver-folders" className="font-normal">
+          Leave out folders (keys ending in /)
+        </FieldLabel>
+      </Field>
+      {changed && (
+        <div className="flex gap-2">
+          <Button disabled={busy || clean.prefixes.length > 10} onClick={() => onSave(clean).then(() => setDraft(null), () => undefined)}>
+            Save
+          </Button>
+          <Button variant="ghost" onClick={() => setDraft(null)}>
+            Cancel
+          </Button>
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -313,9 +313,39 @@ pub struct BucketMeta {
     pub replication: Vec<replicate::Rule>,
     /// Writes that would take the bucket's usage past this many bytes are refused.
     pub quota: Option<u64>,
+    #[serde(default)]
+    pub versioning_exclusions: Exclusions,
+}
+
+/// Keys that versioning, while enabled, leaves out: each keeps a single null version, as under
+/// suspended versioning. MinIO's `ExcludedPrefixes` and `ExcludeFolders`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Exclusions {
+    /// Key prefixes; `*` matches any run of characters.
+    pub prefixes: Vec<String>,
+    /// Keys ending in `/`.
+    pub folders: bool,
+}
+
+impl Exclusions {
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty() && !self.folders
+    }
+
+    fn excludes(&self, key: &str) -> bool {
+        (self.folders && key.ends_with('/')) || self.prefixes.iter().any(|p| crate::policy::glob(&format!("{p}*"), key))
+    }
 }
 
 impl BucketMeta {
+    /// The versioning that applies to `key`.
+    pub fn versioning_of(&self, key: &str) -> Versioning {
+        match self.versioning {
+            Versioning::Enabled if self.versioning_exclusions.excludes(key) => Versioning::Suspended,
+            v => v,
+        }
+    }
+
     /// Whether versioning was ever enabled: version ids are reported then.
     pub fn versioned(&self) -> bool {
         self.versioning != Versioning::Unversioned
@@ -378,6 +408,8 @@ impl ObjectMeta {
 pub enum BucketChange {
     /// Versioning can be enabled or suspended, never turned back off.
     Versioning(Versioning),
+    /// As `Versioning`, replacing the keys it leaves out.
+    VersioningExcluding(Versioning, Exclusions),
     Tags(Tags),
     /// Enables object lock, with this default retention.
     ObjectLock(Option<DefaultRetention>),
@@ -2822,6 +2854,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         notification: Vec::new(),
         replication: Vec::new(),
         quota: None,
+        versioning_exclusions: Exclusions::default(),
     })?.as_slice())?;
     Ok(())
 }
@@ -2865,6 +2898,16 @@ fn ownership(tx: &WriteTransaction, bucket: &str) -> Result<Option<Ownership>, S
 
 fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> Result<(), S3Error> {
     let mut meta = require_bucket(tx, bucket)?;
+    let change = match change {
+        BucketChange::VersioningExcluding(v, x) => {
+            if !x.is_empty() && (v != Versioning::Enabled || meta.object_lock) {
+                return Err(S3Error::invalid_bucket_state("Versioning can leave keys out only while it is enabled, on a bucket without object lock"));
+            }
+            meta.versioning_exclusions = x;
+            BucketChange::Versioning(v)
+        }
+        c => c,
+    };
     match change {
         BucketChange::Versioning(v) if v != Versioning::Enabled && meta.object_lock => {
             return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended on a bucket with object lock"));
@@ -2876,7 +2919,11 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
             return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended while site replication is on"));
         }
         BucketChange::Versioning(v) => meta.versioning = v,
+        BucketChange::VersioningExcluding(..) => unreachable!("turned into Versioning above"),
         BucketChange::Tags(t) => meta.tags = t,
+        BucketChange::ObjectLock(_) if !meta.versioning_exclusions.is_empty() => {
+            return Err(S3Error::invalid_bucket_state("Object lock needs versioning to leave out no keys"));
+        }
         BucketChange::ObjectLock(_) if meta.versioning != Versioning::Enabled => {
             return Err(S3Error::invalid_bucket_state("Object lock needs versioning enabled"));
         }
@@ -2985,7 +3032,7 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
     if default_sse && b.encryption.is_some() && meta.sse.is_none() {
         return Err(S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "The bucket's default encryption changed; retry"));
     }
-    let versioning = b.versioning;
+    let versioning = b.versioning_of(key);
     if (meta.retention.is_some() || meta.legal_hold) && !b.object_lock {
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
     }
@@ -3004,7 +3051,7 @@ fn put(tx: &WriteTransaction, bucket: &str, key: &str, mut meta: ObjectMeta, exp
 #[allow(clippy::too_many_arguments)]
 fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, proposed_seq: u64, expect: &Expect, bypass: bool, now: i64) -> Result<Deleted, S3Error> {
     let b = require_bucket(tx, bucket)?;
-    let versioning = b.versioning;
+    let versioning = b.versioning_of(key);
     // Object lock protects versions; deletes without a version only add a delete marker.
     if let (true, Some(v)) = (b.object_lock, version)
         && find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, v)?.is_some_and(|m| m.locked(bypass, now))
@@ -3997,6 +4044,28 @@ mod tests {
         let all = ids(store.list_versions("b", "", None, "", None, 10).unwrap());
         assert_eq!(all, [("null".into(), true), (v2.clone(), false), (v1, false)]);
         assert_eq!(body(&store, "k", Some("null")).unwrap(), b"s1");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn versioning_leaves_out_excluded_keys() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        let ex = Exclusions { prefixes: vec!["tmp/".into(), "jobs/*/_temporary/".into()], folders: true };
+        let refused = store.update_bucket("b", BucketChange::VersioningExcluding(Versioning::Suspended, ex.clone())).await.unwrap_err();
+        assert_eq!(refused.code, "InvalidBucketState");
+        store.update_bucket("b", BucketChange::VersioningExcluding(Versioning::Enabled, ex)).await.unwrap();
+        for key in ["tmp/a", "jobs/7/_temporary/part", "dir/", "data/a", "jobs/7/out"] {
+            for body in [b"1", b"2"] {
+                put_small(&store, "b", key.into(), body.to_vec()).await.unwrap();
+            }
+        }
+        let count = |key: &str| store.list_versions("b", key, None, "", None, 10).unwrap().entries.len();
+        assert_eq!([count("tmp/a"), count("jobs/7/_temporary/part"), count("dir/"), count("data/a"), count("jobs/7/out")], [1, 1, 1, 2, 2]);
+        assert!(delete_one(&store, "tmp/a", None).await.version_id.is_some_and(|v| v == "null"), "a delete leaves a null delete marker");
+        assert_eq!(count("tmp/a"), 1);
+        let lock = store.update_bucket("b", BucketChange::ObjectLock(None)).await.unwrap_err();
+        assert_eq!(lock.code, "InvalidBucketState");
         fs::remove_dir_all(dir).unwrap();
     }
 
