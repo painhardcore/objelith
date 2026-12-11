@@ -51,6 +51,14 @@ pub struct Rule {
     pub transition: Option<Transition>,
     /// `days` counts from when the version became noncurrent.
     pub noncurrent_transition: Option<Transition>,
+    /// When the current version expires, every version of its key goes, and no delete marker
+    /// is left: MinIO's `ExpiredObjectAllVersions`.
+    #[serde(default)]
+    pub expire_all_versions: bool,
+    /// Once a key's newest version is a delete marker this many days old, every version of the
+    /// key goes: MinIO's `DelMarkerExpiration`.
+    #[serde(default)]
+    pub delete_marker_days: Option<u32>,
 }
 
 /// Moves versions to the tier `class`, `days` after they were written or on `date`.
@@ -186,7 +194,16 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<Str
             abort_upload_days: first(r, "AbortIncompleteMultipartUpload").and_then(|a| first(a, "DaysAfterInitiation")).map(days).transpose()?,
             transition: transition("Transition", "Days")?,
             noncurrent_transition: transition("NoncurrentVersionTransition", "NoncurrentDays")?,
+            expire_all_versions: first(expiration, "ExpiredObjectAllVersions").is_some_and(|v| v.trim() == "true"),
+            delete_marker_days: first(r, "DelMarkerExpiration").map(|d| first(d, "Days").ok_or_else(S3Error::malformed_xml).and_then(days)).transpose()?,
         };
+        if rule.expire_all_versions && rule.expire_days.is_none() && rule.expire_date.is_none() {
+            return Err(invalid("ExpiredObjectAllVersions needs Days or Date in the same Expiration"));
+        }
+        // Delete markers have no tags or size to match.
+        if rule.delete_marker_days.is_some() && (!rule.filter.tags.is_empty() || rule.filter.size_gt.is_some() || rule.filter.size_lt.is_some()) {
+            return Err(invalid("DelMarkerExpiration can only be filtered by prefix"));
+        }
         if rule.noncurrent_transition.as_ref().is_some_and(|t| t.date.is_some()) {
             return Err(S3Error::malformed_xml());
         }
@@ -236,7 +253,7 @@ pub fn render(rules: &[Rule]) -> String {
             };
         }
         tag(&mut x, "Status", if r.enabled { "Enabled" } else { "Disabled" });
-        if r.expire_days.is_some() || r.expire_date.is_some() || r.expired_delete_marker {
+        if r.expire_days.is_some() || r.expire_date.is_some() || r.expired_delete_marker || r.expire_all_versions {
             x += "<Expiration>";
             if let Some(d) = r.expire_days {
                 tag(&mut x, "Days", &d.to_string());
@@ -247,7 +264,13 @@ pub fn render(rules: &[Rule]) -> String {
             if r.expired_delete_marker {
                 tag(&mut x, "ExpiredObjectDeleteMarker", "true");
             }
+            if r.expire_all_versions {
+                tag(&mut x, "ExpiredObjectAllVersions", "true");
+            }
             x += "</Expiration>";
+        }
+        if let Some(d) = r.delete_marker_days {
+            x += &format!("<DelMarkerExpiration><Days>{d}</Days></DelMarkerExpiration>");
         }
         if let Some(d) = r.noncurrent_days {
             x += "<NoncurrentVersionExpiration>";
@@ -339,10 +362,15 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
     if rules.is_empty() {
         return Ok((rules, out));
     }
-    let seen = |key: &str, meta: &ObjectMeta, current: bool| {
+    let expiry = |key: &str, meta: &ObjectMeta, current: bool, purge: bool| {
         let version = VersionRef::parse(&meta.version_id()).expect("own version id");
-        Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, proposed_marker_seq: 0 })
+        Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, proposed_marker_seq: 0, purge })
     };
+    let seen = |key: &str, meta: &ObjectMeta, current: bool| expiry(key, meta, current, false);
+    // The key whose versions all go, as each comes: its newest one decided it.
+    // ponytail: a version written between this scan and the expiry keeps the older ones it saw
+    // going; a per-key check at apply time would close that, if it ever matters.
+    let mut purging: Option<String> = None;
     // Versions come newest first per key; a noncurrent version became noncurrent when the
     // version above it was written.
     let (mut key_marker, mut version_marker) = (String::new(), None);
@@ -358,8 +386,21 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
                 out.push(a);
             }
             if *latest {
+                purging = None;
+            } else if purging.as_ref() == Some(key) {
+                out.push(expiry(key, meta, false, true));
+                continue;
+            }
+            if *latest {
                 (noncurrent_index, successor_mtime) = (0, meta.mtime);
                 let rule_hits = rules.iter().filter(|r| r.matches(key, meta));
+                let marker_expired = |r: &Rule| r.enabled && key.starts_with(&r.filter.prefix) && r.delete_marker_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
+                let all_expired = |r: &&Rule| r.expire_all_versions && r.expiry(meta, day).is_some_and(|t| t <= now);
+                if (meta.delete_marker && rules.iter().any(marker_expired)) || (!meta.delete_marker && rule_hits.clone().any(|r| all_expired(&r))) {
+                    purging = Some(key.clone());
+                    out.push(expiry(key, meta, false, true));
+                    continue;
+                }
                 if meta.delete_marker {
                     // Only removable once no older versions remain; decided at the next key.
                     let expired = |r: &Rule| r.expired_delete_marker || r.expire_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
@@ -530,6 +571,65 @@ mod tests {
             a => panic!("unexpected {a:?}"),
         });
         assert!(store.expire("b", rules, targets.collect()).await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn purges_every_version_of_expired_keys() {
+        use crate::store::{BucketChange, DeleteTarget, Expect, Versioning};
+        use md5::{Digest, Md5};
+        let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
+        store.create_bucket("purge", false, "o", None, None).await.unwrap();
+        store.update_bucket("purge", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        let put = |key: &'static str| {
+            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+            store.put("purge", key, meta, Some(b"x"), Expect::default())
+        };
+        for key in ["all/a", "all/a", "all/a", "gone/x", "gone/x", "kept/y", "kept/y"] {
+            put(key).await.unwrap();
+        }
+        for key in ["gone/x", "kept/y"] {
+            store.delete("purge", vec![DeleteTarget { key: key.into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false }], None).await.unwrap();
+        }
+        let xml = "<LifecycleConfiguration>\
+                   <Rule><ID>all</ID><Filter><Prefix>all/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>2</Days><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration></Rule>\
+                   <Rule><ID>markers</ID><Filter><Prefix>gone/</Prefix></Filter><Status>Enabled</Status><DelMarkerExpiration><Days>1</Days></DelMarkerExpiration></Rule>\
+                   </LifecycleConfiguration>";
+        let rules = parse(xml, String::new, &BTreeMap::new()).unwrap();
+        assert_eq!(parse(&render(&rules), String::new, &BTreeMap::new()).unwrap(), rules);
+        store.update_bucket("purge", BucketChange::Lifecycle(rules)).await.unwrap();
+
+        let day = 1000;
+        let purges = |days: i64| {
+            let (_, actions) = due(&store, "purge", unix_ms() + days * day, day).unwrap();
+            actions.into_iter().map(|a| match a {
+                Action::Expire(e) => e,
+                a => panic!("unexpected {a:?}"),
+            }).collect::<Vec<_>>()
+        };
+        assert!(purges(0).is_empty());
+        // After a day only gone/x goes: its marker and both versions under it. kept/y has no rule.
+        let after_one = purges(1);
+        assert!(after_one.iter().all(|e| e.purge && e.key == "gone/x"));
+        assert_eq!(after_one.len(), 3);
+        // After two, every version of all/a goes too, the current one included.
+        let (rules, _) = due(&store, "purge", unix_ms(), day).unwrap();
+        let targets: Vec<Expiry> = purges(2).into_iter().map(|e| Expiry { proposed_marker_seq: store.next_seq(), ..e }).collect();
+        assert_eq!(targets.iter().filter(|e| e.key == "all/a").count(), 3);
+        let done = store.expire("purge", rules, targets).await.unwrap();
+        assert_eq!(done.iter().filter(|d| d.is_ok()).count(), 6);
+        let left = store.list_versions("purge", "", None, "", None, 1000).unwrap();
+        let keys: Vec<_> = left.entries.iter().filter_map(|e| match e {
+            VersionEntry::Version { key, .. } => Some(key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(keys, ["kept/y", "kept/y", "kept/y"], "no delete markers are left behind");
+
+        let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new, &BTreeMap::new()).unwrap_err().code;
+        assert_eq!(bad("<Status>Enabled</Status><Expiration><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>"), "InvalidArgument");
+        assert_eq!(bad("<Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter><Status>Enabled</Status><DelMarkerExpiration><Days>1</Days></DelMarkerExpiration>"), "InvalidArgument");
+        assert_eq!(bad("<Status>Enabled</Status><DelMarkerExpiration></DelMarkerExpiration>"), "MalformedXML");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

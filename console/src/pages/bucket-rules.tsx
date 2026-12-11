@@ -166,15 +166,16 @@ function Days({ id, label, value, onChange, hint }: { id: string; label: string;
   )
 }
 
-const blankLifecycle = (): LifecycleRule => ({ id: newId(), enabled: true, prefix: '', expireDays: null, noncurrentDays: null, keepNewer: null, transitionDays: null, transitionClass: '', abortDays: 7, dropMarkers: false, raw: null })
+const blankLifecycle = (): LifecycleRule => ({ id: newId(), enabled: true, prefix: '', expireDays: null, noncurrentDays: null, keepNewer: null, transitionDays: null, transitionClass: '', abortDays: 7, dropMarkers: false, allVersions: false, markerDays: null, raw: null })
 
 function describeLifecycle(r: LifecycleRule) {
   if (r.raw) return 'Custom rule: edit it as XML'
   const parts = [
     r.transitionDays != null && `moves objects to ${r.transitionClass} after ${plural(r.transitionDays, 'day')}`,
-    r.expireDays != null && `deletes objects after ${plural(r.expireDays, 'day')}`,
+    r.expireDays != null && `deletes objects${r.allVersions ? ' and all their versions' : ''} after ${plural(r.expireDays, 'day')}`,
     r.noncurrentDays != null && `deletes old versions ${plural(r.noncurrentDays, 'day')} after they are replaced${r.keepNewer ? `, keeping the newest ${r.keepNewer}` : ''}`,
     r.dropMarkers && 'clears delete markers with nothing left behind them',
+    r.markerDays != null && `removes deleted objects and all their versions ${plural(r.markerDays, 'day')} after the delete`,
     r.abortDays != null && `drops unfinished uploads after ${plural(r.abortDays, 'day')}`,
   ].filter(Boolean)
   const text = parts.join('; ')
@@ -267,7 +268,15 @@ function Lifecycle({ bucket }: { bucket: string }) {
                   <Input id="lc-prefix" placeholder="Every object" value={r.prefix} onChange={(e) => set({ prefix: e.target.value })} />
                 </Field>
               </div>
-              <Days id="lc-expire" label="Delete objects after" value={r.expireDays} onChange={(v) => set({ expireDays: v })} hint="In a versioned bucket, this adds a delete marker." />
+              <Days id="lc-expire" label="Delete objects after" value={r.expireDays} onChange={(v) => set({ expireDays: v, allVersions: v == null ? false : r.allVersions })} hint={r.allVersions ? 'Every version goes, with no delete marker left.' : 'In a versioned bucket, this adds a delete marker.'} />
+              {r.expireDays != null && (
+                <Field orientation="horizontal" className="pl-7">
+                  <Checkbox id="lc-all" checked={r.allVersions} onCheckedChange={(v) => set({ allVersions: !!v })} />
+                  <FieldLabel htmlFor="lc-all" className="font-normal">
+                    Delete every version too
+                  </FieldLabel>
+                </Field>
+              )}
               <Days id="lc-noncurrent" label="Delete old versions after" value={r.noncurrentDays} onChange={(v) => set({ noncurrentDays: v })} hint="Counted from when a newer version replaced them." />
               {r.noncurrentDays != null && (
                 <Field orientation="horizontal" className="items-center pl-7">
@@ -294,6 +303,7 @@ function Lifecycle({ bucket }: { bucket: string }) {
                   </NativeSelect>
                 </Field>
               )}
+              <Days id="lc-markers-age" label="Remove deleted objects after" value={r.markerDays} onChange={(v) => set({ markerDays: v })} hint="Once an object's newest version is a delete marker this old, the marker and every older version go." />
               <Days id="lc-abort" label="Drop unfinished uploads after" value={r.abortDays} onChange={(v) => set({ abortDays: v })} />
               <Field orientation="horizontal">
                 <Checkbox id="lc-markers" checked={r.dropMarkers} disabled={r.expireDays != null} onCheckedChange={(v) => set({ dropMarkers: !!v })} />

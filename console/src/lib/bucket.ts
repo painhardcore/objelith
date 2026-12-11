@@ -125,6 +125,8 @@ export type LifecycleRule = {
   transitionClass: string
   abortDays: number | null
   dropMarkers: boolean
+  allVersions: boolean
+  markerDays: number | null
   raw: string | null
 }
 
@@ -133,7 +135,7 @@ export function lifecycle(body: string | null | undefined): LifecycleRule[] {
   if (!d) return []
   return all(d, 'Rule').map((r) => {
     const filter = child(r, 'Filter')
-    const known = new Set(['ID', 'Status', 'Filter', 'Prefix', 'Expiration', 'NoncurrentVersionExpiration', 'Transition', 'AbortIncompleteMultipartUpload'])
+    const known = new Set(['ID', 'Status', 'Filter', 'Prefix', 'Expiration', 'NoncurrentVersionExpiration', 'Transition', 'AbortIncompleteMultipartUpload', 'DelMarkerExpiration'])
     const exp = child(r, 'Expiration')
     const custom =
       Array.from(r.children).some((c) => !known.has(c.tagName)) ||
@@ -147,6 +149,8 @@ export function lifecycle(body: string | null | undefined): LifecycleRule[] {
       prefix: filter ? childText(filter, 'Prefix') : childText(r, 'Prefix'),
       expireDays: num(childText(exp, 'Days')),
       dropMarkers: childText(exp, 'ExpiredObjectDeleteMarker') === 'true',
+      allVersions: childText(exp, 'ExpiredObjectAllVersions') === 'true',
+      markerDays: num(childText(child(r, 'DelMarkerExpiration'), 'Days')),
       noncurrentDays: num(childText(child(r, 'NoncurrentVersionExpiration'), 'NoncurrentDays')),
       keepNewer: num(childText(child(r, 'NoncurrentVersionExpiration'), 'NewerNoncurrentVersions')),
       transitionDays: num(childText(t, 'Days')),
@@ -161,11 +165,12 @@ export function lifecycleXml(rules: LifecycleRule[]) {
   const rule = (r: LifecycleRule) => {
     if (r.raw) return r.raw.replace(/ xmlns="[^"]*"/, '')
     const parts = [`<ID>${escapeXml(r.id)}</ID>`, `<Filter><Prefix>${escapeXml(r.prefix)}</Prefix></Filter>`, `<Status>${r.enabled ? 'Enabled' : 'Disabled'}</Status>`]
-    if (r.expireDays != null) parts.push(`<Expiration><Days>${r.expireDays}</Days></Expiration>`)
+    if (r.expireDays != null) parts.push(`<Expiration><Days>${r.expireDays}</Days>${r.allVersions ? '<ExpiredObjectAllVersions>true</ExpiredObjectAllVersions>' : ''}</Expiration>`)
     else if (r.dropMarkers) parts.push('<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>')
     if (r.transitionDays != null && r.transitionClass) parts.push(`<Transition><Days>${r.transitionDays}</Days><StorageClass>${escapeXml(r.transitionClass)}</StorageClass></Transition>`)
     if (r.noncurrentDays != null)
       parts.push(`<NoncurrentVersionExpiration><NoncurrentDays>${r.noncurrentDays}</NoncurrentDays>${r.keepNewer ? `<NewerNoncurrentVersions>${r.keepNewer}</NewerNoncurrentVersions>` : ''}</NoncurrentVersionExpiration>`)
+    if (r.markerDays != null) parts.push(`<DelMarkerExpiration><Days>${r.markerDays}</Days></DelMarkerExpiration>`)
     if (r.abortDays != null) parts.push(`<AbortIncompleteMultipartUpload><DaysAfterInitiation>${r.abortDays}</DaysAfterInitiation></AbortIncompleteMultipartUpload>`)
     return `<Rule>${parts.join('')}</Rule>`
   }

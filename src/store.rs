@@ -2176,6 +2176,10 @@ pub struct Expiry {
     /// while it stays current.
     pub current: bool,
     pub proposed_marker_seq: u64,
+    /// Deletes exactly this version, current or not, leaving no delete marker: a rule removing
+    /// every version of a key.
+    #[serde(default)]
+    pub purge: bool,
 }
 
 /// Where the metadata references a blob.
@@ -3055,6 +3059,7 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
     for t in targets {
         let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
         let seen = match latest_in(&objs, bucket, &t.key)? {
+            _ if t.purge => find_version(&objs, &versions, bucket, &t.key, t.version)?,
             l if t.current => l,
             Some(l) if l.is(t.version) => (l.delete_marker && newest_older(&versions, bucket, &t.key)?.is_none()).then_some(l),
             _ => find_version(&objs, &versions, bucket, &t.key, t.version)?,
@@ -3063,7 +3068,7 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
         if !seen.is_some_and(|m| m.seq == t.seq && m.tags == t.tags) {
             continue;
         }
-        match delete(tx, bucket, &t.key, (!t.current).then_some(t.version), t.proposed_marker_seq, &Expect::default(), false, now) {
+        match delete(tx, bucket, &t.key, (t.purge || !t.current).then_some(t.version), t.proposed_marker_seq, &Expect::default(), false, now) {
             Err(e) if e.is_internal() => return Err(e),
             r => out.push((t.key, !t.current, r)),
         }
