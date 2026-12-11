@@ -1,16 +1,19 @@
 import { useState } from 'react'
-import { GaugeIcon } from 'lucide-react'
+import { Link } from 'wouter'
+import { CopyIcon, GaugeIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { NativeSelect, Section } from '@/components/kit'
+import { Facts, NativeSelect, Section } from '@/components/kit'
 import { Page, PageHeader } from '@/components/page'
 import { PoolCard } from '@/components/pool-card'
 import { Problem } from '@/components/problem'
 import type { Pool } from '@/lib/api'
 import { poolDisks, useClusterState } from '@/lib/cluster'
 import { useAction, useConfirm } from '@/lib/feedback'
-import { byteRate, plural } from '@/lib/format'
+import { byteRate, bytes, plural } from '@/lib/format'
+import { bucketHref } from '@/lib/paths'
 import { cn } from '@/lib/utils'
 import { useSession } from '@/lib/session'
 
@@ -125,6 +128,79 @@ function SpeedTest() {
   )
 }
 
+type Duplicates = {
+  versions: number
+  bytes: number
+  duplicate_versions: number
+  duplicate_bytes: number
+  groups: number
+  largest: { copies: number; size: number; saving: number; examples: { bucket: string; key: string; version_id: string }[] }[]
+  not_counted: { versions: number; bytes: number }
+  partial: boolean
+}
+
+function DuplicateData() {
+  const { client } = useSession()
+  const scan = useAction(() => client.admin<Duplicates>('GET', 'duplicates'))
+  const d = scan.data
+  return (
+    <Section
+      title="Duplicate data"
+      description="Object versions with the same ETag and size almost surely hold the same bytes. This reads every version's record, not the data, to count how many bytes are stored more than once."
+    >
+      <div>
+        <Button variant="outline" disabled={scan.isPending} onClick={() => scan.mutate()}>
+          {scan.isPending ? <Spinner data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+          {scan.isPending ? 'Counting…' : d ? 'Count again' : 'Count duplicates'}
+        </Button>
+      </div>
+      {d && (
+        <>
+          <Facts
+            items={[
+              ['Stored more than once', d.duplicate_bytes ? `${bytes(d.duplicate_bytes)}, ${((d.duplicate_bytes / d.bytes) * 100).toFixed(1)}% of ${bytes(d.bytes)}` : `Nothing, in ${bytes(d.bytes)}`],
+              ['Extra copies', `${plural(d.duplicate_versions, 'version')} in ${plural(d.groups, 'group')} of identical ones`],
+              ['Not counted', `${plural(d.not_counted.versions, 'version')}, ${bytes(d.not_counted.bytes)}: stored inline, tiered or encrypted`],
+            ]}
+          />
+          {d.partial && <p className="text-sm text-warn">More than 10 million distinct objects: the count covers the first 10 million.</p>}
+          {d.largest.length > 0 && (
+            <table className="w-full text-sm" aria-label="Largest groups of identical versions">
+              <thead className="border-b text-left text-muted-foreground">
+                <tr className="h-9 [&>th]:font-medium">
+                  <th>Copies of</th>
+                  <th className="text-right">Copies</th>
+                  <th className="text-right">Size</th>
+                  <th className="text-right">Stored more than once</th>
+                </tr>
+              </thead>
+              <tbody>
+                {d.largest.map((g, i) => (
+                  <tr key={i} className="border-b align-top last:border-0">
+                    <td className="py-2">
+                      {g.examples.map((e) => (
+                        <div key={`${e.bucket}/${e.key}/${e.version_id}`} className="truncate font-mono text-xs">
+                          <Link className="underline underline-offset-4" href={bucketHref(e.bucket, e.key.slice(0, e.key.lastIndexOf('/') + 1))}>
+                            {e.bucket}/{e.key}
+                          </Link>
+                        </div>
+                      ))}
+                      {g.copies > g.examples.length && <div className="text-xs text-muted-foreground">and {g.copies - g.examples.length} more</div>}
+                    </td>
+                    <td className="py-2 text-right tabular-nums">{g.copies}</td>
+                    <td className="py-2 text-right tabular-nums">{bytes(g.size)}</td>
+                    <td className="py-2 text-right tabular-nums">{bytes(g.saving)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+    </Section>
+  )
+}
+
 export default function Pools() {
   const { data, error, refetch } = useClusterState(5000)
   return (
@@ -149,6 +225,7 @@ export default function Pools() {
         </div>
       )}
       <SpeedTest />
+      <DuplicateData />
     </Page>
   )
 }

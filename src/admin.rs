@@ -145,6 +145,10 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::cluster(peers(st))).expect("a valid response")),
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["diagnostics"]) => diagnostics(st, 0).await,
+        (Method::GET, ["duplicates"]) => {
+            let store = st.store.clone();
+            json(tokio::task::spawn_blocking(move || crate::dupes::estimate(&store, 20)).await.map_err(|e| S3Error::internal(e.to_string()))??)
+        }
         (Method::GET, ["diagnostics", seconds]) => {
             let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
             diagnostics(st, seconds).await
@@ -957,6 +961,9 @@ const USAGE: &str = "usage: objelith admin <command>
                                               each shard is and whether it is intact (reads
                                               the whole body)
   quota <bucket> <bytes|none>
+  duplicates                                  estimate the bytes stored more than once: object
+                                              versions with the same ETag and size, and the
+                                              largest such groups (reads every version twice)
   rate bucket <bucket> <n|none>               requests per second each node serves a bucket,
   rate user <id> <n|none>                     a user's own access key,
   rate key <id> <access-key> <n|none>         or one of its extra keys; more get 503 SlowDown
@@ -1111,6 +1118,7 @@ pub async fn run(args: &[String]) -> Res<()> {
             let rate = if *n == "none" { None } else { Some(n.parse::<u32>().map_err(|_| format!("a rate is requests per second or none, not {n}"))?) };
             (Method::PUT, path, Some(json!({"rate": rate})))
         }
+        ["duplicates"] => (Method::GET, "duplicates".to_owned(), None),
         ["quota", bucket, q] => {
             let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };
             (Method::PUT, format!("buckets/{bucket}/quota"), Some(json!({"quota": quota})))

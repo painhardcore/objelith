@@ -12,6 +12,7 @@ mod consensus;
 mod console;
 mod cors;
 mod diag;
+mod dupes;
 mod erasure;
 mod iceberg;
 mod import;
