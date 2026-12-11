@@ -1276,7 +1276,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
                 return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
             }
-            get_object(st, bucket, key, &h, &q, method == Method::HEAD).await
+            get_object(st, bucket, key, &h, &q, method == Method::HEAD, Some(&origin)).await
         }
         Method::DELETE if q.has("uploadId") => {
             let id = q.get("uploadId").unwrap_or_default().to_owned();
@@ -2432,7 +2432,7 @@ pub(crate) async fn allowed(st: &State, users: &auth::Users, user: &str, action:
 /// A whole object of at most `limit` bytes and its ETag, decrypted as a GET would; None if
 /// there is no such object.
 pub(crate) async fn read_small(st: &State, bucket: &str, key: &str, limit: usize) -> Result<Option<(Vec<u8>, String)>, S3Error> {
-    let res = match get_object(st, bucket.to_owned(), key.to_owned(), &HeaderMap::new(), &Query(Vec::new()), false).await {
+    let res = match get_object(st, bucket.to_owned(), key.to_owned(), &HeaderMap::new(), &Query(Vec::new()), false, None).await {
         Ok(res) => res,
         Err(e) if e.code == "NoSuchKey" => return Ok(None),
         Err(e) => return Err(e),
@@ -2797,12 +2797,13 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
     Ok(Some(range))
 }
 
-async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool) -> Result<Response<Body>, S3Error> {
+/// `origin` is the request's, for read events; internal reads have none and send none.
+async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool, origin: Option<&Origin>) -> Result<Response<Body>, S3Error> {
     let version = version_param(q)?;
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
     let sse_req = sse::supplied(h)?;
-    let k = key.clone();
-    let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bucket, &k, version, !head)).await?;
+    let (k, bk) = (key.clone(), bucket.clone());
+    let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?;
     preconditions(h, "", &meta)?;
     // Multipart objects keep one blob per part, so a part is a range of the object.
     let multipart = meta.etag.contains('-');
@@ -2882,6 +2883,14 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         }
     }
     let body = if head { empty() } else { object_body(st, &meta, small, start, end, data_key).await? };
+    if let Some(origin) = origin
+        && notify::wants_reads(&b.notification)
+    {
+        let name = if head { "s3:ObjectAccessed:Head" } else { "s3:ObjectAccessed:Get" };
+        let version_id = b.versioned().then(|| meta.version_id());
+        let event = notify::Event { name, key: &key, created: Some((meta.size, &meta.etag)), version_id: version_id.as_deref(), seq: meta.seq };
+        notify::read(notify::records(&b.notification, &bucket, &b.owner, origin, &event, unix_ms()));
+    }
     Ok(res.body(body)?)
 }
 

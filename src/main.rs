@@ -190,6 +190,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));
     tokio::spawn(metrics::sample());
+    tokio::spawn(notify::queue_reads(state.store.clone()));
     tokio::spawn(state.store.clone().drain_loop());
     // The stored settings, before the writers below read theirs.
     state.connections();

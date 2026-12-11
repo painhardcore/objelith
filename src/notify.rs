@@ -1,8 +1,10 @@
 //! Bucket event notifications. A bucket's notification configuration sends records of its object
-//! writes and deletes to targets: webhooks, Kafka topics and NATS subjects. Records are queued in
-//! the metadata, committed before the write is acknowledged, and sent to each target in order
-//! until it takes them: delivery is at least once, and survives restarts and target outages. A
-//! record the target refuses for good is set aside instead (see [`Failure`]).
+//! writes, deletes and reads to targets: webhooks, Kafka topics and NATS subjects. Records of
+//! writes and deletes are queued in the metadata, committed before the write is acknowledged, and
+//! sent to each target in order until it takes them: delivery is at least once, and survives
+//! restarts and target outages. A record the target refuses for good is set aside instead (see
+//! [`Failure`]). Records of reads (`s3:ObjectAccessed:*`) are gathered for up to 100 ms and queued
+//! together, so a read never waits on a commit; a crash loses the reads gathered but not queued.
 //!
 //! Targets are configured at startup, each under an id of its own:
 //! - `OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID>=http://host/path`, with an optional
@@ -51,14 +53,17 @@ use crate::{
     tls,
 };
 
-const EVENTS: [&str; 6] = [
+const EVENTS: [&str; 8] = [
     "s3:ObjectCreated:Put",
     "s3:ObjectCreated:Post",
     "s3:ObjectCreated:Copy",
     "s3:ObjectCreated:CompleteMultipartUpload",
     "s3:ObjectRemoved:Delete",
     "s3:ObjectRemoved:DeleteMarkerCreated",
+    "s3:ObjectAccessed:Get",
+    "s3:ObjectAccessed:Head",
 ];
+const FAMILIES: [&str; 3] = ["s3:ObjectCreated:*", "s3:ObjectRemoved:*", "s3:ObjectAccessed:*"];
 
 /// One QueueConfiguration: where to send which events for which keys.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -95,7 +100,7 @@ pub fn parse(xml: &str, targets: &Targets, new_id: impl Fn() -> String) -> Resul
             return Err(S3Error::malformed_xml());
         }
         for e in &events {
-            if !EVENTS.contains(&e.as_str()) && !matches!(e.as_str(), "s3:ObjectCreated:*" | "s3:ObjectRemoved:*") {
+            if !EVENTS.contains(&e.as_str()) && !FAMILIES.contains(&e.as_str()) {
                 return Err(S3Error::invalid_argument(&format!("The event {e} is not supported")));
             }
         }
@@ -233,6 +238,45 @@ pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event
             (r.arn.clone(), json!({ "Records": [record] }).to_string().into_bytes())
         })
         .collect()
+}
+
+/// Whether any of `rules` sends reads: only then do GET and HEAD build records.
+pub fn wants_reads(rules: &[Rule]) -> bool {
+    rules.iter().any(|r| r.events.iter().any(|e| e.starts_with("s3:ObjectAccessed")))
+}
+
+/// Read records waiting for [`queue_reads`]; past [`READS_MAX`], new ones are dropped and counted
+/// in [`READS_DROPPED`], so a target that falls behind cannot grow memory without bound.
+static READS: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+const READS_MAX: usize = 100_000;
+pub static READS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gathers the records of a read for [`queue_reads`].
+pub fn read(records: Vec<(String, Vec<u8>)>) {
+    let mut reads = READS.lock().expect("reads lock");
+    if reads.len() >= READS_MAX {
+        READS_DROPPED.fetch_add(records.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    reads.extend(records);
+}
+
+/// Queues the read records gathered, every 100 ms, for as long as the server runs.
+pub async fn queue_reads(store: Store) {
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let batch = std::mem::take(&mut *READS.lock().expect("reads lock"));
+        if batch.is_empty() {
+            continue;
+        }
+        let n = batch.len() as u64;
+        if let Err(e) = store.queue_events(batch).await {
+            READS_DROPPED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            warn!("dropped {n} read event records: {}", e.message);
+        }
+    }
 }
 
 /// The bucket and key a record of [`records`] is about, as `bucket/key`.

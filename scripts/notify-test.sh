@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Bucket notifications end to end: a local webhook receives the records of puts, copies,
-# multipart uploads and deletes, filtered by prefix. Then the webhook goes down, writes go on,
+# multipart uploads and deletes, filtered by prefix, and of reads. Then the webhook goes down, writes go on,
 # the server is killed and restarted, and the webhook comes back: every record of an
 # acknowledged write must arrive.
 #   scripts/notify-test.sh
@@ -70,6 +70,20 @@ ObjectRemoved:Delete img/a+b Bearer hooktoken
 ObjectRemoved:Delete img/copy Bearer hooktoken"
 [ "$(sort "$WORK/got")" = "$(sort <<< "$want")" ] || fail "records differ: $(cat "$WORK/got")"
 echo "ok: 6 records for puts, copies, multipart uploads and deletes under img/; none for doc/"
+
+READS="<QueueConfiguration><Id>reads</Id><Queue>$ARN</Queue><Event>s3:ObjectAccessed:*</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>img/</Value></FilterRule></S3Key></Filter></QueueConfiguration>"
+s3 -X PUT "$EP/bkt?notification" -d "${CONF/<\/NotificationConfiguration>/$READS</NotificationConfiguration>}" > /dev/null || fail "PUT notification with reads"
+: > "$WORK/got"
+s3 -o /dev/null "$EP/bkt/img/large" || fail "GET"
+s3 -o /dev/null -I "$EP/bkt/img/multi" || fail "HEAD"
+s3 -o /dev/null "$EP/bkt/doc/skipped" 2>/dev/null
+wait_events 2
+sleep 0.5
+want="ObjectAccessed:Get img/large Bearer hooktoken
+ObjectAccessed:Head img/multi Bearer hooktoken"
+[ "$(sort "$WORK/got")" = "$(sort <<< "$want")" ] || fail "read records differ: $(cat "$WORK/got")"
+s3 -X PUT "$EP/bkt?notification" -d "$CONF" > /dev/null
+echo "ok: a GET and a HEAD under img/ sent ObjectAccessed records"
 
 kill -9 $HOOK; wait $HOOK 2>/dev/null; : > "$WORK/got"
 for i in 1 2 3; do s3 -T "$WORK/small" "$EP/bkt/img/during-$i" > /dev/null || fail "PUT while the webhook is down"; done

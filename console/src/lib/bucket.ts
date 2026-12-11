@@ -309,4 +309,7 @@ export const EVENT_TYPES = [
   ['s3:ObjectRemoved:*', 'Any delete'],
   ['s3:ObjectRemoved:Delete', 'Delete'],
   ['s3:ObjectRemoved:DeleteMarkerCreated', 'Delete marker created'],
+  ['s3:ObjectAccessed:*', 'Any read'],
+  ['s3:ObjectAccessed:Get', 'Download'],
+  ['s3:ObjectAccessed:Head', 'Metadata read'],
 ] as const
