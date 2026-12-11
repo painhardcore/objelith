@@ -200,11 +200,11 @@ async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::syn
         peer.reachable.store(err.is_none(), Ordering::Relaxed);
         match err {
             Some(e) if !down => {
-                eprintln!("objelith: node {} is unreachable: {e}", peer.base);
+                warn!("node {} is unreachable: {e}", peer.base);
                 down = true;
             }
             None if down => {
-                eprintln!("objelith: node {} is back", peer.base);
+                info!("node {} is back", peer.base);
                 down = false;
                 if leads.load(Ordering::Relaxed) {
                     disks.recheck();
@@ -239,14 +239,14 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
         }
         receive_snapshot(&dir, req.into_body()).await?;
         *received = true;
-        eprintln!("objelith: received a metadata snapshot; restarting to install it");
+        info!("received a metadata snapshot; restarting to install it");
         // Restart in place once the leader has the answer: the same program and arguments.
         tokio::spawn(async {
             use std::os::unix::process::CommandExt;
             tokio::time::sleep(Duration::from_millis(200)).await;
             let exe = std::env::current_exe();
             let err = exe.map_or_else(|e| e, |exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec());
-            eprintln!("objelith: cannot restart: {err}");
+            warn!("cannot restart: {err}");
             std::process::exit(1);
         });
         return Ok(reply(StatusCode::OK, ""));
@@ -391,8 +391,8 @@ pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
     fs::remove_dir_all(&snap)?;
     File::open(&raft)?.sync_all()?;
     match installed {
-        true => eprintln!("objelith: installed the metadata snapshot from the leader, through entry {index}"),
-        false => eprintln!("objelith: dropped a metadata snapshot through entry {index}: this node is past it"),
+        true => info!("installed the metadata snapshot from the leader, through entry {index}"),
+        false => info!("dropped a metadata snapshot through entry {index}: this node is past it"),
     }
     Ok(())
 }
@@ -460,7 +460,7 @@ impl Driver {
                 Ok(i) => i,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Err(e) = self.ap.idle() {
-                        return eprintln!("objelith: writes stop until restart: {e}");
+                        return warn!("writes stop until restart: {e}");
                     }
                     continue;
                 }
@@ -493,7 +493,7 @@ impl Driver {
                     }
                     Input::SnapshotSent(p, through) => match through {
                         Some(index) => {
-                            eprintln!("objelith: sent node {} a metadata snapshot through entry {index}", self.base(p));
+                            info!("sent node {} a metadata snapshot through entry {index}", self.base(p));
                             self.raft.snapshot_sent(p, index);
                             self.snapshots.remove(&p);
                         }
@@ -519,14 +519,14 @@ impl Driver {
                 // Not in the Raft log, so durable before the reply.
                 let outcome = self.ap.apply(&records, &ops, local.iter().any(|j| j.retire), true);
                 if let Some(e) = store::deliver(local, outcome) {
-                    return eprintln!("objelith: write failed, writes stop until restart: {e:?}");
+                    return warn!("write failed, writes stop until restart: {e:?}");
                 }
             }
             if !jobs.is_empty() {
                 self.propose(jobs);
             }
             if let Err(e) = self.ready() {
-                return eprintln!("objelith: the metadata log failed, writes stop until restart: {e}");
+                return warn!("the metadata log failed, writes stop until restart: {e}");
             }
             self.serve_reads();
         }
@@ -678,7 +678,7 @@ impl Driver {
                 let _ = tx.send(Input::SnapshotSent(p, None));
                 return;
             }
-            eprintln!("objelith: node {} is behind the Raft log; sending it a metadata snapshot", peer.base);
+            info!("node {} is behind the Raft log; sending it a metadata snapshot", peer.base);
             let send = async {
                 clear(&dir).await?;
                 let to = dir.clone();
@@ -687,9 +687,9 @@ impl Driver {
                 let (read, sent) = tokio::join!(stream_dir(&dir, chunks), peer.post_stream("/_node/v1/snapshot", rx));
                 read.and(sent).map(|()| index)
             };
-            let through = send.await.inspect_err(|e| eprintln!("objelith: cannot send node {} a snapshot: {e}", peer.base)).ok();
+            let through = send.await.inspect_err(|e| warn!("cannot send node {} a snapshot: {e}", peer.base)).ok();
             if let Err(e) = clear(&dir).await {
-                eprintln!("objelith: cannot remove {}: {e}", dir.display());
+                warn!("cannot remove {}: {e}", dir.display());
             }
             let _ = tx.send(Input::SnapshotSent(p, through));
         });
@@ -818,7 +818,7 @@ impl Log {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}/log: the entry at byte {at} is corrupt, and whole entries follow it", dir.display())));
         }
         if at < buf.len() {
-            eprintln!("objelith: {}/log: dropping {} bytes of torn or corrupt tail", dir.display(), buf.len() - at);
+            warn!("{}/log: dropping {} bytes of torn or corrupt tail", dir.display(), buf.len() - at);
             file.set_len(at as u64)?;
             file.sync_all()?;
         }

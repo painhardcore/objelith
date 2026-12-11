@@ -163,6 +163,41 @@ pub struct Event<'a> {
 /// Like S3, keys in records are URL-encoded, with `+` for spaces.
 const KEY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~').remove(b'/').remove(b' ');
 
+static WATCH: std::sync::LazyLock<tokio::sync::broadcast::Sender<Arc<serde_json::Value>>> = std::sync::LazyLock::new(|| tokio::sync::broadcast::channel(1024).0);
+
+/// Whether anyone follows `GET /_admin/v1/watch`: events are built for it only then.
+pub fn watching() -> bool {
+    WATCH.receiver_count() > 0
+}
+
+/// Tells those watching about `event` in `bucket`. `origin` and `at` come with the request that
+/// made it, known only where the bucket queues events.
+pub fn watched(bucket: &str, event: &Event, origin: Option<(&Origin, i64)>) {
+    let mut v = json!({
+        "time": crate::s3::iso8601(origin.map_or_else(crate::s3::unix_ms, |(_, at)| at)),
+        "bucket": bucket,
+        "key": event.key,
+        "event": event.name,
+        "versionId": event.version_id,
+    });
+    if let Some((size, etag)) = event.created {
+        v["size"] = size.into();
+        v["etag"] = etag.into();
+    }
+    if let Some((o, _)) = origin {
+        v["user"] = o.principal.as_str().into();
+        v["sourceIP"] = o.ip.map(|ip| ip.to_string()).into();
+    }
+    // An error only says the last watcher just left.
+    drop(WATCH.send(Arc::new(v)));
+}
+
+/// Versions created and removed, in `bucket` or in every bucket, as JSON lines, from now until
+/// the client goes away. Every node sees the whole cluster's, as each applies every change.
+pub fn watch(bucket: Option<String>) -> crate::s3::Body {
+    crate::audit::follow(Vec::new(), WATCH.subscribe(), move |v| bucket.as_deref().is_none_or(|b| v["bucket"] == b))
+}
+
 pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event: &Event, now: i64) -> Vec<(String, Vec<u8>)> {
     let mut object = json!({
         "key": utf8_percent_encode(event.key, KEY).to_string().replace(' ', "+"),
@@ -215,14 +250,15 @@ pub struct Webhook {
 }
 
 impl Webhook {
-    pub fn from_env(what: &str, id: &str) -> Result<Option<Webhook>, String> {
+    /// From `OBJELITH_<what>_ENDPOINT<id>` and `..._AUTH_TOKEN<id>`, as `get` finds them.
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>, what: &str, id: &str) -> Result<Option<Webhook>, String> {
         let name = format!("OBJELITH_{what}_ENDPOINT{id}");
-        let Ok(url) = std::env::var(&name) else { return Ok(None) };
+        let Some(url) = get(&name) else { return Ok(None) };
         let uri: Uri = url.parse().map_err(|e| format!("{name}: {e}"))?;
         if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
             return Err(format!("{name}: webhooks must be http(s)://host[:port]/path URLs"));
         }
-        Ok(Some(Webhook { uri, token: std::env::var(format!("OBJELITH_{what}_AUTH_TOKEN{id}")).ok() }))
+        Ok(Some(Webhook { uri, token: get(&format!("OBJELITH_{what}_AUTH_TOKEN{id}")) }))
     }
 }
 
@@ -239,17 +275,19 @@ pub enum Target {
 pub struct Targets(pub Arc<BTreeMap<String, Target>>);
 
 impl Targets {
-    pub fn from_env() -> Result<Targets, String> {
-        let var = |name: String| std::env::var(&name).map_err(|_| format!("{name} is not set"));
-        let on = |name: String| match std::env::var(&name).as_deref() {
-            Err(_) | Ok("off") => Ok(false),
-            Ok("on") => Ok(true),
-            Ok(v) => Err(format!("{name} must be on or off, not {v}")),
+    pub fn from_vars(vars: &crate::settings::Vars) -> Result<Targets, String> {
+        let get = |name: &str| vars.get(name).cloned();
+        let var = |name: String| get(&name).ok_or_else(|| format!("{name} is not set"));
+        let on = |name: String| match get(&name).as_deref() {
+            None | Some("off") => Ok(false),
+            Some("on") => Ok(true),
+            Some(v) => Err(format!("{name} must be on or off, not {v}")),
         };
         let mut out = BTreeMap::new();
-        for (name, value) in std::env::vars() {
+        for (name, value) in vars {
+            let value = value.clone();
             if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_") {
-                let hook = Webhook::from_env("NOTIFY_WEBHOOK", &format!("_{id}"))?.expect("listed");
+                let hook = Webhook::from_vars(get, "NOTIFY_WEBHOOK", &format!("_{id}"))?.expect("listed");
                 out.insert(format!("arn:objelith:sqs::{id}:webhook"), Target::Webhook(hook));
             } else if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_KAFKA_BROKERS_") {
                 let brokers: Vec<String> = value.split(',').map(|b| b.trim().to_owned()).filter(|b| !b.is_empty()).collect();
@@ -257,11 +295,11 @@ impl Targets {
                     return Err(format!("{name}: no brokers"));
                 }
                 let topic = var(format!("OBJELITH_NOTIFY_KAFKA_TOPIC_{id}"))?;
-                let sasl = match std::env::var(format!("OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_{id}")) {
-                    Err(_) => None,
-                    Ok(user) => {
+                let sasl = match get(&format!("OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_{id}")) {
+                    None => None,
+                    Some(user) => {
                         let creds = Credentials::new(user, var(format!("OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_{id}"))?);
-                        Some(match std::env::var(format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}")).as_deref().unwrap_or("PLAIN") {
+                        Some(match get(&format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}")).as_deref().unwrap_or("PLAIN") {
                             "PLAIN" => SaslConfig::Plain(creds),
                             "SCRAM-SHA-256" => SaslConfig::ScramSha256(creds),
                             "SCRAM-SHA-512" => SaslConfig::ScramSha512(creds),
@@ -277,10 +315,10 @@ impl Targets {
                     return Err(format!("OBJELITH_NOTIFY_NATS_SUBJECT_{id}: a subject has no spaces"));
                 }
                 let mut connect = json!({ "verbose": false, "pedantic": false, "name": "objelith", "lang": "rust", "version": env!("CARGO_PKG_VERSION") });
-                if let Ok(token) = std::env::var(format!("OBJELITH_NOTIFY_NATS_TOKEN_{id}")) {
+                if let Some(token) = get(&format!("OBJELITH_NOTIFY_NATS_TOKEN_{id}")) {
                     connect["auth_token"] = token.into();
                 }
-                if let Ok(user) = std::env::var(format!("OBJELITH_NOTIFY_NATS_USERNAME_{id}")) {
+                if let Some(user) = get(&format!("OBJELITH_NOTIFY_NATS_USERNAME_{id}")) {
                     connect["user"] = user.into();
                     connect["pass"] = var(format!("OBJELITH_NOTIFY_NATS_PASSWORD_{id}"))?.into();
                 }
@@ -295,15 +333,18 @@ impl Targets {
     }
 }
 
-pub fn spawn(store: Store, targets: &Targets) {
+/// Starts a delivery worker for each target.
+pub fn spawn(store: Store, targets: &Targets) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut workers = Vec::new();
     for (arn, target) in targets.0.iter() {
         let (store, arn) = (store.clone(), arn.clone());
-        match target.clone() {
+        workers.push(match target.clone() {
             Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
             Target::Kafka { brokers, topic, tls, sasl } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, tls, sasl, client: None })),
             Target::Nats { address, subject, connect, tls } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, conn: None })),
-        };
+        });
     }
+    workers
 }
 
 pub trait Sink: Send + 'static {
@@ -495,7 +536,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         let batch = match tokio::task::spawn_blocking(move || s.queued_events(&a, 64)).await.expect("event read panicked") {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("objelith: cannot read queued events for {arn}: {e:?}");
+                warn!("cannot read queued events for {arn}: {e:?}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -517,7 +558,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
                     break;
                 }
                 Err(e) => {
-                    eprintln!("objelith: {arn}: {e}; retrying in {backoff:?}");
+                    warn!("{arn}: {e}; retrying in {backoff:?}");
                     failed = true;
                     break;
                 }
@@ -526,13 +567,13 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         if let Some(upto) = sent {
             backoff = Duration::from_millis(100);
             if let Err(e) = store.events_sent(&arn, upto).await {
-                eprintln!("objelith: cannot remove delivered events for {arn}: {e:?}");
+                warn!("cannot remove delivered events for {arn}: {e:?}");
             }
         }
         if let Some((n, e)) = park {
-            eprintln!("objelith: {arn}: setting record {n} aside after {} attempts: {e}", strikes.attempts);
+            warn!("{arn}: setting record {n} aside after {} attempts: {e}", strikes.attempts);
             if let Err(err) = store.park_event(&arn, n, strikes.attempts, e.to_string()).await {
-                eprintln!("objelith: cannot set record {n} of {arn} aside: {err:?}");
+                warn!("cannot set record {n} of {arn} aside: {err:?}");
                 failed = true;
             }
             backoff = Duration::from_millis(100);

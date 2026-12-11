@@ -204,6 +204,58 @@ pub async fn disk_space(e: &Endpoint) -> io::Result<(u64, Option<u64>)> {
     }
 }
 
+/// Bytes the disk speed test writes and reads back unless told otherwise, and the most it may.
+pub const SPEED_TEST_BYTES: u64 = 256 << 20;
+// A disk must finish within the minute a silent node connection is given.
+pub const SPEED_TEST_MAX_BYTES: u64 = 1 << 30;
+
+/// How fast `dir`'s disk writes and then reads a file of `bytes`, rounded up to 4 MiB, in bytes
+/// a second: written in 4 MiB pieces and synced, then dropped from the page cache, so the read
+/// comes from the disk. A file larger than the disk's cache measures the disk, not the cache.
+pub fn speed(dir: &Path, bytes: u64) -> io::Result<(f64, f64)> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let pieces = bytes.clamp(1, SPEED_TEST_MAX_BYTES).div_ceil(4 << 20);
+    let bytes = pieces * (4 << 20);
+    if free_bytes(dir)?.0 < 2 * bytes {
+        return Err(io::Error::other(format!("less than {} MiB free, too little to test", (2 * bytes) >> 20)));
+    }
+    let path = dir.join("speedtest.tmp");
+    let run = || -> io::Result<(f64, f64)> {
+        let piece = vec![0x5a_u8; 4 << 20];
+        let start = std::time::Instant::now();
+        let mut f = File::create(&path)?;
+        for _ in 0..pieces {
+            f.write_all(&piece)?;
+        }
+        f.sync_all()?;
+        let write = bytes as f64 / start.elapsed().as_secs_f64();
+        // SAFETY: a plain advice call on an open descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let mut buf = vec![0; piece.len()];
+        let start = std::time::Instant::now();
+        let mut f = File::open(&path)?;
+        while f.read(&mut buf)? > 0 {}
+        Ok((write, bytes as f64 / start.elapsed().as_secs_f64()))
+    };
+    let r = run();
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => warn!("cannot remove {}: {e}", path.display()),
+        _ => {}
+    }
+    r
+}
+
+pub async fn disk_speed(e: &Endpoint, bytes: u64) -> io::Result<(f64, f64)> {
+    match e {
+        Endpoint::Local(dir) => {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || speed(&dir, bytes)).await.map_err(io::Error::other)?
+        }
+        Endpoint::Remote { node, path } => node.speed(path, bytes).await,
+    }
+}
+
 pub async fn watch_free(disks: Arc<Disks>) {
     loop {
         for d in 0..disks.len() {
@@ -213,7 +265,7 @@ pub async fn watch_free(disks: Arc<Disks>) {
                     disks.total[d].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
                 }
                 // An unreachable node is reported where its disks are used.
-                Err(e) if disks.local(d).is_some() => eprintln!("objelith: free space of disk {}: {e}", disks.endpoints[d]),
+                Err(e) if disks.local(d).is_some() => warn!("free space of disk {}: {e}", disks.endpoints[d]),
                 Err(_) => {}
             }
         }
@@ -256,12 +308,12 @@ pub fn old_shards(disk: &Path, age: Duration) -> io::Result<Vec<(u128, u64)>> {
             match fs::remove_file(f.path()) {
                 Ok(()) => (temp_n, temp_bytes) = (temp_n + 1, temp_bytes + m.len()),
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => eprintln!("objelith: cannot remove {}: {e}", f.path().display()),
+                Err(e) => warn!("cannot remove {}: {e}", f.path().display()),
             }
         }
     }
     if temp_n > 0 {
-        eprintln!("objelith: removed {temp_n} temporary shard files, {temp_bytes} bytes, from {}", disk.display());
+        info!("removed {temp_n} temporary shard files, {temp_bytes} bytes, from {}", disk.display());
     }
     Ok(out)
 }
@@ -322,7 +374,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             Endpoint::Remote { .. } => Ok(None),
         };
         if let Err(err) = &f {
-            eprintln!("objelith: disk {e} is offline: {err}");
+            warn!("disk {e} is offline: {err}");
         }
         formats.push(f);
     }
@@ -371,13 +423,13 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             (Endpoint::Local(p), Ok(Some(f))) if f.index != i => return Err(format!("disk {} is disk {} of the set; give the disks in their original order", p.display(), f.index + 1)),
             (Endpoint::Local(_), Ok(Some(_))) => true,
             (Endpoint::Local(_), Ok(None)) if mounted && devices[i] == root => {
-                eprintln!("objelith: disk {e} is offline: it is on the root file system, unlike the other disks, so it is not formatted; mount its disk there");
+                warn!("disk {e} is offline: it is on the root file system, unlike the other disks, so it is not formatted; mount its disk there");
                 false
             }
             (Endpoint::Local(p), Ok(None)) => match fs::create_dir_all(p).and_then(|()| write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i })) {
                 Ok(()) => true,
                 Err(err) => {
-                    eprintln!("objelith: disk {e} is offline: {err}");
+                    warn!("disk {e} is offline: {err}");
                     false
                 }
             },
@@ -619,7 +671,7 @@ impl Drop for LocalSink {
             && let Err(e) = fs::remove_file(&self.tmp)
             && e.kind() != ErrorKind::NotFound
         {
-            eprintln!("objelith: cannot remove {}: {e}", self.tmp.display());
+            warn!("cannot remove {}: {e}", self.tmp.display());
         }
     }
 }
@@ -716,7 +768,7 @@ impl Disks {
         for d in disks {
             self.meta_current[d].store(false, Ordering::Release);
             if self.down_until[d].swap(until, Ordering::AcqRel) <= now_ms() {
-                eprintln!("objelith: disk {} is {how}: {e}", self.endpoints[d]);
+                warn!("disk {} is {how}: {e}", self.endpoints[d]);
             }
         }
     }
@@ -748,7 +800,7 @@ impl Disks {
             // Set first, so the healer's next look finds it with every disk online.
             self.missed.store(true, Ordering::Release);
             if self.down_until[d].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                eprintln!("objelith: disk {} is back online for shards; its metadata is refreshed at the next restart", self.endpoints[d]);
+                info!("disk {} is back online for shards; its metadata is refreshed at the next restart", self.endpoints[d]);
             }
         }
     }
@@ -1041,7 +1093,7 @@ impl Disks {
                 asked.push(node);
                 match self.block_on(node.reading(ids)) {
                     Ok(r) => read.extend(r),
-                    Err(e) => eprintln!("objelith: removing blobs without knowing whether {} reads them: {e}", node.base),
+                    Err(e) => warn!("removing blobs without knowing whether {} reads them: {e}", node.base),
                 }
             }
         }
@@ -1054,7 +1106,7 @@ impl Disks {
     pub fn remove(&self, id: u128) {
         let pool = match self.pool(id) {
             Ok(p) => p,
-            Err(e) => return eprintln!("objelith: cannot remove a blob: {e}"),
+            Err(e) => return warn!("cannot remove a blob: {e}"),
         };
         for d in pool.disks().filter(|&d| self.is_online(d)) {
             match &self.endpoints[d] {
@@ -1063,14 +1115,14 @@ impl Disks {
                     if let Err(e) = fs::remove_file(&path)
                         && e.kind() != ErrorKind::NotFound
                     {
-                        eprintln!("objelith: cannot remove {}: {e}", path.display());
+                        warn!("cannot remove {}: {e}", path.display());
                     }
                 }
                 Endpoint::Remote { node, path } => {
                     let (node, path) = (node.clone(), path.clone());
                     self.rt.as_ref().expect("remote disks have the runtime").spawn(async move {
                         if let Err(e) = node.remove(&path, id).await {
-                            eprintln!("objelith: cannot remove shard {id:032x} from {}{path}: {e}", node.base);
+                            warn!("cannot remove shard {id:032x} from {}{path}: {e}", node.base);
                         }
                     });
                 }
@@ -1092,7 +1144,7 @@ impl Disks {
             };
             match listed {
                 Ok(l) => out.extend(l.into_iter().map(|(id, len)| (d, id, len))),
-                Err(e) => eprintln!("objelith: cannot list the shards on disk {}: {e}", self.endpoints[d]),
+                Err(e) => warn!("cannot list the shards on disk {}: {e}", self.endpoints[d]),
             }
         }
         out
@@ -1130,7 +1182,7 @@ impl Disks {
                 Ok(()) => (n, bytes) = (n + 1, bytes + len),
                 // A delete that committed after the listing removed it first.
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => eprintln!("objelith: cannot remove orphaned shard {id:032x} from disk {}: {e}", self.endpoints[d]),
+                Err(e) => warn!("cannot remove orphaned shard {id:032x} from disk {}: {e}", self.endpoints[d]),
             }
         }
         (n, bytes)
@@ -1172,6 +1224,35 @@ impl Disks {
             self.remove(to);
         }
         res.map(|()| to)
+    }
+
+    /// Where each shard of a blob is and whether it is intact, reading every block: what heal
+    /// with `deep` would find, without rebuilding anything.
+    pub fn inspect(self: &Arc<Self>, id: u128, len: u64) -> io::Result<Vec<ShardState>> {
+        let pool = self.pool(id)?;
+        let want = pool.shard_file_len(len);
+        let mut r = ShardReader::new(self.clone(), id, len);
+        for b in 0..len.div_ceil(BLOCK as u64) {
+            r.check_block(b);
+        }
+        Ok(pool
+            .disks()
+            .map(|d| {
+                let shard = pool.shard_on(id, d);
+                let (state, file_len) = if !self.is_online(d) {
+                    ("disk offline".to_owned(), None)
+                } else {
+                    match self.shard_file_len_on(d, id) {
+                        Ok(None) => ("missing".to_owned(), None),
+                        Ok(Some(l)) if l != want => ("wrong size".to_owned(), Some(l)),
+                        Ok(Some(l)) if r.bad.contains(&d) => ("corrupt".to_owned(), Some(l)),
+                        Ok(Some(l)) => ("ok".to_owned(), Some(l)),
+                        Err(e) => (format!("unreadable: {e}"), None),
+                    }
+                };
+                ShardState { shard, parity: shard >= pool.data, disk: self.endpoints[d].to_string(), state, file_len, want }
+            })
+            .collect())
     }
 
     /// Checks a blob's shard files exist with the right size and rebuilds those that do not.
@@ -1216,6 +1297,19 @@ impl Disks {
         }
         Ok(bad.len())
     }
+}
+
+/// One shard of a blob, as `Disks::inspect` found it.
+#[derive(Serialize)]
+pub struct ShardState {
+    /// Its place in each block: data shards first, then parity.
+    pub shard: usize,
+    pub parity: bool,
+    pub disk: String,
+    /// ok, missing, wrong size, corrupt (a block failed its CRC), disk offline, or unreadable.
+    pub state: String,
+    pub file_len: Option<u64>,
+    pub want: u64,
 }
 
 /// Writes a new blob a block at a time. Blocking.
@@ -1415,6 +1509,16 @@ impl ShardReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speed_test_measures_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("objelith-speed-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&dir).unwrap();
+        let (write, read) = speed(&dir, 6 << 20).unwrap();
+        assert!(write > 0.0 && read > 0.0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "the test file is removed");
+        fs::remove_dir(&dir).unwrap();
+    }
 
     fn set(n: usize, parity: Option<usize>) -> (PathBuf, Arc<Disks>) {
         let root = std::env::temp_dir().join(format!("objelith-disks-{}", uuid::Uuid::new_v4().simple()));

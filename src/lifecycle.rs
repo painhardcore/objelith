@@ -291,7 +291,7 @@ pub async fn run(state: Arc<State>) {
         if state.store.leads()
             && let Err(e) = apply_all(&state).await
         {
-            eprintln!("objelith: lifecycle: {e:?}");
+            warn!("lifecycle: {e:?}");
         }
     }
 }
@@ -310,7 +310,7 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
                 Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
                 Action::Transition { key, seq, tags, class } => {
                     if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, seq, &tags, &class).await {
-                        eprintln!("objelith: lifecycle: transitioning {bucket}/{key} to {class}: {e}");
+                        warn!("lifecycle: transitioning {bucket}/{key} to {class}: {e}");
                         tier_down = matches!(e, crate::notify::Failure::Down(_));
                     }
                 }
@@ -487,7 +487,20 @@ mod tests {
             Action::Expire(e) => Expiry { proposed_marker_seq: store.next_seq(), ..e },
             a => panic!("unexpected {a:?}"),
         });
+        let mut watch = crate::notify::watch(Some("b".into()));
         assert_eq!(store.expire("b", rules.clone(), targets.collect()).await.unwrap().len(), 2);
+        // Watchers hear of the two it expired, not the stale target it skipped. Other tests
+        // share the channel, so only lifecycle events count.
+        let mut expired = Vec::new();
+        while expired.len() < 2 {
+            use http_body_util::BodyExt;
+            let line = tokio::time::timeout(std::time::Duration::from_secs(5), watch.frame()).await.expect("watchers hear of expiries").unwrap().unwrap().into_data().unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            if v["event"] == "s3:LifecycleExpiration:Delete" {
+                expired.push(v["versionId"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(expired, [versions[1].clone(), versions[0].clone()]);
         let (meta, ..) = store.get("b", "logs/a", None, false).unwrap();
         assert_eq!(meta.version_id(), latest);
         assert!(store.get("b", "logs/a", VersionRef::parse(&versions[0]), false).is_err());

@@ -114,7 +114,7 @@ pub fn init(root_secret: &str) -> Result<(), String> {
         }
     };
     if let Some(p) = &provider {
-        eprintln!("objelith: single sign-on with ID tokens from {} for client {}", p.cfg.issuer, p.cfg.client_id);
+        info!("single sign-on with ID tokens from {} for client {}", p.cfg.issuer, p.cfg.client_id);
     }
     PROVIDER.set(provider).map_err(|_| "oidc::init called twice".into())
 }
@@ -220,6 +220,9 @@ pub fn session_user(headers: &HeaderMap, raw_query: &str, now: i64) -> Result<Op
         creds: Credentials { secret_key: secret_for(&c.access_key), access_key: c.access_key },
         policies: c.policies,
         stored: false,
+        disabled: false,
+        expires: None,
+        limit: None,
     }))
 }
 

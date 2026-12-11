@@ -2,10 +2,11 @@
 //! a line in AWS's server access log format. Records gather per source bucket on the node that
 //! served the request, and go into the target bucket as one object every
 //! `OBJELITH_ACCESS_LOG_SECS` (default 300), or sooner once 1 MiB has gathered, named as AWS
-//! names log objects. Delivery is best effort, as on AWS: a restart loses the records gathered,
-//! and records the target refuses, because its policy no longer allows delivery or the write
-//! fails, are dropped, counted in `objelith_access_log_dropped_total`, and logged once per outage;
-//! so are records beyond 64 MiB waiting in memory.
+//! names log objects. Delivery is best effort, as on AWS: a crash loses the records gathered
+//! (stopping with SIGTERM or SIGINT delivers them first, within 5 s), and records the target
+//! refuses, because its policy no longer allows delivery or the write fails, are dropped,
+//! counted in `objelith_access_log_dropped_total`, and logged once per outage; so are records
+//! beyond 64 MiB waiting in memory.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -62,7 +63,7 @@ impl Batches {
     fn add(&mut self, key: (String, Logging), r: &Record, line: &str, cap: usize) -> bool {
         if self.bytes + line.len() + 1 > cap {
             if !std::mem::replace(&mut self.full, true) {
-                eprintln!("objelith: server access log records fill their {cap}-byte buffer, so new ones are dropped until deliveries catch up; drops are counted");
+                warn!("server access log records fill their {cap}-byte buffer, so new ones are dropped until deliveries catch up; drops are counted");
             }
             return false;
         }
@@ -76,23 +77,28 @@ impl Batches {
     }
 }
 
-pub fn start(st: Arc<State>) -> Result<(), String> {
-    let secs = match std::env::var("OBJELITH_ACCESS_LOG_SECS") {
-        Ok(v) => v.parse::<u64>().ok().filter(|s| *s > 0).ok_or_else(|| format!("OBJELITH_ACCESS_LOG_SECS: {v:?} is not a positive number of seconds"))?,
-        Err(_) => 300,
+/// Returns the delivering task: it ends once the server is stopping and it delivered every batch.
+pub fn start(st: Arc<State>) -> Result<tokio::task::JoinHandle<()>, String> {
+    let secs = match crate::settings::var("OBJELITH_ACCESS_LOG_SECS") {
+        Some(v) => v.parse::<u64>().ok().filter(|s| *s > 0).ok_or_else(|| format!("OBJELITH_ACCESS_LOG_SECS: {v:?} is not a positive number of seconds"))?,
+        None => 300,
     };
-    tokio::spawn(deliver_loop(st, Duration::from_secs(secs)));
-    Ok(())
+    Ok(tokio::spawn(deliver_loop(st, Duration::from_secs(secs))))
 }
 
 async fn deliver_loop(st: Arc<State>, every: Duration) {
     // Sources whose records were last refused, so each outage is logged once.
     let mut refused = HashSet::new();
+    let mut stop = crate::stopping();
     loop {
-        tokio::time::sleep(Duration::from_secs(1).min(every)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1).min(every)) => {}
+            _ = stop.wait_for(|s| *s) => {}
+        }
+        let stopping = *stop.borrow();
         let due = {
             let mut batches = BATCHES.lock().expect("log batches lock poisoned");
-            let (due, keep): (BTreeMap<_, _>, _) = std::mem::take(&mut batches.by_source).into_iter().partition(|(_, b)| b.started.elapsed() >= every || b.lines.len() >= MAX_BATCH);
+            let (due, keep): (BTreeMap<_, _>, _) = std::mem::take(&mut batches.by_source).into_iter().partition(|(_, b)| stopping || b.started.elapsed() >= every || b.lines.len() >= MAX_BATCH);
             batches.by_source = keep;
             due
         };
@@ -109,10 +115,13 @@ async fn deliver_loop(st: Arc<State>, every: Duration) {
                 Err(e) => {
                     DROPPED.fetch_add(records, Ordering::Relaxed);
                     if refused.insert(source.clone()) {
-                        eprintln!("objelith: dropping server access logs of bucket {source} for {}: {} ({}); further drops are only counted", config.target, e.message, e.code);
+                        warn!("dropping server access logs of bucket {source} for {}: {} ({}); further drops are only counted", config.target, e.message, e.code);
                     }
                 }
             }
+        }
+        if stopping {
+            return;
         }
     }
 }

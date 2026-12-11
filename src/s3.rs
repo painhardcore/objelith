@@ -27,6 +27,7 @@ use tokio::{
 };
 
 use crate::{
+    settings,
     compress::{self, Compressor, FRAME, Frames},
     erasure::{self, ShardReader, ShardWriter},
     metrics,
@@ -54,8 +55,9 @@ pub struct State {
     pub users: std::sync::RwLock<(u64, Arc<auth::Users>)>,
     pub keys: sse::Keys,
     pub started: u64,
-    pub targets: notify::Targets,
-    pub remotes: replicate::Remotes,
+    /// Remotes, tiers, event targets and general settings, swapped whole when the admin API changes them.
+    /// With the IAM generation they were loaded at.
+    pub connections: std::sync::RwLock<(u64, Arc<settings::Connections>)>,
     pub pools_whose_removal_changes_voters: Vec<u16>,
 }
 
@@ -71,17 +73,45 @@ impl State {
         match self.reload_users() {
             Ok(()) => self.users.read().expect("users lock poisoned").1.clone(),
             Err(e) => {
-                eprintln!("objelith: cannot reload users, so serving only those from startup: {}", e.message);
-                Arc::new(users.with_stored(Vec::new(), Vec::new()).expect("startup users name only built-in policies"))
+                warn!("cannot reload users, so serving only those from startup: {}", e.message);
+                Arc::new(users.with_stored(store::Iam::default()).expect("startup users name only built-in policies"))
             }
         }
     }
 
+    /// The remotes, tiers and event targets, reloaded first if an admin change applied since. If
+    /// the stored settings can't be loaded, only the environment's, until the next change.
+    pub fn connections(&self) -> Arc<settings::Connections> {
+        let (generation, current) = self.connections.read().expect("connections lock poisoned").clone();
+        let now = self.store.iam_generation();
+        if generation == now {
+            return current;
+        }
+        let next = match self.store.settings().map_err(|e| e.message).and_then(settings::Connections::parse) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                warn!("cannot load the remotes, tiers and event targets added through the admin API, so using only those the environment sets: {e}");
+                Arc::new(settings::Connections::parse(settings::Vars::new()).expect("the environment's settings parsed at startup"))
+            }
+        };
+        next.apply();
+        *self.connections.write().expect("connections lock poisoned") = (now, next.clone());
+        next
+    }
+
+    pub fn targets(&self) -> notify::Targets {
+        self.connections().targets.clone()
+    }
+
+    pub fn remotes(&self) -> replicate::Remotes {
+        self.connections().remotes.clone()
+    }
+
     pub fn reload_users(&self) -> Result<(), S3Error> {
         let generation = self.store.iam_generation();
-        let (users, policies) = self.store.iam()?;
+        let stored = self.store.iam()?;
         let current = self.users.read().expect("users lock poisoned").1.clone();
-        let next = current.with_stored(users, policies).map_err(S3Error::internal)?;
+        let next = current.with_stored(stored).map_err(S3Error::internal)?;
         *self.users.write().expect("users lock poisoned") = (generation, Arc::new(next));
         Ok(())
     }
@@ -186,7 +216,7 @@ impl S3Error {
 
     fn into_response(self, head: bool, target: &str, request_id: &str, html: bool) -> Response<Body> {
         let message = if self.is_internal() {
-            eprintln!("objelith: {} {target}: {}", self.code, self.message);
+            warn!("{} {target}: {}", self.code, self.message);
             "We encountered an internal error. Please try again."
         } else {
             &self.message
@@ -497,12 +527,15 @@ pub fn limit_from_env() -> Result<(), String> {
 /// A request body: boxed, so requests can also be made up inside, as for websites.
 type InBody = UnsyncBoxBody<Bytes, hyper::Error>;
 
-static WEBSITE_DOMAIN: std::sync::LazyLock<Option<String>> =
-    std::sync::LazyLock::new(|| std::env::var("OBJELITH_WEBSITE_DOMAIN").ok().map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty()));
+fn website_domain() -> Option<String> {
+    settings::var("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty())
+}
 
 pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    // Settings changed through the admin API, here or on another node, apply from the next request.
+    st.connections();
     // A request to a site: rewritten to its bucket's path, query and credentials dropped.
-    let site = WEBSITE_DOMAIN.as_deref().and_then(|d| website::bucket_of(req.headers().get(header::HOST)?.to_str().ok()?, d));
+    let site = website_domain().and_then(|d| website::bucket_of(req.headers().get(header::HOST)?.to_str().ok()?, &d));
     if let Some(bucket) = &site {
         let path = format!("/{bucket}{}", req.uri().path());
         *req.uri_mut() = path.parse().expect("a bucket name of [a-z0-9.-] before a path that parsed");
@@ -757,7 +790,7 @@ fn method_name(m: &Method) -> &'static str {
 /// `/_metrics`: with `OBJELITH_METRICS_TOKEN` set, everything to its bearer; without, open to
 /// all but without bucket names and disk paths.
 async fn public_metrics(st: &State, h: &HeaderMap) -> Result<Response<Body>, S3Error> {
-    let Ok(token) = std::env::var("OBJELITH_METRICS_TOKEN") else { return metrics_response(st, false).await };
+    let Some(token) = settings::var("OBJELITH_METRICS_TOKEN") else { return metrics_response(st, false).await };
     let sent = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
     if !auth::constant_time_eq(sent.as_bytes(), token.as_bytes()) {
         return Err(S3Error::access_denied());
@@ -895,10 +928,14 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     if let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)? {
         users = Arc::new(users.with_session(session));
     }
-    let (mode, user) = match auth::verify(&users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
+    let (mode, mut user) = match auth::verify(&users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
         Some((mode, user)) => (mode, Some(user)),
         None => (auth::Mode::Unsigned, None),
     };
+    if let Some((limited, key)) = user.and_then(|u| Some((users.signed_with(u)?, u.creds.access_key.clone()))) {
+        users = Arc::new(limited);
+        user = users.get(&key);
+    }
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
     proved(who);
     let mut origin = origin(who);
@@ -1028,7 +1065,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             }
             Method::PUT if q.has("lifecycle") => {
                 let body = String::from_utf8(payload.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
-                let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string(), &st.remotes.tiers)?;
+                let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string(), &st.remotes().tiers)?;
                 st.store.update_bucket(&bucket, BucketChange::Lifecycle(rules)).await?;
                 status(StatusCode::OK)
             }
@@ -1112,7 +1149,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&db(st, move |s| s.bucket(&bucket)).await?.notification))),
             Method::PUT if q.has("notification") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
-                let rules = notify::parse(&body, &st.targets, || uuid::Uuid::new_v4().simple().to_string())?;
+                let rules = notify::parse(&body, &st.targets(), || uuid::Uuid::new_v4().simple().to_string())?;
                 st.store.update_bucket(&bucket, BucketChange::Notification(rules)).await?;
                 status(StatusCode::OK)
             }
@@ -1125,7 +1162,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             }
             Method::PUT if q.has("replication") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
-                st.store.update_bucket(&bucket, BucketChange::Replication(replicate::parse(&body, &st.remotes)?)).await?;
+                st.store.update_bucket(&bucket, BucketChange::Replication(replicate::parse(&body, &st.remotes())?)).await?;
                 status(StatusCode::OK)
             }
             Method::DELETE if q.has("replication") => st.store.update_bucket(&bucket, BucketChange::Replication(Vec::new())).await.and_then(|()| status(StatusCode::NO_CONTENT)),
@@ -1319,7 +1356,7 @@ fn valid_bucket_name(b: &str) -> bool {
 }
 
 pub(crate) fn region() -> Option<String> {
-    std::env::var("OBJELITH_REGION").ok().filter(|r| !r.is_empty())
+    settings::var("OBJELITH_REGION").filter(|r| !r.is_empty())
 }
 
 async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, mut payload: Payload, user: &auth::User, existing: Option<&BucketMeta>) -> Result<Response<Body>, S3Error> {
@@ -2437,7 +2474,9 @@ pub(crate) async fn list_small(st: &State, bucket: &str, prefix: &str, delimiter
 }
 
 fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
-    bm.queues_events().then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
+    // ponytail: a node that has not yet applied the change turning site replication on does not
+    // queue its writes for it; resync the site to cover such a write.
+    (bm.queues_events() || settings::var(store::SITE).is_some()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
 }
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
@@ -2481,8 +2520,12 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
             None => return Err(post::parse(content_type, Bytes::from(buf)).err().unwrap_or_else(S3Error::malformed_xml)),
         }
     };
-    let users = st.users();
-    let (user, lengths) = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
+    let mut users = st.users();
+    let (mut user, lengths) = post::authorize(&form, &bucket, &users, unix_ms() / 1000)?;
+    if let Some((limited, key)) = user.and_then(|u| Some((users.signed_with(u)?, u.creds.access_key.clone()))) {
+        users = Arc::new(limited);
+        user = users.get(&key);
+    }
     origin.principal = user.map(|u| u.id.clone()).unwrap_or_default();
     proved(user.map(|u| u.id.as_str()));
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
@@ -2883,6 +2926,11 @@ impl hyper::body::Body for ChannelBody {
     }
 }
 
+/// A body of the chunks sent on `rx`, ending when every sender is gone.
+pub(crate) fn channel_body(rx: mpsc::Receiver<io::Result<Bytes>>) -> Body {
+    BodyExt::boxed_unsync(ChannelBody(rx))
+}
+
 pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
     BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end, key)))
 }
@@ -2896,7 +2944,7 @@ fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option
     tokio::spawn(async move {
         let _reading = reading;
         if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx).await {
-            eprintln!("objelith: read failed: {e}");
+            warn!("read failed: {e}");
             let _ = tx.send(Err(e)).await;
         }
     });

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A three-node cluster, two disks per node, every node started with the same endpoint list.
-# Shards spread over every node; writes through any node show on every node; a user created on
-# one node works on the others. A node's disk that fails comes back without a restart, and the
+# Shards spread over every node; writes through any node show on every node; a user or event
+# target added on one node works on the others. A node's disk that fails comes back without a restart, and the
 # node rebuilds the shards it missed. With the leader killed, the others elect a new one and go on
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
@@ -60,6 +60,11 @@ OBJELITH_ENDPOINT=$(ep 1) "$BIN" admin user-add alice alicekey alicesecret1 read
 expect 200 "$(as alicekey:alicesecret1 "$(ep 3)/bkt/small")" "alice reads through node 3"
 expect 403 "$(as alicekey:alicesecret1 -T "$WORK/small" "$(ep 2)/bkt/alice")" "alice writes through node 2"
 echo "ok: a user added on node 1 works on nodes 2 and 3"
+OBJELITH_ENDPOINT=$(ep 1) "$BIN" admin connection-add webhook HOOK endpoint=http://127.0.0.1:9/in > /dev/null || fail "connection-add"
+NOTE="<NotificationConfiguration><QueueConfiguration><Id>h</Id><Queue>arn:objelith:sqs::HOOK:webhook</Queue><Event>s3:ObjectRemoved:*</Event></QueueConfiguration></NotificationConfiguration>"
+expect 200 "$(s3 -X PUT "$(ep 3)/bkt?notification" -d "$NOTE")" "a rule for the webhook through node 3"
+expect 200 "$(s3 -X PUT "$(ep 2)/bkt?notification" -d "<NotificationConfiguration/>")" "rules removed through node 2"
+echo "ok: an event target added on node 1 works on nodes 2 and 3"
 
 # Node 2's second disk (the first holds its Raft log) goes away; a write through node 2 fails it.
 D=$WORK/n2/d2

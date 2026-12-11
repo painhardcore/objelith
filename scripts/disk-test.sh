@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Disk failures on a 4-disk set (2 data + 2 parity shards): wipes a disk and corrupts shards on
 # another, takes disks offline, and checks after each step that every object reads back intact
-# and that healing rebuilds the shards.
+# and that healing rebuilds the shards. Inspect names a damaged object's corrupt and missing shards.
 #   scripts/disk-test.sh
 set -uo pipefail
 # Shards go as soon as nothing refers to them, so the counts below hold at once.
@@ -92,3 +92,23 @@ wait_for "scrubbed .* blobs, rebuilt 5 shards, 0 blobs beyond repair"
 wait_for "scrubbed .* blobs, rebuilt 0 shards"
 echo "ok: a scrub rebuilt 5 corrupt parity shards; the next found none"
 check "after scrubbing"
+
+# Inspect reports each shard of an object's blob: where it is and whether it is intact.
+stop
+start
+put inspected 3000000
+inspect() { OBJELITH_ENDPOINT=$EP "$BIN" admin inspect bkt inspected; }
+REPORT=$(inspect) || fail "inspect"
+[ "$(echo "$REPORT" | jq -r '[.blobs[].shards[].state] | unique | join(",")')" = ok ] || fail "inspect of an intact object: $REPORT"
+ID=$(echo "$REPORT" | jq -r '.blobs[0].id')
+F0=$(fd -t f "^$ID\$" "${DISKS[0]}/blobs"); F1=$(fd -t f "^$ID\$" "${DISKS[1]}/blobs")
+printf 'XXXX' | dd of="$F0" bs=1 seek=100 conv=notrunc status=none
+rm "$F1"
+REPORT=$(inspect) || fail "inspect"
+state() { echo "$REPORT" | jq -r --arg d "$1" '.blobs[0].shards[] | select(.disk == $d) | .state'; }
+[ "$(state "${DISKS[0]}")" = corrupt ] || fail "disk 0's shard: $(state "${DISKS[0]}")"
+[ "$(state "${DISKS[1]}")" = missing ] || fail "disk 1's shard: $(state "${DISKS[1]}")"
+[ "$(state "${DISKS[2]}")$(state "${DISKS[3]}")" = okok ] || fail "the other shards: $REPORT"
+[ "$(echo "$REPORT" | jq -r '.stored_in')" = blobs ] || fail "stored_in: $REPORT"
+echo "ok: inspect finds a corrupt and a missing shard and the intact ones"
+

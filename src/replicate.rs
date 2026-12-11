@@ -63,17 +63,17 @@ pub struct Remotes {
 }
 
 impl Remotes {
-    pub fn from_env() -> Result<Remotes, String> {
-        let region = std::env::var("OBJELITH_REGION").unwrap_or_else(|_| "us-east-1".into());
+    pub fn from_vars(vars: &crate::settings::Vars) -> Result<Remotes, String> {
+        let region = crate::settings::var("OBJELITH_REGION").unwrap_or_else(|| "us-east-1".into());
         let mut servers = BTreeMap::new();
-        for (name, url) in std::env::vars() {
+        for (name, url) in vars {
             let Some(id) = name.strip_prefix("OBJELITH_REMOTE_ENDPOINT_") else { continue };
-            let var = |n: String| std::env::var(&n).map_err(|_| format!("{n} must be set for {name}"));
+            let var = |n: String| vars.get(&n).cloned().ok_or_else(|| format!("{n} must be set for {name}"));
             let creds = Credentials { access_key: var(format!("OBJELITH_REMOTE_ACCESS_KEY_{id}"))?, secret_key: var(format!("OBJELITH_REMOTE_SECRET_KEY_{id}"))? };
-            servers.insert(id.to_owned(), Arc::new(Server::new(&url, creds, &region).map_err(|e| format!("{name}: {e}"))?));
+            servers.insert(id.to_owned(), Arc::new(Server::new(url, creds, &region).map_err(|e| format!("{name}: {e}"))?));
         }
         let mut tiers = BTreeMap::new();
-        for (name, arn) in std::env::vars() {
+        for (name, arn) in vars {
             let Some(class) = name.strip_prefix("OBJELITH_TIER_") else { continue };
             let dest = arn.strip_prefix("arn:objelith:s3::").and_then(|d| d.split_once(':')).filter(|(id, b)| servers.contains_key(*id) && !b.is_empty());
             let Some((remote, bucket)) = dest else { return Err(format!("{name} must be arn:objelith:s3::<remote>:<bucket>, with OBJELITH_REMOTE_ENDPOINT_<remote> set")) };
@@ -87,7 +87,7 @@ impl Remotes {
 }
 
 /// The event queue a remote's jobs wait in.
-fn queue(remote: &str) -> String {
+pub fn queue(remote: &str) -> String {
     format!("arn:objelith:s3::{remote}")
 }
 
@@ -155,6 +155,12 @@ pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, V
     Some((queue(&rule.remote), crate::codec::encode(&job)))
 }
 
+/// A job that copies `version` of `bucket`/`key` to the same bucket on `remote`.
+pub fn copy_job(remote: &str, bucket: &str, key: &str, version: &str) -> (String, Vec<u8>) {
+    let job = Job { bucket: bucket.to_owned(), key: key.to_owned(), version: Some(version.to_owned()), dest: bucket.to_owned() };
+    (queue(remote), crate::codec::encode(&job))
+}
+
 /// A job that deletes `key` from a remote's `bucket`: a tiered copy no version needs anymore.
 pub fn delete_job(remote: &str, bucket: &str, key: &str) -> (String, Vec<u8>) {
     let job = Job { bucket: String::new(), key: key.to_owned(), version: None, dest: bucket.to_owned() };
@@ -173,15 +179,15 @@ pub fn is_queue(queue: &str) -> bool {
     queue.starts_with("arn:objelith:s3::")
 }
 
-pub fn spawn(state: &Arc<State>) {
-    for (id, server) in state.remotes.servers.iter() {
-        tokio::spawn(notify::deliver(state.store.clone(), queue(id), Replica { state: state.clone(), conn: Conn::new(server) }));
-    }
+/// Starts a replication worker for each remote.
+pub fn spawn(state: &Arc<State>, remotes: &Remotes) -> Vec<tokio::task::JoinHandle<()>> {
+    remotes.servers.iter().map(|(id, server)| tokio::spawn(notify::deliver(state.store.clone(), queue(id), Replica { state: state.clone(), conn: Conn::new(server), remote: id.clone() }))).collect()
 }
 
 struct Replica {
     state: Arc<State>,
     conn: Conn,
+    remote: String,
 }
 
 impl Sink for Replica {
@@ -199,6 +205,17 @@ impl Sink for Replica {
 
 impl Replica {
     async fn run(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self.copy(job).await {
+            // A bucket the peer site does not have yet: create it, as `site` would soon.
+            Err(e) if e.to_string().contains("NoSuchBucket") && job.bucket == job.dest && self.state.store.setting(crate::store::SITE).map_err(|e| e.message)?.as_deref() == Some(self.remote.as_str()) => {
+                crate::site::create(&mut self.conn, &job.dest).await?;
+                self.copy(job).await
+            }
+            done => done,
+        }
+    }
+
+    async fn copy(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(v) = &job.version else {
             // A tiered copy, with no source bucket, goes with all its versions, so a tier bucket
             // with versioning does not keep its data behind a delete marker. Its key is unique.
@@ -235,7 +252,7 @@ impl Replica {
             Err(e) => return Err(e.message.into()),
         };
         if meta.sse.as_ref().is_some_and(|s| s.mode == sse::Mode::Customer) {
-            eprintln!("objelith: not replicating {}/{} version {v}: it is encrypted with a customer key", job.bucket, job.key);
+            warn!("not replicating {}/{} version {v}: it is encrypted with a customer key", job.bucket, job.key);
             return Ok(());
         }
         let data_key = self.state.keys.open(meta.sse.as_ref(), None).map_err(|e| e.message)?;
@@ -267,7 +284,7 @@ impl Replica {
         if result.is_err()
             && let Err(e) = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("uploadId", id.clone())], HeaderMap::new(), import::empty()).await
         {
-            eprintln!("objelith: aborting upload {id} of {}/{}: {e}", job.dest, job.key);
+            warn!("aborting upload {id} of {}/{}: {e}", job.dest, job.key);
         }
         result
     }

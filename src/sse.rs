@@ -143,6 +143,20 @@ impl Keys {
         Keys(secret)
     }
 
+    pub fn configured(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Wraps a new data key for SSE-S3 and for SSE-KMS key `id` and unwraps it again, as every
+    /// encrypted write and read does.
+    pub fn self_test(&self, id: &str) -> Result<(), S3Error> {
+        for req in [Request::S3, Request::Kms(id.to_owned())] {
+            let (sse, _) = self.create(&req)?;
+            self.open(Some(&sse), None)?;
+        }
+        Ok(())
+    }
+
     pub fn require_secret(&self) -> Result<(), S3Error> {
         match self.0 {
             Some(_) => Ok(()),

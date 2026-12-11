@@ -14,7 +14,7 @@ use crate::{
     checksum::{Algo, Checksum, Hasher},
     policy::{self, Policy},
     s3::{S3Error, days_from_civil},
-    store::IamUser,
+    store::{Iam, IamGroup},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -55,6 +55,15 @@ pub struct User {
     /// Added through the admin API, rather than at startup.
     #[serde(skip)]
     pub stored: bool,
+    /// Turned off through the admin API: its keys don't work.
+    #[serde(skip)]
+    pub disabled: bool,
+    /// When these keys stop working, in Unix milliseconds.
+    #[serde(skip)]
+    pub expires: Option<i64>,
+    /// For a key limited to some of its user's policies, those policies.
+    #[serde(skip)]
+    pub limit: Option<Vec<String>>,
 }
 
 impl User {
@@ -66,6 +75,9 @@ impl User {
 #[derive(Clone)]
 pub struct Users {
     users: Arc<Vec<User>>,
+    /// Users' extra access keys, each as a copy of its user with that key's credentials.
+    keys: Arc<Vec<User>>,
+    groups: Arc<Vec<IamGroup>>,
     policies: Arc<BTreeMap<String, Policy>>,
     /// The holder of temporary keys making this request, known to this copy only.
     session: Option<User>,
@@ -76,24 +88,24 @@ impl Users {
     /// `{"id": .., "access_key": .., "secret_key": .., "email": .., "policies": [..]}` objects
     /// (email and policies optional), if `file` is given.
     pub fn load(root: Credentials, file: Option<&str>) -> Result<Users, String> {
-        let mut users = vec![User { id: ROOT.into(), email: None, creds: root, policies: Vec::new(), stored: false }];
+        let mut users = vec![User { id: ROOT.into(), email: None, creds: root, policies: Vec::new(), stored: false, disabled: false, expires: None, limit: None }];
         if let Some(path) = file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
             let more: Vec<User> = serde_json::from_str(&text).map_err(|e| format!("parsing {path}: {e}"))?;
             users.extend(more);
         }
-        Users::new(users, Vec::new())
+        Users::new(users, Iam::default())
     }
 
-    pub fn with_stored(&self, users: Vec<IamUser>, policies: Vec<(String, String)>) -> Result<Users, String> {
+    pub fn with_stored(&self, stored: Iam) -> Result<Users, String> {
         let mut all: Vec<User> = self.users.iter().filter(|u| !u.stored).cloned().collect();
-        all.extend(users.into_iter().map(|u| User { id: u.id, email: u.email, creds: Credentials { access_key: u.access_key, secret_key: u.secret_key }, policies: u.policies, stored: true }));
-        Users::new(all, policies)
+        all.extend(stored.users.iter().map(|u| User { id: u.id.clone(), email: u.email.clone(), creds: Credentials { access_key: u.access_key.clone(), secret_key: u.secret_key.clone() }, policies: u.policies.clone(), stored: true, disabled: u.disabled, expires: None, limit: None }));
+        Users::new(all, stored)
     }
 
-    fn new(users: Vec<User>, stored: Vec<(String, String)>) -> Result<Users, String> {
+    fn new(users: Vec<User>, stored: Iam) -> Result<Users, String> {
         let mut policies = BTreeMap::new();
-        for (name, raw) in policy::BUILTIN.iter().map(|(n, r)| (n.to_string(), r.to_string())).chain(stored) {
+        for (name, raw) in policy::BUILTIN.iter().map(|(n, r)| (n.to_string(), r.to_string())).chain(stored.policies) {
             let parsed = policy::parse_identity(&raw).map_err(|e| format!("policy {name}: {}", e.message))?;
             policies.insert(name, parsed);
         }
@@ -114,12 +126,47 @@ impl Users {
                 return Err(format!("user {} has an unknown policy {p}", u.id));
             }
         }
-        Ok(Users { users: Arc::new(users), policies: Arc::new(policies), session: None })
+        let mut keys = Vec::new();
+        for u in &stored.users {
+            for k in &u.keys {
+                if users.iter().chain(&keys).any(|o: &User| o.creds.access_key == k.access_key) {
+                    return Err(format!("user {} repeats access key {}", u.id, k.access_key));
+                }
+                let mut user = users.iter().find(|o| o.id == u.id).expect("every stored user is in users").clone();
+                user.creds = Credentials { access_key: k.access_key.clone(), secret_key: k.secret_key.clone() };
+                user.expires = k.expires;
+                user.limit = k.policies.clone();
+                keys.push(user);
+            }
+        }
+        // A group may name a user since removed from the users file: it then gives that id nothing.
+        for g in &stored.groups {
+            if let Some(p) = g.policies.iter().find(|p| !policies.contains_key(*p)) {
+                return Err(format!("group {} has an unknown policy {p}", g.name));
+            }
+        }
+        Ok(Users { users: Arc::new(users), keys: Arc::new(keys), groups: Arc::new(stored.groups), policies: Arc::new(policies), session: None })
+    }
+
+    /// The names of the policies that decide what user `id` may do: its own and its groups'.
+    pub fn policy_names<'a>(&'a self, u: &'a User) -> impl Iterator<Item = &'a String> {
+        let groups = self.groups.iter().filter(|g| g.members.contains(&u.id) && !u.is_root());
+        u.policies.iter().chain(groups.flat_map(|g| &g.policies))
+    }
+
+    pub fn groups(&self) -> &[IamGroup] {
+        &self.groups
     }
 
     /// These users and `session`, a holder of temporary keys, for one request.
     pub fn with_session(&self, session: User) -> Users {
         Users { session: Some(session), ..self.clone() }
+    }
+
+    /// For a request signed with a key limited to some of its user's policies: these users with
+    /// that key standing in for its user, so the limit applies wherever the user is looked up.
+    pub fn signed_with(&self, user: &User) -> Option<Users> {
+        user.limit.is_some().then(|| self.with_session(user.clone()))
     }
 
     pub fn all(&self) -> &[User] {
@@ -130,18 +177,25 @@ impl Users {
         &self.policies
     }
 
+    /// The policies that decide what `id` may do; None for a user without any, who owns its
+    /// buckets. A limited key with none of its policies left gets an empty list, which allows
+    /// nothing, rather than None.
     pub fn identity(&self, id: &str) -> Option<Vec<&Policy>> {
-        let u = self.by_id(id).filter(|u| !u.policies.is_empty())?;
-        Some(u.policies.iter().filter_map(|p| self.policies.get(p)).collect())
+        let u = self.by_id(id)?;
+        let kept = |p: &&String| u.limit.as_ref().is_none_or(|l| l.contains(p));
+        let found: Vec<&Policy> = self.policy_names(u).filter(kept).filter_map(|p| self.policies.get(p)).collect();
+        (!found.is_empty() || u.limit.is_some()).then_some(found)
     }
 
     pub fn account<'a>(&self, id: &'a str) -> &'a str {
         // Single sign-on sessions always have policies, also on requests other than their own.
-        if id == ROOT || id.starts_with(crate::oidc::ID_PREFIX) || self.by_id(id).is_some_and(|u| !u.policies.is_empty()) { ROOT } else { id }
+        if id == ROOT || id.starts_with(crate::oidc::ID_PREFIX) || self.by_id(id).is_some_and(|u| self.policy_names(u).next().is_some()) { ROOT } else { id }
     }
 
+    /// The user whose keys these are, unless turned off or expired.
     pub fn get(&self, access_key: &str) -> Option<&User> {
-        self.session.iter().chain(self.users.iter()).find(|u| u.creds.access_key == access_key)
+        let user = self.session.iter().chain(self.users.iter()).chain(self.keys.iter()).find(|u| u.creds.access_key == access_key)?;
+        (!user.disabled && user.expires.is_none_or(|t| t > crate::s3::unix_ms())).then_some(user)
     }
 
     pub fn by_id(&self, id: &str) -> Option<&User> {
@@ -745,6 +799,58 @@ mod tests {
         Users::load(Credentials { access_key: "AKIAIOSFODNN7EXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into() }, None).unwrap()
     }
     const T: i64 = 1369353600;
+
+    #[test]
+    fn disabled_users_and_expired_keys_do_not_sign_in() {
+        let key = |access_key: &str, expires| crate::store::AccessKey { access_key: access_key.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires, policies: None };
+        let now = crate::s3::unix_ms();
+        let user = |id: &str, access_key: &str, disabled| crate::store::IamUser {
+            id: id.into(),
+            email: None,
+            access_key: access_key.into(),
+            secret_key: "secret123".into(),
+            policies: Vec::new(),
+            keys: vec![key(&format!("{access_key}-old"), Some(now - 1)), key(&format!("{access_key}-new"), Some(now + 60_000))],
+            disabled,
+        };
+        let users = creds().with_stored(Iam { users: vec![user("on", "on", false), user("off", "off", true)], ..Iam::default() }).unwrap();
+        assert!(users.get("on").is_some() && users.get("on-new").is_some());
+        assert!(users.get("on-old").is_none(), "an expired key");
+        assert!(users.get("off").is_none() && users.get("off-new").is_none(), "a disabled user's keys");
+        assert!(users.by_id("off").is_some_and(|u| u.disabled), "a disabled user is still listed");
+    }
+
+    #[test]
+    fn a_limited_key_gets_only_its_policies_and_never_its_users_buckets() {
+        let key = |access_key: &str, policies: Option<&[&str]>| crate::store::AccessKey {
+            access_key: access_key.into(),
+            secret_key: "secret123".into(),
+            name: String::new(),
+            created: 0,
+            expires: None,
+            policies: policies.map(|p| p.iter().map(|s| s.to_string()).collect()),
+        };
+        let user = crate::store::IamUser {
+            id: "u".into(),
+            email: None,
+            access_key: "main".into(),
+            secret_key: "secret123".into(),
+            policies: vec!["readonly".into(), "writeonly".into()],
+            keys: vec![key("all", None), key("read", Some(&["readonly"])), key("gone", Some(&["deleted-since"]))],
+            disabled: false,
+        };
+        let users = creds().with_stored(Iam { users: vec![user], ..Iam::default() }).unwrap();
+        let count = |access_key: &str| {
+            let signed = users.get(access_key).unwrap();
+            let users = users.signed_with(signed).unwrap_or_else(|| users.clone());
+            users.identity("u").map(|p| p.len())
+        };
+        assert_eq!(count("main"), Some(2));
+        assert_eq!(count("all"), Some(2), "a key without a limit");
+        assert_eq!(count("read"), Some(1));
+        assert_eq!(count("gone"), Some(0), "no policies left allows nothing, not the user's own buckets");
+        assert_eq!(users.account("u"), ROOT, "the limit doesn't change whose buckets the user's are");
+    }
 
     #[test]
     fn users_file() {

@@ -3,7 +3,10 @@
 # allow, users without keep their own buckets, built-in and attached policies can't be deleted,
 # quotas refuse writes past them, not overwrites that fit, and usage follows writes and deletes.
 # Everything survives a restart; a deleted user's keys stop working. The console has a port of
-# its own, where objects are sandboxed, and its address leads to the page.
+# its own, where objects are sandboxed, and its address leads to the page. An admin restart
+# starts the node again in the same process. A disabled user's keys stop working until it is
+# enabled again. A CPU profile lists the busiest functions and writes a flame graph, and a
+# disk speed test takes a size.
 #   scripts/admin-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -138,7 +141,7 @@ echo "ok: the console has a port of its own, where objects are sandboxed"
 admin quota data 1000000 > /dev/null || fail "quota: $(cat "$WORK/admin.err")"
 # Clients send Expect: 100-continue, as AWS SDKs do, to learn of the refusal before sending the body.
 expect 400 "$(root -H "Expect: 100-continue" -T "$WORK/body" "$EP/data/y")" "PUT past the quota"
-admin usage | tr -d ' \n' | grep -q '"bucket":"data","bytes":600000,"objects":1,"quota":1000000' || fail "usage: $(admin usage)"
+admin usage | jq -e '.[] | select(.bucket == "data") | .bytes == 600000 and .objects == 1 and .quota == 1000000 and .versioning == "Unversioned" and (.public | not)' > /dev/null || fail "usage: $(admin usage)"
 expect 204 "$(root -X DELETE "$EP/data/x")" "DELETE"
 expect 200 "$(root -T "$WORK/body" "$EP/data/y")" "PUT after freeing space"
 admin quota data 600000 > /dev/null
@@ -152,7 +155,59 @@ echo "ok: quotas refuse writes past them; usage follows writes and deletes"
 kill -9 $SERVER; wait $SERVER 2>/dev/null; start
 expect 200 "$(alice -T "$WORK/body" "$EP/data/w")" "alice after a restart"
 expect 403 "$(bob -T "$WORK/body" "$EP/bobs/y")" "bob, now governed by logs-read, after a restart"
-admin usage | tr -d ' \n' | grep -q '"bucket":"data","bytes":1800000,"objects":3' || fail "usage after restart: $(admin usage)"
+admin usage | jq -e '.[] | select(.bucket == "data") | .bytes == 1800000 and .objects == 3' > /dev/null || fail "usage after restart: $(admin usage)"
 admin user-rm alice > /dev/null || fail "user-rm"
 expect 403 "$(alice "$EP/data/w")" "deleted alice"
 echo "ok: users, policies and usage survive a restart; deleted users' keys stop working"
+
+admin user-add dave davekey davesecret1 readwrite > /dev/null || fail "user-add dave"
+dave() { as davekey davesecret1 "$@"; }
+expect 200 "$(dave "$EP/data/w")" "dave reads"
+admin user-disable dave > /dev/null || fail "user-disable"
+expect 403 "$(dave "$EP/data/w")" "disabled dave reads"
+admin users | jq -e '.[] | select(.id == "dave") | .disabled' > /dev/null || fail "users does not show dave disabled"
+admin user-disable carol > /dev/null && fail "disabled carol, from the users file"
+admin user-enable dave > /dev/null || fail "user-enable"
+expect 200 "$(dave "$EP/data/w")" "enabled dave reads"
+admin key-add dave ci 30 | jq -e '.expires | length > 0' > /dev/null || fail "a key with days has no expiry"
+echo "ok: a disabled user's keys stop working until it is enabled; keys can expire"
+
+NEW=$(curl -sS --fail-with-body -X POST --aws-sigv4 "aws:amz:us-east-1:s3" --user davekey:davesecret1 "$EP/_admin/v1/me/secret" | jq -r .secret_key) || fail "dave's own new secret"
+expect 403 "$(dave "$EP/data/w")" "dave's old secret"
+expect 200 "$(as davekey "$NEW" "$EP/data/w")" "dave's new secret"
+expect 403 "$(root -X POST "$EP/_admin/v1/me/secret")" "root's own new secret, set at startup"
+expect 403 "$(as davekey "$NEW" "$EP/_admin/v1/users")" "dave on the rest of the admin API"
+echo "ok: a user gives itself a new secret; it can't reach the rest of the admin API"
+
+admin user-add erin erinkey erinsecret1 readonly writeonly > /dev/null || fail "user-add erin"
+admin key-add erin reader - nosuch > /dev/null && fail "limited a key to a policy erin doesn't have"
+READ=$(admin key-add erin reader - readonly) || fail "key-add limited"
+RK=$(echo "$READ" | jq -r .access_key); RS=$(echo "$READ" | jq -r .secret_key)
+FULL=$(admin key-add erin full) || fail "key-add"
+FK=$(echo "$FULL" | jq -r .access_key); FS=$(echo "$FULL" | jq -r .secret_key)
+expect 200 "$(as "$RK" "$RS" "$EP/data/w")" "a key limited to readonly reads"
+expect 403 "$(as "$RK" "$RS" -T "$WORK/one" "$EP/data/erin")" "a key limited to readonly writes"
+expect 200 "$(as "$FK" "$FS" -T "$WORK/one" "$EP/data/erin")" "the same user's unlimited key writes"
+admin users | jq -e '.[] | select(.id == "erin") | .keys[] | select(.name == "reader") | .policies == ["readonly"]' > /dev/null || fail "users does not show the key's limit"
+echo "ok: a key limited to some of its user's policies gets only those"
+
+admin restart > /dev/null || fail "restart"
+for _ in $(seq 100); do [ "$(grep -c "serving " "$WORK/server.log")" -ge 3 ] && break; sleep 0.1; done
+grep -q "restarting" "$WORK/server.log" || fail "no restart in the log"
+kill -0 $SERVER || fail "the restarted node is not the same process"
+for _ in $(seq 50); do curl -s -o /dev/null "$EP" && break; sleep 0.1; done
+expect 200 "$(root "$EP/data/w")" "a read after an admin restart"
+echo "ok: admin restart starts the node again in the same process, data intact"
+
+# A CPU profile taken while requests come in: the busiest functions, and a flame graph.
+(for _ in $(seq 400); do curl -s -o /dev/null "$EP/"; done) & LOAD=$!
+out=$(cd "$WORK" && admin profile 2) || fail "profile: $(cat "$WORK/admin.err")"
+wait $LOAD
+echo "$out" | head -1 | grep -Eq "^[0-9]+ samples over 2 s" || fail "profile printed: $out"
+grep -q "<svg" "$WORK/objelith-profile.svg" || fail "no flame graph"
+admin profile 31 > /dev/null && fail "profiled for longer than 30 seconds"
+out=$(admin speedtest 8) || fail "speedtest: $(cat "$WORK/admin.err")"
+echo "$out" | jq -e 'length > 0 and all(.write_bps > 0 and .read_bps > 0)' > /dev/null || fail "speedtest printed: $out"
+admin speedtest 1025 > /dev/null && fail "a speed test past 1 GiB ran"
+echo "ok: a CPU profile lists the busiest functions and writes a flame graph; speedtest takes a size"
+

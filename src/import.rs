@@ -40,6 +40,12 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+impl Server {
     pub(crate) fn new(url: &str, creds: Credentials, region: &str) -> Res<Server> {
         let (tls, host) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(h), _) => (true, h),
@@ -571,6 +577,12 @@ async fn list(s: &mut Conn, bucket: &str, versioned: bool, tx: &tokio::sync::mps
     Ok(())
 }
 
+/// The names of a server's buckets.
+pub(crate) async fn bucket_names(server: &Arc<Server>) -> Res<Vec<String>> {
+    let xml = Conn::new(server).text(Method::GET, "", "", &[]).await?;
+    Ok(xml_tags(&xml, "Name").into_iter().map(|n| xml_unescape(n).map_err(|e| e.message)).collect::<Result<Vec<_>, _>>()?)
+}
+
 pub async fn run(args: &[String]) -> Res<()> {
     let [source, target, buckets @ ..] = args else {
         return Err("usage: objelith import <source-url> <target-url> [bucket...]\n\
@@ -585,8 +597,7 @@ pub async fn run(args: &[String]) -> Res<()> {
     let src = Arc::new(Server::new(source, Credentials { access_key: var("OBJELITH_SOURCE_ACCESS_KEY")?, secret_key: var("OBJELITH_SOURCE_SECRET_KEY")? }, &region)?);
     let dst = Arc::new(Server::new(target, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
     let buckets = if buckets.is_empty() {
-        let xml = Conn::new(&src).text(Method::GET, "", "", &[]).await?;
-        xml_tags(&xml, "Name").into_iter().map(|n| xml_unescape(n).map_err(|e| e.message)).collect::<Result<Vec<_>, _>>()?
+        bucket_names(&src).await?
     } else {
         buckets.to_vec()
     };

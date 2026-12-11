@@ -1,9 +1,9 @@
-//! The admin API: users, IAM policies, bucket quotas, usage, pools, the cluster's disks, the
-//! event and replication queue, the live request trace and the metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
+//! The admin API: users and their access keys, groups, IAM policies, bucket quotas, usage, pools, how an object is stored, the cluster's disks, the
+//! event and replication queue, the live request trace, live version changes, the nodes' messages and the metrics, as JSON (metrics as Prometheus text) under `/_admin/v1/`, for the root user only.
 //! `objelith admin ...` is its command-line client.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -19,8 +19,11 @@ use crate::{
     erasure,
     import::{self, Conn, Server},
     notify, policy, replicate,
+    settings,
     s3::{Body, S3Error, State, full, iso8601},
-    store::{BucketChange, IamUser},
+    s3::unix_ms,
+    site,
+    store::{self, AccessKey, BucketChange, Data, Iam, IamGroup, IamUser, VersionRef},
 };
 
 /// The first path segment of admin requests: never a bucket name, since buckets have no `_`.
@@ -31,6 +34,21 @@ pub const PREFIX: &str = "_admin";
 static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payload, user: Option<&auth::User>) -> Result<Response<Body>, S3Error> {
+    // The one call for users other than root: a new secret for the key the request is signed with.
+    if (method, path) == (&Method::POST, "v1/me/secret") {
+        let Some(me) = user.filter(|u| u.stored) else { return Err(S3Error::access_denied()) };
+        let secret = new_secret();
+        let key = me.creds.access_key.clone();
+        change_stored_user(st, &me.id, |u| {
+            match u.keys.iter_mut().find(|k| k.access_key == key) {
+                Some(k) => k.secret_key = secret.clone(),
+                None => u.secret_key = secret.clone(),
+            }
+            Ok(())
+        })
+        .await?;
+        return json(json!({"access_key": key, "secret_key": secret}));
+    }
     if !user.is_some_and(auth::User::is_root) {
         return Err(S3Error::access_denied());
     }
@@ -40,6 +58,34 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["users"]) => users(st),
         (Method::PUT, ["users", id]) => put_user(st, id, &body(&mut payload).await?).await,
         (Method::DELETE, ["users", id]) => delete_if_allowed(st, async { st.store.delete_user(id).await }, |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
+        (Method::POST, ["users", id, action @ ("disable" | "enable")]) => {
+            change_stored_user(st, id, |u| {
+                u.disabled = *action == "disable";
+                Ok(())
+            })
+            .await?;
+            Ok(Response::new(full("")))
+        }
+        (Method::POST, ["users", id, "keys"]) => add_key(st, id, &body(&mut payload).await?).await,
+        (Method::POST, ["users", id, "secret"]) => {
+            let secret = new_secret();
+            let user = change_stored_user(st, id, |u| {
+                u.secret_key = secret.clone();
+                Ok(())
+            })
+            .await?;
+            json(json!({"access_key": user.access_key, "secret_key": secret}))
+        }
+        (Method::DELETE, ["users", id, "keys", key]) => change_stored_user(st, id, |u| {
+            let before = u.keys.len();
+            u.keys.retain(|k| k.access_key != *key);
+            if u.keys.len() == before { Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("User {id} has no access key {key}"))) } else { Ok(()) }
+        })
+        .await
+        .map(|_| Response::new(full(""))),
+        (Method::GET, ["groups"]) => json(st.users().groups().iter().map(|g| json!({"name": g.name, "members": g.members, "policies": g.policies})).collect()),
+        (Method::PUT, ["groups", name]) => put_group(st, name, &body(&mut payload).await?).await,
+        (Method::DELETE, ["groups", name]) => delete_if_allowed(st, async { st.store.delete_group(name).await }, |_| true, &format!("group {name}")).await,
         (Method::GET, ["policies"]) => policies(st),
         (Method::PUT, ["policies", name]) => put_policy(st, name, &body(&mut payload).await?).await,
         (Method::DELETE, ["policies", name]) => {
@@ -47,14 +93,55 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             delete_if_allowed(st, async { st.store.delete_policy(name).await }, |_| !builtin, &format!("built-in policy {name}")).await
         }
         (Method::GET, ["usage"]) => usage(st),
+        (Method::GET, ["encryption"]) => encryption(st).await,
+        (Method::GET, ["site"]) => json(site::status(st)?),
+        (Method::POST, ["profile", seconds]) => {
+            let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
+            json(tokio::task::spawn_blocking(move || crate::profile::record(seconds)).await.map_err(|e| S3Error::internal(e.to_string()))??)
+        }
+        (Method::PUT, ["site"]) => put_site(st, Some(&body(&mut payload).await?)).await,
+        (Method::DELETE, ["site"]) => put_site(st, None).await,
+        (Method::POST, ["site", "resync"]) => {
+            let site = st.store.setting(store::SITE)?.ok_or_else(|| bad("Site replication is off"))?;
+            json(json!({"queued": site::resync(st, &site).await?}))
+        }
+        (Method::PUT, ["site", "iam"]) => json(site::receive(st, &body(&mut payload).await?).await?),
+        (Method::GET, ["inspect", version, bucket, key @ ..]) if !key.is_empty() => inspect(st, version, bucket, &key.join("/")).await,
         (Method::GET, ["pools"]) => pools(st).await,
         (Method::GET, ["cluster"]) => cluster(st).await,
+        (Method::POST, ["speedtest"]) => speedtest(st, erasure::SPEED_TEST_BYTES).await,
+        (Method::POST, ["speedtest", mib]) => {
+            let bytes = mib.parse::<u64>().ok().map(|m| m << 20).filter(|b| (1..=erasure::SPEED_TEST_MAX_BYTES).contains(b));
+            speedtest(st, bytes.ok_or_else(|| bad(&format!("Test with 1 to {} MiB", erasure::SPEED_TEST_MAX_BYTES >> 20)))?).await
+        }
+        (Method::POST, ["restart"]) => {
+            // After the reply has gone out.
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                crate::restart();
+            });
+            json(json!({"restarting": true}))
+        }
+        (Method::GET, ["watch", bucket @ ..]) if bucket.len() <= 1 => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(notify::watch(bucket.first().map(|b| b.to_string()))).expect("a valid response")),
+        (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::cluster(peers(st))).expect("a valid response")),
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["metrics"]) => {
             crate::s3::metrics_response(st, true).await
         }
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::GET, ["queue"]) => queue(st).await,
+        (Method::GET, ["config"]) => config(st),
+        (Method::GET, ["connections", "remote", id, "buckets"]) => {
+            let server = st.remotes().servers.get(*id).cloned().ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("No remote {id}")))?;
+            let names = import::bucket_names(&server).await.map_err(|e| S3Error::new(StatusCode::BAD_GATEWAY, "RemoteError", format!("Cannot list the buckets of remote {id}: {e}")))?;
+            json(json!(names))
+        }
+        (Method::GET, ["settings"]) => json(json!(st.store.settings()?.into_iter().filter(|(n, _)| settings::changeable(n)).collect::<BTreeMap<_, _>>())),
+        (Method::PUT, ["settings"]) => import_settings(st, &body(&mut payload).await?).await,
+        (Method::PUT, ["settings", name]) => put_general(st, name, Some(&body(&mut payload).await?)).await,
+        (Method::DELETE, ["settings", name]) => put_general(st, name, None).await,
+        (Method::PUT, ["connections", kind, id]) => put_connection(st, kind, id, Some(&body(&mut payload).await?)).await,
+        (Method::DELETE, ["connections", kind, id]) => put_connection(st, kind, id, None).await,
         (Method::POST, ["queue", action @ ("retry" | "drop")]) => {
             #[derive(Deserialize)]
             struct Chosen {
@@ -92,6 +179,57 @@ fn bad(msg: &str) -> S3Error {
 
 fn json(v: Value) -> Result<Response<Body>, S3Error> {
     Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(v.to_string()))?)
+}
+
+/// Whether the server secret that SSE-S3 and SSE-KMS keys derive from is set, and a test that
+/// wraps and unwraps a data key with it; the buckets that encrypt by default; and the versions
+/// and bytes under each encryption and key.
+async fn encryption(st: &State) -> Result<Response<Body>, S3Error> {
+    let store = st.store.clone();
+    let (defaults, versions) = tokio::task::spawn_blocking(move || store.encryption_usage()).await??;
+    let mode = |m: &crate::sse::Mode| match m {
+        crate::sse::Mode::S3 => json!({"encryption": "SSE-S3", "key": null}),
+        crate::sse::Mode::Kms(id) => json!({"encryption": "SSE-KMS", "key": id}),
+        crate::sse::Mode::Customer => json!({"encryption": "SSE-C", "key": null}),
+    };
+    let configured = st.keys.configured();
+    let test = configured.then(|| st.keys.self_test("objelith-self-test").err().map(|e| e.message));
+    json(json!({
+        "configured": configured,
+        "test": test.map(|t| t.unwrap_or_else(|| "ok".to_owned())),
+        "buckets": defaults.iter().map(|(b, m)| { let mut v = mode(m); v["bucket"] = json!(b); v }).collect::<Vec<_>>(),
+        "versions": versions.iter().map(|((e, k), (n, bytes))| json!({"encryption": e, "key": k, "versions": n, "bytes": bytes})).collect::<Vec<_>>(),
+    }))
+}
+
+/// One version of an object, the newest for `latest`, as stored: its metadata record and, for a
+/// body in blobs, where each shard is and whether it is intact, which reads the whole body.
+async fn inspect(st: &State, version: &str, bucket: &str, key: &str) -> Result<Response<Body>, S3Error> {
+    let version = match version {
+        "latest" => None,
+        v => Some(VersionRef::parse(v).ok_or_else(|| bad(&format!("{v} is not a version id")))?),
+    };
+    let (meta, _, _) = st.store.get(bucket, key, version, false)?;
+    let (disks, blobs) = (st.store.disks.clone(), meta.blobs().to_vec());
+    let checked = tokio::task::spawn_blocking(move || {
+        blobs.iter().map(|b| Ok(json!({"id": format!("{:032x}", b.id), "len": b.len, "stored": b.stored, "compressed": b.compressed, "shards": disks.inspect(b.id, b.stored)?}))).collect::<std::io::Result<Vec<_>>>()
+    })
+    .await??;
+    let stored_in = match &meta.data {
+        Data::Segment(_) => "segment",
+        Data::Blobs(_) => "blobs",
+        Data::Remote(_) => "remote tier",
+    };
+    // Blob ids are 128 bits, more than a JSON number holds: the record names them in hex.
+    let mut record = meta.clone();
+    if let Data::Blobs(b) = &mut record.data {
+        b.clear();
+    }
+    let mut record = serde_json::to_value(&record).map_err(|e| S3Error::internal(format!("Cannot encode the record: {e}")))?;
+    if !meta.blobs().is_empty() {
+        record["data"] = json!({"Blobs": meta.blobs().iter().map(|b| format!("{:032x}", b.id)).collect::<Vec<_>>()});
+    }
+    json(json!({"bucket": bucket, "key": key, "version_id": meta.version_id(), "stored_in": stored_in, "blobs": checked, "record": record}))
 }
 
 /// Each pool: its disks, shards, free space and size (in blob bytes: the smallest of its online
@@ -156,6 +294,19 @@ async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
     )
 }
 
+/// The other nodes with disks in the set.
+fn peers(st: &State) -> Vec<Arc<Peer>> {
+    let mut peers: Vec<Arc<Peer>> = Vec::new();
+    for e in &st.store.disks.endpoints {
+        if let Endpoint::Remote { node, .. } = e
+            && !peers.iter().any(|p| Arc::ptr_eq(p, node))
+        {
+            peers.push(node.clone());
+        }
+    }
+    peers
+}
+
 /// This node's view of the set: whether it leads, which node does, the other nodes, and each
 /// disk's state, free bytes and size, asked of all their nodes at once now.
 async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
@@ -204,6 +355,46 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
     json(json!({"leads": st.store.leads(), "leader": leader, "nodes": nodes, "disks": out}))
 }
 
+/// Each online disk's write and read speed over a file of `bytes`, in bytes a second, testing
+/// one disk at a time so disks sharing a device or a node's network do not slow each other's
+/// numbers. The JSON array goes out a disk at a time, so a long test keeps its connection.
+async fn speedtest(st: &State, bytes: u64) -> Result<Response<Body>, S3Error> {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Clears RUNNING however the test ends.
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return Err(S3Error::new(StatusCode::CONFLICT, "SpeedTestRunning", "A disk speed test is already running on this node"));
+    }
+    let running = Running;
+    let disks = st.store.disks.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    // Spawned, so a test the client leaves still finishes before another may start. A failed
+    // send only says the client left.
+    tokio::spawn(async move {
+        let _running = running;
+        for (d, e) in disks.endpoints.iter().enumerate() {
+            let r = match disks.is_online(d) {
+                true => erasure::disk_speed(e, bytes).await.map_err(|e| e.to_string()),
+                false => Err("offline".to_owned()),
+            };
+            let v = json!({
+                "disk": e.to_string(),
+                "write_bps": r.as_ref().ok().map(|r| r.0),
+                "read_bps": r.as_ref().ok().map(|r| r.1),
+                "error": r.err(),
+            });
+            drop(tx.send(Ok(format!("{}{v}", if d == 0 { "[" } else { "," }).into())).await);
+        }
+        drop(tx.send(Ok(if disks.endpoints.is_empty() { "[]" } else { "]" }.into())).await);
+    });
+    Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(crate::s3::channel_body(rx))?)
+}
+
 /// Starts or stops emptying a pool; one pool always takes new blobs.
 async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>, S3Error> {
     let pools = &st.store.disks.pools;
@@ -214,6 +405,165 @@ async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>,
 
 /// Event records and replication jobs waiting and set aside, by target, and the first 1000 set
 /// aside, with why.
+/// This node's settings, secrets left out: those it was started with and those added through the
+/// admin API. With the event targets, remote servers and tiers they configure, by the names bucket
+/// configurations use, and where each comes from: "environment" or "admin".
+fn config(st: &State) -> Result<Response<Body>, S3Error> {
+    let c = st.connections();
+    let hide = |k: &str, v: &str| if settings::secret(k) { "(set)".to_owned() } else { v.to_owned() };
+    let env: BTreeMap<String, String> = std::env::vars().filter(|(k, _)| k.starts_with("OBJELITH_")).collect();
+    let mut listed: Vec<Value> = env.iter().map(|(k, v)| json!({"name": k, "value": hide(k, v), "from": "environment"})).collect();
+    listed.extend(c.vars.iter().filter(|(k, _)| !env.contains_key(*k) && *k != crate::store::SITE_SYNCED).map(|(k, v)| json!({"name": k, "value": hide(k, v), "from": "admin"})));
+    listed.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let from = |kind: &str, id: &str| {
+        let (_, name) = settings::fields(kind, id).expect("a known kind").swap_remove(0);
+        if env.contains_key(&name) { "environment" } else { "admin" }
+    };
+    let targets: Vec<Value> = c
+        .targets
+        .0
+        .iter()
+        .map(|(arn, t)| {
+            let id = arn.strip_prefix("arn:objelith:sqs::").and_then(|r| r.rsplit_once(':')).map_or("", |(id, _)| id);
+            match t {
+                notify::Target::Webhook(h) => json!({"arn": arn, "id": id, "kind": "webhook", "where": h.uri.to_string(), "from": from("webhook", id)}),
+                notify::Target::Kafka { brokers, topic, .. } => json!({"arn": arn, "id": id, "kind": "kafka", "where": format!("{} topic {topic}", brokers.join(",")), "from": from("kafka", id)}),
+                notify::Target::Nats { address, subject, .. } => json!({"arn": arn, "id": id, "kind": "nats", "where": format!("{address} subject {subject}"), "from": from("nats", id)}),
+            }
+        })
+        .collect();
+    let remotes: Vec<Value> = c.remotes.servers.iter().map(|(id, s)| json!({"id": id, "arn": format!("arn:objelith:s3::{id}"), "host": s.host(), "from": from("remote", id)})).collect();
+    let tiers: Vec<Value> = c.remotes.tiers.iter().map(|(class, (remote, bucket))| json!({"class": class, "remote": remote, "bucket": bucket, "from": from("tier", class)})).collect();
+    json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "started": iso8601(i64::try_from(st.started).unwrap_or(i64::MAX).saturating_mul(1000)),
+        "settings": listed,
+        "targets": targets,
+        "remotes": remotes,
+        "tiers": tiers,
+        "general": settings::GENERAL.iter().map(|g| {
+            let (value, from) = match (env.get(g.name), c.vars.get(g.name)) {
+                (Some(v), _) => (Some(hide(g.name, v)), "environment"),
+                (None, Some(v)) => (Some(hide(g.name, v)), "admin"),
+                (None, None) => (None, "default"),
+            };
+            json!({"name": g.name, "about": g.about, "default": g.default, "live": g.live, "number": g.number, "secret": settings::secret(g.name), "value": value, "from": from})
+        }).collect::<Vec<_>>(),
+    }))
+}
+
+/// Turns site replication on to the remote in `body` {"remote"}, and queues a copy of every
+/// object for it, or turns it off.
+async fn put_site(st: &State, body: Option<&str>) -> Result<Response<Body>, S3Error> {
+    let Some(b) = body else {
+        st.store.put_settings(Vec::new(), vec![store::SITE.into(), store::SITE_SYNCED.into()]).await?;
+        return json(json!({"site": null}));
+    };
+    #[derive(Deserialize)]
+    struct Site {
+        remote: String,
+    }
+    let Site { remote } = serde_json::from_str(b).map_err(|e| bad(&format!("Expected {{\"remote\"}}: {e}")))?;
+    if !st.remotes().servers.contains_key(&remote) {
+        return Err(bad(&format!("No remote {remote}: add it first")));
+    }
+    st.store.put_settings(vec![(store::SITE.into(), remote.clone())], vec![store::SITE_SYNCED.into()]).await?;
+    json(json!({"site": remote, "queued": site::resync(st, &remote).await?}))
+}
+
+/// Sets (`body` {"value"}) or clears a general setting. One the environment sets can't be changed.
+async fn put_general(st: &State, name: &str, body: Option<&str>) -> Result<Response<Body>, S3Error> {
+    let g = settings::GENERAL.iter().find(|g| g.name == name).ok_or_else(|| bad(&format!("{name} is not a setting the admin API changes; those are {}", settings::GENERAL.iter().map(|g| g.name).collect::<Vec<_>>().join(", "))))?;
+    if std::env::var(name).is_ok() {
+        return Err(S3Error::new(StatusCode::CONFLICT, "SetAtStartup", format!("The environment sets {name}: change it there")));
+    }
+    let value = match body {
+        None => None,
+        Some(b) => {
+            #[derive(Deserialize)]
+            struct Value {
+                value: String,
+            }
+            let v: Value = serde_json::from_str(b).map_err(|e| bad(&format!("Expected {{\"value\"}}: {e}")))?;
+            let v = v.value.trim().to_owned();
+            if v.is_empty() {
+                return Err(bad("An empty value: remove the setting instead, to use the default"));
+            }
+            Some(v)
+        }
+    };
+    let mut vars = st.store.settings()?;
+    match &value {
+        Some(v) => vars.insert(name.to_owned(), v.clone()),
+        None => vars.remove(name),
+    };
+    settings::Connections::parse(vars).map_err(|e| bad(&e))?;
+    let (set, remove) = match value {
+        Some(v) => (vec![(name.to_owned(), v)], Vec::new()),
+        None => (Vec::new(), vec![name.to_owned()]),
+    };
+    st.store.put_settings(set, remove).await?;
+    json(json!({"name": name, "live": g.live}))
+}
+
+/// Adds or changes (`fields` given) or removes a remote, tier or event target, as the settings
+/// its `fields` stand for. A change keeps the fields it leaves out, so secrets need not be sent
+/// again, and clears those sent empty. One the environment configures can't be changed here.
+async fn put_connection(st: &State, kind: &str, id: &str, fields: Option<&str>) -> Result<Response<Body>, S3Error> {
+    let names = settings::fields(kind, id).ok_or_else(|| bad("The kinds are remote, tier, webhook, kafka and nats"))?;
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        return Err(bad("Ids are 1-64 letters, digits and _"));
+    }
+    let given: BTreeMap<String, String> = match fields {
+        Some(b) => serde_json::from_str(b).map_err(|e| bad(&format!("Expected {{\"field\": \"value\"}}: {e}")))?,
+        None => BTreeMap::new(),
+    };
+    if let Some(f) = given.keys().find(|f| !names.iter().any(|(n, _)| n == f)) {
+        let known: Vec<&str> = names.iter().map(|(n, _)| *n).collect();
+        return Err(bad(&format!("A {kind} has no field {f}; its fields are {}", known.join(", "))));
+    }
+    let set: Vec<(String, String)> = names.iter().filter_map(|(f, name)| given.get(*f).filter(|v| !v.is_empty()).map(|v| (name.clone(), v.clone()))).collect();
+    let remove: Vec<String> = names.iter().filter(|(f, _)| fields.is_none() || given.contains_key(*f)).map(|(_, name)| name.clone()).collect();
+    let _guard = CHANGES.lock().await;
+    if names.iter().any(|(_, n)| std::env::var_os(n).is_some()) {
+        return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("The {kind} {id} is set by the environment, not through the admin API")));
+    }
+    let mut next = st.store.settings()?;
+    if fields.is_none() && !remove.iter().any(|n| next.contains_key(n)) {
+        return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("No {kind} {id} was added through the admin API")));
+    }
+    next.retain(|n, _| !remove.contains(n));
+    next.extend(set.iter().cloned());
+    settings::Connections::parse(next).map_err(|e| bad(&e))?;
+    st.store.put_settings(set, remove).await?;
+    Ok(Response::new(full("")))
+}
+
+/// Replaces the general settings, remotes, tiers and event targets added through the admin API
+/// with `body`'s, a `GET settings` export: those it leaves out are removed. Site replication is
+/// kept, as it names this cluster's own peer.
+async fn import_settings(st: &State, body: &str) -> Result<Response<Body>, S3Error> {
+    let given: BTreeMap<String, String> = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"NAME\": \"value\"}}, as GET settings gives: {e}")))?;
+    if let Some(n) = given.keys().find(|n| !settings::changeable(n)) {
+        return Err(bad(&format!("{n} is not a setting the admin API changes")));
+    }
+    if let Some((n, _)) = given.iter().find(|(_, v)| v.trim().is_empty()) {
+        return Err(bad(&format!("{n} is empty: leave it out instead")));
+    }
+    let set_here: Vec<&str> = given.keys().filter(|n| std::env::var_os(n).is_some()).map(String::as_str).collect();
+    if !set_here.is_empty() {
+        return Err(S3Error::new(StatusCode::CONFLICT, "SetAtStartup", format!("The environment sets {}: leave them out of the file", set_here.join(", "))));
+    }
+    let _guard = CHANGES.lock().await;
+    let mut next = st.store.settings()?;
+    let remove: Vec<String> = next.keys().filter(|n| settings::changeable(n) && !given.contains_key(*n)).cloned().collect();
+    next.retain(|n, _| !remove.contains(n));
+    next.extend(given.clone());
+    settings::Connections::parse(next).map_err(|e| bad(&e))?;
+    st.store.put_settings(given.into_iter().collect(), remove).await?;
+    Ok(Response::new(full("")))
+}
+
 async fn queue(st: &State) -> Result<Response<Body>, S3Error> {
     let store = st.store.clone();
     let (waiting, parked, first) = tokio::task::spawn_blocking(move || store.queue_status(1000)).await??;
@@ -229,8 +579,104 @@ async fn queue(st: &State) -> Result<Response<Body>, S3Error> {
 
 fn users(st: &State) -> Result<Response<Body>, S3Error> {
     let users = st.users();
+    let stored = st.store.iam()?.users;
     // Secrets are never shown.
-    json(users.all().iter().map(|u| json!({"id": u.id, "email": u.email, "access_key": u.creds.access_key, "policies": u.policies, "from": if u.stored { "admin" } else { "startup" }})).collect())
+    let list = users.all().iter().map(|u| {
+        let groups: Vec<&str> = users.groups().iter().filter(|g| g.members.contains(&u.id)).map(|g| g.name.as_str()).collect();
+        let keys: Vec<Value> = stored.iter().filter(|s| s.id == u.id).flat_map(|s| &s.keys).map(|k| json!({"access_key": k.access_key, "name": k.name, "created": iso8601(k.created), "expires": k.expires.map(iso8601), "policies": k.policies})).collect();
+        json!({"id": u.id, "email": u.email, "access_key": u.creds.access_key, "policies": u.policies, "groups": groups, "keys": keys, "from": if u.stored { "admin" } else { "startup" }, "disabled": u.disabled})
+    });
+    json(list.collect())
+}
+
+/// Checks `stored` against the startup users and stores what it changed, one change at a time.
+async fn store_checked(st: &State, stored: Iam, apply: impl Future<Output = Result<(), S3Error>>) -> Result<(), S3Error> {
+    st.users().with_stored(stored).map_err(|e| bad(&e))?;
+    apply.await?;
+    st.reload_users()
+}
+
+/// Applies `change` to a user added through the admin API, and stores it.
+async fn change_stored_user(st: &State, id: &str, change: impl FnOnce(&mut IamUser) -> Result<(), S3Error>) -> Result<IamUser, S3Error> {
+    let _guard = CHANGES.lock().await;
+    let mut stored = st.store.iam()?;
+    let user = stored.users.iter_mut().find(|u| u.id == id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("No user {id} added through the admin API")))?;
+    change(user)?;
+    let user = user.clone();
+    store_checked(st, stored, st.store.put_user(user.clone())).await?;
+    Ok(user)
+}
+
+/// A secret key: 40 random hex digits.
+fn new_secret() -> String {
+    let hex = || uuid::Uuid::new_v4().simple().to_string();
+    format!("{}{}", hex(), &hex()[..8])
+}
+
+/// Adds an access key, made here, to a user; its secret is shown only in this answer.
+async fn add_key(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3Error> {
+    #[derive(Deserialize, Default)]
+    struct KeyBody {
+        #[serde(default)]
+        name: String,
+        /// Days until it stops working; none for never.
+        days: Option<u32>,
+        /// Some of the user's policies, the only ones that apply to the key; none for all.
+        policies: Option<Vec<String>>,
+    }
+    let b: KeyBody = if body.trim().is_empty() { KeyBody::default() } else { serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"name\", \"days\", \"policies\"}}: {e}")))? };
+    if b.name.len() > 128 {
+        return Err(bad("Key names are at most 128 characters"));
+    }
+    if b.days.is_some_and(|d| d == 0 || d > 3650) {
+        return Err(bad("A key lasts 1 to 3650 days"));
+    }
+    if let Some(limit) = &b.policies {
+        let users = st.users();
+        let u = users.by_id(id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("No user {id}")))?;
+        let has: Vec<&String> = users.policy_names(u).collect();
+        if limit.is_empty() {
+            return Err(bad("A limited key needs at least one of its user's policies"));
+        }
+        if let Some(p) = limit.iter().find(|p| !has.contains(p)) {
+            return Err(bad(&format!("A key can only be limited to its user's policies, own or from groups, and {id} has no {p}")));
+        }
+    }
+    let created = unix_ms();
+    let expires = b.days.map(|d| created + i64::from(d) * 86_400_000);
+    let key = AccessKey { access_key: format!("OK{}", &uuid::Uuid::new_v4().simple().to_string()[..18]).to_uppercase(), secret_key: new_secret(), name: b.name, created, expires, policies: b.policies };
+    let made = key.clone();
+    change_stored_user(st, id, |u| {
+        u.keys.push(made);
+        Ok(())
+    })
+    .await?;
+    json(json!({"access_key": key.access_key, "secret_key": key.secret_key, "name": key.name, "created": iso8601(key.created), "expires": key.expires.map(iso8601), "policies": key.policies}))
+}
+
+async fn put_group(st: &State, name: &str, body: &str) -> Result<Response<Body>, S3Error> {
+    #[derive(Deserialize)]
+    struct GroupBody {
+        #[serde(default)]
+        members: Vec<String>,
+        #[serde(default)]
+        policies: Vec<String>,
+    }
+    let b: GroupBody = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"members\", \"policies\"}}: {e}")))?;
+    if name.is_empty() || name.len() > 128 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+        return Err(bad("Group names are 1-128 letters, digits and . _ -"));
+    }
+    let _guard = CHANGES.lock().await;
+    let users = st.users();
+    if let Some(m) = b.members.iter().find(|m| users.by_id(m).is_none_or(auth::User::is_root)) {
+        return Err(bad(&format!("{m} is not a user that can join a group")));
+    }
+    let group = IamGroup { name: name.to_owned(), members: b.members, policies: b.policies };
+    let mut stored = st.store.iam()?;
+    stored.groups.retain(|g| g.name != name);
+    stored.groups.push(group.clone());
+    store_checked(st, stored, st.store.put_group(group)).await?;
+    Ok(Response::new(full("")))
 }
 
 #[derive(Deserialize)]
@@ -265,16 +711,17 @@ async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3
         secret_key: b.secret_key.or_else(|| old.map(|u| u.creds.secret_key.clone())).ok_or_else(|| bad("A new user needs a secret_key"))?,
         email: b.email.or_else(|| old.and_then(|u| u.email.clone())),
         policies: b.policies.unwrap_or_else(|| old.map(|u| u.policies.clone()).unwrap_or_default()),
+        keys: Vec::new(),
+        disabled: old.is_some_and(|u| u.disabled),
     };
     if user.access_key.len() < 3 || user.secret_key.len() < 8 {
         return Err(bad("Access keys need at least 3 characters, secret keys at least 8"));
     }
-    let (mut stored, policies) = st.store.iam()?;
-    stored.retain(|u| u.id != id);
-    stored.push(user.clone());
-    users.with_stored(stored, policies).map_err(|e| bad(&e))?;
-    st.store.put_user(user).await?;
-    st.reload_users()?;
+    let mut stored = st.store.iam()?;
+    let user = IamUser { keys: stored.users.iter().find(|u| u.id == id).map(|u| u.keys.clone()).unwrap_or_default(), ..user };
+    stored.users.retain(|u| u.id != id);
+    stored.users.push(user.clone());
+    store_checked(st, stored, st.store.put_user(user)).await?;
     Ok(Response::new(full("")))
 }
 
@@ -313,15 +760,27 @@ async fn delete_if_allowed(st: &State, apply: impl Future<Output = Result<(), S3
 
 fn usage(st: &State) -> Result<Response<Body>, S3Error> {
     let usage: HashMap<_, _> = st.store.usage()?.into_iter().map(|(b, bytes, objects)| (b, (bytes, objects))).collect();
+    let site = st.store.setting(store::SITE)?.is_some();
     let mut out = Vec::new();
     for (name, ..) in st.store.list_buckets()? {
         let (bytes, objects) = usage.get(&name).copied().unwrap_or_default();
-        out.push(json!({"bucket": name, "bytes": bytes, "objects": objects, "quota": st.store.bucket(&name)?.quota}));
+        let b = st.store.bucket(&name)?;
+        // Anonymous access an ACL or the bucket policy grants, unless blocking public access ignores it.
+        let block = b.public_block.unwrap_or_default();
+        let public = (crate::access::is_public(b.acl.as_ref()) && !block.ignore_public_acls) || (b.policy.as_ref().is_some_and(|p| p.is_public()) && !block.restrict_public_buckets);
+        out.push(json!({
+            "bucket": name, "bytes": bytes, "objects": objects, "quota": b.quota,
+            "versioning": b.versioning, "object_lock": b.object_lock, "encrypted": b.encryption.is_some(),
+            "replicated": site || b.replication.iter().any(|r| r.enabled), "lifecycle": b.lifecycle.len(), "events": b.notification.len(), "public": public,
+        }));
     }
     json(Value::Array(out))
 }
 
 type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+/// The longest CPU profile: the admin client gives up on a response silent for a minute.
+const MAX_PROFILE_SECS: u64 = 30;
 
 const USAGE: &str = "usage: objelith admin <command>
   health                                      whether the node can take writes; fails if not (no keys needed)
@@ -329,10 +788,40 @@ const USAGE: &str = "usage: objelith admin <command>
   user-add <id> <access-key> <secret-key> [policy...]  secret-key - reads it from stdin
   user-policies <id> [policy...]              replace a user's policies; none gives it its own buckets
   user-rm <id>
+  user-secret <id>                            give a user a new secret key; shows it once
+  user-disable <id>                           turn a user off: its keys stop working, it keeps
+                                              them, its policies and groups; user-enable undoes
+  key-add <id> [name [days [policy,...]]]     add an access key to a user, working for days
+                                              if given (- for ever), and limited to some of
+                                              the user's policies if named; shows its secret
+                                              once
+  key-rm <id> <access-key>
+  groups                                      list groups
+  group-set <name> <id,id,...> [policy...]    add or replace a group: its members get its policies
+  group-rm <name>
   policies                                    list IAM policies, built-in ones included
   policy-add <name> <file>                    add or replace an IAM policy from a JSON file
   policy-rm <name>
   usage                                       bytes, object versions and quota per bucket
+  profile [seconds]                           sample this node's CPU for 10 seconds, or up to 30:
+                                              prints the busiest functions and writes a flame
+                                              graph to objelith-profile.svg
+  site                                        site replication: its peer, and how far behind
+  site-set <remote>                           mirror every bucket, user and policy to a remote,
+                                              another objelith reached with its root keys
+  site-off                                    stop mirroring
+  site-resync                                 copy every object to the peer again
+  set <NAME> <value>                          change a general setting, such as OBJELITH_REGION,
+                                              on every node; config lists them
+  unset <NAME>                                back to its default
+  config-export                               the settings added through the admin API,
+                                              secrets included, as JSON
+  config-import <file>                        replace those settings with a config-export's
+  encryption                                  whether a server secret is set, a test of it,
+                                              and the data under each encryption and key
+  inspect <bucket> <key> [version]            how a version is stored: its record, and where
+                                              each shard is and whether it is intact (reads
+                                              the whole body)
   quota <bucket> <bytes|none>
   pools                                       each pool's disks, free space and contents
   decommission <pool>                         move a pool's blobs to the others, so it can leave
@@ -344,6 +833,27 @@ const USAGE: &str = "usage: objelith admin <command>
   queue-drop [target [number]]                delete jobs set aside: all, a target's, or one
   trace                                       every request as it is answered, as JSON lines,
                                               until interrupted
+  watch [bucket]                              versions created and removed, in the cluster or
+                                              one bucket, as JSON lines, until interrupted
+  restart                                     restart the node, as on SIGTERM, from the binary
+                                              now at its path (also after replacing it)
+  speedtest [MiB]                             each disk's write and read speed, one disk at a
+                                              time, 256 MiB each or the MiB given, up to 1024;
+                                              for S3 throughput use warp
+  logs                                        each node's last 1,000 messages, then new ones, as
+                                              JSON lines, until interrupted
+  config                                      the node's settings (secrets hidden), event
+                                              targets, remote servers and tiers
+  connection-add <kind> <id> field=value...   add or change a remote, tier or event target on
+                                              every node, no restart; a change keeps fields
+                                              left out, field= clears one: remote endpoint=
+                                              access_key= secret_key=; tier arn=arn:objelith:
+                                              s3::<remote>:<bucket>; webhook endpoint=
+                                              [auth_token=]; kafka brokers= topic= [tls=on
+                                              sasl_username= sasl_password= sasl_mechanism=];
+                                              nats address= subject= [tls=on token= username=
+                                              password=]
+  connection-rm <kind> <id>                   remove one added with connection-add
 The server is OBJELITH_ENDPOINT (default 127.0.0.1 at the port of OBJELITH_LISTEN, 9000 without
 it, over https with OBJELITH_TLS_CERT set); requests are signed with
 OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
@@ -367,8 +877,10 @@ pub async fn run(args: &[String]) -> Res<()> {
         return Ok(());
     }
     let server = Arc::new(Server::new(&endpoint, Credentials { access_key: var("OBJELITH_ACCESS_KEY")?, secret_key: var("OBJELITH_SECRET_KEY")? }, &region)?);
-    if args == ["trace"] {
-        let res = Conn::new(&server).send(Method::GET, PREFIX, "v1/trace", &[], HeaderMap::new(), import::empty()).await?;
+    if let ["trace"] | ["logs"] | ["watch", ..] = args.as_slice()
+        && args.len() <= 2
+    {
+        let res = Conn::new(&server).send(Method::GET, PREFIX, &format!("v1/{}", args.join("/")), &[], HeaderMap::new(), import::empty()).await?;
         let mut body = res.into_body();
         let mut out = std::io::stdout();
         while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
@@ -376,6 +888,26 @@ pub async fn run(args: &[String]) -> Res<()> {
                 std::io::Write::write_all(&mut out, &data)?;
                 std::io::Write::flush(&mut out)?;
             }
+        }
+        return Ok(());
+    }
+    if let ["profile", rest @ ..] = args.as_slice()
+        && rest.len() <= 1
+    {
+        let seconds = rest.first().unwrap_or(&"10");
+        let res = Conn::new(&server).send(Method::POST, PREFIX, &format!("v1/profile/{seconds}"), &[], HeaderMap::new(), import::empty()).await?;
+        let p: Value = serde_json::from_str(&import::body_text(res).await?)?;
+        let Some(svg) = p["flamegraph"].as_str() else {
+            println!("No thread used the CPU in those {seconds} seconds.");
+            return Ok(());
+        };
+        let file = "objelith-profile.svg";
+        std::fs::write(file, svg)?;
+        let samples = p["samples"].as_f64().unwrap_or(0.0).max(1.0);
+        println!("{} samples over {seconds} s; flame graph in {file}\n  self  total  function", p["samples"]);
+        for f in p["top"].as_array().into_iter().flatten() {
+            let pct = |k: &str| f[k].as_f64().unwrap_or(0.0) * 100.0 / samples;
+            println!("{:5.1}% {:5.1}%  {}", pct("self"), pct("total"), f["function"].as_str().unwrap_or_default());
         }
         return Ok(());
     }
@@ -392,6 +924,20 @@ pub async fn run(args: &[String]) -> Res<()> {
         }
         ["user-policies", id, policies @ ..] => (Method::PUT, format!("users/{id}"), Some(json!({"policies": policies}))),
         ["user-rm", id] => (Method::DELETE, format!("users/{id}"), None),
+        ["key-add", id, rest @ ..] if rest.len() <= 3 => {
+            let days = rest.get(1).filter(|d| **d != "-").map(|d| d.parse::<u32>().map_err(|_| format!("days must be a number or -, not {d}"))).transpose()?;
+            let policies = rest.get(2).map(|p| p.split(',').collect::<Vec<_>>());
+            (Method::POST, format!("users/{id}/keys"), Some(json!({"name": rest.first().unwrap_or(&""), "days": days, "policies": policies})))
+        }
+        [cmd @ ("user-disable" | "user-enable"), id] => (Method::POST, format!("users/{id}/{}", cmd.trim_start_matches("user-")), None),
+        ["key-rm", id, key] => (Method::DELETE, format!("users/{id}/keys/{key}"), None),
+        ["user-secret", id] => (Method::POST, format!("users/{id}/secret"), None),
+        ["groups"] => (Method::GET, "groups".to_owned(), None),
+        ["group-set", name, members, policies @ ..] => {
+            let members: Vec<&str> = members.split(',').filter(|m| !m.is_empty()).collect();
+            (Method::PUT, format!("groups/{name}"), Some(json!({"members": members, "policies": policies})))
+        }
+        ["group-rm", name] => (Method::DELETE, format!("groups/{name}"), None),
         ["policies"] => (Method::GET, "policies".to_owned(), None),
         ["policy-add", name, file] => {
             let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
@@ -399,14 +945,36 @@ pub async fn run(args: &[String]) -> Res<()> {
         }
         ["policy-rm", name] => (Method::DELETE, format!("policies/{name}"), None),
         ["usage"] => (Method::GET, "usage".to_owned(), None),
+        ["encryption"] => (Method::GET, "encryption".to_owned(), None),
+        ["site"] => (Method::GET, "site".to_owned(), None),
+        ["site-set", remote] => (Method::PUT, "site".to_owned(), Some(json!({"remote": remote}))),
+        ["site-off"] => (Method::DELETE, "site".to_owned(), None),
+        ["site-resync"] => (Method::POST, "site/resync".to_owned(), None),
+        ["set", name, value] => (Method::PUT, format!("settings/{name}"), Some(json!({"value": value}))),
+        ["unset", name] => (Method::DELETE, format!("settings/{name}"), None),
+        ["inspect", bucket, key, rest @ ..] if rest.len() <= 1 => (Method::GET, format!("inspect/{}/{bucket}/{key}", rest.first().unwrap_or(&"latest")), None),
         ["quota", bucket, q] => {
             let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };
             (Method::PUT, format!("buckets/{bucket}/quota"), Some(json!({"quota": quota})))
         }
         ["pools"] => (Method::GET, "pools".to_owned(), None),
+        ["speedtest"] => (Method::POST, "speedtest".to_owned(), None),
+        ["speedtest", mib] => (Method::POST, format!("speedtest/{mib}"), None),
+        ["restart"] => (Method::POST, "restart".to_owned(), None),
         ["decommission", pool] => (Method::PUT, format!("pools/{pool}/decommission"), None),
         ["decommission-cancel", pool] => (Method::DELETE, format!("pools/{pool}/decommission"), None),
         ["queue"] => (Method::GET, "queue".to_owned(), None),
+        ["config"] => (Method::GET, "config".to_owned(), None),
+        ["config-export"] => (Method::GET, "settings".to_owned(), None),
+        ["config-import", file] => {
+            let doc: Value = serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
+            (Method::PUT, "settings".to_owned(), Some(doc))
+        }
+        ["connection-add", kind, id, fields @ ..] => {
+            let fields = fields.iter().map(|f| f.split_once('=').ok_or_else(|| format!("expected field=value, not {f}"))).collect::<Result<BTreeMap<_, _>, _>>()?;
+            (Method::PUT, format!("connections/{kind}/{id}"), Some(json!(fields)))
+        }
+        ["connection-rm", kind, id] => (Method::DELETE, format!("connections/{kind}/{id}"), None),
         [cmd @ ("queue-retry" | "queue-drop"), chosen @ ..] if chosen.len() <= 2 => {
             let number = chosen.get(1).map(|n| n.parse::<u64>().map_err(|_| format!("number must be a job's number, not {n}"))).transpose()?;
             (Method::POST, format!("queue/{}", cmd.trim_start_matches("queue-")), Some(json!({"target": chosen.first(), "number": number})))

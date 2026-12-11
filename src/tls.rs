@@ -95,10 +95,10 @@ impl ResolvesServerCert for Reloading {
             if self.files.stamp().is_ok_and(|s| s != cur.stamp) {
                 match self.files.load() {
                     Ok((stamp, key)) => {
-                        eprintln!("objelith: loaded the new TLS certificate");
+                        info!("loaded the new TLS certificate");
                         (cur.stamp, cur.key) = (stamp, key);
                     }
-                    Err(e) => eprintln!("objelith: keeping the old TLS certificate: {e}"),
+                    Err(e) => warn!("keeping the old TLS certificate: {e}"),
                 }
             }
         }

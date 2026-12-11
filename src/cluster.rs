@@ -484,6 +484,13 @@ impl Peer {
         std::str::from_utf8(&body).ok().and_then(parse).ok_or_else(|| io::Error::other(format!("{}: bad free space answer", self.base)))
     }
 
+    /// How fast disk `path` writes and reads, in bytes a second: see [`crate::erasure::speed`].
+    pub async fn speed(&self, path: &str, bytes: u64) -> io::Result<(f64, f64)> {
+        let body = self.get(&format!("/_node/v1/speed?disk={}&bytes={bytes}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
+        let parse = |b: &str| b.split_once(' ').and_then(|(w, r)| Some((w.parse().ok()?, r.parse().ok()?)));
+        std::str::from_utf8(&body).ok().and_then(parse).ok_or_else(|| io::Error::other(format!("{}: bad disk speed answer", self.base)))
+    }
+
     /// Whether disk `path` holds any shard file, finished or still being written.
     pub async fn holds_shards(&self, path: &str) -> io::Result<bool> {
         let body = self.get(&format!("/_node/v1/holds?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
@@ -547,9 +554,11 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// Serves this node to the other nodes of the set: its disks, through `GET`/`HEAD`/`PUT`/
 /// `DELETE` `/_node/v1/shard?disk=<path>&id=<hex>` and `POST` with `&copy-from=<hex>` to copy,
 /// `POST /_node/v1/reading` with blob ids, a hex one a line, for those its reads stream,
-/// `GET /_node/v1/df?disk=<path>` for its free bytes (`&total=1`: then a space and its size), `GET /_node/v1/shards?disk=<path>&older=<s>`
+/// `GET /_node/v1/df?disk=<path>` for its free bytes (`&total=1`: then a space and its size),
+/// `GET /_node/v1/speed?disk=<path>&bytes=<n>` for its write and read speeds over a file of `n` bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
-/// removes its temporary files that old), and its Raft driver, through `/_node/v1/raft` and `/_node/v1/propose`.
+/// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]), and its Raft driver, through
+/// `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
         return reply(StatusCode::FORBIDDEN, "not a node of this set: the node key differs; every node needs the same OBJELITH_NODE_SECRET (or, without it, OBJELITH_SECRET_KEY)");
@@ -560,6 +569,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let res = match req.uri().path() {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
+        "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
         _ => serve(req, &node.local).await,
     };
     match res {
@@ -600,6 +610,12 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         let (free, total) = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
         // Nodes of older versions ask without `total` and expect one number.
         return Ok(reply(StatusCode::OK, if get("total").is_some() { format!("{free} {total}") } else { free.to_string() }));
+    }
+    if req.uri().path() == "/_node/v1/speed" {
+        let dir = disk.clone();
+        let bytes = get("bytes").and_then(|b| b.parse().ok()).unwrap_or(crate::erasure::SPEED_TEST_BYTES);
+        let (write, read) = tokio::task::spawn_blocking(move || crate::erasure::speed(&dir, bytes)).await.map_err(io::Error::other)??;
+        return Ok(reply(StatusCode::OK, format!("{write} {read}")));
     }
     if req.uri().path() == "/_node/v1/holds" {
         let dir = disk.clone();

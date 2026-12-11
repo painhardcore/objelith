@@ -33,6 +33,8 @@ Every local disk holds the same metadata and segments, and a different shard of 
 | `parked_events` | (target ARN, number) | `Parked` |
 | `iam_users` | user id | `IamUser` |
 | `iam_policies` | policy name | the policy document as the client sent it |
+| `iam_groups` | group name | `IamGroup` |
+| `settings` | setting name, such as `OBJELITH_REMOTE_ENDPOINT_<ID>` | its value: remotes, tiers, event targets and general settings added through the admin API; `OBJELITH_SITE`, the remote site replication mirrors to, and `OBJELITH_SITE_SYNCED`, the users, policies and groups both sites last agreed on |
 | `usage` | bucket | (bytes, versions) |
 | `websites` | bucket | website configuration |
 | `upload_initiators` | upload id | user id |

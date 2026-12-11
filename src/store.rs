@@ -125,6 +125,16 @@ const EVENTS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("events
 const IAM_USERS: TableDefinition<&str, &[u8]> = TableDefinition::new("iam_users");
 /// policy name -> IAM policy document, as sent
 const IAM_POLICIES: TableDefinition<&str, &str> = TableDefinition::new("iam_policies");
+/// group name -> IamGroup
+const IAM_GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("iam_groups");
+/// setting name, such as OBJELITH_REMOTE_ENDPOINT_<ID> -> value: remotes, tiers and event targets
+/// added through the admin API, read like the environment's settings
+const SETTINGS: TableDefinition<&str, &str> = TableDefinition::new("settings");
+/// The setting naming the remote this site mirrors its buckets, users and policies to; see
+/// `site.rs`. Stored only, never from the environment, so every node applies it alike.
+pub const SITE: &str = "OBJELITH_SITE";
+/// A digest of the users and policies both sites last agreed on.
+pub const SITE_SYNCED: &str = "OBJELITH_SITE_SYNCED";
 /// bucket -> (bytes, object versions) its versions hold, delete markers included
 const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
 /// bucket -> its website configuration, if it has one; apart from `buckets` to keep that
@@ -218,9 +228,19 @@ pub struct Parked {
 }
 
 /// See [`Store::queue_status`].
+/// Each bucket's default encryption; versions and bytes per encryption and key id.
+pub type EncryptionUsage = (Vec<(String, sse::Mode)>, BTreeMap<(String, Option<String>), (u64, u64)>);
 pub type QueueStatus = (BTreeMap<String, u64>, BTreeMap<String, u64>, Vec<(String, u64, Parked)>);
 
 pub type Named = (String, String);
+
+/// What the admin API stored: users, policies (name, document) and groups.
+#[derive(Serialize, Deserialize, Default)]
+pub struct Iam {
+    pub users: Vec<IamUser>,
+    pub policies: Vec<Named>,
+    pub groups: Vec<IamGroup>,
+}
 
 /// A user added through the admin API.
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -229,6 +249,35 @@ pub struct IamUser {
     pub email: Option<String>,
     pub access_key: String,
     pub secret_key: String,
+    pub policies: Vec<String>,
+    /// More keys that act as this user, such as one per application, each revocable alone.
+    #[serde(default)]
+    pub keys: Vec<AccessKey>,
+    /// Turned off: none of its keys work, but it keeps them, its policies and its groups.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AccessKey {
+    pub access_key: String,
+    pub secret_key: String,
+    pub name: String,
+    pub created: i64,
+    /// When it stops working, in Unix milliseconds; None for never.
+    #[serde(default)]
+    pub expires: Option<i64>,
+    /// The only policies of its user's, own or from groups, that apply to requests it signs;
+    /// None for all of them.
+    #[serde(default)]
+    pub policies: Option<Vec<String>>,
+}
+
+/// Users whose members get the group's policies, on top of their own.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct IamGroup {
+    pub name: String,
+    pub members: Vec<String>,
     pub policies: Vec<String>,
 }
 
@@ -616,6 +665,8 @@ impl Replica {
             tx.open_table(EVENTS)?;
             tx.open_table(IAM_USERS)?;
             tx.open_table(IAM_POLICIES)?;
+            tx.open_table(IAM_GROUPS)?;
+            tx.open_table(SETTINGS)?;
             tx.open_table(USAGE)?;
             tx.open_table(WEBSITES)?;
             tx.open_table(PARKED)?;
@@ -697,6 +748,8 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, EVENTS)?;
     copy_table(&src, &tx, IAM_USERS)?;
     copy_table(&src, &tx, IAM_POLICIES)?;
+    copy_table(&src, &tx, IAM_GROUPS)?;
+    copy_table(&src, &tx, SETTINGS)?;
     copy_table(&src, &tx, USAGE)?;
     copy_table(&src, &tx, WEBSITES)?;
     copy_table(&src, &tx, PARKED)?;
@@ -926,7 +979,7 @@ impl Store {
                 replicas[*d] = None; // closes the database
             }
             for &d in &behind {
-                eprintln!("objelith: disk {} missed writes; copying metadata from {}", local(d).display(), local(source).display());
+                warn!("disk {} missed writes; copying metadata from {}", local(d).display(), local(source).display());
                 if let Err(e) = copy_meta(local(source), local(d)) {
                     disks.fail(d, &e);
                 }
@@ -1003,7 +1056,7 @@ impl Store {
             loop {
                 std::thread::sleep(COMPACT_EVERY);
                 if let Err(e) = compactor.compact() {
-                    eprintln!("objelith: compaction: {e:?}");
+                    warn!("compaction: {e:?}");
                 }
             }
         })?;
@@ -1065,12 +1118,12 @@ impl Store {
         match self.disks.heal(id, len, true) {
             Ok(n) if n > 0 => {
                 METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
-                eprintln!("objelith: rebuilt {n} shards of blob {id:032x}");
+                info!("rebuilt {n} shards of blob {id:032x}");
             }
             Ok(_) => {}
             Err(e) => {
                 METRICS.blobs_beyond_repair.fetch_add(1, Ordering::Relaxed);
-                eprintln!("objelith: cannot heal blob {id:032x}: {e}");
+                warn!("cannot heal blob {id:032x}: {e}");
             }
         }
     }
@@ -1097,15 +1150,15 @@ impl Store {
         let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE)).filter(|_| match self.barrier_blocking() {
             Ok(()) => true,
             Err(e) => {
-                eprintln!("objelith: not removing orphaned shards: {e:?}");
+                warn!("not removing orphaned shards: {e:?}");
                 false
             }
         });
         let blobs = match self.all_blobs() {
             Ok(b) => b,
-            Err(e) => return eprintln!("objelith: cannot list blobs to check: {e:?}"),
+            Err(e) => return warn!("cannot list blobs to check: {e:?}"),
         };
-        let mibps = std::env::var("OBJELITH_SCRUB_MIBPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
+        let mibps = crate::settings::var("OBJELITH_SCRUB_MIBPS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
         let (mut rebuilt, mut failed, mut read) = (0, 0, 0);
         let start = Instant::now();
         for b in &blobs {
@@ -1113,7 +1166,7 @@ impl Store {
                 Ok(n) => rebuilt += n,
                 Err(e) => {
                     failed += 1;
-                    eprintln!("objelith: cannot heal blob {:032x}: {e}", b.id);
+                    warn!("cannot heal blob {:032x}: {e}", b.id);
                 }
             }
             if let Some(damaged) = scrub {
@@ -1133,19 +1186,19 @@ impl Store {
         if deep {
             METRICS.scrubs.fetch_add(1, Ordering::Relaxed);
             let (mib, secs) = (read as f64 / MIB, start.elapsed().as_secs_f64());
-            eprintln!("objelith: scrubbed {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair, read {mib:.1} MiB in {secs:.1} s ({:.1} MiB/s)", blobs.len(), mib / secs.max(0.001));
+            info!("scrubbed {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair, read {mib:.1} MiB in {secs:.1} s ({:.1} MiB/s)", blobs.len(), mib / secs.max(0.001));
         } else {
-            eprintln!("objelith: checked {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
+            info!("checked {} blobs, rebuilt {rebuilt} shards, {failed} blobs beyond repair", blobs.len());
         }
         if let Some(shards) = shards {
             let referenced: std::collections::HashSet<u128> = blobs.iter().map(|b| b.id).collect();
             if self.grace.is_zero() {
                 let (n, bytes) = self.disks.remove_orphans(shards, &referenced);
-                eprintln!("objelith: removed {n} orphaned shards, {bytes} bytes");
+                info!("removed {n} orphaned shards, {bytes} bytes");
             } else {
                 let orphans: std::collections::HashSet<u128> = shards.into_iter().map(|(_, id, _)| id).filter(|id| !referenced.contains(id)).collect();
                 orphans.iter().for_each(|&id| self.remove_after_grace(id));
-                eprintln!("objelith: removing {} orphaned blobs once their grace is over", orphans.len());
+                info!("removing {} orphaned blobs once their grace is over", orphans.len());
             }
         }
     }
@@ -1173,17 +1226,17 @@ impl Store {
                 Ok((0, 0)) if busy => match self.draining_hold_shards().await {
                     Ok(false) => {
                         busy = false;
-                        eprintln!("objelith: the pools being decommissioned are empty; they can leave the endpoint list");
+                        info!("the pools being decommissioned are empty; they can leave the endpoint list");
                     }
                     Ok(true) => {}
-                    Err(e) => eprintln!("objelith: decommissioning: cannot tell whether the pools are empty: {e}"),
+                    Err(e) => warn!("decommissioning: cannot tell whether the pools are empty: {e}"),
                 },
                 Ok((0, 0)) => {}
                 Ok((moved, failed)) => {
                     busy = true;
-                    eprintln!("objelith: decommissioning: moved {moved} blobs, {failed} failed");
+                    info!("decommissioning: moved {moved} blobs, {failed} failed");
                 }
-                Err(e) => eprintln!("objelith: decommissioning: {e:?}"),
+                Err(e) => warn!("decommissioning: {e:?}"),
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -1262,7 +1315,7 @@ impl Store {
             let to = match tokio::task::spawn_blocking(move || disks.move_blob(b.id, b.stored)).await? {
                 Ok(to) => to,
                 Err(e) => {
-                    eprintln!("objelith: cannot move blob {:032x} out of its pool: {e}", b.id);
+                    warn!("cannot move blob {:032x} out of its pool: {e}", b.id);
                     failed += 1;
                     continue;
                 }
@@ -1403,8 +1456,8 @@ impl Store {
 
     /// Expires what a lifecycle scan under `rules` chose, where nothing changed since.
     pub async fn expire(&self, bucket: &str, rules: Vec<lifecycle::Rule>, targets: Vec<Expiry>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
-        let Outcome::Deleted(results) = self.run(Op::Expire { bucket: bucket.to_owned(), rules, targets, now: unix_ms() }, None).await? else { unreachable!("expiries report deletions") };
-        Ok(results)
+        let Outcome::Expired(results) = self.run(Op::Expire { bucket: bucket.to_owned(), rules, targets, now: unix_ms() }, None).await? else { unreachable!("expiries report expiries") };
+        Ok(results.into_iter().map(|(.., r)| r).collect())
     }
 
     /// `initiator`: the user starting it; `None` if anonymous.
@@ -1433,7 +1486,6 @@ impl Store {
     }
 
     /// Queues event records, as (webhook ARN, record), for delivery.
-    #[cfg(test)]
     pub async fn queue_events(&self, events: Vec<(String, Vec<u8>)>) -> Result<(), S3Error> {
         self.run(Op::QueueEvents { events }, None).await.map(drop)
     }
@@ -1497,17 +1549,69 @@ impl Store {
         self.run(Op::PutPolicy { name: name.to_owned(), raw: raw.to_owned() }, None).await.map(drop)
     }
 
-    /// Refuses to delete a policy attached to a user.
+    pub async fn put_group(&self, group: IamGroup) -> Result<(), S3Error> {
+        self.run(Op::PutGroup { group }, None).await.map(drop)
+    }
+
+    pub async fn delete_group(&self, name: &str) -> Result<(), S3Error> {
+        self.run(Op::DeleteGroup { name: name.to_owned() }, None).await.map(drop)
+    }
+
+    /// Refuses to delete a policy attached to a user or group.
     pub async fn delete_policy(&self, name: &str) -> Result<(), S3Error> {
         self.run(Op::DeletePolicy { name: name.to_owned() }, None).await.map(drop)
     }
 
+    /// Sets and removes settings added through the admin API, in one change.
+    pub async fn put_settings(&self, set: Vec<(String, String)>, remove: Vec<String>) -> Result<(), S3Error> {
+        self.run(Op::PutSettings { set, remove }, None).await.map(drop)
+    }
+
+    /// The settings added through the admin API, by name.
+    pub fn settings(&self) -> Result<BTreeMap<String, String>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        tx.open_table(SETTINGS)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().to_owned())).map_err(S3Error::from)).collect()
+    }
+
     /// The users and IAM policies (name, document) added through the admin API.
-    pub fn iam(&self) -> Result<(Vec<IamUser>, Vec<Named>), S3Error> {
+    pub fn iam(&self) -> Result<Iam, S3Error> {
         let tx = self.primary().db.begin_read()?;
         let users = tx.open_table(IAM_USERS)?.iter()?.map(|e| decode(e?.1.value())).collect::<Result<_, S3Error>>()?;
         let policies = tx.open_table(IAM_POLICIES)?.iter()?.map(|e| e.map(|(k, v)| (k.value().to_owned(), v.value().to_owned())).map_err(S3Error::from)).collect::<Result<_, _>>()?;
-        Ok((users, policies))
+        let groups = tx.open_table(IAM_GROUPS)?.iter()?.map(|e| decode(e?.1.value())).collect::<Result<_, S3Error>>()?;
+        Ok(Iam { users, policies, groups })
+    }
+
+    /// Replaces the users, policies and groups with `iam`, and records `synced` as the digest
+    /// both sites agree on.
+    pub async fn replace_iam(&self, iam: Iam, synced: String) -> Result<(), S3Error> {
+        self.run(Op::ReplaceIam { iam, synced }, None).await.map(drop)
+    }
+
+    /// A stored setting, such as [`SITE`].
+    pub fn setting(&self, name: &str) -> Result<Option<String>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        Ok(tx.open_table(SETTINGS)?.get(name)?.map(|v| v.value().to_owned()))
+    }
+
+    /// Up to `limit` keys of `bucket` after `after` whose latest version is not a delete marker,
+    /// with that version's id.
+    pub fn latest_versions(&self, bucket: &str, after: &str, limit: usize) -> Result<Vec<(String, String)>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let t = tx.open_table(OBJECTS)?;
+        let mut out = Vec::new();
+        for e in t.range((bucket, after)..)? {
+            let (k, v) = e?;
+            let (b, key) = k.value();
+            if b != bucket || out.len() == limit {
+                break;
+            }
+            let meta: ObjectMeta = decode(v.value())?;
+            if key != after && !meta.delete_marker {
+                out.push((key.to_owned(), meta.version_id()));
+            }
+        }
+        Ok(out)
     }
 
     /// Each bucket's (bytes, object versions), delete markers included.
@@ -1527,7 +1631,7 @@ impl Store {
     /// unless some bucket logs.
     pub fn logging_of(&self, bucket: &str) -> Option<Logging> {
         if let Err(e) = self.reload_logs() {
-            eprintln!("objelith: cannot read server access logging configurations: {}", e.message);
+            warn!("cannot read server access logging configurations: {}", e.message);
             return None;
         }
         if !self.logs.any.load(Ordering::Acquire) {
@@ -1604,6 +1708,41 @@ impl Store {
 
     fn remove_after_grace(&self, id: u128) {
         self.doomed.send((Instant::now() + self.grace, id)).expect("the remover thread runs while the store does");
+    }
+
+    /// How data is encrypted: each bucket's default encryption, and the versions (delete markers
+    /// aside) and their bytes per encryption, keyed by "none", "SSE-S3", "SSE-C" or "SSE-KMS"
+    /// with the key id. Reads all the metadata.
+    pub fn encryption_usage(&self) -> Result<EncryptionUsage, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let mut defaults = Vec::new();
+        for e in tx.open_table(BUCKETS)?.iter()? {
+            let (k, v) = e?;
+            if let Some(mode) = decode::<BucketMeta>(v.value())?.encryption {
+                defaults.push((k.value().to_owned(), mode));
+            }
+        }
+        let mut versions: BTreeMap<(String, Option<String>), (u64, u64)> = BTreeMap::new();
+        let mut count = |meta: ObjectMeta| {
+            if meta.delete_marker {
+                return;
+            }
+            let kind = match meta.sse.map(|s| s.mode) {
+                None => ("none".to_owned(), None),
+                Some(sse::Mode::S3) => ("SSE-S3".to_owned(), None),
+                Some(sse::Mode::Customer) => ("SSE-C".to_owned(), None),
+                Some(sse::Mode::Kms(id)) => ("SSE-KMS".to_owned(), Some(id)),
+            };
+            let n = versions.entry(kind).or_default();
+            *n = (n.0 + 1, n.1 + meta.size);
+        };
+        for e in tx.open_table(OBJECTS)?.iter()? {
+            count(decode::<ObjectMeta>(e?.1.value())?);
+        }
+        for e in tx.open_table(VERSIONS)?.iter()? {
+            count(decode::<ObjectMeta>(e?.1.value())?);
+        }
+        Ok((defaults, versions))
     }
 
     /// Names, creation times and owners.
@@ -1876,7 +2015,7 @@ impl Store {
                 }
             }
         } else {
-            eprintln!("objelith: segment {seg:016x} still has live records after compaction; keeping it");
+            warn!("segment {seg:016x} still has live records after compaction; keeping it");
         }
         Ok(())
     }
@@ -1964,6 +2103,13 @@ enum Op {
     DeleteUser { id: String },
     PutPolicy { name: String, raw: String },
     DeletePolicy { name: String },
+    PutGroup { group: IamGroup },
+    DeleteGroup { name: String },
+    /// Sets and removes settings in `SETTINGS` at once. Setting [`SITE`] turns versioning on in
+    /// every bucket.
+    PutSettings { set: Vec<(String, String)>, remove: Vec<String> },
+    /// The users, policies and groups a peer site sent, and the digest they now agree on.
+    ReplaceIam { iam: Iam, synced: String },
     /// A lifecycle transition copied the body of version `seq` to a remote tier.
     Transition { bucket: String, key: String, seq: u64, tiered: Tiered },
     /// Ended the records of the Raft entries a node applied, through entry `index` of `term`;
@@ -2054,6 +2200,9 @@ pub(crate) enum Outcome {
     Done,
     Put(Vec<Blob>, Option<String>, u64),
     Deleted(Vec<Result<Deleted, S3Error>>),
+    /// Of the versions a lifecycle scan chose, each one still unchanged: its key, whether it was
+    /// a noncurrent version, and how deleting it went.
+    Expired(Expired),
     Garbage(Vec<Blob>),
     Completed(Completed),
     Retired(bool),
@@ -2068,6 +2217,7 @@ impl Outcome {
             Outcome::Put(g, ..) | Outcome::Garbage(g) => g,
             Outcome::Completed(c) => c.garbage,
             Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
+            Outcome::Expired(results) => results.into_iter().filter_map(|(.., r)| r.ok()).flat_map(|d| d.garbage).collect(),
             Outcome::Done | Outcome::Retired(_) | Outcome::Version(_) | Outcome::Count(_) => Vec::new(),
         }
     }
@@ -2096,7 +2246,7 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             }
             Outcome::Deleted(results)
         }
-        Op::Expire { bucket, rules, targets, now } => Outcome::Deleted(expire(tx, &bucket, &rules, targets, now)?),
+        Op::Expire { bucket, rules, targets, now } => Outcome::Expired(expire(tx, &bucket, &rules, targets, now)?),
         Op::CreateUpload { id, upload } => create_upload(tx, &id, &upload, None).map(|()| Outcome::Done)?,
         Op::CreateUploadBy { id, upload, initiator } => create_upload(tx, &id, &upload, Some(&initiator)).map(|()| Outcome::Done)?,
         Op::PutPart { id, bucket, key, number, part } => Outcome::Garbage(put_part(tx, &id, &bucket, &key, number, &part)?),
@@ -2154,23 +2304,35 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
             // two nodes, or a user racing the delete of its policy, must not store a set that
             // no node can load.
             let mut users = tx.open_table(IAM_USERS)?;
+            let keys = |u: &IamUser| std::iter::once(u.access_key.clone()).chain(u.keys.iter().map(|k| k.access_key.clone())).collect::<Vec<_>>();
+            let mine = keys(&user);
+            if (1..mine.len()).any(|i| mine[..i].contains(&mine[i])) {
+                return Err(S3Error::new(hyper::StatusCode::CONFLICT, "Conflict", format!("User {} repeats an access key", user.id)));
+            }
             for e in users.iter()? {
                 let other: IamUser = decode(e?.1.value())?;
-                if other.id != user.id && other.access_key == user.access_key {
+                if other.id != user.id && keys(&other).iter().any(|k| mine.contains(k)) {
                     return Err(S3Error::new(hyper::StatusCode::CONFLICT, "Conflict", format!("User {} has that access key", other.id)));
                 }
             }
-            let policies = tx.open_table(IAM_POLICIES)?;
-            for p in &user.policies {
-                if !crate::policy::BUILTIN.iter().any(|(n, _)| n == p) && policies.get(p.as_str())?.is_none() {
-                    return Err(no_such_entity("policy", p));
-                }
-            }
+            known_policies(tx, &user.policies)?;
             users.insert(user.id.as_str(), encode(&user)?.as_slice())?;
             Outcome::Done
         }
         Op::DeleteUser { id } => {
             tx.open_table(IAM_USERS)?.remove(id.as_str())?.ok_or_else(|| no_such_entity("user", &id))?;
+            let mut groups = tx.open_table(IAM_GROUPS)?;
+            let mut left = Vec::new();
+            for e in groups.iter()? {
+                let mut g: IamGroup = decode(e?.1.value())?;
+                if g.members.contains(&id) {
+                    g.members.retain(|m| *m != id);
+                    left.push(g);
+                }
+            }
+            for g in left {
+                groups.insert(g.name.as_str(), encode(&g)?.as_slice())?;
+            }
             Outcome::Done
         }
         Op::PutPolicy { name, raw } => {
@@ -2184,42 +2346,142 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
                     return Err(S3Error::new(hyper::StatusCode::CONFLICT, "DeleteConflict", format!("Policy {name} is attached to user {}", user.id)));
                 }
             }
+            for e in tx.open_table(IAM_GROUPS)?.iter()? {
+                let group: IamGroup = decode(e?.1.value())?;
+                if group.policies.contains(&name) {
+                    return Err(S3Error::new(hyper::StatusCode::CONFLICT, "DeleteConflict", format!("Policy {name} is attached to group {}", group.name)));
+                }
+            }
             tx.open_table(IAM_POLICIES)?.remove(name.as_str())?.ok_or_else(|| no_such_entity("policy", &name))?;
+            Outcome::Done
+        }
+        Op::PutGroup { group } => {
+            known_policies(tx, &group.policies)?;
+            tx.open_table(IAM_GROUPS)?.insert(group.name.as_str(), encode(&group)?.as_slice())?;
+            Outcome::Done
+        }
+        Op::DeleteGroup { name } => {
+            tx.open_table(IAM_GROUPS)?.remove(name.as_str())?.ok_or_else(|| no_such_entity("group", &name))?;
+            Outcome::Done
+        }
+        Op::PutSettings { set, remove } => {
+            let mut settings = tx.open_table(SETTINGS)?;
+            for name in &remove {
+                settings.remove(name.as_str())?;
+            }
+            for (name, value) in &set {
+                settings.insert(name.as_str(), value.as_str())?;
+            }
+            if set.iter().any(|(n, _)| n == SITE) {
+                let mut buckets = tx.open_table(BUCKETS)?;
+                let mut off = Vec::new();
+                for e in buckets.iter()? {
+                    let (k, v) = e?;
+                    let mut meta: BucketMeta = decode(v.value())?;
+                    if meta.versioning != Versioning::Enabled {
+                        meta.versioning = Versioning::Enabled;
+                        off.push((k.value().to_owned(), meta));
+                    }
+                }
+                for (name, meta) in off {
+                    buckets.insert(name.as_str(), encode(&meta)?.as_slice())?;
+                }
+            }
+            Outcome::Done
+        }
+        Op::ReplaceIam { iam, synced } => {
+            let named = |p: &String| crate::policy::BUILTIN.iter().any(|(n, _)| n == p) || iam.policies.iter().any(|(n, _)| n == p);
+            if let Some(p) = iam.users.iter().flat_map(|u| &u.policies).chain(iam.groups.iter().flat_map(|g| &g.policies)).find(|p| !named(p)) {
+                return Err(no_such_entity("policy", p));
+            }
+            let mut policies = tx.open_table(IAM_POLICIES)?;
+            policies.retain(|_, _| false)?;
+            for (name, raw) in &iam.policies {
+                policies.insert(name.as_str(), raw.as_str())?;
+            }
+            let mut users = tx.open_table(IAM_USERS)?;
+            users.retain(|_, _| false)?;
+            for u in &iam.users {
+                users.insert(u.id.as_str(), encode(u)?.as_slice())?;
+            }
+            let mut groups = tx.open_table(IAM_GROUPS)?;
+            groups.retain(|_, _| false)?;
+            for g in &iam.groups {
+                groups.insert(g.name.as_str(), encode(g)?.as_slice())?;
+            }
+            tx.open_table(SETTINGS)?.insert(SITE_SYNCED, synced.as_str())?;
             Outcome::Done
         }
     })
 }
 
-fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc, replicate: bool) -> Result<Outcome, S3Error> {
-    enum About<'a> {
-        Created { key: String, size: u64, etag: String, event: &'a str },
-        Completed { key: String, event: &'a str },
-        Deleted(Vec<(String, bool)>),
+fn known_policies(tx: &WriteTransaction, names: &[String]) -> Result<(), S3Error> {
+    let policies = tx.open_table(IAM_POLICIES)?;
+    for p in names {
+        if !crate::policy::BUILTIN.iter().any(|(n, _)| n == p) && policies.get(p.as_str())?.is_none() {
+            return Err(no_such_entity("policy", p));
+        }
     }
-    let created_event = || notice.event.as_deref().ok_or_else(|| S3Error::internal("a notice of a created version names no event"));
-    let (bucket, about) = match &op {
-        Op::Put { bucket, key, meta, .. } | Op::PutEncryptionChecked { bucket, key, meta, .. } => {
-            (bucket.clone(), About::Created { key: key.clone(), size: meta.size, etag: meta.etag.clone(), event: created_event()? })
-        }
-        Op::CompleteUpload { bucket, key, .. } | Op::CompleteUploadAt { bucket, key, .. } => (bucket.clone(), About::Completed { key: key.clone(), event: created_event()? }),
+    Ok(())
+}
+
+/// The versions an op creates or removes, before it applies.
+enum About {
+    Created { key: String, size: u64, etag: String },
+    Completed { key: String },
+    Deleted(Vec<(String, bool)>),
+    /// Its outcome names them.
+    Expired,
+}
+
+/// The bucket and versions of an op that creates or removes versions; None for other ops.
+fn about(op: &Op) -> Option<(String, About)> {
+    Some(match op {
+        Op::Put { bucket, key, meta, .. } | Op::PutEncryptionChecked { bucket, key, meta, .. } => (bucket.clone(), About::Created { key: key.clone(), size: meta.size, etag: meta.etag.clone() }),
+        Op::CompleteUpload { bucket, key, .. } | Op::CompleteUploadAt { bucket, key, .. } => (bucket.clone(), About::Completed { key: key.clone() }),
         Op::Delete { bucket, targets, .. } => (bucket.clone(), About::Deleted(targets.iter().map(|t| (t.key.clone(), t.version.is_some())).collect())),
-        _ => return Err(S3Error::internal("only version changes are notified")),
-    };
-    let outcome = apply_op(tx, op, loc)?;
-    let events: Vec<notify::Event> = match (&about, &outcome) {
-        (About::Created { key, size, etag, event }, Outcome::Put(_, version_id, seq)) => {
-            vec![notify::Event { name: event, key, created: Some((*size, etag)), version_id: version_id.as_deref(), seq: *seq }]
+        Op::Expire { bucket, .. } => (bucket.clone(), About::Expired),
+        _ => return None,
+    })
+}
+
+/// The events of an op [`about`] described, from its outcome; `created` names those of created versions.
+fn events<'a>(about: &'a About, created: &'a str, outcome: &'a Outcome) -> Vec<notify::Event<'a>> {
+    match (about, outcome) {
+        (About::Created { key, size, etag }, Outcome::Put(_, version_id, seq)) => {
+            vec![notify::Event { name: created, key, created: Some((*size, etag)), version_id: version_id.as_deref(), seq: *seq }]
         }
-        (About::Completed { key, event }, Outcome::Completed(c)) => {
-            c.new_version_seq.map(|seq| notify::Event { name: event, key, created: Some((c.size, &c.etag)), version_id: c.version_id.as_deref(), seq }).into_iter().collect()
+        (About::Completed { key }, Outcome::Completed(c)) => {
+            c.new_version_seq.map(|seq| notify::Event { name: created, key, created: Some((c.size, &c.etag)), version_id: c.version_id.as_deref(), seq }).into_iter().collect()
         }
         (About::Deleted(keys), Outcome::Deleted(results)) => keys.iter().zip(results).filter_map(|((key, versioned), r)| Some(deleted_event(key, *versioned, r.as_ref().ok()?))).collect(),
+        (About::Expired, Outcome::Expired(results)) => results
+            .iter()
+            .filter_map(|(key, versioned, r)| {
+                let e = deleted_event(key, *versioned, r.as_ref().ok()?);
+                Some(notify::Event { name: if e.name.ends_with("DeleteMarkerCreated") { "s3:LifecycleExpiration:DeleteMarkerCreated" } else { "s3:LifecycleExpiration:Delete" }, ..e })
+            })
+            .collect(),
         _ => unreachable!("each op reports its own kind of outcome"),
+    }
+}
+
+fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc, replicate: bool) -> Result<Outcome, S3Error> {
+    let (bucket, about) = about(&op).ok_or_else(|| S3Error::internal("only version changes are notified"))?;
+    let created = match about {
+        About::Deleted(_) | About::Expired => "",
+        _ => notice.event.as_deref().ok_or_else(|| S3Error::internal("a notice of a created version names no event"))?,
     };
+    let outcome = apply_op(tx, op, loc)?;
+    let events = events(&about, created, &outcome);
     let b = bucket_meta(&tx.open_table(BUCKETS)?, &bucket)?;
     let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&b.notification, &bucket, &b.owner, &notice.origin, e, notice.at)).collect();
     if replicate {
         records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
+        if let Some(site) = tx.open_table(SETTINGS)?.get(SITE)?.map(|v| v.value().to_owned()) {
+            let mirror = [replicate::Rule { id: String::new(), enabled: true, prefix: String::new(), remote: site, bucket: bucket.clone(), delete_markers: true }];
+            records.extend(events.iter().filter_map(|e| replicate::records(&mirror, &bucket, e)));
+        }
     }
     queue_events(tx, records)?;
     Ok(outcome)
@@ -2542,7 +2804,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
     }
     t.insert(bucket, encode(&BucketMeta {
         created,
-        versioning: if object_lock { Versioning::Enabled } else { Versioning::Unversioned },
+        versioning: if object_lock || tx.open_table(SETTINGS)?.get(SITE)?.is_some() { Versioning::Enabled } else { Versioning::Unversioned },
         tags: Vec::new(),
         object_lock,
         default_retention: None,
@@ -2605,6 +2867,9 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         }
         BucketChange::Versioning(v) if v != Versioning::Enabled && !meta.replication.is_empty() => {
             return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended on a bucket with replication"));
+        }
+        BucketChange::Versioning(v) if v != Versioning::Enabled && tx.open_table(SETTINGS)?.get(SITE)?.is_some() => {
+            return Err(S3Error::invalid_bucket_state("Versioning cannot be suspended while site replication is on"));
         }
         BucketChange::Versioning(v) => meta.versioning = v,
         BucketChange::Tags(t) => meta.tags = t,
@@ -2779,7 +3044,10 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
 /// Expires `targets` unless they changed since the scan that chose them: a version replaced,
 /// no longer current or retagged stays, and with the bucket's rules changed, they all stay.
 /// The next scan decides again.
-fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], targets: Vec<Expiry>, now: i64) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
+/// Each expired target's key, whether it was a noncurrent version, and what deleting it did.
+type Expired = Vec<(String, bool, Result<Deleted, S3Error>)>;
+
+fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], targets: Vec<Expiry>, now: i64) -> Result<Expired, S3Error> {
     if require_bucket(tx, bucket)?.lifecycle != rules {
         return Ok(Vec::new());
     }
@@ -2797,7 +3065,7 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
         }
         match delete(tx, bucket, &t.key, (!t.current).then_some(t.version), t.proposed_marker_seq, &Expect::default(), false, now) {
             Err(e) if e.is_internal() => return Err(e),
-            r => out.push(r),
+            r => out.push((t.key, !t.current, r)),
         }
     }
     Ok(out)
@@ -3066,6 +3334,9 @@ impl Applier {
         }
         // Versions other nodes created raise this node's sequence too.
         self.seq.fetch_max(seq, Ordering::Relaxed);
+        if notify::watching() {
+            watched(ops, &outcomes);
+        }
         METRICS.commit_batches.fetch_add(1, Ordering::Relaxed);
         METRICS.commit_ops.fetch_add(ops.len() as u64, Ordering::Relaxed);
         if durable {
@@ -3138,7 +3409,7 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
             Err(e) => {
                 // Idle (or shutting down) with commits that are not durable yet.
                 if let Err(err) = ap.idle() {
-                    eprintln!("objelith: writes stop until restart: {err}");
+                    warn!("writes stop until restart: {err}");
                     return;
                 }
                 match e {
@@ -3157,8 +3428,25 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
         let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
         let outcome = ap.apply(&records, &ops, batch.iter().any(|j| j.retire), true);
         if let Some(e) = deliver(batch, outcome) {
-            eprintln!("objelith: write failed, writes stop until restart: {e:?}");
+            warn!("write failed, writes stop until restart: {e:?}");
             return;
+        }
+    }
+}
+
+/// Tells those watching about the versions `ops` created and removed, once they committed.
+fn watched(ops: &[&[u8]], outcomes: &Results) {
+    for (op, outcome) in ops.iter().zip(outcomes) {
+        let Ok(outcome) = outcome else { continue };
+        let (op, notice) = match decode::<Op>(op).expect("applied ops decode") {
+            Op::Notified { op, notice } | Op::NotifiedWithoutReplication { op, notice } => (*op, Some(notice)),
+            op => (op, None),
+        };
+        let Some((bucket, about)) = about(&op) else { continue };
+        // Only buckets that queue events learn how a version was made.
+        let created = notice.as_ref().and_then(|n| n.event.as_deref()).unwrap_or("s3:ObjectCreated:*");
+        for e in events(&about, created, outcome) {
+            notify::watched(&bucket, &e, notice.as_ref().map(|n| (&n.origin, n.at)));
         }
     }
 }
@@ -3188,7 +3476,8 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     let (mut iam, mut logs) = (false, false);
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
-        iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. });
+        // The IAM generation counts every admin change State reloads: IAM and settings.
+        iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. } | Op::PutGroup { .. } | Op::DeleteGroup { .. } | Op::PutSettings { .. } | Op::ReplaceIam { .. });
         logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
         // An op that fails with a client error keeps what it wrote before failing, as the batch
         // commits: ops check everything before they write. (redb has no savepoint to roll one
@@ -3277,11 +3566,11 @@ fn replay(db: &Database, segments: &Segments, start: Loc) -> Result<Vec<Blob>, S
             Ok(())
         })?;
         if let Some((left, held)) = entry {
-            eprintln!("objelith: dropped a torn Raft apply ({} of its ops logged, {left} missing); Raft applies it again", held.len() - 1);
+            warn!("dropped a torn Raft apply ({} of its ops logged, {left} missing); Raft applies it again", held.len() - 1);
         }
     }
     if ops > 0 {
-        eprintln!("objelith: replayed {ops} logged ops");
+        info!("replayed {ops} logged ops");
         count_ops(&tx, ops)?;
     }
     set_checkpoint(&tx, start)?;
@@ -3500,15 +3789,43 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_users_keep_unique_keys_and_known_policies() {
         let (dir, store) = temp_store();
-        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect() };
+        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect(), keys: Vec::new(), disabled: false };
         store.put_user(user("a", "key-a", &["readonly"])).await.unwrap();
         store.put_user(user("a", "key-a", &[])).await.expect("a user keeps its own key");
         assert_eq!(store.put_user(user("b", "key-a", &[])).await.unwrap_err().code, "Conflict");
         assert!(store.put_user(user("b", "key-b", &["gone"])).await.is_err(), "stored a user with an unknown policy");
         store.put_policy("mine", r#"{"Version":"2012-10-17","Statement":[]}"#).await.unwrap();
         store.put_user(user("b", "key-b", &["mine"])).await.unwrap();
-        let (users, _) = store.iam().unwrap();
-        assert_eq!(users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(store.iam().unwrap().users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        let key = |k: &str| AccessKey { access_key: k.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires: None, policies: None };
+        assert_eq!(store.put_user(IamUser { keys: vec![key("key-b")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict", "took b's access key as an extra key");
+        assert_eq!(store.put_user(IamUser { keys: vec![key("k2"), key("k2")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict");
+        store.put_user(IamUser { keys: vec![key("k2")], ..user("a", "key-a", &[]) }).await.unwrap();
+        assert_eq!(store.put_user(user("c", "k2", &[])).await.unwrap_err().code, "Conflict", "took a's extra key as a main key");
+
+        let group = |members: &[&str], policies: &[&str]| IamGroup { name: "g".into(), members: members.iter().map(|m| m.to_string()).collect(), policies: policies.iter().map(|p| p.to_string()).collect() };
+        assert!(store.put_group(group(&["a"], &["gone"])).await.is_err(), "stored a group with an unknown policy");
+        store.put_group(group(&["a", "b"], &["mine"])).await.unwrap();
+        assert_eq!(store.delete_policy("mine").await.unwrap_err().code, "DeleteConflict");
+        store.put_user(user("b", "key-b", &[])).await.unwrap();
+        assert_eq!(store.delete_policy("mine").await.unwrap_err().code, "DeleteConflict", "deleted a policy a group names");
+        store.delete_user("a").await.unwrap();
+        assert_eq!(store.iam().unwrap().groups[0].members, ["b"], "a deleted user stayed in its group");
+        store.delete_group("g").await.unwrap();
+        store.delete_policy("mine").await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watchers_see_committed_versions() {
+        use http_body_util::BodyExt;
+        let (dir, store) = temp_store();
+        store.create_bucket("watched", false, "o", None, None).await.unwrap();
+        let mut body = crate::notify::watch(Some("watched".into()));
+        store.put("watched", "k", ObjectMeta::new(store.next_seq(), vec![]), None, Expect::default()).await.unwrap();
+        let line = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!((v["key"].as_str(), v["event"].as_str()), (Some("k"), Some("s3:ObjectCreated:*")));
         fs::remove_dir_all(dir).unwrap();
     }
 

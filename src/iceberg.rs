@@ -233,7 +233,7 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
 
     let unauthorized = || fail(StatusCode::UNAUTHORIZED, "NotAuthorizedException", "Sign in with OAuth2 client credentials: an access key and its secret key, at /v1/oauth/tokens");
     let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
-    let user = oidc::bearer_user(token.trim(), unix_ms() / 1000).filter(|id| users.by_id(id).is_some()).ok_or_else(unauthorized)?;
+    let user = oidc::bearer_user(token.trim(), unix_ms() / 1000).filter(|id| users.by_id(id).is_some_and(|u| !u.disabled)).ok_or_else(unauthorized)?;
     let origin = Origin { request_id: request_id.to_owned(), ip, principal: user.clone(), replica: false };
 
     if segs == ["config"] {
@@ -407,6 +407,10 @@ fn token(users: &Users, form: &str, h: &HeaderMap) -> Res<Response<Body>> {
     let Some(user) = users.get(get("client_id")).filter(|u| same(&u.creds.secret_key, get("client_secret"))) else {
         return refuse(StatusCode::UNAUTHORIZED, "invalid_client", "Unknown access key or wrong secret key");
     };
+    // A token names only the user, so it would carry all of the user's policies.
+    if user.limit.is_some() {
+        return refuse(StatusCode::UNAUTHORIZED, "invalid_client", "Keys limited to some of their user's policies can't sign in to the catalog");
+    }
     reply(json!({
         "access_token": oidc::bearer(&user.id, unix_ms() / 1000 + TOKEN_SECS),
         "token_type": "bearer",

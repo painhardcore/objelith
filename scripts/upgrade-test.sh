@@ -95,7 +95,8 @@ for e in ET.fromstring(sys.stdin.read()):
       [ "$key" = multi ] && for n in 1 2; do echo "part $n: $(s3 -I -H "x-amz-checksum-mode: ENABLED" "$at&partNumber=$n" | tr -d '\r' | grep -iE '^(etag|content-length|x-amz-checksum-crc32|x-amz-mp-parts-count):' | sort | tr '\n' ' ')"; done
     done < "$WORK/versions"
   done
-  echo "== users"; "$1" admin users
+  # Only the fields every build reports, so a newer build may add some.
+  echo "== users"; "$1" admin users | jq -S 'map({id, email, access_key, policies, from})'
 }
 fingerprint "$OLD_BIN" > "$WORK/before" 2>&1
 [ -n "${KEEP:-}" ] && cp "$WORK/before" "$KEEP"   # KEEP=path saves the fingerprint, to read

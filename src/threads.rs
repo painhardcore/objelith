@@ -11,7 +11,8 @@ use std::{
     time::Duration,
 };
 
-type Job = Box<dyn FnOnce() + Send>;
+/// Runs the work and returns what hands over its result, called once the thread is idle again.
+type Job = Box<dyn FnOnce() -> Box<dyn FnOnce()> + Send>;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -28,7 +29,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 pub fn run<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
     let (tx, rx) = mpsc::sync_channel(1);
     let job: Job = Box::new(move || {
-        let _ = tx.send(f());
+        let out = f();
+        Box::new(move || drop(tx.send(out)))
     });
     let idle = IDLE.lock().expect("idle threads lock").pop();
     match idle {
@@ -44,8 +46,10 @@ fn start(first: Job) {
     let keep = move || {
         let mut job = first;
         loop {
-            job();
+            let deliver = job();
+            // Listed before the result goes out, so the caller's next job finds this thread.
             IDLE.lock().expect("idle threads lock").push(Idle { id, next_job: tx.clone() });
+            deliver();
             job = match rx.recv_timeout(IDLE_TIMEOUT) {
                 Ok(j) => j,
                 Err(_) if unlist(id) => return,
@@ -69,9 +73,10 @@ mod tests {
 
     #[test]
     fn reuses_threads() {
-        let first = run(|| thread::current().id()).recv().unwrap();
-        let again: Vec<_> = (0..20).map(|_| run(|| thread::current().id()).recv().unwrap()).collect();
-        assert!(again.contains(&first), "an idle thread takes the next job");
+        // Other tests share the pool and may take or list idle threads meanwhile, so this checks
+        // that threads are reused, not which one.
+        let used: std::collections::HashSet<_> = (0..20).map(|_| run(|| thread::current().id()).recv().unwrap()).collect();
+        assert!(used.len() < 20, "idle threads take the next jobs");
         let parallel: Vec<_> = (0..8).map(|i| run(move || i * 2)).collect();
         assert_eq!(parallel.into_iter().map(|r| r.recv().unwrap()).collect::<Vec<_>>(), (0..8).map(|i| i * 2).collect::<Vec<_>>());
         assert!(run(|| panic!("job panics")).recv().is_err(), "a panic disconnects the result");
