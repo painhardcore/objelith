@@ -51,6 +51,7 @@ use tokio::sync::oneshot;
 use crate::consensus::Input;
 
 use crate::{
+    batch,
     access::Acl,
     codec,
     checksum::{Algo, Checksum},
@@ -151,6 +152,8 @@ const OWNERSHIP: TableDefinition<&str, &[u8]> = TableDefinition::new("ownership"
 /// bucket -> Logging, for buckets with server access logging on; apart from `buckets` to keep
 /// that table's format.
 const LOGGING: TableDefinition<&str, &[u8]> = TableDefinition::new("logging");
+/// id -> batch::Job.
+const JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("batch_jobs");
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Logging {
@@ -457,6 +460,9 @@ pub enum VersionChange {
     Retention { retention: Retention, bypass: bool, now: i64 },
     LegalHold(bool),
     Acl(Option<Acl>),
+    /// The data key wrapped another way, if the version still has sequence number `seq` and
+    /// data key `from`.
+    Rewrap { seq: u64, from: Sse, to: Sse },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -723,6 +729,7 @@ impl Replica {
             tx.open_table(INITIATORS)?;
             tx.open_table(OWNERSHIP)?;
             tx.open_table(LOGGING)?;
+            tx.open_table(JOBS)?;
         };
         let unindexed = tx.open_table(UPLOAD_KEYS)?.len()? != tx.open_table(UPLOADS)?.len()?;
         if unindexed {
@@ -806,6 +813,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     copy_table(&src, &tx, INITIATORS)?;
     copy_table(&src, &tx, OWNERSHIP)?;
     copy_table(&src, &tx, LOGGING)?;
+    copy_table(&src, &tx, JOBS)?;
     if src.list_tables()?.count() != tx.list_tables()?.count() {
         return Err(S3Error::internal("snapshot: a table is missing from the copy"));
     }
@@ -1638,6 +1646,23 @@ impl Store {
         self.run(Op::ReplaceIam { iam, synced }, None).await.map(drop)
     }
 
+    pub async fn change_job(&self, id: &str, change: batch::Change) -> Result<(), S3Error> {
+        self.run(Op::Job { id: id.to_owned(), change }, None).await.map(drop)
+    }
+
+    /// Batch jobs, newest first.
+    pub fn jobs(&self) -> Result<Vec<batch::Job>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        let mut jobs: Vec<batch::Job> = tx.open_table(JOBS)?.iter()?.map(|e| decode(e?.1.value())).collect::<Result<_, S3Error>>()?;
+        jobs.sort_by_key(|j| std::cmp::Reverse(j.created));
+        Ok(jobs)
+    }
+
+    pub fn job(&self, id: &str) -> Result<Option<batch::Job>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        tx.open_table(JOBS)?.get(id)?.map(|g| decode(g.value())).transpose()
+    }
+
     /// A stored setting, such as [`SITE`].
     pub fn setting(&self, name: &str) -> Result<Option<String>, S3Error> {
         let tx = self.primary().db.begin_read()?;
@@ -2195,6 +2220,7 @@ enum Op {
     Notified { op: Box<Op>, notice: Notice },
     NotifiedWithoutReplication { op: Box<Op>, notice: Notice },
     CompleteUploadAt { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want_checksum: Option<String>, proposed_seq: u64, expect: Expect, mtime: i64 },
+    Job { id: String, change: batch::Change },
 }
 
 fn notified(op: Op, notice: Option<Notice>) -> Op {
@@ -2416,6 +2442,15 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         }
         Op::DeleteGroup { name } => {
             tx.open_table(IAM_GROUPS)?.remove(name.as_str())?.ok_or_else(|| no_such_entity("group", &name))?;
+            Outcome::Done
+        }
+        Op::Job { id, change } => {
+            let mut jobs = tx.open_table(JOBS)?;
+            let current = jobs.get(id.as_str())?.map(|g| decode(g.value())).transpose()?;
+            match batch::apply(current, &id, change)? {
+                Some(job) => jobs.insert(id.as_str(), encode(&job)?.as_slice())?,
+                None => jobs.remove(id.as_str())?,
+            };
             Outcome::Done
         }
         Op::PutSettings { set, remove } => {
@@ -3024,7 +3059,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
 
 fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<VersionRef>, change: VersionChange) -> Result<String, S3Error> {
     let object_lock = require_bucket(tx, bucket)?.object_lock;
-    if !object_lock && !matches!(change, VersionChange::Tags(_) | VersionChange::Acl(_)) {
+    if !object_lock && !matches!(change, VersionChange::Tags(_) | VersionChange::Acl(_) | VersionChange::Rewrap { .. }) {
         return Err(S3Error::invalid_request("Bucket is missing Object Lock Configuration"));
     }
     let latest = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?;
@@ -3047,6 +3082,12 @@ fn update_version(tx: &WriteTransaction, bucket: &str, key: &str, version: Optio
         }
         VersionChange::LegalHold(on) => meta.legal_hold = on,
         VersionChange::Acl(acl) => meta.acl = acl,
+        VersionChange::Rewrap { seq, from, to } => {
+            if meta.seq != seq || meta.sse.as_ref() != Some(&from) {
+                return Err(S3Error::precondition_failed());
+            }
+            meta.sse = Some(to);
+        }
     }
     if latest.is_some_and(|l| l.seq == meta.seq) {
         set_latest(tx, bucket, key, &meta)?;

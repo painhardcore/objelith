@@ -1,7 +1,7 @@
 import { Fragment, Suspense, createElement, lazy, useDeferredValue, useEffect, useRef, useState, type ComponentType } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Redirect, Route, Switch, useLocation } from 'wouter'
-import { ActivityIcon, ChartLineIcon, EyeIcon, ChevronsUpDownIcon, DatabaseIcon, FileClockIcon, GaugeIcon, HardDriveIcon, HeartPulseIcon, KeyRoundIcon, ListOrderedIcon, LogOutIcon, MonitorIcon, MoonIcon, PlusIcon, ScrollTextIcon, SearchIcon, SettingsIcon, SlidersHorizontalIcon, SunIcon, UsersIcon } from 'lucide-react'
+import { ActivityIcon, ChartLineIcon, EyeIcon, ChevronsUpDownIcon, DatabaseIcon, FileClockIcon, GaugeIcon, HardDriveIcon, HeartPulseIcon, KeyRoundIcon, ListChecksIcon, ListOrderedIcon, LogOutIcon, MonitorIcon, MoonIcon, PlusIcon, ScrollTextIcon, SearchIcon, SettingsIcon, SlidersHorizontalIcon, SunIcon, UsersIcon } from 'lucide-react'
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from '@/components/ui/breadcrumb'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -78,6 +78,7 @@ const Pools = page(() => import('@/pages/pools'))
 const Access = page(() => import('@/pages/access'))
 const Bucket = page(() => import('@/pages/bucket'))
 const Queue = page(() => import('@/pages/queue'))
+const Jobs = page(() => import('@/pages/jobs'))
 const Trace = page(() => import('@/pages/trace'))
 const Watch = page(() => import('@/pages/watch'))
 const Metrics = page(() => import('@/pages/metrics'))
@@ -90,6 +91,7 @@ const NAV = [
   { href: '/overview', label: 'Overview', icon: GaugeIcon, admin: true, group: 'Storage' },
   { href: '/buckets', label: 'Buckets', icon: DatabaseIcon, admin: false, group: 'Storage' },
   { href: '/pools', label: 'Pools', icon: HardDriveIcon, admin: true, group: 'Storage' },
+  { href: '/jobs', label: 'Batch jobs', icon: ListChecksIcon, admin: true, group: 'Storage' },
   { href: '/access', label: 'Access', icon: UsersIcon, admin: true, group: 'Identity' },
   { href: '/health', label: 'Health', icon: HeartPulseIcon, admin: true, group: 'Monitoring' },
   { href: '/metrics', label: 'Metrics', icon: ChartLineIcon, admin: true, group: 'Monitoring' },
@@ -333,6 +335,7 @@ function Routes() {
       <Route path="/audit">{root ? <Audit /> : <Redirect to={home} />}</Route>
       <Route path="/logs">{root ? <Logs /> : <Redirect to={home} />}</Route>
       <Route path="/queue">{root ? <Queue /> : <Redirect to={home} />}</Route>
+      <Route path="/jobs">{root ? <Jobs /> : <Redirect to={home} />}</Route>
       <Route path="/trace">{root ? <Trace /> : <Redirect to={home} />}</Route>
       <Route path="/watch">{root ? <Watch /> : <Redirect to={home} />}</Route>
       <Route path="/health">{root ? <Health /> : <Redirect to={home} />}</Route>

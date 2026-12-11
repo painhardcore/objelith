@@ -177,11 +177,37 @@ impl Keys {
 
     pub fn create(&self, req: &Request) -> Result<(Sse, DataKey), S3Error> {
         let key = Key::<Aes256Gcm>::generate();
+        Ok((self.wrap(&key, req)?, DataKey(Aes256Gcm::new(&key))))
+    }
+
+    fn wrap(&self, key: &[u8], req: &Request) -> Result<Sse, S3Error> {
         let nonce = Nonce::generate();
         let mut wrapped = key.to_vec();
         self.kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
         wrapped.splice(0..0, nonce);
-        Ok((Sse { mode: req.mode(), wrapped }, DataKey(Aes256Gcm::new(&key))))
+        Ok(Sse { mode: req.mode(), wrapped })
+    }
+
+    /// The SSE-S3 or SSE-KMS data key of `sse`, wrapped as `to` asks instead.
+    pub fn rewrap(&self, sse: &Sse, to: &Request) -> Result<Sse, S3Error> {
+        if sse.mode == Mode::Customer {
+            return Err(S3Error::invalid_request("SSE-C keys are the client's to change"));
+        }
+        self.wrap(&self.unwrap(sse, &Request::from_mode(&sse.mode).expect("not SSE-C"))?, to)
+    }
+
+    fn unwrap(&self, sse: &Sse, req: &Request) -> Result<Vec<u8>, S3Error> {
+        if sse.wrapped.len() != 12 + 32 + TAG {
+            return Err(S3Error::internal("stored data key has the wrong length"));
+        }
+        let (nonce, sealed) = sse.wrapped.split_at(12);
+        let mut key = sealed.to_vec();
+        let nonce = Nonce::try_from(nonce).expect("12 bytes");
+        match self.kek(req)?.decrypt_in_place(&nonce, b"", &mut key) {
+            Ok(()) => Ok(key),
+            Err(_) if matches!(req, Request::Customer { .. }) => Err(S3Error::invalid_argument("The provided encryption key does not match the object's key")),
+            Err(_) => Err(S3Error::internal("cannot unwrap a data key: was OBJELITH_KMS_SECRET changed?")),
+        }
     }
 
     pub fn open(&self, sse: Option<&Sse>, req: Option<&Request>) -> Result<Option<DataKey>, S3Error> {
@@ -193,18 +219,8 @@ impl Keys {
             (Some(Mode::S3), None) => &Request::S3,
             (Some(Mode::Kms(id)), None) => &Request::Kms(id.clone()),
         };
-        let sse = sse.expect("matched above");
-        if sse.wrapped.len() != 12 + 32 + TAG {
-            return Err(S3Error::internal("stored data key has the wrong length"));
-        }
-        let (nonce, sealed) = sse.wrapped.split_at(12);
-        let mut key = sealed.to_vec();
-        let nonce = Nonce::try_from(nonce).expect("12 bytes");
-        match self.kek(req)?.decrypt_in_place(&nonce, b"", &mut key) {
-            Ok(()) => Ok(Some(DataKey(Aes256Gcm::new_from_slice(&key).expect("32 bytes")))),
-            Err(_) if matches!(req, Request::Customer { .. }) => Err(S3Error::invalid_argument("The provided encryption key does not match the object's key")),
-            Err(_) => Err(S3Error::internal("cannot unwrap a data key: was OBJELITH_KMS_SECRET changed?")),
-        }
+        let key = self.unwrap(sse.expect("matched above"), req)?;
+        Ok(Some(DataKey(Aes256Gcm::new_from_slice(&key).expect("32 bytes"))))
     }
 }
 

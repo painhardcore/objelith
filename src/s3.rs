@@ -2557,7 +2557,7 @@ pub(crate) async fn list_small(st: &State, bucket: &str, prefix: &str, delimiter
     db(st, move |s| s.list(&b, &p, d.as_deref(), &m, 1000)).await
 }
 
-fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
+pub(crate) fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
     // ponytail: a node that has not yet applied the change turning site replication on does not
     // queue its writes for it; resync the site to cover such a write.
     (bm.queues_events() || settings::var(store::SITE).is_some()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })

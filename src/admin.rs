@@ -185,6 +185,27 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             let n = st.store.unpark_events(c.target, c.number, *action == "retry").await?;
             json(json!({"jobs": n}))
         }
+        (Method::GET, ["jobs"]) => json(json!(st.store.jobs()?)),
+        (Method::POST, ["jobs"]) => {
+            let new: crate::batch::New = serde_json::from_str(&body(&mut payload).await?).map_err(|e| bad(&format!("Expected a batch job: {e}")))?;
+            let job = new.job(st, crate::s3::unix_ms())?;
+            st.store.change_job(&job.id.clone(), crate::batch::Change::Create(Box::new(job.clone()))).await?;
+            json(json!(job))
+        }
+        (Method::GET, ["jobs", id]) => json(json!(st.store.job(id)?.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchJob", format!("There is no batch job {id}")))?)),
+        (Method::POST, ["jobs", id, action @ ("pause" | "resume" | "cancel")]) => {
+            let to = match *action {
+                "pause" => crate::batch::JobState::Paused,
+                "resume" => crate::batch::JobState::Running,
+                _ => crate::batch::JobState::Cancelled,
+            };
+            st.store.change_job(id, crate::batch::Change::State { to, at: crate::s3::unix_ms() }).await?;
+            Ok(Response::new(full("")))
+        }
+        (Method::DELETE, ["jobs", id]) => {
+            st.store.change_job(id, crate::batch::Change::Delete).await?;
+            Ok(Response::new(full("")))
+        }
         (Method::POST, ["buckets", bucket, "inventory", id, "run"]) => {
             let config = st.store.bucket(bucket)?.inventory.into_iter().find(|c| c.id == *id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", format!("Bucket {bucket} has no inventory configuration {id}")))?;
             json(json!({"manifest": crate::inventory::deliver(st, bucket, &config).await?, "bucket": config.destination}))
@@ -966,6 +987,14 @@ const USAGE: &str = "usage: objelith admin <command>
                                               the whole body)
   quota <bucket> <bytes|none>
   inventory-run <bucket> <id>                 deliver a bucket's inventory report now
+  expire <bucket> [name=value...]             start a batch job deleting what the filter picks:
+                                              prefix=, versions=current|noncurrent|all,
+                                              older-than-days=, newer-than-days=, before=<date>,
+                                              after=<date>, tag.<key>=, min-size=, max-size=,
+                                              delete-markers, dry-run
+  rotate <bucket> to=sse-s3|kms:<key> [...]   start a batch job wrapping data keys with that key
+  jobs | job <id>                             list batch jobs, or show one
+  job-pause | job-resume | job-cancel | job-rm <id>
   duplicates                                  estimate the bytes stored more than once: object
                                               versions with the same ETag and size, and the
                                               largest such groups (reads every version twice)
@@ -1124,6 +1153,25 @@ pub async fn run(args: &[String]) -> Res<()> {
             (Method::PUT, path, Some(json!({"rate": rate})))
         }
         ["duplicates"] => (Method::GET, "duplicates".to_owned(), None),
+        ["jobs"] => (Method::GET, "jobs".to_owned(), None),
+        ["job", id] => (Method::GET, format!("jobs/{id}"), None),
+        [cmd @ ("job-pause" | "job-resume" | "job-cancel"), id] => (Method::POST, format!("jobs/{id}/{}", &cmd[4..]), None),
+        ["job-rm", id] => (Method::DELETE, format!("jobs/{id}"), None),
+        [cmd @ ("expire" | "rotate"), bucket, rest @ ..] => {
+            let mut job = json!({"action": cmd, "bucket": bucket});
+            for arg in rest {
+                let (name, value) = arg.split_once('=').unwrap_or((arg, "true"));
+                let value = match name.strip_prefix("tag.") {
+                    Some(tag) => {
+                        job["tags"][tag] = json!(value);
+                        continue;
+                    }
+                    None => serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| json!(value)),
+                };
+                job[name.replace('-', "_")] = value;
+            }
+            (Method::POST, "jobs".to_owned(), Some(job))
+        }
         ["inventory-run", bucket, id] => (Method::POST, format!("buckets/{bucket}/inventory/{id}/run"), None),
         ["quota", bucket, q] => {
             let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };

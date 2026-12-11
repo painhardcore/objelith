@@ -15,6 +15,7 @@ mod diag;
 mod dupes;
 mod erasure;
 mod iceberg;
+mod batch;
 mod import;
 mod inventory;
 mod lifecycle;
@@ -195,6 +196,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(metrics::sample());
     tokio::spawn(notify::queue_reads(state.store.clone()));
     tokio::spawn(inventory::run(state.clone()));
+    tokio::spawn(batch::run(state.clone()));
     tokio::spawn(state.store.clone().drain_loop());
     // The stored settings, before the writers below read theirs.
     state.connections();
