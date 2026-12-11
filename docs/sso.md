@@ -11,6 +11,10 @@ It does so in two places:
 
 ## Settings
 
+Set them as environment variables, or on the console's Configuration page (or with
+`objelith admin set <NAME> <value>`), where they apply at once on every node. A setting the
+environment gives can't be changed there.
+
 | Variable | Meaning |
 |---|---|
 | `OBJELITH_OIDC_ISSUER` | The provider's issuer URL, exactly as its tokens' `iss` names it. Setting it turns SSO on. objelith reads `<issuer>/.well-known/openid-configuration` when SSO is first used. |

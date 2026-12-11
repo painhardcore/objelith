@@ -13,7 +13,7 @@
 //! root secret revokes them all. Only policy names are carried, so policy changes apply at once.
 
 use std::{
-    sync::OnceLock,
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -52,6 +52,7 @@ const CALLBACK: &str = "/_console/oidc/callback";
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[derive(PartialEq)]
 struct Config {
     issuer: String,
     client_id: String,
@@ -84,13 +85,12 @@ struct Provider {
 
 /// The key that session tokens and secrets are derived with.
 static KEY: OnceLock<[u8; 32]> = OnceLock::new();
-static PROVIDER: OnceLock<Option<Provider>> = OnceLock::new();
+static PROVIDER: RwLock<Option<Arc<Provider>>> = RwLock::new(None);
 
-/// Reads the `OBJELITH_OIDC_*` settings; call once at startup.
-pub fn init(root_secret: &str) -> Result<(), String> {
-    KEY.set(mac(root_secret.as_bytes(), &[b"objelith sts v1"])).map_err(|_| "oidc::init called twice")?;
-    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-    let provider = match var("OBJELITH_OIDC_ISSUER") {
+/// The `OBJELITH_OIDC_*` settings, as `var` gives them; None while single sign-on is off.
+fn config(var: impl Fn(&str) -> Option<String>) -> Result<Option<Config>, String> {
+    let var = |n: &str| var(n).filter(|v| !v.is_empty());
+    Ok(match var("OBJELITH_OIDC_ISSUER") {
         None => None,
         Some(issuer) => {
             let client_id = var("OBJELITH_OIDC_CLIENT_ID").ok_or("OBJELITH_OIDC_ISSUER needs OBJELITH_OIDC_CLIENT_ID, the audience its ID tokens name")?;
@@ -99,28 +99,55 @@ pub fn init(root_secret: &str) -> Result<(), String> {
                 return Err("OBJELITH_OIDC_ISSUER must be an https:// URL".into());
             }
             let list = |v: Option<String>| v.map(|v| v.split(',').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect()).unwrap_or_default();
-            Some(Provider {
-                cfg: Config {
-                    issuer,
-                    client_id,
-                    client_secret: var("OBJELITH_OIDC_CLIENT_SECRET"),
-                    claim: var("OBJELITH_OIDC_CLAIM").unwrap_or_else(|| "policy".into()),
-                    policies: list(var("OBJELITH_OIDC_POLICY")),
-                    scopes: var("OBJELITH_OIDC_SCOPES").unwrap_or_else(|| "openid profile email".into()),
-                    redirect: var("OBJELITH_OIDC_REDIRECT_URI"),
-                },
-                cache: Default::default(),
+            Some(Config {
+                issuer,
+                client_id,
+                client_secret: var("OBJELITH_OIDC_CLIENT_SECRET"),
+                claim: var("OBJELITH_OIDC_CLAIM").unwrap_or_else(|| "policy".into()),
+                policies: list(var("OBJELITH_OIDC_POLICY")),
+                scopes: var("OBJELITH_OIDC_SCOPES").unwrap_or_else(|| "openid profile email".into()),
+                redirect: var("OBJELITH_OIDC_REDIRECT_URI"),
             })
         }
-    };
-    if let Some(p) = &provider {
-        info!("single sign-on with ID tokens from {} for client {}", p.cfg.issuer, p.cfg.client_id);
-    }
-    PROVIDER.set(provider).map_err(|_| "oidc::init called twice".into())
+    })
 }
 
-fn provider() -> Option<&'static Provider> {
-    PROVIDER.get().and_then(Option::as_ref)
+/// Why these settings would not make a provider, if they would not.
+pub fn check(vars: &crate::settings::Vars) -> Result<(), String> {
+    config(|n| vars.get(n).cloned()).map(drop)
+}
+
+/// Reads the `OBJELITH_OIDC_*` settings; call once at startup.
+pub fn init(root_secret: &str) -> Result<(), String> {
+    KEY.set(mac(root_secret.as_bytes(), &[b"objelith sts v1"])).map_err(|_| "oidc::init called twice")?;
+    config(crate::settings::var)?;
+    reload();
+    Ok(())
+}
+
+/// Makes the provider the current settings name the one sign-ins use. One with the same
+/// settings is kept, with the keys it fetched from the issuer.
+pub fn reload() {
+    let cfg = match config(crate::settings::var) {
+        Ok(cfg) => cfg,
+        // Settings are checked before they are stored, so only a bad environment gets here, and
+        // startup refuses that.
+        Err(e) => return warn!("single sign-on settings: {e}"),
+    };
+    let mut current = PROVIDER.write().expect("provider lock poisoned");
+    if current.as_ref().map(|p| &p.cfg) == cfg.as_ref() {
+        return;
+    }
+    match &cfg {
+        Some(c) => info!("single sign-on with ID tokens from {} for client {}", c.issuer, c.client_id),
+        None if current.is_some() => info!("single sign-on is off"),
+        None => {}
+    }
+    *current = cfg.map(|cfg| Arc::new(Provider { cfg, cache: Default::default() }));
+}
+
+fn provider() -> Option<Arc<Provider>> {
+    PROVIDER.read().expect("provider lock poisoned").clone()
 }
 
 fn mac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {

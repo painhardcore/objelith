@@ -5,7 +5,7 @@
 # it is offered to lifecycle rules, and all three are still there after a restart. A change keeps
 # the fields it leaves out, such as secrets; a remote's buckets can be listed. Ones the
 # environment sets can't be changed. An export holds every setting added, secrets included,
-# and an import replaces them all or, refused, none.
+# and an import replaces them all or, refused, none. Single sign-on turns on and off at run time.
 #   scripts/connections-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -128,3 +128,13 @@ echo '{"OBJELITH_TIER_X": "arn:objelith:s3::NOPE:b"}' > "$WORK/broken.json"
 refused "must be arn" config-import "$WORK/broken.json"
 [ "$(admin config-export | jq -S -c .)" = "$(jq -S -c . "$WORK/settings.json")" ] || fail "a refused import changed the settings"
 echo "ok: an export holds the secrets, an import replaces the settings, a bad one changes nothing"
+
+# Single sign-on turned on and off at run time: STS answers "off" only while no issuer is set.
+sts() { curl -s -X POST -H 'Content-Type: application/x-www-form-urlencoded' --data 'Action=AssumeRoleWithWebIdentity&Version=2011-06-15&WebIdentityToken=x' "$EP/"; }
+sts | grep -q "Single sign-on is off" || fail "STS with SSO off: $(sts)"
+refused "OBJELITH_OIDC_CLIENT_ID" set OBJELITH_OIDC_ISSUER http://127.0.0.1:1
+admin set OBJELITH_OIDC_CLIENT_ID objelith > /dev/null && admin set OBJELITH_OIDC_ISSUER http://127.0.0.1:1 > /dev/null || fail "turn SSO on"
+sts | grep -q "Single sign-on is off" && fail "SSO is still off after setting an issuer"
+admin unset OBJELITH_OIDC_ISSUER > /dev/null || fail "turn SSO off"
+sts | grep -q "Single sign-on is off" || fail "SSO is still on after removing the issuer: $(sts)"
+echo "ok: single sign-on turns on and off at run time"

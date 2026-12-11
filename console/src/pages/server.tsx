@@ -605,7 +605,7 @@ export default function Server() {
     <Page>
       <PageHeader
         title="Configuration"
-        lead="Settings come from OBJELITH_* environment variables and take effect on restart; secrets are hidden. Event targets, remote servers and tiers can also be added here, and apply at once."
+        lead="Settings come from OBJELITH_* environment variables, read at startup, and from changes made here, most of which apply at once on every node. Secrets are hidden. Export saves the changes made here, secrets included; Import puts a saved set back."
         actions={<ExportImport />}
       />
       {adding && <AddConnection {...adding} remotes={c.remotes.map((r) => r.id)} settings={c.settings} onClose={() => setAdding(null)} />}

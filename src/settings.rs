@@ -72,6 +72,13 @@ pub const GENERAL: &[General] = &[
     General { name: "OBJELITH_ACCESS_LOG_SECS", about: "How often access logs are written to their target buckets, in seconds", default: "300", live: false, number: true },
     General { name: "OBJELITH_AUDIT_BUCKET", about: "A bucket that keeps a copy of every audit record", default: "", live: false, number: false },
     General { name: "OBJELITH_AUDIT_BUCKET_SECS", about: "How often audit records are written to the audit bucket, in seconds", default: "60", live: false, number: true },
+    General { name: "OBJELITH_OIDC_ISSUER", about: "Single sign-on: the OpenID Connect issuer's URL; empty turns sign-on off", default: "", live: true, number: false },
+    General { name: "OBJELITH_OIDC_CLIENT_ID", about: "Single sign-on: this server's client id at the issuer", default: "", live: true, number: false },
+    General { name: "OBJELITH_OIDC_CLIENT_SECRET", about: "Single sign-on: the client secret, for issuers that require one", default: "", live: true, number: false },
+    General { name: "OBJELITH_OIDC_CLAIM", about: "Single sign-on: the ID token claim that names the user's policies", default: "policy", live: true, number: false },
+    General { name: "OBJELITH_OIDC_POLICY", about: "Single sign-on: policies, comma-separated, for tokens whose claim names none of this server's", default: "", live: true, number: false },
+    General { name: "OBJELITH_OIDC_SCOPES", about: "Single sign-on: the scopes the console asks for", default: "openid profile email", live: true, number: false },
+    General { name: "OBJELITH_OIDC_REDIRECT_URI", about: "Single sign-on: the console's callback URL as the browser sees it, behind a reverse proxy", default: "", live: true, number: false },
 ];
 
 /// Whether a setting configures a remote, tier or event target, or is a general one.
@@ -119,12 +126,14 @@ impl Connections {
                 return Err(format!("{}: {v:?} is not a positive number", g.name));
             }
         }
+        crate::oidc::check(&vars)?;
         Ok(Connections { vars, targets, remotes })
     }
 
     /// Makes these the settings `var` reads.
     pub fn apply(&self) {
         *CURRENT.write().expect("settings lock poisoned") = self.vars.clone();
+        crate::oidc::reload();
     }
 }
 
