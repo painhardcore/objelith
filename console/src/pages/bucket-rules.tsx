@@ -12,10 +12,13 @@ import { Switch } from '@/components/ui/switch'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Loading, NativeSelect, RawEditor, Section } from '@/components/kit'
 import { Status } from '@/components/status'
-import type { BucketSub } from '@/lib/api'
+import { bucketPath, type BucketSub } from '@/lib/api'
 import {
   EVENT_TYPES,
+  INVENTORY_FIELDS,
   configKey,
+  inventories,
+  inventoryXml,
   events,
   eventsXml,
   lifecycle,
@@ -27,6 +30,7 @@ import {
   useServerConfig,
   versioning,
   type EventRule,
+  type InventoryRule,
   type LifecycleRule,
   type ReplicationRule,
 } from '@/lib/bucket'
@@ -560,8 +564,162 @@ function Replication({ bucket }: { bucket: string }) {
   )
 }
 
+const blankInventory = (destination = ''): InventoryRule => ({ id: newId(), enabled: true, destination, prefix: '', filter: '', allVersions: false, fields: ['Size', 'LastModifiedDate', 'ETag', 'StorageClass', 'EncryptionStatus'], weekly: false })
+
+function Inventory({ bucket }: { bucket: string }) {
+  const { client } = useSession()
+  const confirm = useConfirm()
+  const q = useBucketConfig(bucket, 'inventory')
+  const rules = inventories(q.data)
+  const buckets = useQuery({ queryKey: ['buckets'], queryFn: () => client.buckets() }).data ?? []
+  const [edit, setEdit] = useState<{ rule: InventoryRule; was?: string } | null>(null)
+  const r = edit?.rule
+  const set = (p: Partial<InventoryRule>) => edit && setEdit({ ...edit, rule: { ...edit.rule, ...p } })
+  const path = bucketPath(bucket)
+  const invalidate = [configKey(bucket, 'inventory')]
+  const save = useAction(async ({ rule, was }: { rule: InventoryRule; was?: string }) => {
+    await client.request('PUT', path, { query: { inventory: '', id: rule.id }, body: inventoryXml(rule) })
+    if (was && was !== rule.id) await client.request('DELETE', path, { query: { inventory: '', id: was } })
+  }, { done: ({ rule }) => `Saved inventory report ${rule.id}.`, invalidate })
+  const drop = useAction((id: string) => client.request('DELETE', path, { query: { inventory: '', id } }), { done: (id) => `Deleted inventory report ${id}.`, invalidate })
+  const run = useAction((x: InventoryRule) => client.admin<{ manifest: string; bucket: string }>('POST', `buckets/${encodeURIComponent(bucket)}/inventory/${encodeURIComponent(x.id)}/run`), {
+    done: (x) => `Delivered report ${x.id} to ${x.destination}.`,
+    invalidate: [['usage']],
+  })
+  return (
+    <Section
+      title="Inventory reports"
+      description="A list of the bucket's objects, or of all their versions, written daily or weekly to a bucket of yours as gzipped CSV files with a manifest, as S3 Inventory writes them."
+      status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'report') : 'None'}</Status>}
+      actions={
+        <Button onClick={() => setEdit({ rule: blankInventory(buckets.find((b) => b.name !== bucket)?.name) })}>
+          <PlusIcon data-icon="inline-start" />
+          Add report
+        </Button>
+      }
+    >
+      <Loading query={q}>
+        {() =>
+          rules.length ? (
+            <RuleTable
+              rules={rules}
+              busy={drop.isPending}
+              onEdit={(rule) => setEdit({ rule, was: rule.id })}
+              onDrop={async (rule) => (await confirm({ title: `Delete inventory report ${rule.id}?`, detail: 'Reports already delivered stay.', action: 'Delete' })) && drop.mutate(rule.id)}
+              columns={[
+                ['Report', (x) => <span className="font-mono text-xs">{x.id}</span>],
+                ['Lists', (x) => `${x.allVersions ? 'Every version' : 'Current objects'}${x.filter ? ` under ${x.filter}` : ''}, ${x.weekly ? 'weekly' : 'daily'}`],
+                ['Goes to', (x) => <span className="font-mono text-xs">{x.destination}/{x.prefix ? `${x.prefix.replace(/\/$/, '')}/` : ''}{bucket}/{x.id}/</span>],
+                ['State', (x) => <Status level={x.enabled ? 'ok' : 'warn'}>{x.enabled ? 'On' : 'Paused'}</Status>],
+                [
+                  'Deliver',
+                  (x) => (
+                    <Button variant="outline" size="sm" disabled={run.isPending} onClick={() => run.mutate(x)}>
+                      Deliver now
+                    </Button>
+                  ),
+                ],
+              ]}
+            />
+          ) : (
+            <Empty className="border border-dashed">
+              <EmptyHeader>
+                <EmptyTitle>No inventory reports</EmptyTitle>
+                <EmptyDescription>Add one to get a regular list of what the bucket holds, for audits, analytics or checking replication.</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          )
+        }
+      </Loading>
+      {r && (
+        <RuleDialog
+          title={edit?.was ? `Edit report ${edit.was}` : 'New inventory report'}
+          description="The first report comes within a minute; later ones daily or weekly."
+          open
+          onOpenChange={(o) => !o && setEdit(null)}
+          busy={save.isPending}
+          valid={!!r.id && !!r.destination}
+          onSubmit={() => save.mutate({ rule: r, was: edit?.was }, { onSuccess: () => setEdit(null) })}
+        >
+          <div className="flex flex-col gap-4">
+            <div className="flex gap-3">
+              <Field>
+                <FieldLabel htmlFor="inv-id">Name</FieldLabel>
+                <Input id="inv-id" required value={r.id} onChange={(e) => set({ id: e.target.value })} />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="inv-filter">Objects under</FieldLabel>
+                <Input id="inv-filter" placeholder="Every object" value={r.filter} onChange={(e) => set({ filter: e.target.value })} />
+              </Field>
+            </div>
+            <div className="flex gap-3">
+              <Field>
+                <FieldLabel htmlFor="inv-dest">Destination bucket</FieldLabel>
+                <NativeSelect id="inv-dest" required value={r.destination} onChange={(e) => set({ destination: e.target.value })}>
+                  {!r.destination && <option value="">Choose a bucket</option>}
+                  {buckets.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name}
+                    </option>
+                  ))}
+                </NativeSelect>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="inv-prefix">Destination prefix</FieldLabel>
+                <Input id="inv-prefix" placeholder="None" value={r.prefix} onChange={(e) => set({ prefix: e.target.value })} />
+              </Field>
+            </div>
+            <div className="flex gap-3">
+              <Field>
+                <FieldLabel htmlFor="inv-versions">Lists</FieldLabel>
+                <NativeSelect id="inv-versions" value={r.allVersions ? 'all' : 'current'} onChange={(e) => set({ allVersions: e.target.value === 'all' })}>
+                  <option value="current">Current objects</option>
+                  <option value="all">Every version</option>
+                </NativeSelect>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="inv-weekly">How often</FieldLabel>
+                <NativeSelect id="inv-weekly" value={r.weekly ? 'weekly' : 'daily'} onChange={(e) => set({ weekly: e.target.value === 'weekly' })}>
+                  <option value="daily">Daily</option>
+                  <option value="weekly">Weekly</option>
+                </NativeSelect>
+              </Field>
+            </div>
+            <fieldset className="flex flex-col gap-2">
+              <legend className="mb-2 text-sm font-medium">Columns besides bucket and key</legend>
+              <div className="grid grid-cols-2 gap-2">
+                {INVENTORY_FIELDS.map(([f, label]) => (
+                  <Field key={f} orientation="horizontal">
+                    <Checkbox id={`inv-${f}`} checked={r.fields.includes(f)} onCheckedChange={(on) => set({ fields: on ? [...r.fields, f] : r.fields.filter((x) => x !== f) })} />
+                    <FieldLabel htmlFor={`inv-${f}`} className="font-normal">
+                      {label}
+                    </FieldLabel>
+                  </Field>
+                ))}
+              </div>
+            </fieldset>
+            {r.destination === bucket && <FieldDescription className="text-warn">Reports written into the bucket they list show up in the next report.</FieldDescription>}
+            <Field orientation="horizontal">
+              <Switch id="inv-on" checked={r.enabled} onCheckedChange={(v) => set({ enabled: v })} />
+              <FieldLabel htmlFor="inv-on" className="font-normal">
+                Report is on
+              </FieldLabel>
+            </Field>
+          </div>
+        </RuleDialog>
+      )}
+    </Section>
+  )
+}
+
 export default function Rules({ bucket, tab }: { bucket: string; tab: 'lifecycle' | 'events' | 'replication' }) {
-  if (tab === 'lifecycle') return <Lifecycle bucket={bucket} />
+  if (tab === 'lifecycle')
+    return (
+      <>
+        <Lifecycle bucket={bucket} />
+        <Inventory bucket={bucket} />
+      </>
+    )
   if (tab === 'events') return <Events bucket={bucket} />
   return <Replication bucket={bucket} />
 }

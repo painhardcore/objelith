@@ -70,7 +70,7 @@ export type Site = { site: null } | { site: string; host: string | null; users_s
 export type General = { name: string; about: string; default: string; live: boolean; number: boolean; secret: boolean; value: string | null; from: From | 'default' }
 /** Where a setting comes from: the server's environment, or the admin API (this console). */
 export type From = 'environment' | 'admin'
-export type BucketSub = 'versioning' | 'object-lock' | 'encryption' | 'tagging' | 'policy' | 'publicAccessBlock' | 'cors' | 'website' | 'lifecycle' | 'notification' | 'replication' | 'logging'
+export type BucketSub = 'versioning' | 'object-lock' | 'encryption' | 'tagging' | 'policy' | 'publicAccessBlock' | 'cors' | 'website' | 'lifecycle' | 'notification' | 'replication' | 'logging' | 'inventory'
 
 export const saved = (): Credentials | null => JSON.parse(sessionStorage.getItem(KEY) ?? 'null')
 
@@ -78,7 +78,7 @@ export function forget() {
   for (const k of Object.keys(sessionStorage)) if (k.startsWith(PREFIX)) sessionStorage.removeItem(k)
 }
 
-const bucketPath = (bucket: string) => '/' + uriEncode(bucket)
+export const bucketPath = (bucket: string) => '/' + uriEncode(bucket)
 
 function objectPath(bucket: string, key: string) {
   if (key === '.' || key === '..') throw new ApiError(0, 'UnaddressableKey', `A browser cannot address the key "${key}": use an S3 client for it.`)

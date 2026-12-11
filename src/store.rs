@@ -324,6 +324,8 @@ pub struct BucketMeta {
     /// Requests per second each node serves the bucket.
     #[serde(default)]
     pub rate: Option<u32>,
+    #[serde(default)]
+    pub inventory: Vec<crate::inventory::Config>,
 }
 
 /// Keys that versioning, while enabled, leaves out: each keeps a single null version, as under
@@ -441,6 +443,11 @@ pub enum BucketChange {
     Logging(Option<Logging>),
     /// Requests per second each node serves; None for no limit.
     Rate(Option<u32>),
+    /// Adds or replaces the inventory configuration of that id; a replaced one keeps when it last ran.
+    PutInventory(crate::inventory::Config),
+    DeleteInventory(String),
+    /// Records when the inventory configuration `id` last delivered a report.
+    InventoryRan { id: String, at: i64 },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2867,6 +2874,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         quota: None,
         versioning_exclusions: Exclusions::default(),
         rate: None,
+        inventory: Vec::new(),
     })?.as_slice())?;
     Ok(())
 }
@@ -2957,6 +2965,26 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Replication(rules) => meta.replication = rules,
         BucketChange::Quota(q) => meta.quota = q,
         BucketChange::Rate(r) => meta.rate = r,
+        BucketChange::PutInventory(mut c) => match meta.inventory.iter().position(|o| o.id == c.id) {
+            Some(i) => {
+                c.last_run = meta.inventory[i].last_run;
+                meta.inventory[i] = c;
+            }
+            None if meta.inventory.len() >= 1000 => return Err(S3Error::new(hyper::StatusCode::BAD_REQUEST, "TooManyConfigurations", "A bucket can have at most 1,000 inventory configurations")),
+            None => meta.inventory.push(c),
+        },
+        BucketChange::DeleteInventory(id) => {
+            let before = meta.inventory.len();
+            meta.inventory.retain(|c| c.id != id);
+            if meta.inventory.len() == before {
+                return Err(S3Error::new(hyper::StatusCode::NOT_FOUND, "NoSuchConfiguration", "The specified configuration does not exist."));
+            }
+        }
+        BucketChange::InventoryRan { id, at } => {
+            if let Some(c) = meta.inventory.iter_mut().find(|c| c.id == id) {
+                c.last_run = Some(at);
+            }
+        }
         BucketChange::Website(w) => {
             let mut t = tx.open_table(WEBSITES)?;
             match w {

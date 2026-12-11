@@ -326,3 +326,44 @@ export const EVENT_TYPES = [
   ['s3:ObjectAccessed:Get', 'Download'],
   ['s3:ObjectAccessed:Head', 'Metadata read'],
 ] as const
+
+export type InventoryRule = { id: string; enabled: boolean; destination: string; prefix: string; filter: string; allVersions: boolean; fields: string[]; weekly: boolean }
+
+/** The optional report fields the server fills in, with what each holds. */
+export const INVENTORY_FIELDS = [
+  ['Size', 'Size'],
+  ['LastModifiedDate', 'Last modified'],
+  ['ETag', 'ETag'],
+  ['StorageClass', 'Storage class or tier'],
+  ['IsMultipartUploaded', 'Uploaded in parts'],
+  ['EncryptionStatus', 'Encryption'],
+  ['ChecksumAlgorithm', 'Checksum algorithm'],
+  ['ObjectLockRetainUntilDate', 'Retained until'],
+  ['ObjectLockMode', 'Retention mode'],
+  ['ObjectLockLegalHoldStatus', 'Legal hold'],
+] as const
+
+export function inventories(body: string | null | undefined): InventoryRule[] {
+  const d = doc(body)
+  if (!d) return []
+  return all(d, 'InventoryConfiguration').map((c) => {
+    const dest = child(child(c, 'Destination') ?? c, 'S3BucketDestination')
+    return {
+      id: childText(c, 'Id'),
+      enabled: childText(c, 'IsEnabled') === 'true',
+      destination: childText(dest, 'Bucket').replace(/^arn:aws:s3:::/, ''),
+      prefix: childText(dest, 'Prefix'),
+      filter: childText(child(c, 'Filter'), 'Prefix'),
+      allVersions: childText(c, 'IncludedObjectVersions') === 'All',
+      fields: all(c, 'Field').map((f) => f.textContent ?? ''),
+      weekly: childText(child(c, 'Schedule'), 'Frequency') === 'Weekly',
+    }
+  })
+}
+
+export const inventoryXml = (r: InventoryRule) =>
+  `<InventoryConfiguration><Destination><S3BucketDestination><Bucket>arn:aws:s3:::${escapeXml(r.destination)}</Bucket><Format>CSV</Format>${r.prefix ? `<Prefix>${escapeXml(r.prefix)}</Prefix>` : ''}</S3BucketDestination></Destination>` +
+  `<IsEnabled>${r.enabled}</IsEnabled>${r.filter ? `<Filter><Prefix>${escapeXml(r.filter)}</Prefix></Filter>` : ''}<Id>${escapeXml(r.id)}</Id>` +
+  `<IncludedObjectVersions>${r.allVersions ? 'All' : 'Current'}</IncludedObjectVersions>` +
+  (r.fields.length ? `<OptionalFields>${r.fields.map((f) => `<Field>${f}</Field>`).join('')}</OptionalFields>` : '') +
+  `<Schedule><Frequency>${r.weekly ? 'Weekly' : 'Daily'}</Frequency></Schedule></InventoryConfiguration>`

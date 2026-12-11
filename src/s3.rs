@@ -117,7 +117,7 @@ impl State {
     }
 }
 
-const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+pub(crate) const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 pub(crate) const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
 fn owner_xml(id: &str) -> String {
@@ -980,14 +980,14 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
-        "accelerate", "analytics", "intelligent-tiering", "inventory", "metrics", "requestPayment",
+        "accelerate", "analytics", "intelligent-tiering", "metrics", "requestPayment",
         "versions", "uploads",
     ];
     const UPLOAD_LIST_PARAMS: &[&str] = &["uploads", "prefix", "delimiter", "max-uploads", "key-marker", "upload-id-marker", "encoding-type"];
     // The IAM action and the handler each pick an operation by subresource, in their own order:
     // with two subresources, a request could be authorized as one operation and run as another.
     const SUBRESOURCES: &[&str] = &[
-        "acl", "attributes", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "logging", "notification", "object-lock", "ownershipControls",
+        "acl", "attributes", "cors", "delete", "encryption", "inventory", "legal-hold", "lifecycle", "location", "logging", "notification", "object-lock", "ownershipControls",
         "policy", "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
         "versioning", "versions", "website",
     ];
@@ -1171,6 +1171,27 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
                 Ok(res.body(full(crate::logging::render(config.as_ref())))?)
             }
             Method::PUT if q.has("logging") => put_logging(st, &bucket, payload, who, &users).await,
+            Method::GET if q.has("inventory") => {
+                let configs = db(st, move |s| s.bucket(&bucket)).await?.inventory;
+                match q.get("id") {
+                    None => xml(crate::inventory::render_list(&configs)),
+                    Some(id) => xml(crate::inventory::render(configs.iter().find(|c| c.id == id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", "The specified configuration does not exist."))?)),
+                }
+            }
+            Method::PUT if q.has("inventory") => {
+                let id = q.get("id").filter(|i| !i.is_empty()).ok_or_else(|| S3Error::invalid_argument("An inventory configuration needs an id"))?.to_owned();
+                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let config = crate::inventory::parse(&body, &id)?;
+                let dest = db(st, { let d = config.destination.clone(); move |s| s.bucket(&d) }).await.map_err(|e| if e.code == "NoSuchBucket" { S3Error::invalid_argument("The inventory's destination bucket does not exist") } else { e })?;
+                if users.account(&dest.owner) != users.account(&meta.as_ref().ok_or_else(S3Error::access_denied)?.owner) {
+                    return Err(S3Error::invalid_argument("The inventory's destination bucket must belong to the same account"));
+                }
+                st.store.update_bucket(&bucket, BucketChange::PutInventory(config)).await.and_then(|()| status(StatusCode::OK))
+            }
+            Method::DELETE if q.has("inventory") => {
+                let id = q.get("id").ok_or_else(|| S3Error::invalid_argument("Deleting an inventory configuration needs its id"))?.to_owned();
+                st.store.update_bucket(&bucket, BucketChange::DeleteInventory(id)).await.and_then(|()| status(StatusCode::NO_CONTENT))
+            }
             Method::GET if q.has("publicAccessBlock") => {
                 let b = db(st, move |s| s.bucket(&bucket)).await?.public_block;
                 let b = b.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"))?;
@@ -1478,6 +1499,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("object-lock", "s3:GetBucketObjectLockConfiguration"),
             ("location", "s3:GetBucketLocation"),
             ("logging", "s3:GetBucketLogging"),
+            ("inventory", "s3:GetInventoryConfiguration"),
             ("versions", "s3:ListBucketVersions"),
             ("uploads", "s3:ListBucketMultipartUploads"),
         ])
@@ -1497,6 +1519,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("tagging", "s3:PutBucketTagging"),
             ("object-lock", "s3:PutBucketObjectLockConfiguration"),
             ("logging", "s3:PutBucketLogging"),
+            ("inventory", "s3:PutInventoryConfiguration"),
         ])
         .or(q.0.is_empty().then_some("s3:CreateBucket"))?,
         (&Method::DELETE, false) => pick(&[
@@ -1509,6 +1532,7 @@ fn action(method: &Method, object: bool, q: &Query) -> Option<&'static str> {
             ("encryption", "s3:PutEncryptionConfiguration"),
             ("lifecycle", "s3:PutLifecycleConfiguration"),
             ("tagging", "s3:PutBucketTagging"),
+            ("inventory", "s3:PutInventoryConfiguration"),
         ])
         .or(q.0.is_empty().then_some("s3:DeleteBucket"))?,
         (&Method::GET | &Method::HEAD, true) => pick(&[

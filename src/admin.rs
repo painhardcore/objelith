@@ -185,6 +185,10 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             let n = st.store.unpark_events(c.target, c.number, *action == "retry").await?;
             json(json!({"jobs": n}))
         }
+        (Method::POST, ["buckets", bucket, "inventory", id, "run"]) => {
+            let config = st.store.bucket(bucket)?.inventory.into_iter().find(|c| c.id == *id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", format!("Bucket {bucket} has no inventory configuration {id}")))?;
+            json(json!({"manifest": crate::inventory::deliver(st, bucket, &config).await?, "bucket": config.destination}))
+        }
         (Method::PUT, ["buckets", bucket, "rate"]) => {
             let rate = rate(&body(&mut payload).await?)?;
             st.store.update_bucket(bucket, BucketChange::Rate(rate)).await?;
@@ -961,6 +965,7 @@ const USAGE: &str = "usage: objelith admin <command>
                                               each shard is and whether it is intact (reads
                                               the whole body)
   quota <bucket> <bytes|none>
+  inventory-run <bucket> <id>                 deliver a bucket's inventory report now
   duplicates                                  estimate the bytes stored more than once: object
                                               versions with the same ETag and size, and the
                                               largest such groups (reads every version twice)
@@ -1119,6 +1124,7 @@ pub async fn run(args: &[String]) -> Res<()> {
             (Method::PUT, path, Some(json!({"rate": rate})))
         }
         ["duplicates"] => (Method::GET, "duplicates".to_owned(), None),
+        ["inventory-run", bucket, id] => (Method::POST, format!("buckets/{bucket}/inventory/{id}/run"), None),
         ["quota", bucket, q] => {
             let quota = if *q == "none" { None } else { Some(q.parse::<u64>().map_err(|_| format!("quota must be bytes or none, not {q}"))?) };
             (Method::PUT, format!("buckets/{bucket}/quota"), Some(json!({"quota": quota})))
