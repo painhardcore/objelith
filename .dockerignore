@@ -3,3 +3,5 @@ target
 .*
 scripts
 docker/.env
+console/node_modules
+console/dist

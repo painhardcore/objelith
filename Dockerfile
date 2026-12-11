@@ -5,12 +5,20 @@
 #     -e OBJELITH_SECRET_KEY=change-me-long-secret -v objelith-data:/data objelith
 # Every setting is an OBJELITH_* environment variable.
 
+FROM oven/bun:1 AS console
+WORKDIR /console
+COPY console/package.json console/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY console ./
+RUN bun run build
+
 FROM rust:1-slim-bookworm AS build
 # aws-lc-sys, under rustls, builds with cmake.
 RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
+COPY --from=console /console/dist console/dist
 COPY docker/third-party-licenses.sh ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
@@ -23,6 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=build /objelith /usr/local/bin/objelith
 COPY LICENSE NOTICE /usr/share/doc/objelith/
 COPY --from=build /THIRD-PARTY-LICENSES /usr/share/doc/objelith/
+COPY --from=console /console/dist/licenses.md /usr/share/doc/objelith/CONSOLE-THIRD-PARTY-LICENSES.md
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV OBJELITH_LISTEN=0.0.0.0:9000 \
     OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001

@@ -259,7 +259,7 @@ async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: S
             if console {
                 // A browser opening the console's address, unsigned, gets the page rather than S3's answer.
                 let entry = req.method() == hyper::Method::GET && req.uri() == "/" && !req.headers().contains_key(hyper::header::AUTHORIZATION);
-                if let Some(res) = console::serve(if entry { "/_console" } else { req.uri().path() }) {
+                if let Some(res) = console::serve(if entry { "/_console" } else { req.uri().path() }, req.headers()) {
                     return Ok(res);
                 }
             } else if req.uri().path().starts_with("/_node/") {

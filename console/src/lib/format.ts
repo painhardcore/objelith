@@ -1,0 +1,26 @@
+const nf = new Intl.NumberFormat()
+export const count = (n: number) => nf.format(n)
+export const plural = (n: number, one: string, many = one + 's') => `${count(n)} ${n === 1 ? one : many}`
+
+const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
+
+export function bytes(n: number | null | undefined) {
+  if (n == null || !Number.isFinite(n)) return 'unknown'
+  let i = 0
+  while (n >= 1024 && i < UNITS.length - 1) [n, i] = [n / 1024, i + 1]
+  return `${i === 0 ? n : n.toFixed(n < 10 ? 2 : n < 100 ? 1 : 0)} ${UNITS[i]}`
+}
+
+export const perSecond = (n: number) => (n < 10 ? n.toFixed(1) : count(Math.round(n))) + '/s'
+export const byteRate = (n: number) => bytes(n) + '/s'
+export const seconds = (t: number) => (t < 1 ? `${(t * 1000).toFixed(t < 0.01 ? 1 : 0)} ms` : `${t.toFixed(2)} s`)
+
+const df = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+export const date = (iso: string) => (iso ? df.format(new Date(iso)) : '')
+
+export function duration(secs: number) {
+  const [d, hr, m] = [Math.floor(secs / 86400), Math.floor((secs % 86400) / 3600), Math.floor((secs % 3600) / 60)]
+  return d ? `${d} d ${hr} h` : hr ? `${hr} h ${m} min` : m ? `${m} min` : `${Math.floor(secs)} s`
+}
+
+export const host = (u: string) => u.replace(/^https?:\/\//, '')
