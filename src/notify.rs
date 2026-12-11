@@ -19,6 +19,7 @@
 //!   an optional `OBJELITH_NOTIFY_NATS_TOKEN_<ID>`, or `..._USERNAME_<ID>` and `..._PASSWORD_<ID>`;
 //!   ARN `arn:objelith:sqs::<ID>:nats`. TLS is used when the server requires it, or
 //!   `..._TLS_<ID>=on`.
+//! - MQTT topics, Redis keys, PostgreSQL tables and AMQP exchanges: see [`crate::targets`].
 //!
 //! TLS trusts the system's CA certificates plus `OBJELITH_TLS_CA`.
 //!
@@ -312,6 +313,7 @@ pub enum Target {
     Kafka { brokers: Vec<String>, topic: String, tls: bool, sasl: Option<SaslConfig> },
     /// `connect` is the CONNECT message's JSON, credentials included.
     Nats { address: String, subject: String, connect: String, tls: bool },
+    Broker(crate::targets::Broker),
 }
 
 /// Configured targets, by ARN.
@@ -353,6 +355,9 @@ impl Targets {
                 };
                 let tls = on(format!("OBJELITH_NOTIFY_KAFKA_TLS_{id}"))?;
                 out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka { brokers, topic, tls, sasl });
+            } else if let Some(broker) = crate::targets::Broker::from_vars(&get, name) {
+                let (arn, broker) = broker?;
+                out.insert(arn, Target::Broker(broker));
             } else if let Some(id) = name.strip_prefix("OBJELITH_NOTIFY_NATS_ADDRESS_") {
                 let subject = var(format!("OBJELITH_NOTIFY_NATS_SUBJECT_{id}"))?;
                 if subject.is_empty() || subject.contains(char::is_whitespace) {
@@ -386,6 +391,7 @@ pub fn spawn(store: Store, targets: &Targets) -> Vec<tokio::task::JoinHandle<()>
             Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
             Target::Kafka { brokers, topic, tls, sasl } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, tls, sasl, client: None })),
             Target::Nats { address, subject, connect, tls } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, conn: None })),
+            Target::Broker(b) => tokio::spawn(deliver(store, arn, b.sink())),
         });
     }
     workers

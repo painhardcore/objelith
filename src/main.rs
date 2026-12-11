@@ -36,6 +36,7 @@ mod settings;
 mod site;
 mod sse;
 mod store;
+mod targets;
 mod tier;
 mod tls;
 mod website;

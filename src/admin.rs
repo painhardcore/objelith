@@ -574,6 +574,7 @@ fn config(st: &State) -> Result<Response<Body>, S3Error> {
                 notify::Target::Webhook(h) => json!({"arn": arn, "id": id, "kind": "webhook", "where": h.uri.to_string(), "from": from("webhook", id)}),
                 notify::Target::Kafka { brokers, topic, .. } => json!({"arn": arn, "id": id, "kind": "kafka", "where": format!("{} topic {topic}", brokers.join(",")), "from": from("kafka", id)}),
                 notify::Target::Nats { address, subject, .. } => json!({"arn": arn, "id": id, "kind": "nats", "where": format!("{address} subject {subject}"), "from": from("nats", id)}),
+                notify::Target::Broker(b) => json!({"arn": arn, "id": id, "kind": b.kind(), "where": b.place(), "from": from(b.kind(), id)}),
             }
         })
         .collect();
@@ -655,7 +656,7 @@ async fn put_general(st: &State, name: &str, body: Option<&str>) -> Result<Respo
 /// its `fields` stand for. A change keeps the fields it leaves out, so secrets need not be sent
 /// again, and clears those sent empty. One the environment configures can't be changed here.
 async fn put_connection(st: &State, kind: &str, id: &str, fields: Option<&str>) -> Result<Response<Body>, S3Error> {
-    let names = settings::fields(kind, id).ok_or_else(|| bad("The kinds are remote, tier, webhook, kafka and nats"))?;
+    let names = settings::fields(kind, id).ok_or_else(|| bad("The kinds are remote, tier, webhook, kafka, nats, mqtt, redis, postgres and amqp"))?;
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
         return Err(bad("Ids are 1-64 letters, digits and _"));
     }

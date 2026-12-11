@@ -44,6 +44,53 @@ const KINDS: &[(&str, &[(&str, &str)])] = &[
             ("password", "NOTIFY_NATS_PASSWORD"),
         ],
     ),
+    (
+        "mqtt",
+        &[
+            ("address", "NOTIFY_MQTT_ADDRESS"),
+            ("topic", "NOTIFY_MQTT_TOPIC"),
+            ("qos", "NOTIFY_MQTT_QOS"),
+            ("tls", "NOTIFY_MQTT_TLS"),
+            ("username", "NOTIFY_MQTT_USERNAME"),
+            ("password", "NOTIFY_MQTT_PASSWORD"),
+        ],
+    ),
+    (
+        "redis",
+        &[
+            ("address", "NOTIFY_REDIS_ADDRESS"),
+            ("key", "NOTIFY_REDIS_KEY"),
+            ("format", "NOTIFY_REDIS_FORMAT"),
+            ("tls", "NOTIFY_REDIS_TLS"),
+            ("username", "NOTIFY_REDIS_USERNAME"),
+            ("password", "NOTIFY_REDIS_PASSWORD"),
+        ],
+    ),
+    (
+        "postgres",
+        &[
+            ("address", "NOTIFY_POSTGRES_ADDRESS"),
+            ("database", "NOTIFY_POSTGRES_DATABASE"),
+            ("table", "NOTIFY_POSTGRES_TABLE"),
+            ("format", "NOTIFY_POSTGRES_FORMAT"),
+            ("tls", "NOTIFY_POSTGRES_TLS"),
+            ("username", "NOTIFY_POSTGRES_USERNAME"),
+            ("password", "NOTIFY_POSTGRES_PASSWORD"),
+        ],
+    ),
+    (
+        "amqp",
+        &[
+            ("address", "NOTIFY_AMQP_ADDRESS"),
+            ("vhost", "NOTIFY_AMQP_VHOST"),
+            ("exchange", "NOTIFY_AMQP_EXCHANGE"),
+            ("exchange_type", "NOTIFY_AMQP_EXCHANGE_TYPE"),
+            ("routing_key", "NOTIFY_AMQP_ROUTING_KEY"),
+            ("tls", "NOTIFY_AMQP_TLS"),
+            ("username", "NOTIFY_AMQP_USERNAME"),
+            ("password", "NOTIFY_AMQP_PASSWORD"),
+        ],
+    ),
 ];
 
 /// A connection's fields and the settings they set; None for an unknown kind.

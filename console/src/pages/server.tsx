@@ -27,13 +27,15 @@ const FEATURES: [string, string, (has: (n: string) => boolean) => boolean][] = [
   ['Request limit', 'OBJELITH_MAX_REQUESTS', (h) => h('OBJELITH_MAX_REQUESTS')],
 ]
 
-type Kind = 'webhook' | 'kafka' | 'nats' | 'remote' | 'tier'
+type Kind = 'webhook' | 'kafka' | 'nats' | 'mqtt' | 'redis' | 'postgres' | 'amqp' | 'remote' | 'tier'
 type Spec = { key: string; label: string; hint?: string; secret?: boolean; optional?: boolean; type?: string; options?: string[] }
 
 // The fields the admin API's connections/<kind>/<id> takes; a tier's remote and bucket become its ARN.
-const KINDS: Record<Kind, { label: string; id: string; fields: Spec[] }> = {
+// `noun` names the kind mid-sentence; product names keep their case.
+const KINDS: Record<Kind, { label: string; noun?: string; id: string; fields: Spec[] }> = {
   webhook: {
     label: 'Webhook',
+    noun: 'webhook',
     id: 'Target ID',
     fields: [
       { key: 'endpoint', label: 'URL', type: 'url', hint: 'Each event record is POSTed here as JSON.' },
@@ -64,8 +66,60 @@ const KINDS: Record<Kind, { label: string; id: string; fields: Spec[] }> = {
       { key: 'password', label: 'Password', secret: true, optional: true },
     ],
   },
+  mqtt: {
+    label: 'MQTT',
+    id: 'Target ID',
+    fields: [
+      { key: 'address', label: 'Broker', hint: 'host:port' },
+      { key: 'topic', label: 'Topic' },
+      { key: 'qos', label: 'Delivery', options: ['1', '0'], hint: 'QoS 1: the broker acknowledges each record. QoS 0: at most once.' },
+      { key: 'tls', label: 'TLS', options: ['off', 'on'] },
+      { key: 'username', label: 'User', optional: true },
+      { key: 'password', label: 'Password', secret: true, optional: true },
+    ],
+  },
+  redis: {
+    label: 'Redis',
+    id: 'Target ID',
+    fields: [
+      { key: 'address', label: 'Address', hint: 'host:port' },
+      { key: 'key', label: 'Key' },
+      { key: 'format', label: 'Keeps', options: ['access', 'namespace'], hint: 'access: every record, in a list. namespace: a hash of each object’s latest record.' },
+      { key: 'tls', label: 'TLS', options: ['off', 'on'] },
+      { key: 'username', label: 'User', optional: true },
+      { key: 'password', label: 'Password', secret: true, optional: true },
+    ],
+  },
+  postgres: {
+    label: 'PostgreSQL',
+    id: 'Target ID',
+    fields: [
+      { key: 'address', label: 'Address', hint: 'host:port' },
+      { key: 'database', label: 'Database', optional: true, hint: 'The user’s name if empty.' },
+      { key: 'table', label: 'Table', hint: 'Created if missing.' },
+      { key: 'format', label: 'Keeps', options: ['access', 'namespace'], hint: 'access: a row per record. namespace: a row per object, its latest record.' },
+      { key: 'tls', label: 'TLS', options: ['off', 'on'] },
+      { key: 'username', label: 'User' },
+      { key: 'password', label: 'Password', secret: true, optional: true },
+    ],
+  },
+  amqp: {
+    label: 'AMQP',
+    id: 'Target ID',
+    fields: [
+      { key: 'address', label: 'Broker', hint: 'host:port' },
+      { key: 'vhost', label: 'Virtual host', optional: true, hint: '/ if empty.' },
+      { key: 'exchange', label: 'Exchange', optional: true, hint: 'Empty for the default exchange, which routes to the queue named by the routing key; that queue is created if missing.' },
+      { key: 'exchange_type', label: 'Exchange type', optional: true, hint: 'Given, the exchange is created if missing.' },
+      { key: 'routing_key', label: 'Routing key' },
+      { key: 'tls', label: 'TLS', options: ['off', 'on'] },
+      { key: 'username', label: 'User', optional: true, hint: 'guest if empty.' },
+      { key: 'password', label: 'Password', secret: true, optional: true },
+    ],
+  },
   remote: {
     label: 'Remote server',
+    noun: 'remote server',
     id: 'Remote ID',
     fields: [
       { key: 'endpoint', label: 'Endpoint', type: 'url', hint: 'Any S3 server, such as https://s3.example.com.' },
@@ -75,6 +129,7 @@ const KINDS: Record<Kind, { label: string; id: string; fields: Spec[] }> = {
   },
   tier: {
     label: 'Tier',
+    noun: 'tier',
     id: 'Storage class',
     fields: [
       { key: 'remote', label: 'Remote server' },
@@ -84,7 +139,7 @@ const KINDS: Record<Kind, { label: string; id: string; fields: Spec[] }> = {
 }
 
 // The setting a field stands for, as the server names it; tiers are added and removed whole.
-const PREFIX: Record<Exclude<Kind, 'tier'>, string> = { remote: 'REMOTE', webhook: 'NOTIFY_WEBHOOK', kafka: 'NOTIFY_KAFKA', nats: 'NOTIFY_NATS' }
+const PREFIX: Record<Exclude<Kind, 'tier'>, string> = { remote: 'REMOTE', webhook: 'NOTIFY_WEBHOOK', kafka: 'NOTIFY_KAFKA', nats: 'NOTIFY_NATS', mqtt: 'NOTIFY_MQTT', redis: 'NOTIFY_REDIS', postgres: 'NOTIFY_POSTGRES', amqp: 'NOTIFY_AMQP' }
 
 // Adds a connection, or with `editing` changes one, starting from its settings but its secrets,
 // which the server keeps unless new ones are typed.
@@ -107,7 +162,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
       const body = kind === 'tier' ? { arn: `arn:objelith:s3::${fields.remote}:${fields.bucket}` } : fields
       return client.admin('PUT', `connections/${kind}/${id}`, body)
     },
-    { done: () => `${editing ? 'Saved' : 'Added'} ${spec.label.toLowerCase()} ${id}.`, invalidate: [['server-config']] },
+    { done: () => `${editing ? 'Saved' : 'Added'} ${(spec.noun ?? spec.label)} ${id}.`, invalidate: [['server-config']] },
   )
   const idBad = id !== '' && !/^[A-Za-z0-9_]{1,64}$/.test(id)
   return (
@@ -121,7 +176,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
           }}
         >
           <DialogHeader>
-            <DialogTitle>{editing ? `Change ${spec.label.toLowerCase()} ${editing}` : `Add ${kinds.length > 1 ? 'event target' : spec.label.toLowerCase()}`}</DialogTitle>
+            <DialogTitle>{editing ? `Change ${(spec.noun ?? spec.label)} ${editing}` : `Add ${kinds.length > 1 ? 'event target' : (spec.noun ?? spec.label)}`}</DialogTitle>
             <DialogDescription>Every node uses it at once, and keeps it across restarts.</DialogDescription>
           </DialogHeader>
           <FieldGroup>
@@ -186,7 +241,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
           </FieldGroup>
           <DialogFooter>
             <Button type="submit" disabled={add.isPending || idBad || (kind === 'tier' && !remotes.length)}>
-              {editing ? 'Save' : `Add ${spec.label.toLowerCase()}`}
+              {editing ? 'Save' : `Add ${(spec.noun ?? spec.label)}`}
             </Button>
           </DialogFooter>
         </form>
@@ -199,7 +254,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
 function RemoveCell({ kind, id, from, onEdit }: { kind: Kind; id: string; from: From; onEdit?: () => void }) {
   const { client } = useSession()
   const confirm = useConfirm()
-  const label = KINDS[kind].label.toLowerCase()
+  const label = KINDS[kind].noun ?? KINDS[kind].label
   const remove = useAction(() => client.admin('DELETE', `connections/${kind}/${id}`), { done: () => `Removed ${label} ${id}.`, invalidate: [['server-config']] })
   return (
     <TableCell className="w-0 text-right">
@@ -628,7 +683,7 @@ export default function Server() {
       </div>
       <GeneralSettings general={c.general} />
       <EncryptionStatus />
-      <Section title="Event targets" description="Where bucket event rules can send records: webhooks, Kafka topics and NATS subjects." actions={addButton(['webhook', 'kafka', 'nats'], 'Add target')}>
+      <Section title="Event targets" description="Where bucket event rules can send records: webhooks, Kafka topics, NATS subjects, MQTT topics, Redis keys, PostgreSQL tables and AMQP exchanges." actions={addButton(['webhook', 'kafka', 'nats', 'mqtt', 'redis', 'postgres', 'amqp'], 'Add target')}>
         {c.targets.length ? (
           <Table>
             <TableHeader>

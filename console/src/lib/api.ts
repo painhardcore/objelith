@@ -59,7 +59,7 @@ export type Config = {
   version: string
   started: string
   settings: { name: string; value: string; from: From }[]
-  targets: { arn: string; id: string; kind: 'webhook' | 'kafka' | 'nats'; where: string; from: From }[]
+  targets: { arn: string; id: string; kind: 'webhook' | 'kafka' | 'nats' | 'mqtt' | 'redis' | 'postgres' | 'amqp'; where: string; from: From }[]
   remotes: { id: string; arn: string; host: string; from: From }[]
   tiers: { class: string; remote: string; bucket: string; from: From }[]
   general: General[]
