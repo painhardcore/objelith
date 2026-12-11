@@ -45,6 +45,21 @@ export function useEncryption() {
   return useQuery({ queryKey: ['encryption'], queryFn: () => client.admin<EncryptionUse>('GET', 'encryption'), enabled: root })
 }
 
+export type TlsStatus = {
+  source: 'acme' | 'files' | 'none'
+  domains?: string[]
+  directory?: string
+  certificate: { names: string[]; issuer: string; not_before: number; not_after: number } | null
+  renews?: number | null
+  checked?: number | null
+  error?: string | null
+}
+
+export function useTls() {
+  const { client, root } = useSession()
+  return useQuery({ queryKey: ['tls'], queryFn: () => client.admin<TlsStatus>('GET', 'tls'), enabled: root })
+}
+
 /** Vault's Transit keys; only asked for when Vault is the KMS. */
 export function useVaultKeys(on: boolean) {
   const { client, root } = useSession()

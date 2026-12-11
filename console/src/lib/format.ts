@@ -16,7 +16,7 @@ export const byteRate = (n: number) => bytes(n) + '/s'
 export const seconds = (t: number) => (t < 1 ? `${(t * 1000).toFixed(t < 0.01 ? 1 : 0)} ms` : `${t.toFixed(2)} s`)
 
 const df = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-export const date = (iso: string) => (iso ? df.format(new Date(iso)) : '')
+export const date = (iso: string | number) => (iso ? df.format(new Date(iso)) : '')
 
 export function duration(secs: number) {
   const [d, hr, m] = [Math.floor(secs / 86400), Math.floor((secs % 86400) / 3600), Math.floor((secs % 3600) / 60)]

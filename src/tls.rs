@@ -1,5 +1,5 @@
 //! TLS: serving HTTPS from a PEM certificate chain and key, picked up again when the files
-//! change, and connecting to https:// servers (webhooks, import sources).
+//! change, or from an ACME CA, and connecting to https:// servers (webhooks, import sources).
 
 use std::{
     fs,
@@ -25,28 +25,33 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 /// How often a handshake may look at the certificate files for changes.
 const RELOAD_CHECK: Duration = Duration::from_secs(10);
 
-pub fn acceptor() -> Result<Option<TlsAcceptor>, String> {
-    let (cert, key) = match (std::env::var_os("OBJELITH_TLS_CERT"), std::env::var_os("OBJELITH_TLS_KEY")) {
-        (Some(c), Some(k)) => (PathBuf::from(c), PathBuf::from(k)),
+pub fn acceptor(acme: bool) -> Result<Option<TlsAcceptor>, String> {
+    let resolver: Arc<dyn ResolvesServerCert> = match (std::env::var_os("OBJELITH_TLS_CERT"), std::env::var_os("OBJELITH_TLS_KEY")) {
+        _ if acme => Arc::new(crate::acme::Resolver),
+        (Some(c), Some(k)) => {
+            let files = Files { cert: PathBuf::from(c), key: PathBuf::from(k) };
+            let (stamp, key) = files.load()?;
+            Arc::new(Reloading { files, current: Mutex::new(Current { checked: Instant::now(), stamp, key }) })
+        }
         (None, None) => return Ok(None),
         _ => return Err("OBJELITH_TLS_CERT and OBJELITH_TLS_KEY must be set together".into()),
     };
-    let files = Files { cert, key };
-    let loaded = files.load()?;
-    let resolver = Reloading { files, current: Mutex::new(Current { checked: Instant::now(), stamp: loaded.0, key: loaded.1 }) };
     let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
+        .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if acme {
+        config.alpn_protocols.push(crate::acme::ALPN.to_vec());
+    }
     Ok(Some(TlsAcceptor::from(Arc::new(config))))
 }
 
 #[derive(Debug)]
-struct Files {
-    cert: PathBuf,
-    key: PathBuf,
+pub struct Files {
+    pub cert: PathBuf,
+    pub key: PathBuf,
 }
 
 /// When the files were last modified.
@@ -57,7 +62,7 @@ impl Files {
         Ok((fs::metadata(&self.cert)?.modified()?, fs::metadata(&self.key)?.modified()?))
     }
 
-    fn load(&self) -> Result<(Stamp, Arc<CertifiedKey>), String> {
+    pub fn load(&self) -> Result<(Stamp, Arc<CertifiedKey>), String> {
         let stamp = self.stamp().map_err(|e| format!("TLS certificate or key: {e}"))?;
         let chain = CertificateDer::pem_file_iter(&self.cert).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", self.cert.display()))?;
         if chain.is_empty() {

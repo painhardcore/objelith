@@ -12,14 +12,14 @@ import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { Status } from '@/components/status'
 import type { Config, From, General } from '@/lib/api'
-import { useEncryption, useRemoteBuckets, useServerConfig, useSite, useVaultKeys } from '@/lib/bucket'
+import { useEncryption, useRemoteBuckets, useServerConfig, useSite, useTls, useVaultKeys } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date, plural } from '@/lib/format'
 import { useSession } from '@/lib/session'
 
 const FEATURES: [string, string, (has: (n: string) => boolean) => boolean][] = [
-  ['HTTPS', 'OBJELITH_TLS_CERT', (h) => h('OBJELITH_TLS_CERT')],
-  ['Encryption at rest', 'OBJELITH_KMS_SECRET', (h) => h('OBJELITH_KMS_SECRET')],
+  ['HTTPS', 'OBJELITH_TLS_CERT or OBJELITH_TLS_ACME_DOMAINS', (h) => h('OBJELITH_TLS_CERT') || h('OBJELITH_TLS_ACME_DOMAINS')],
+  ['Encryption at rest', 'OBJELITH_KMS_VAULT_ENDPOINT or OBJELITH_KMS_SECRET', (h) => h('OBJELITH_KMS_VAULT_ENDPOINT') || h('OBJELITH_KMS_SECRET')],
   ['Single sign-on', 'OBJELITH_OIDC_ISSUER', (h) => h('OBJELITH_OIDC_ISSUER')],
   ['Audit log', 'OBJELITH_AUDIT_WEBHOOK_ENDPOINT', (h) => h('OBJELITH_AUDIT_WEBHOOK_ENDPOINT')],
   ['Static websites', 'OBJELITH_WEBSITE_DOMAIN', (h) => h('OBJELITH_WEBSITE_DOMAIN')],
@@ -581,6 +581,49 @@ function VaultKeys() {
   )
 }
 
+function TlsCertificate() {
+  const { client } = useSession()
+  const q = useTls()
+  const r = q.data
+  const renew = useAction(() => client.admin('POST', 'tls/renew'), { done: () => 'Got a new certificate.', invalidate: [['tls']] })
+  const status = !r ? undefined : r.source === 'none' ? <Status level="off">Off</Status> : r.error ? <Status level="fault">Renewal failing</Status> : r.certificate ? <Status level="ok">Serving</Status> : <Status level="warn">Ordering</Status>
+  const cert = r?.certificate
+  return (
+    <Section
+      title="TLS certificate"
+      description={
+        r?.source === 'acme'
+          ? `Ordered from ${r.directory} for the domains in OBJELITH_TLS_ACME_DOMAINS, proved on this port with the TLS-ALPN-01 challenge, and renewed when a third of its lifetime is left. Each server keeps its own.`
+          : r?.source === 'files'
+            ? 'Read from OBJELITH_TLS_CERT and OBJELITH_TLS_KEY; replaced files are picked up within 10 seconds.'
+            : 'The server speaks plain HTTP. Set OBJELITH_TLS_ACME_DOMAINS to get a certificate from Let’s Encrypt, or OBJELITH_TLS_CERT and OBJELITH_TLS_KEY to use your own, and restart.'
+      }
+      status={status}
+      actions={
+        r?.source === 'acme' && (
+          <Button variant="outline" size="sm" disabled={renew.isPending} onClick={() => renew.mutate()}>
+            <RotateCwIcon data-icon="inline-start" />
+            {renew.isPending ? 'Renewing…' : 'Renew now'}
+          </Button>
+        )
+      }
+    >
+      {q.error && <Problem error={q.error} retry={() => q.refetch()} />}
+      {r?.error && <p className="text-sm text-destructive">Last attempt failed: {r.error}</p>}
+      {cert && (
+        <Facts
+          items={[
+            ['Names', cert.names.join(', ')],
+            ['Issuer', cert.issuer],
+            ['Valid', `${date(cert.not_before)} to ${date(cert.not_after)}`],
+            ...(r?.renews ? [['Renews', date(r.renews)] as [string, string]] : []),
+          ]}
+        />
+      )}
+    </Section>
+  )
+}
+
 function EncryptionStatus() {
   const q = useEncryption()
   const r = q.data
@@ -757,6 +800,7 @@ export default function Server() {
         </Section>
       </div>
       <GeneralSettings general={c.general} />
+      <TlsCertificate />
       <EncryptionStatus />
       <Section title="Event targets" description="Where bucket event rules can send records: webhooks, Kafka topics, NATS subjects, MQTT topics, Redis keys, PostgreSQL tables and AMQP exchanges." actions={addButton(['webhook', 'kafka', 'nats', 'mqtt', 'redis', 'postgres', 'amqp'], 'Add target')}>
         {c.targets.length ? (

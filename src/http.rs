@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Method, Request, StatusCode, Uri, header};
+use hyper::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 
@@ -12,6 +12,7 @@ use crate::tls;
 
 pub struct Reply {
     pub status: StatusCode,
+    pub headers: HeaderMap,
     pub body: Bytes,
 }
 
@@ -40,7 +41,10 @@ pub async fn request(method: Method, url: &str, headers: &[(&str, &str)], body: 
         let stream = tls::connect(authority.host().trim_matches(['[', ']']), authority.port_u16().unwrap_or(if tls { 443 } else { 80 }), tls).await.map_err(|e| e.to_string())?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move { drop(conn.await) });
-        let mut req = Request::builder().method(method).uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(header::HOST, authority.as_str()).header(header::ACCEPT, "application/json");
+        let mut req = Request::builder().method(method).uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(header::HOST, authority.as_str()).header(header::USER_AGENT, concat!("objelith/", env!("CARGO_PKG_VERSION")));
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            req = req.header(header::ACCEPT, "application/json");
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
@@ -52,7 +56,7 @@ pub async fn request(method: Method, url: &str, headers: &[(&str, &str)], body: 
         let res = sender.send_request(req).await.map_err(|e| e.to_string())?;
         let (parts, body) = res.into_parts();
         let body = Limited::new(body, 1 << 20).collect().await.map_err(|e| e.to_string())?.to_bytes();
-        Ok(Reply { status: parts.status, body })
+        Ok(Reply { status: parts.status, headers: parts.headers, body })
     };
     tokio::time::timeout(Duration::from_secs(10), go).await.unwrap_or_else(|_| Err("no answer within 10 s".to_owned())).map_err(|e| format!("{url}: {e}"))
 }

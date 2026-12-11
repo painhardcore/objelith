@@ -125,6 +125,11 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             vault(st)?.rotate(name).await?;
             Ok(Response::new(full("")))
         }
+        (Method::GET, ["tls"]) => json(crate::acme::status()),
+        (Method::POST, ["tls", "renew"]) => {
+            crate::acme::renew(true).await.map_err(|e| S3Error::new(if crate::acme::status()["source"] == "acme" { StatusCode::BAD_GATEWAY } else { StatusCode::NOT_IMPLEMENTED }, "TlsRenewal", e))?;
+            json(crate::acme::status())
+        }
         (Method::GET, ["site"]) => json(site::status(st)?),
         (Method::POST, ["profile", seconds]) => {
             let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
@@ -1007,6 +1012,9 @@ const USAGE: &str = "usage: objelith admin <command>
   config-import <file>                        replace those settings with a config-export's
   encryption                                  which KMS is set, a test of it, and the data
                                               under each encryption and key
+  tls                                         this server's TLS certificate: where it comes
+                                              from, its names, issuer and dates
+  tls-renew                                   order a new certificate from the ACME CA now
   kms-keys                                    the Vault Transit keys, with their versions
   kms-key-add <name>                          create a Vault Transit key, for SSE-KMS
   kms-key-rotate <name>                       give a key a new version that wraps from now
@@ -1063,13 +1071,16 @@ const USAGE: &str = "usage: objelith admin <command>
                                               password=]
   connection-rm <kind> <id>                   remove one added with connection-add
 The server is OBJELITH_ENDPOINT (default 127.0.0.1 at the port of OBJELITH_LISTEN, 9000 without
-it, over https with OBJELITH_TLS_CERT set); requests are signed with
+it, over https with OBJELITH_TLS_CERT set, or the first of OBJELITH_TLS_ACME_DOMAINS over https);
+requests are signed with
 OBJELITH_ACCESS_KEY and OBJELITH_SECRET_KEY, the root user's keys.";
 
 fn local_endpoint() -> String {
     let port = std::env::var("OBJELITH_LISTEN").ok().and_then(|l| l.parse::<std::net::SocketAddr>().ok()).map_or(9000, |a| a.port());
-    let scheme = if std::env::var_os("OBJELITH_TLS_CERT").is_some() { "https" } else { "http" };
-    format!("{scheme}://127.0.0.1:{port}")
+    // An ACME certificate names the domains only.
+    let acme = std::env::var("OBJELITH_TLS_ACME_DOMAINS").ok().and_then(|d| d.split(',').next().map(|d| d.trim().to_owned())).filter(|d| !d.is_empty());
+    let scheme = if acme.is_some() || std::env::var_os("OBJELITH_TLS_CERT").is_some() { "https" } else { "http" };
+    format!("{scheme}://{}:{port}", acme.as_deref().unwrap_or("127.0.0.1"))
 }
 
 pub async fn run(args: &[String]) -> Res<()> {
@@ -1165,6 +1176,8 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["policy-rm", name] => (Method::DELETE, format!("policies/{name}"), None),
         ["usage"] => (Method::GET, "usage".to_owned(), None),
         ["encryption"] => (Method::GET, "encryption".to_owned(), None),
+        ["tls"] => (Method::GET, "tls".to_owned(), None),
+        ["tls-renew"] => (Method::POST, "tls/renew".to_owned(), None),
         ["kms-keys"] => (Method::GET, "kms/keys".to_owned(), None),
         ["kms-key-add", name] => (Method::POST, format!("kms/keys/{name}"), None),
         ["kms-key-rotate", name] => (Method::POST, format!("kms/keys/{name}/rotate"), None),

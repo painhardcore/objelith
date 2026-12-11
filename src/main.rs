@@ -1,6 +1,7 @@
 #[macro_use]
 mod log;
 mod access;
+mod acme;
 mod admin;
 mod audit;
 mod auth;
@@ -209,7 +210,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     writers.push(logging::start(state.clone())?);
     catch_stop(writers);
     s3::limit_from_env()?;
-    let tls = tls::acceptor()?;
+    let acme = acme::init((0..disks.len()).find_map(|d| disks.local(d)))?;
+    let tls = tls::acceptor(acme)?;
+    tokio::spawn(acme::run());
     policy::SECURE_TRANSPORT.store(tls.is_some(), std::sync::atomic::Ordering::Relaxed);
     let listener = TcpListener::bind(listen).await?;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -245,6 +248,8 @@ async fn accept(listener: TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, s
             match tls {
                 None => serve(stream, peer, state, node, console).await,
                 Some(tls) => match tokio::time::timeout(std::time::Duration::from_secs(10), tls.accept(stream)).await {
+                    // An ACME server checking a challenge certificate is done once it has seen it.
+                    Ok(Ok(stream)) if stream.get_ref().1.alpn_protocol() == Some(acme::ALPN) => {}
                     Ok(Ok(stream)) => serve(stream, peer, state, node, console).await,
                     Ok(Err(e)) => warn!("TLS handshake with {peer}: {e}"),
                     Err(_) => warn!("TLS handshake with {peer}: no progress for 10 s"),

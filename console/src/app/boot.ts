@@ -4,7 +4,7 @@ import { isRoot } from '@/lib/session'
 
 export const INSECURE = window.isSecureContext
   ? null
-  : `On plain HTTP from another host, browsers withhold the signing the console needs. Open it over HTTPS (set OBJELITH_TLS_CERT and OBJELITH_TLS_KEY), or through a tunnel: ssh -L 9001:localhost:9001 ${location.hostname}, then http://localhost:9001/_console/.`
+  : `On plain HTTP from another host, browsers withhold the signing the console needs. Open it over HTTPS (set OBJELITH_TLS_ACME_DOMAINS, or OBJELITH_TLS_CERT and OBJELITH_TLS_KEY), or through a tunnel: ssh -L 9001:localhost:9001 ${location.hostname}, then http://localhost:9001/_console/.`
 
 export type Signed = { client: Client; root: boolean }
 export type Outcome = { signed: Signed | null; message: string | null }
