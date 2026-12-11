@@ -27,6 +27,8 @@ export function useRemoteBuckets(remote: string) {
 
 export type EncryptionUse = {
   configured: boolean
+  kms: 'vault' | 'secret' | 'none'
+  endpoint: string | null
   test: string | null
   buckets: { bucket: string; encryption: 'SSE-S3' | 'SSE-KMS'; key: string | null }[]
   versions: { encryption: 'none' | 'SSE-S3' | 'SSE-C' | 'SSE-KMS'; key: string | null; versions: number; bytes: number }[]
@@ -43,10 +45,17 @@ export function useEncryption() {
   return useQuery({ queryKey: ['encryption'], queryFn: () => client.admin<EncryptionUse>('GET', 'encryption'), enabled: root })
 }
 
-/** The SSE-KMS key ids in use, by bucket defaults or stored versions. */
+/** Vault's Transit keys; only asked for when Vault is the KMS. */
+export function useVaultKeys(on: boolean) {
+  const { client, root } = useSession()
+  return useQuery({ queryKey: ['kms-keys'], queryFn: () => client.admin<{ keys: { name: string; version: number }[] }>('GET', 'kms/keys'), enabled: root && on })
+}
+
+/** The SSE-KMS key ids in use, by bucket defaults or stored versions, and Vault's keys. */
 export function useKmsKeys() {
   const q = useEncryption()
-  return [...new Set([...(q.data?.buckets ?? []), ...(q.data?.versions ?? [])].flatMap((x) => (x.key ? [x.key] : [])))].sort()
+  const vault = useVaultKeys(q.data?.kms === 'vault').data?.keys.map((k) => k.name) ?? []
+  return [...new Set([...vault, ...[...(q.data?.buckets ?? []), ...(q.data?.versions ?? [])].flatMap((x) => (x.key ? [x.key] : []))])].sort()
 }
 
 export function useUsage(bucket: string) {

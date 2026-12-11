@@ -12,7 +12,7 @@ import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { Status } from '@/components/status'
 import type { Config, From, General } from '@/lib/api'
-import { useEncryption, useRemoteBuckets, useServerConfig, useSite } from '@/lib/bucket'
+import { useEncryption, useRemoteBuckets, useServerConfig, useSite, useVaultKeys } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date, plural } from '@/lib/format'
 import { useSession } from '@/lib/session'
@@ -512,6 +512,75 @@ function SiteReplication({ remotes }: { remotes: Config['remotes'] }) {
   )
 }
 
+const ABOUT_KMS = {
+  vault: 'HashiCorp Vault’s Transit engine wraps each object’s data key with SSE-S3’s key or the SSE-KMS key named, so those keys never leave Vault. SSE-C keys stay with the clients.',
+  secret: 'SSE-S3 and every SSE-KMS key id derive their keys from OBJELITH_KMS_SECRET, so a key needs no creating: name it on a bucket or upload. Each object gets its own data key, wrapped by its key. SSE-C keys stay with the clients.',
+  none: 'SSE-C keys stay with the clients. SSE-S3 and SSE-KMS need a KMS.',
+}
+
+function VaultKeys() {
+  const { client } = useSession()
+  const q = useVaultKeys(true)
+  const [name, setName] = useState('')
+  const create = useAction((n: string) => client.admin('POST', `kms/keys/${encodeURIComponent(n)}`), { done: (n) => `Created key ${n}.`, invalidate: [['kms-keys']] })
+  const rotate = useAction((n: string) => client.admin('POST', `kms/keys/${encodeURIComponent(n)}/rotate`), { done: (n) => `Key ${n} now wraps with a new version.`, invalidate: [['kms-keys']] })
+  return (
+    <div className="flex flex-col gap-3">
+      {q.error && <Problem error={q.error} retry={() => q.refetch()} />}
+      <div className="rounded-lg border">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Key</TableHead>
+              <TableHead className="text-right">Version</TableHead>
+              <TableHead className="w-32">
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {q.data?.keys.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={3} className="text-muted-foreground">
+                  No keys yet.
+                </TableCell>
+              </TableRow>
+            )}
+            {q.data?.keys.map((k) => (
+              <TableRow key={k.name}>
+                <TableCell className="font-mono text-xs">{k.name}</TableCell>
+                <TableCell className="text-right tabular-nums">{k.version}</TableCell>
+                <TableCell className="text-right">
+                  <Button variant="ghost" size="sm" disabled={rotate.isPending} onClick={() => rotate.mutate(k.name)}>
+                    Rotate
+                  </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault()
+          create.mutate(name, { onSuccess: () => setName('') })
+        }}
+      >
+        <Field className="w-auto">
+          <FieldLabel htmlFor="kms-new">New key</FieldLabel>
+          <Input id="kms-new" required pattern="[A-Za-z0-9._\-]+" spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} className="w-56 font-mono" />
+        </Field>
+        <Button type="submit" variant="outline" disabled={create.isPending}>
+          <PlusIcon data-icon="inline-start" />
+          Create key
+        </Button>
+        <FieldDescription className="basis-full">Rotating gives a key a new version for new objects; older versions still unwrap. A rotation batch job re-wraps existing objects with the new version.</FieldDescription>
+      </form>
+    </div>
+  )
+}
+
 function EncryptionStatus() {
   const q = useEncryption()
   const r = q.data
@@ -519,7 +588,7 @@ function EncryptionStatus() {
   return (
     <Section
       title="Encryption"
-      description="SSE-S3 and every SSE-KMS key id derive their keys from OBJELITH_KMS_SECRET, so a key needs no creating: name it on a bucket or upload. Each object gets its own data key, wrapped by its key. SSE-C keys stay with the clients."
+      description={ABOUT_KMS[r?.kms ?? 'secret']}
       status={status}
       actions={
         <Button variant="outline" size="sm" disabled={q.isFetching} onClick={() => q.refetch()}>
@@ -530,7 +599,13 @@ function EncryptionStatus() {
     >
       {q.error && <Problem error={q.error} retry={() => q.refetch()} />}
       {!r && !q.error && <Skeleton className="h-24" />}
-      {r && !r.configured && <p className="text-sm text-muted-foreground">Set OBJELITH_KMS_SECRET, 32 random bytes in base64, and restart to encrypt with SSE-S3 and SSE-KMS. Keep a copy: objects encrypted with it can't be read without it.</p>}
+      {r && !r.configured && (
+        <p className="text-sm text-muted-foreground">
+          Set OBJELITH_KMS_VAULT_ENDPOINT and a token or AppRole to keep keys in HashiCorp Vault, or OBJELITH_KMS_SECRET, 32 random bytes in base64, and restart to encrypt with SSE-S3 and SSE-KMS. Keep a copy of the secret: objects encrypted with it can't be read without it.
+        </p>
+      )}
+      {r?.kms === 'vault' && <Facts items={[['KMS', `HashiCorp Vault at ${r.endpoint}`]]} />}
+      {r?.kms === 'vault' && <VaultKeys />}
       {r?.configured && r.test !== 'ok' && <p className="text-sm text-destructive">Wrapping and unwrapping a data key failed: {r.test}</p>}
       {r && (
         <div className="grid gap-4 md:grid-cols-2">

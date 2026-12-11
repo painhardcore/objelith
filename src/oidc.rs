@@ -18,11 +18,8 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use bytes::Bytes;
 use hmac::{Hmac, KeyInit, Mac};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri, header};
-use hyper_util::rt::TokioIo;
+use hyper::{HeaderMap, Method, Response, StatusCode, Uri, header};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -30,7 +27,6 @@ use sha2::{Digest, Sha256};
 use crate::{
     auth::{self, Credentials, User},
     s3::{Body, S3Error, empty, esc, full, iso8601, unix_ms},
-    tls,
 };
 
 /// Session users' ids start with this, so that none is taken for a configured user.
@@ -264,36 +260,14 @@ fn idp_error(msg: impl Into<String>) -> S3Error {
 
 /// A GET, or a POST of `form`, to the issuer: its JSON answer.
 async fn fetch(url: &str, form: Option<String>) -> Result<Value, String> {
-    let go = async {
-        let uri: Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
-        let tls = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => return Err(format!("{url}: not an http(s) URL")),
-        };
-        let authority = uri.authority().ok_or_else(|| format!("{url}: no host"))?.clone();
-        let stream = tls::connect(authority.host(), authority.port_u16().unwrap_or(if tls { 443 } else { 80 }), tls).await.map_err(|e| format!("{url}: {e}"))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| format!("{url}: {e}"))?;
-        tokio::spawn(async move { drop(conn.await) });
-        let req = Request::builder()
-            .method(if form.is_some() { Method::POST } else { Method::GET })
-            .uri(uri.path_and_query().map_or("/", |p| p.as_str()))
-            .header(header::HOST, authority.as_str())
-            .header(header::ACCEPT, "application/json");
-        let req = match form {
-            Some(f) => req.header(header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(Full::new(Bytes::from(f))),
-            None => req.body(Full::new(Bytes::new())),
-        }
-        .map_err(|e| e.to_string())?;
-        let res = sender.send_request(req).await.map_err(|e| format!("{url}: {e}"))?;
-        let status = res.status();
-        let body = Limited::new(res.into_body(), 1 << 20).collect().await.map_err(|e| format!("{url}: {e}"))?.to_bytes();
-        if !status.is_success() {
-            return Err(format!("{url} answered {status}: {}", String::from_utf8_lossy(&body[..body.len().min(300)])));
-        }
-        serde_json::from_slice(&body).map_err(|e| format!("{url}: not JSON: {e}"))
+    let r = match form {
+        Some(f) => crate::http::request(Method::POST, url, &[], Some(("application/x-www-form-urlencoded", f.into_bytes()))).await?,
+        None => crate::http::request(Method::GET, url, &[], None).await?,
     };
-    tokio::time::timeout(Duration::from_secs(10), go).await.map_err(|_| format!("{url}: no answer within 10 s"))?
+    if !r.status.is_success() {
+        return Err(format!("{url} answered {}: {}", r.status, r.text()));
+    }
+    r.json().map_err(|e| format!("{url}: {e}"))
 }
 
 impl Provider {

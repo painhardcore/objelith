@@ -113,6 +113,18 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         }
         (Method::GET, ["usage"]) => usage(st),
         (Method::GET, ["encryption"]) => encryption(st).await,
+        (Method::GET, ["kms", "keys"]) => {
+            let keys = vault(st)?.list().await?;
+            json(json!({"keys": keys.into_iter().map(|(name, version)| json!({"name": name, "version": version})).collect::<Vec<_>>()}))
+        }
+        (Method::POST, ["kms", "keys", name]) => {
+            vault(st)?.create(name).await?;
+            Ok(Response::new(full("")))
+        }
+        (Method::POST, ["kms", "keys", name, "rotate"]) => {
+            vault(st)?.rotate(name).await?;
+            Ok(Response::new(full("")))
+        }
         (Method::GET, ["site"]) => json(site::status(st)?),
         (Method::POST, ["profile", seconds]) => {
             let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
@@ -188,7 +200,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["jobs"]) => json(json!(st.store.jobs()?)),
         (Method::POST, ["jobs"]) => {
             let new: crate::batch::New = serde_json::from_str(&body(&mut payload).await?).map_err(|e| bad(&format!("Expected a batch job: {e}")))?;
-            let job = new.job(st, crate::s3::unix_ms())?;
+            let job = new.job(st, crate::s3::unix_ms()).await?;
             st.store.change_job(&job.id.clone(), crate::batch::Change::Create(Box::new(job.clone()))).await?;
             json(json!(job))
         }
@@ -252,13 +264,25 @@ async fn encryption(st: &State) -> Result<Response<Body>, S3Error> {
         crate::sse::Mode::Customer => json!({"encryption": "SSE-C", "key": null}),
     };
     let configured = st.keys.configured();
-    let test = configured.then(|| st.keys.self_test("objelith-self-test").err().map(|e| e.message));
+    let test = match configured {
+        true => Some(st.keys.self_test().await.err().map(|e| e.message)),
+        false => None,
+    };
     json(json!({
         "configured": configured,
+        "kms": st.keys.vault().map_or(if configured { "secret" } else { "none" }, |_| "vault"),
+        "endpoint": st.keys.vault().map(|v| v.endpoint()),
         "test": test.map(|t| t.unwrap_or_else(|| "ok".to_owned())),
         "buckets": defaults.iter().map(|(b, m)| { let mut v = mode(m); v["bucket"] = json!(b); v }).collect::<Vec<_>>(),
         "versions": versions.iter().map(|((e, k), (n, bytes))| json!({"encryption": e, "key": k, "versions": n, "bytes": bytes})).collect::<Vec<_>>(),
     }))
+}
+
+fn vault(st: &State) -> Result<&crate::kms::Vault, S3Error> {
+    st.keys.vault().ok_or_else(|| {
+        let why = if st.keys.configured() { "Keys derived from OBJELITH_KMS_SECRET need no creating: any key id works" } else { "No KMS is configured" };
+        S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", format!("{why}. Set OBJELITH_KMS_VAULT_ENDPOINT to keep keys in HashiCorp Vault."))
+    })
 }
 
 /// One version of an object, the newest for `latest`, as stored: its metadata record and, for a
@@ -981,8 +1005,13 @@ const USAGE: &str = "usage: objelith admin <command>
   config-export                               the settings added through the admin API,
                                               secrets included, as JSON
   config-import <file>                        replace those settings with a config-export's
-  encryption                                  whether a server secret is set, a test of it,
-                                              and the data under each encryption and key
+  encryption                                  which KMS is set, a test of it, and the data
+                                              under each encryption and key
+  kms-keys                                    the Vault Transit keys, with their versions
+  kms-key-add <name>                          create a Vault Transit key, for SSE-KMS
+  kms-key-rotate <name>                       give a key a new version that wraps from now
+                                              on; 'rotate <bucket> to=kms:<name>' re-wraps
+                                              existing objects with it
   inspect <bucket> <key> [version]            how a version is stored: its record, and where
                                               each shard is and whether it is intact (reads
                                               the whole body)
@@ -1136,6 +1165,9 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["policy-rm", name] => (Method::DELETE, format!("policies/{name}"), None),
         ["usage"] => (Method::GET, "usage".to_owned(), None),
         ["encryption"] => (Method::GET, "encryption".to_owned(), None),
+        ["kms-keys"] => (Method::GET, "kms/keys".to_owned(), None),
+        ["kms-key-add", name] => (Method::POST, format!("kms/keys/{name}"), None),
+        ["kms-key-rotate", name] => (Method::POST, format!("kms/keys/{name}/rotate"), None),
         ["site"] => (Method::GET, "site".to_owned(), None),
         ["site-set", remote] => (Method::PUT, "site".to_owned(), Some(json!({"remote": remote}))),
         ["site-off"] => (Method::DELETE, "site".to_owned(), None),

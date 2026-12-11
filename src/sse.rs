@@ -4,8 +4,8 @@
 //! CHUNK-sized pieces, so a ranged read decrypts only the chunks it covers. The nonce of a chunk
 //! is the low 64 bits of its blob id and the chunk index; blob ids are random and never reused,
 //! and inline bodies (blob 0) are the only body under their key. The data key is stored wrapped
-//! by a key-encryption key: the client's own key for SSE-C, or a key derived from the server
-//! secret (`OBJELITH_KMS_SECRET`) for SSE-S3 and each SSE-KMS key id.
+//! by a key-encryption key: the client's own key for SSE-C; for SSE-S3 and each SSE-KMS key id,
+//! a Vault Transit key, or a key derived from the server secret (`OBJELITH_KMS_SECRET`).
 
 use std::io;
 
@@ -125,78 +125,123 @@ pub fn customer(h: &HeaderMap, prefix: &str) -> Result<Option<Request>, S3Error>
 }
 
 /// The server secret that SSE-S3 and SSE-KMS keys are derived from.
-pub struct Keys(Option<[u8; 32]>);
+/// Data keys are wrapped by HashiCorp Vault if `OBJELITH_KMS_VAULT_ENDPOINT` is set (see
+/// [`crate::kms`]), else with keys derived from `OBJELITH_KMS_SECRET`. With both, keys wrapped
+/// either way unwrap, and a rotation batch job moves the others to Vault.
+pub struct Keys {
+    secret: Option<[u8; 32]>,
+    vault: Option<crate::kms::Vault>,
+}
+
+/// Starts a data key Vault wrapped: `transit:<key name>:<Vault's ciphertext>`.
+const TRANSIT: &[u8] = b"transit:";
+
+/// The Vault key that wrapped `wrapped`, and Vault's ciphertext; None if not wrapped by Vault.
+fn transit(wrapped: &[u8]) -> Option<(&str, &[u8])> {
+    let rest = wrapped.strip_prefix(TRANSIT)?;
+    let colon = rest.iter().position(|b| *b == b':')?;
+    Some((std::str::from_utf8(&rest[..colon]).ok()?, &rest[colon + 1..]))
+}
 
 impl Keys {
     pub fn from_env() -> Result<Keys, String> {
-        match std::env::var("OBJELITH_KMS_SECRET") {
-            Err(_) => Ok(Keys(None)),
-            Ok(s) => {
-                let key = B64.decode(s.trim()).ok().and_then(|k| k.try_into().ok()).ok_or("OBJELITH_KMS_SECRET must be 32 bytes in base64")?;
-                Ok(Keys(Some(key)))
-            }
-        }
+        let secret = match std::env::var("OBJELITH_KMS_SECRET") {
+            Err(_) => None,
+            Ok(s) => Some(B64.decode(s.trim()).ok().and_then(|k| k.try_into().ok()).ok_or("OBJELITH_KMS_SECRET must be 32 bytes in base64")?),
+        };
+        Ok(Keys { secret, vault: crate::kms::Vault::from_env()? })
     }
 
     #[cfg(test)]
     pub fn new(secret: Option<[u8; 32]>) -> Keys {
-        Keys(secret)
+        Keys { secret, vault: None }
     }
 
     pub fn configured(&self) -> bool {
-        self.0.is_some()
+        self.secret.is_some() || self.vault.is_some()
     }
 
-    /// Wraps a new data key for SSE-S3 and for SSE-KMS key `id` and unwraps it again, as every
-    /// encrypted write and read does.
-    pub fn self_test(&self, id: &str) -> Result<(), S3Error> {
-        for req in [Request::S3, Request::Kms(id.to_owned())] {
-            let (sse, _) = self.create(&req)?;
-            self.open(Some(&sse), None)?;
+    pub fn vault(&self) -> Option<&crate::kms::Vault> {
+        self.vault.as_ref()
+    }
+
+    /// Wraps a new SSE-S3 data key and unwraps it again, as every encrypted write and read does.
+    pub async fn self_test(&self) -> Result<(), S3Error> {
+        let (sse, _) = self.create(&Request::S3).await?;
+        self.open(Some(&sse), None).await.map(drop)
+    }
+
+    pub fn require_kms(&self) -> Result<(), S3Error> {
+        match self.configured() {
+            true => Ok(()),
+            false => Err(S3Error::new(hyper::StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Server side encryption specified but KMS is not configured")),
         }
-        Ok(())
     }
 
-    pub fn require_secret(&self) -> Result<(), S3Error> {
-        match self.0 {
-            Some(_) => Ok(()),
-            None => Err(S3Error::new(hyper::StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Server side encryption specified but KMS is not configured")),
-        }
-    }
-
+    /// The key that wraps for `req` without Vault.
     fn kek(&self, req: &Request) -> Result<Aes256Gcm, S3Error> {
         let label = match req {
             Request::Customer { key, .. } => return Ok(Aes256Gcm::new(key.into())),
             Request::S3 => "sse-s3".to_owned(),
             Request::Kms(id) => format!("sse-kms:{id}"),
         };
-        self.require_secret()?;
-        let secret = self.0.expect("checked above");
+        let secret = self.secret.ok_or_else(|| S3Error::internal("the data key was wrapped with OBJELITH_KMS_SECRET, which is not set"))?;
         Ok(Aes256Gcm::new(&crate::auth::hmac(&secret, label.as_bytes()).into()))
     }
 
-    pub fn create(&self, req: &Request) -> Result<(Sse, DataKey), S3Error> {
+    pub async fn create(&self, req: &Request) -> Result<(Sse, DataKey), S3Error> {
         let key = Key::<Aes256Gcm>::generate();
-        Ok((self.wrap(&key, req)?, DataKey(Aes256Gcm::new(&key))))
+        Ok((self.wrap(&key, req).await?, DataKey(Aes256Gcm::new(&key))))
     }
 
-    fn wrap(&self, key: &[u8], req: &Request) -> Result<Sse, S3Error> {
-        let nonce = Nonce::generate();
-        let mut wrapped = key.to_vec();
-        self.kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
-        wrapped.splice(0..0, nonce);
+    async fn wrap(&self, key: &[u8], req: &Request) -> Result<Sse, S3Error> {
+        let vault_key = match (req, &self.vault) {
+            (Request::S3, Some(v)) => Some((v, v.sse_s3_key.as_str())),
+            (Request::Kms(id), Some(v)) => Some((v, id.as_str())),
+            _ => None,
+        };
+        let wrapped = match vault_key {
+            Some((v, name)) => [TRANSIT, name.as_bytes(), b":", &v.wrap(name, key).await?].concat(),
+            None => {
+                if !matches!(req, Request::Customer { .. }) {
+                    self.require_kms()?;
+                }
+                let nonce = Nonce::generate();
+                let mut wrapped = key.to_vec();
+                self.kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
+                wrapped.splice(0..0, nonce);
+                wrapped
+            }
+        };
         Ok(Sse { mode: req.mode(), wrapped })
     }
 
-    /// The SSE-S3 or SSE-KMS data key of `sse`, wrapped as `to` asks instead.
-    pub fn rewrap(&self, sse: &Sse, to: &Request) -> Result<Sse, S3Error> {
+    /// The SSE-S3 or SSE-KMS data key of `sse`, wrapped as `to` asks instead. Kept with the same
+    /// Vault key, it is wrapped again with that key's newest version inside Vault.
+    pub async fn rewrap(&self, sse: &Sse, to: &Request) -> Result<Sse, S3Error> {
         if sse.mode == Mode::Customer {
             return Err(S3Error::invalid_request("SSE-C keys are the client's to change"));
         }
-        self.wrap(&self.unwrap(sse, &Request::from_mode(&sse.mode).expect("not SSE-C"))?, to)
+        if let (Some(v), Some((name, ciphertext))) = (&self.vault, transit(&sse.wrapped)) {
+            let target = match to {
+                Request::S3 => Some(v.sse_s3_key.as_str()),
+                Request::Kms(id) => Some(id.as_str()),
+                Request::Customer { .. } => None,
+            };
+            if target == Some(name) {
+                let wrapped = [TRANSIT, name.as_bytes(), b":", &v.rewrap(name, ciphertext).await?].concat();
+                return Ok(Sse { mode: to.mode(), wrapped });
+            }
+        }
+        let key = self.unwrap(sse, &Request::from_mode(&sse.mode).expect("not SSE-C")).await?;
+        self.wrap(&key, to).await
     }
 
-    fn unwrap(&self, sse: &Sse, req: &Request) -> Result<Vec<u8>, S3Error> {
+    async fn unwrap(&self, sse: &Sse, req: &Request) -> Result<Vec<u8>, S3Error> {
+        if let Some((name, ciphertext)) = transit(&sse.wrapped) {
+            let v = self.vault.as_ref().ok_or_else(|| S3Error::internal("the data key was wrapped by Vault, which is not configured"))?;
+            return v.unwrap(name, ciphertext).await;
+        }
         if sse.wrapped.len() != 12 + 32 + TAG {
             return Err(S3Error::internal("stored data key has the wrong length"));
         }
@@ -210,7 +255,7 @@ impl Keys {
         }
     }
 
-    pub fn open(&self, sse: Option<&Sse>, req: Option<&Request>) -> Result<Option<DataKey>, S3Error> {
+    pub async fn open(&self, sse: Option<&Sse>, req: Option<&Request>) -> Result<Option<DataKey>, S3Error> {
         let req = match (sse.map(|s| &s.mode), req) {
             (None, None) => return Ok(None),
             (Some(Mode::Customer), Some(r @ Request::Customer { .. })) => r,
@@ -219,7 +264,7 @@ impl Keys {
             (Some(Mode::S3), None) => &Request::S3,
             (Some(Mode::Kms(id)), None) => &Request::Kms(id.clone()),
         };
-        let key = self.unwrap(sse.expect("matched above"), req)?;
+        let key = self.unwrap(sse.expect("matched above"), req).await?;
         Ok(Some(DataKey(Aes256Gcm::new_from_slice(&key).expect("32 bytes"))))
     }
 }
@@ -312,10 +357,10 @@ impl<'a> Sealer<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn chunks_roundtrip_and_detect_tampering() {
+    #[tokio::test]
+    async fn chunks_roundtrip_and_detect_tampering() {
         let keys = Keys::new(Some([7; 32]));
-        let (sse, key) = keys.create(&Request::Kms("k1".into())).unwrap();
+        let (sse, key) = keys.create(&Request::Kms("k1".into())).await.unwrap();
         let data: Vec<u8> = (0..CHUNK * 2 + 1000).map(|i| i as u8).collect();
         let mut sealed = key.seal_all(42, &data);
         assert_eq!(sealed.len() as u64, stored_len(data.len() as u64));
@@ -323,7 +368,7 @@ mod tests {
         let mut streamed: Vec<u8> = data.chunks(77_777).flat_map(|c| s.push(c).concat()).collect();
         streamed.extend(s.finish().unwrap());
         assert_eq!(streamed, sealed);
-        let again = keys.open(Some(&sse), None).unwrap().unwrap();
+        let again = keys.open(Some(&sse), None).await.unwrap().unwrap();
         assert_eq!(again.open_all(42, &sealed).unwrap(), data);
         let (off, slen, poff, plen) = chunk_at(data.len() as u64, 2);
         let mut last = sealed[off as usize..off as usize + slen].to_vec();
@@ -333,19 +378,25 @@ mod tests {
         sealed[5] ^= 1;
         assert!(again.open_all(42, &sealed).is_err());
         let other = Sse { mode: Mode::Kms("k2".into()), ..sse.clone() };
-        assert!(keys.open(Some(&other), None).is_err());
-        assert!(Keys::new(None).open(Some(&sse), None).is_err());
+        assert!(keys.open(Some(&other), None).await.is_err());
+        assert!(Keys::new(None).open(Some(&sse), None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn customer_keys() {
+        let keys = Keys::new(None);
+        let req = |k: u8| Request::Customer { key: [k; 32], md5: String::new() };
+        let (sse, _) = keys.create(&req(1)).await.unwrap();
+        assert!(keys.open(Some(&sse), Some(&req(1))).await.unwrap().is_some());
+        assert_eq!(keys.open(Some(&sse), Some(&req(2))).await.err().unwrap().code, "InvalidArgument");
+        assert_eq!(keys.open(Some(&sse), None).await.err().unwrap().code, "InvalidRequest");
+        assert_eq!(keys.open(None, Some(&req(1))).await.err().unwrap().code, "InvalidRequest");
+        assert!(keys.create(&Request::S3).await.is_err(), "SSE-S3 needs the server secret");
     }
 
     #[test]
-    fn customer_keys() {
-        let keys = Keys::new(None);
-        let req = |k: u8| Request::Customer { key: [k; 32], md5: String::new() };
-        let (sse, _) = keys.create(&req(1)).unwrap();
-        assert!(keys.open(Some(&sse), Some(&req(1))).unwrap().is_some());
-        assert_eq!(keys.open(Some(&sse), Some(&req(2))).err().unwrap().code, "InvalidArgument");
-        assert_eq!(keys.open(Some(&sse), None).err().unwrap().code, "InvalidRequest");
-        assert_eq!(keys.open(None, Some(&req(1))).err().unwrap().code, "InvalidRequest");
-        assert!(keys.create(&Request::S3).is_err(), "SSE-S3 needs the server secret");
+    fn vault_wrapped_keys_name_their_key() {
+        assert_eq!(transit(b"transit:app-key:vault:v2:abc"), Some(("app-key", b"vault:v2:abc".as_slice())));
+        assert_eq!(transit(&[7; 60]), None);
     }
 }

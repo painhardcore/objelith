@@ -1119,7 +1119,7 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             Method::PUT if q.has("encryption") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let mode = parse_encryption(&body)?;
-                st.keys.require_secret()?;
+                st.keys.require_kms()?;
                 st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
                 status(StatusCode::OK)
             }
@@ -2473,7 +2473,7 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     check_quota(st, &bucket, &bm, Some(&key), declared)?;
     let expect = expect(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
-    let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref())?;
+    let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref()).await?;
     let compress = compress::wanted(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &key);
     let (data, md5, size) = receive(&st.store, &mut payload, declared, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
     // The ETag header, quoted; the stored ETag is the hex between the quotes.
@@ -2746,9 +2746,9 @@ async fn reseal_blobs(store: &Store, blobs: &[Blob], from: Option<DataKey>, to: 
 /// headers). All `None` when it is not encrypted.
 type NewKey = (Option<Sse>, Option<DataKey>, Option<sse::Request>);
 
-fn new_key(st: &State, req: Option<sse::Request>, default: Option<&sse::Mode>) -> Result<NewKey, S3Error> {
+async fn new_key(st: &State, req: Option<sse::Request>, default: Option<&sse::Mode>) -> Result<NewKey, S3Error> {
     let Some(req) = req.or_else(|| default.and_then(sse::Request::from_mode)) else { return Ok((None, None, None)) };
-    let (sse, key) = st.keys.create(&req)?;
+    let (sse, key) = st.keys.create(&req).await?;
     Ok((Some(sse), Some(key), Some(req)))
 }
 
@@ -2808,9 +2808,9 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         return Err(S3Error::new(StatusCode::FORBIDDEN, "InvalidObjectState", "The operation is not valid for the object's storage class"));
     }
     check_quota(st, &bucket, &dest_b, Some(&key), src.size)?;
-    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
+    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref()).await?;
     preconditions(h, "x-amz-copy-source-", &src)?;
-    let (sse, data_key, sse_req) = new_key(st, want_sse, dest_b.encryption.as_ref())?;
+    let (sse, data_key, sse_req) = new_key(st, want_sse, dest_b.encryption.as_ref()).await?;
     let seq = st.store.next_seq();
     let headers = if replace { stored_headers(h) } else { src.headers.clone() };
     let tags = match h.get("x-amz-tagging-directive").map(|v| v.as_bytes()) {
@@ -2907,7 +2907,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let (start, end) = range.unwrap_or((0, meta.size));
     // An empty part has no byte range to name: it is answered whole, as an empty object is.
     let partial = range.is_some() && end > start;
-    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
+    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
     let mut res = Response::builder()
         .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
         .header(header::ETAG, format!("\"{}\"", meta.etag))
@@ -2983,7 +2983,7 @@ async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, m
     let req = select::parse_request(&xml)?;
     let sse_req = sse::supplied(h)?;
     let (meta, small, _) = db(st, move |s| s.get(&bucket, &key, None, true)).await?;
-    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
+    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
     let body = object_body(st, &meta, small, 0, meta.size, data_key).await?;
     Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run(req, body))))?)
 }
@@ -3127,7 +3127,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, o
     let (retention, legal_hold) = lock_headers(h)?;
     let want_sse = sse::for_write(h)?;
     let default = db(st, move |s| s.bucket(&b)).await?.encryption;
-    let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref())?;
+    let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref()).await?;
     let mode = sse.as_ref().map(|s| s.mode.clone());
     let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse, acl: header_acl(st, &bucket, h)? };
     let id = st.store.create_upload(upload, Some(origin.principal.as_str()).filter(|p| !p.is_empty())).await?;
@@ -3156,7 +3156,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
         payload.require(algo)?;
     }
     let sse_req = sse::customer(h, sse::CUSTOMER)?;
-    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref()).await?;
     let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, _) = spill(&st.store, Md5::new(), Vec::new(), Source::Payload(&mut payload), content_md5(h)?, None, Encoding::new(data_key.as_ref(), compress)).await?;
     let checksum = payload.checksum().cloned();
@@ -3197,7 +3197,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     // An SSE-C upload completes only with its key, and with the checksum type it began with.
     let open = match upload_known(st, &id, &bucket, &key).await {
         Ok(up) => {
-            st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+            st.keys.open(up.sse.as_ref(), sse_req.as_ref()).await?;
             if let Some(kind) = h.get("x-amz-checksum-type")
                 && let Some((_, full)) = up.checksum
                 && kind.as_bytes() != if full { &b"FULL_OBJECT"[..] } else { b"COMPOSITE" }
@@ -3272,7 +3272,7 @@ async fn object_attributes(st: &State, bucket: String, key: String, q: &Query, h
     let max: usize = h.get("x-amz-max-parts").map(|v| v.to_str().ok().and_then(|v| v.parse().ok()).ok_or_else(bad)).transpose()?.unwrap_or(1000).min(1000);
     let sse_req = sse::supplied(h)?;
     let (meta, _, b) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
-    st.keys.open(meta.sse.as_ref(), sse_req.as_ref())?;
+    st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
     let has = |a: &str| wanted.iter().any(|w| w == a);
     let mut x = format!("{XML_DECL}<GetObjectAttributesResponse{XMLNS}>");
     if has("ETag") {
@@ -3326,14 +3326,14 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
     let up = db(st, move |s| s.upload(&i, &b, &k)).await?;
     let sse_req = sse::customer(h, sse::CUSTOMER)?;
-    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref())?;
+    let data_key = st.keys.open(up.sse.as_ref(), sse_req.as_ref()).await?;
     let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
     let (src_bucket, src_key, src_version) = copy_source(h)?;
     let (src, body, src_b) = db(st, move |s| s.get(&src_bucket, &src_key, src_version, true)).await?;
     if matches!(src.data, store::Data::Remote(_)) {
         return Err(S3Error::new(StatusCode::FORBIDDEN, "InvalidObjectState", "The operation is not valid for the object's storage class"));
     }
-    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref())?;
+    let src_data_key = st.keys.open(src.sse.as_ref(), src_req.as_ref()).await?;
     preconditions(h, "x-amz-copy-source-", &src)?;
     let (start, end) = match h.get("x-amz-copy-source-range").map(|v| v.to_str().unwrap_or("")) {
         None => (0, src.size),

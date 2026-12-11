@@ -255,7 +255,7 @@ impl Replica {
             warn!("not replicating {}/{} version {v}: it is encrypted with a customer key", job.bucket, job.key);
             return Ok(());
         }
-        let data_key = self.state.keys.open(meta.sse.as_ref(), None).map_err(|e| e.message)?;
+        let data_key = self.state.keys.open(meta.sse.as_ref(), None).await.map_err(|e| e.message)?;
         let mut headers = replica_headers();
         for (k, v) in &meta.headers {
             headers.insert(HeaderName::from_bytes(k.as_bytes())?, crate::s3::stored_header_value(k, v)?);

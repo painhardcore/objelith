@@ -221,7 +221,7 @@ pub fn target(to: &str) -> Option<sse::Request> {
 
 impl New {
     /// The job it starts at `now`, checked against what `st` has.
-    pub fn job(self, st: &State, now: i64) -> Result<Job, S3Error> {
+    pub async fn job(self, st: &State, now: i64) -> Result<Job, S3Error> {
         st.store.bucket(&self.bucket)?;
         let cutoff = |days: Option<u32>| days.map(|d| now - i64::from(d) * DAY_MS);
         let before = [cutoff(self.older_than_days), date(self.before.as_deref(), "before")?].into_iter().flatten().min();
@@ -232,7 +232,7 @@ impl New {
             return Err(bad("min_size is above max_size"));
         }
         match (self.action, &self.to) {
-            (Action::Rotate, Some(to)) => st.keys.create(&target(to).ok_or_else(|| bad("to is sse-s3 or kms:<key id>"))?).map(drop)?,
+            (Action::Rotate, Some(to)) => st.keys.create(&target(to).ok_or_else(|| bad("to is sse-s3 or kms:<key id>"))?).await.map(drop)?,
             (Action::Rotate, None) => return Err(bad("A rotation needs to: sse-s3 or kms:<key id>")),
             (Action::Expire, Some(_)) => return Err(bad("to is for rotations")),
             (Action::Expire, None) => {}
@@ -317,7 +317,7 @@ async fn work(st: &State, mut job: Job) -> Result<(), S3Error> {
                 }
                 Action::Rotate => {
                     let from = meta.sse.clone().expect("matched above");
-                    let result = match st.keys.rewrap(&from, to.as_ref().expect("checked when the job was made")) {
+                    let result = match st.keys.rewrap(&from, to.as_ref().expect("checked when the job was made")).await {
                         Ok(new) => st.store.update_version(&job.bucket, key, version, VersionChange::Rewrap { seq: meta.seq, from, to: new }).await.map(drop),
                         Err(e) => Err(e),
                     };

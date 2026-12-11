@@ -212,7 +212,7 @@ function EncryptionSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'encryption')
   const save = useSave(bucket, 'encryption', 'Default encryption updated.')
   const cfg = useServerConfig()
-  const kms = cfg.data?.settings.some((s) => s.name === 'OBJELITH_KMS_SECRET')
+  const kms = cfg.data?.settings.some((s) => s.name === 'OBJELITH_KMS_SECRET' || s.name === 'OBJELITH_KMS_VAULT_ENDPOINT')
   const keys = useKmsKeys()
   const [draft, setDraft] = useState<Encryption | null>(null)
   const current = encryption(q.data)
@@ -254,7 +254,7 @@ function EncryptionSection({ bucket }: { bucket: string }) {
             <Button type="submit" disabled={!draft || save.isPending}>
               Save
             </Button>
-            {cfg.data && !kms && <FieldDescription className="basis-full">The server has no OBJELITH_KMS_SECRET, so it cannot encrypt: set one to use this.</FieldDescription>}
+            {cfg.data && !kms && <FieldDescription className="basis-full">The server has no KMS, so it cannot encrypt: set OBJELITH_KMS_VAULT_ENDPOINT or OBJELITH_KMS_SECRET to use this.</FieldDescription>}
           </form>
         )}
       </Loading>
