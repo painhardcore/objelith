@@ -280,7 +280,7 @@ function WebsiteSection({ bucket }: { bucket: string }) {
         domain ? (
           <>
             Serves the bucket as a website at{' '}
-            <a className="text-data underline-offset-4 hover:underline" href={`http://${bucket}.${domain}/`} target="_blank" rel="noreferrer">
+            <a className="text-data underline underline-offset-4" href={`http://${bucket}.${domain}/`} target="_blank" rel="noreferrer">
               {bucket}.{domain}
             </a>
             , to anyone who may read it.
@@ -358,7 +358,7 @@ function LoggingSection({ bucket }: { bucket: string }) {
         current ? (
           <>
             Every request to this bucket leaves a line, in AWS's access log format, in{' '}
-            <Link className="text-data underline-offset-4 hover:underline" href={bucketHref(current.target, current.prefix.slice(0, current.prefix.lastIndexOf('/') + 1))}>
+            <Link className="text-data underline underline-offset-4" href={bucketHref(current.target, current.prefix.slice(0, current.prefix.lastIndexOf('/') + 1))}>
               {current.target}/{current.prefix}
             </Link>
             , delivered every few minutes.

@@ -52,7 +52,7 @@ export default function QueuePage() {
                 <TableHead>Target</TableHead>
                 <TableHead className="text-right">Waiting</TableHead>
                 <TableHead className="text-right">Set aside</TableHead>
-                <TableHead className="w-48" />
+                <TableHead className="w-48"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -102,7 +102,7 @@ export default function QueuePage() {
                 <TableHead>Key</TableHead>
                 <TableHead>Why</TableHead>
                 <TableHead>Set aside</TableHead>
-                <TableHead className="w-24" />
+                <TableHead className="w-24"><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

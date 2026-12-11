@@ -74,7 +74,7 @@ function SpeedTest() {
       description={
         <>
           How fast each disk writes and reads, one disk at a time. For the cluster's S3 throughput, point{' '}
-          <a className="text-data underline-offset-4 hover:underline" href="https://github.com/minio/warp" target="_blank" rel="noreferrer">
+          <a className="text-data underline underline-offset-4" href="https://github.com/minio/warp" target="_blank" rel="noreferrer">
             warp
           </a>{' '}
           at it.

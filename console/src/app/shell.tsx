@@ -1,4 +1,4 @@
-import { Suspense, createElement, lazy, useDeferredValue, useEffect, useRef, useState, type ComponentType } from 'react'
+import { Fragment, Suspense, createElement, lazy, useDeferredValue, useEffect, useRef, useState, type ComponentType } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, Redirect, Route, Switch, useLocation } from 'wouter'
 import { ActivityIcon, ChartLineIcon, EyeIcon, ChevronsUpDownIcon, DatabaseIcon, FileClockIcon, GaugeIcon, HardDriveIcon, HeartPulseIcon, KeyRoundIcon, ListOrderedIcon, LogOutIcon, MonitorIcon, MoonIcon, PlusIcon, ScrollTextIcon, SearchIcon, SettingsIcon, SlidersHorizontalIcon, SunIcon, UsersIcon } from 'lucide-react'
@@ -139,7 +139,7 @@ function Crumbs() {
     <Breadcrumb className="min-w-0">
       <BreadcrumbList className="flex-nowrap">
         {trail.map((c, i) => (
-          <span key={c.href} className="contents">
+          <Fragment key={c.href}>
             {i > 0 && <BreadcrumbSeparator />}
             <BreadcrumbItem className="min-w-0">
               {i === trail.length - 1 ? (
@@ -150,7 +150,7 @@ function Crumbs() {
                 </BreadcrumbLink>
               )}
             </BreadcrumbItem>
-          </span>
+          </Fragment>
         ))}
       </BreadcrumbList>
     </Breadcrumb>

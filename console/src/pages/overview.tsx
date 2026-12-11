@@ -142,8 +142,8 @@ function Live() {
         <LineChart title="Errors" fmt={perSecond} names={['4xx', '5xx']} series={live.errors} every={EVERY} />
         <LineChart title="Time to first byte" fmt={seconds} names={['Median', '99th percentile']} series={live.latency} every={EVERY} />
       </div>
-      <dl className="overflow-hidden rounded-lg border bg-card">
-        <div className="-mr-px -mb-px grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <dl className="-mr-px -mb-px grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4">
         {facts.map(([term, value, tone, title]) => (
           <div key={term} className="flex flex-col gap-0.5 border-r border-b px-4 py-3">
             <dt className="text-sm text-muted-foreground">{term}</dt>
@@ -152,8 +152,8 @@ function Live() {
             </dd>
           </div>
         ))}
-        </div>
-      </dl>
+        </dl>
+      </div>
     </section>
   )
 }

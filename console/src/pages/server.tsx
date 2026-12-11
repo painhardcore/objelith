@@ -636,7 +636,7 @@ export default function Server() {
                 <TableHead>Kind</TableHead>
                 <TableHead>Sends to</TableHead>
                 <TableHead>ARN for rules</TableHead>
-                <TableHead />
+                <TableHead><span className="sr-only">Actions</span></TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

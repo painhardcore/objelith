@@ -13,7 +13,8 @@ function niceMax(v: number) {
   return [1, 2, 5, 10].map((m) => m * p).find((m) => m >= v)!
 }
 
-export function LineChart({ title, fmt, names, series, every }: { title: string; fmt: (v: number) => string; names: string[]; series: (number | null)[][]; every: number }) {
+// heading: h2 where the chart sits straight under the page title, h3 inside a titled section.
+export function LineChart({ title, fmt, names, series, every, heading: Heading = 'h3' }: { title: string; fmt: (v: number) => string; names: string[]; series: (number | null)[][]; every: number; heading?: 'h2' | 'h3' }) {
   const [hover, setHover] = useState<number | null>(null)
   const n = series[0]?.length ?? 0
   const top = niceMax(Math.max(0, ...series.flat().filter((v): v is number => v != null)))
@@ -36,7 +37,7 @@ export function LineChart({ title, fmt, names, series, every }: { title: string;
   return (
     <figure className="flex flex-col gap-2 rounded-lg border bg-card p-4">
       <figcaption className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h3 className="text-base font-semibold">{title}</h3>
+        <Heading className="text-base font-semibold">{title}</Heading>
         <ul className="flex gap-4 text-sm text-muted-foreground">
           {names.map((name, k) => (
             <li key={name} className="flex items-center gap-1.5">

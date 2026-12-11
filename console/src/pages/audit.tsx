@@ -112,7 +112,7 @@ export default function Audit() {
           <>
             Every S3 request, kept in{' '}
             {bucket ? (
-              <Link className="text-data underline-offset-4 hover:underline" href={bucketHref(bucket, '')}>
+              <Link className="text-data underline underline-offset-4" href={bucketHref(bucket, '')}>
                 {bucket}
               </Link>
             ) : (

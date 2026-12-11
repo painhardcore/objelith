@@ -34,10 +34,10 @@ export default function Metrics() {
       <PageHeader title="Metrics" lead={`What this node is doing, sampled every ${EVERY / 1000} seconds. Prometheus scrapes the same numbers from /_metrics.`} />
       {live.error != null && <Problem error={live.error} />}
       <div className="grid gap-4 md:grid-cols-2">
-        <LineChart title="S3 requests" fmt={perSecond} names={['Requests']} series={live.requests} every={EVERY} />
-        <LineChart title="Throughput" fmt={byteRate} names={['In', 'Out']} series={live.bytes} every={EVERY} />
-        <LineChart title="Errors" fmt={perSecond} names={['4xx', '5xx']} series={live.errors} every={EVERY} />
-        <LineChart title="Time to first byte" fmt={seconds} names={['Median', '99th percentile']} series={live.latency} every={EVERY} />
+        <LineChart title="S3 requests" heading="h2" fmt={perSecond} names={['Requests']} series={live.requests} every={EVERY} />
+        <LineChart title="Throughput" heading="h2" fmt={byteRate} names={['In', 'Out']} series={live.bytes} every={EVERY} />
+        <LineChart title="Errors" heading="h2" fmt={perSecond} names={['4xx', '5xx']} series={live.errors} every={EVERY} />
+        <LineChart title="Time to first byte" heading="h2" fmt={seconds} names={['Median', '99th percentile']} series={live.latency} every={EVERY} />
       </div>
       <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
         <Section title="By API" description="Totals since the node started.">
