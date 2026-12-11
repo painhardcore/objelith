@@ -189,6 +189,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));
+    tokio::spawn(metrics::sample());
     tokio::spawn(state.store.clone().drain_loop());
     // The stored settings, before the writers below read theirs.
     state.connections();

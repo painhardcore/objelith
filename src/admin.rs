@@ -128,6 +128,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["metrics"]) => {
             crate::s3::metrics_response(st, true).await
         }
+        (Method::GET, ["metrics", "history"]) => json(crate::metrics::history()),
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::GET, ["queue"]) => queue(st).await,
         (Method::GET, ["config"]) => config(st),

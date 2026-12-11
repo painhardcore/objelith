@@ -1,56 +1,41 @@
 import { useEffect, useState } from 'react'
-import { WINDOW } from '@/components/line-chart'
-import { parse, quantile, sum, type Sample } from './prom'
+import { parse, type Sample } from './prom'
 import { useSession } from './session'
 
 export const EVERY = 3000
 
-const app = (l: Record<string, string>) => l.api !== 'Admin'
+type Series = (number | null)[]
 
 export type Live = {
-  requests: (number | null)[][]
-  bytes: (number | null)[][]
-  errors: (number | null)[][]
-  latency: (number | null)[][]
+  requests: Series[]
+  bytes: Series[]
+  errors: Series[]
+  latency: Series[]
   last: Sample[] | null
   error: unknown
 }
 
-const empty = (k: number) => Array.from({ length: k }, () => [] as (number | null)[])
-const push = (series: (number | null)[][], values: (number | null)[]) => series.map((list, k) => [...list, values[k] ?? null].slice(-WINDOW))
+// The node samples these every 3 seconds and keeps the last 3 minutes, so graphs open full.
+type History = { requests: Series; received: Series; sent: Series; client_errors: Series; server_errors: Series; p50: Series; p99: Series }
 
 export function useLive(): Live {
   const { client } = useSession()
-  const [live, setLive] = useState<Live>({ requests: empty(1), bytes: empty(2), errors: empty(2), latency: empty(2), last: null, error: null })
+  const [live, setLive] = useState<Live>({ requests: [[]], bytes: [[], []], errors: [[], []], latency: [[], []], last: null, error: null })
 
   useEffect(() => {
-    let prev: { t: number; m: Sample[] } | null = null
     let on = true
     let timer: ReturnType<typeof setTimeout>
     const tick = async () => {
       try {
-        const now = { t: performance.now() / 1000, m: parse(await client.metrics()) }
-        const before = prev
-        prev = now
+        const [h, text] = await Promise.all([client.admin<History>('GET', 'metrics/history'), client.metrics()])
         if (on)
-          setLive((l) => {
-            if (!before) return { ...l, last: now.m, error: null }
-            const dt = now.t - before.t
-            const rate = (name: string, keep?: (l: Record<string, string>) => boolean) => {
-              const d = sum(now.m, name, keep) - sum(before.m, name, keep)
-              return d >= 0 ? d / dt : null
-            }
-            return {
-              requests: push(l.requests, [rate('objelith_requests_total', app)]),
-              bytes: push(l.bytes, [rate('objelith_received_bytes_total'), rate('objelith_sent_bytes_total')]),
-              errors: push(l.errors, [
-                rate('objelith_requests_total', (x) => app(x) && x.code!.startsWith('4')),
-                rate('objelith_requests_total', (x) => app(x) && x.code!.startsWith('5')),
-              ]),
-              latency: push(l.latency, [0.5, 0.99].map((q) => quantile(q, before.m, now.m, 'objelith_request_duration_seconds_bucket', app))),
-              last: now.m,
-              error: null,
-            }
+          setLive({
+            requests: [h.requests],
+            bytes: [h.received, h.sent],
+            errors: [h.client_errors, h.server_errors],
+            latency: [h.p50, h.p99],
+            last: parse(text),
+            error: null,
           })
       } catch (error) {
         if (on) setLive((l) => ({ ...l, error }))

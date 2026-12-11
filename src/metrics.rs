@@ -3,19 +3,50 @@
 //! set, scrapers must send it as a bearer token.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt::Write,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+use serde_json::{Value, json};
 
 /// Upper bounds of the request latency histogram, in seconds.
 const BOUNDS: [f64; 12] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
+
+/// How often each node samples the console's graphs, and how many samples it keeps: the three
+/// minutes a graph shows, so a graph opened later starts full, as the log does.
+const EVERY: Duration = Duration::from_secs(3);
+const KEEP: usize = 60;
+
+/// One sample: rates over the 3 seconds before it, and latency quantiles of the requests in them.
+struct Point {
+    requests: f64,
+    received: f64,
+    sent: f64,
+    client_errors: f64,
+    server_errors: f64,
+    p50: Option<f64>,
+    p99: Option<f64>,
+}
+
+static HISTORY: Mutex<VecDeque<Point>> = Mutex::new(VecDeque::new());
+
+/// S3 request counters, the console's own admin requests left out.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    requests: u64,
+    client_errors: u64,
+    server_errors: u64,
+    buckets: [u64; BOUNDS.len()],
+    received: u64,
+    sent: u64,
+}
 
 #[derive(Default)]
 struct Latency {
@@ -51,6 +82,24 @@ impl Metrics {
                 l.buckets[i] += 1;
             }
         }
+    }
+
+    fn totals(&self) -> Totals {
+        let mut t = Totals { received: self.received_bytes.load(Ordering::Relaxed), sent: self.sent_bytes.load(Ordering::Relaxed), ..Totals::default() };
+        for (_, l) in self.requests.lock().expect("metrics lock").iter().filter(|((api, _), _)| *api != "Admin") {
+            for (code, n) in &l.codes {
+                t.requests += n;
+                match code / 100 {
+                    4 => t.client_errors += n,
+                    5 => t.server_errors += n,
+                    _ => {}
+                }
+            }
+            for (sum, n) in t.buckets.iter_mut().zip(l.buckets) {
+                *sum += n;
+            }
+        }
+        t
     }
 
     /// The exposition text. `gauges` are (name, help, labels, value) for state read elsewhere.
@@ -105,6 +154,71 @@ impl Metrics {
     }
 }
 
+/// Samples the graphs' numbers every 3 seconds, for as long as the server runs.
+pub async fn sample() {
+    let mut tick = tokio::time::interval(EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let (mut before, mut at) = (METRICS.totals(), Instant::now());
+    loop {
+        tick.tick().await;
+        let (now, now_at) = (METRICS.totals(), Instant::now());
+        let secs = (now_at - at).as_secs_f64();
+        let rate = |f: fn(&Totals) -> u64| (f(&now) - f(&before)) as f64 / secs;
+        let buckets: Vec<u64> = now.buckets.iter().zip(before.buckets).map(|(a, b)| a - b).collect();
+        let count = now.requests - before.requests;
+        let point = Point {
+            requests: rate(|t| t.requests),
+            received: rate(|t| t.received),
+            sent: rate(|t| t.sent),
+            client_errors: rate(|t| t.client_errors),
+            server_errors: rate(|t| t.server_errors),
+            p50: quantile(0.5, &buckets, count),
+            p99: quantile(0.99, &buckets, count),
+        };
+        let mut history = HISTORY.lock().expect("history lock");
+        if history.len() == KEEP {
+            history.pop_front();
+        }
+        history.push_back(point);
+        drop(history);
+        (before, at) = (now, now_at);
+    }
+}
+
+/// The samples kept, oldest first, one array per series.
+pub fn history() -> Value {
+    let history = HISTORY.lock().expect("history lock");
+    let series = |f: fn(&Point) -> Option<f64>| history.iter().map(f).collect::<Vec<_>>();
+    json!({
+        "requests": series(|p| Some(p.requests)),
+        "received": series(|p| Some(p.received)),
+        "sent": series(|p| Some(p.sent)),
+        "client_errors": series(|p| Some(p.client_errors)),
+        "server_errors": series(|p| Some(p.server_errors)),
+        "p50": series(|p| p.p50),
+        "p99": series(|p| p.p99),
+    })
+}
+
+/// The `q` quantile of `count` requests from their histogram buckets, interpolated within the
+/// bucket it falls in, as Prometheus's histogram_quantile does; none without requests.
+fn quantile(q: f64, buckets: &[u64], count: u64) -> Option<f64> {
+    if count == 0 {
+        return None;
+    }
+    let rank = q * count as f64;
+    let (mut lower, mut below) = (0.0, 0.0);
+    for (le, n) in BOUNDS.iter().zip(buckets) {
+        let n = *n as f64;
+        if n >= rank {
+            return Some(lower + (le - lower) * ((rank - below) / (n - below).max(1e-9)));
+        }
+        (lower, below) = (*le, n);
+    }
+    Some(lower)
+}
+
 pub fn escape_label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
@@ -131,6 +245,19 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
+    }
+
+    #[test]
+    fn interpolates_quantiles_within_buckets() {
+        let mut b = [0; BOUNDS.len()];
+        assert_eq!(quantile(0.5, &b, 0), None);
+        // 10 requests: 4 under 1 ms, all 10 under 2.5 ms.
+        b[0] = 4;
+        b[1..].fill(10);
+        assert_eq!(quantile(0.2, &b, 10), Some(0.0005));
+        assert!((quantile(0.7, &b, 10).unwrap() - 0.00175).abs() < 1e-12);
+        // Past the last bound, the last bound is the best answer.
+        assert_eq!(quantile(0.99, &[0; BOUNDS.len()], 3), Some(10.0));
     }
 
     #[test]
