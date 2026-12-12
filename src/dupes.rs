@@ -19,8 +19,10 @@ use crate::store::{Data, ObjectMeta, Store, VersionEntry, VersionRef};
 const MAX_DISTINCT: usize = 10_000_000;
 const EXAMPLES: usize = 5;
 
-/// Content MD5s by bucket, key and version id.
-pub type Md5s = HashMap<(String, String, String), String>;
+/// A bucket, key and version id.
+type Version = (String, String, String);
+
+pub type Md5s = HashMap<Version, String>;
 
 fn counted(meta: &ObjectMeta) -> bool {
     matches!(meta.data, Data::Blobs(_)) && meta.sse.is_none()
@@ -50,15 +52,14 @@ pub async fn md5s(st: &State) -> Result<(Md5s, u64), S3Error> {
     // Half the cores hash, so serving requests keeps the rest.
     let in_flight = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1));
     let (mut out, mut read, mut hashing) = (Md5s::new(), 0, tokio::task::JoinSet::new());
-    let mut done = |r: Result<Result<((String, String, String), String, u64), S3Error>, tokio::task::JoinError>| {
-        let (id, md5, size) = r.map_err(|e| S3Error::internal(e.to_string()))??;
+    let mut done = |(id, md5, size): (Version, String, u64)| {
         out.insert(id, md5);
         read += size;
-        Ok::<_, S3Error>(())
     };
+    let joined = |r: Result<Result<_, S3Error>, tokio::task::JoinError>| r.map_err(|e| S3Error::internal(e.to_string()))?;
     for (bucket, key, meta) in candidates {
         if hashing.len() >= in_flight {
-            done(hashing.join_next().await.expect("hashing is running"))?;
+            done(joined(hashing.join_next().await.expect("hashing is running"))?);
         }
         let mut body = crate::s3::stream_blobs(st.store.clone(), meta.blobs().to_vec(), 0, meta.size, None);
         hashing.spawn(async move {
@@ -72,7 +73,7 @@ pub async fn md5s(st: &State) -> Result<(Md5s, u64), S3Error> {
         });
     }
     while let Some(r) = hashing.join_next().await {
-        done(r)?;
+        done(joined(r)?);
     }
     Ok((out, read))
 }
