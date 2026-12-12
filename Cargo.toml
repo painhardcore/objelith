@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 
+[lib]
+# Doc comments hold diagrams and examples, not Rust.
+doctest = false
+
 [dependencies]
 aes-gcm = "0.11.1"
 # Already under rustls; verifies identity providers' RS256/ES256 ID tokens.
