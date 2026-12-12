@@ -95,7 +95,7 @@ fn no_leader() -> S3Error {
 /// Starts the driver of `node`, which takes the store's jobs from `queue` and its messages from
 /// the other nodes; `tx` feeds `queue`. Sets `leads` while this node leads.
 pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc::Receiver<Input>, leads: Arc<AtomicBool>) -> io::Result<()> {
-    let dir = (0..ap.disks.len()).find_map(|d| ap.disks.local(d)).expect("a node has a local disk").join("raft");
+    let dir = raft_dir(&ap.disks)?;
     fs::create_dir_all(&dir)?;
     let (log, hard, entries) = Log::open(&dir)?;
     let (applied, applied_term) = ap.raft_applied().map_err(|e| io::Error::other(e.message))?;
@@ -104,7 +104,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     // leaders.
     if hard.term < applied_term {
         return Err(io::Error::other(format!(
-            "{}: the Raft state is missing (term {}), but this node applied entries up to term {applied_term}: restore the directory, or start the node with empty disks so it rejoins as a new one",
+            "{}: the Raft state is missing (term {}), but this node applied entries up to term {applied_term}: restore the directory (if a pool was removed, start the node once more with that pool listed, so the state moves off it), or start the node with empty disks so it rejoins as a new one",
             dir.display(),
             hard.term
         )));
@@ -130,6 +130,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             })
         })
         .collect();
+    node.raft_dir.set(dir.clone()).map_err(|_| io::Error::other("the Raft driver started twice"))?;
     node.raft.set(tx.clone()).map_err(|_| io::Error::other("the Raft driver started twice"))?;
     let ticker = tx.clone();
     std::thread::Builder::new().name("raft-tick".into()).spawn(move || {
@@ -140,6 +141,47 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
     let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
+}
+
+fn local_raft_dirs(disks: &Disks) -> impl Iterator<Item = PathBuf> + '_ {
+    (0..disks.len()).filter_map(|d| disks.local(d)).map(|p| p.join("raft"))
+}
+
+/// This node's Raft state directory, on its home disk (see [`Disks::raft_home`]). State kept on
+/// another local disk, such as one of a pool being emptied, moves there first; a copy left by
+/// a move that crashed goes.
+fn raft_dir(disks: &Disks) -> io::Result<PathBuf> {
+    let home = disks.raft_home().expect("a node has a local disk").join("raft");
+    let elsewhere: Vec<PathBuf> = local_raft_dirs(disks).filter(|r| *r != home && r.exists()).collect();
+    if let Some(from) = elsewhere.first().filter(|_| !home.exists()) {
+        let moving = home.with_file_name("raft.moving");
+        if moving.exists() {
+            fs::remove_dir_all(&moving)?;
+        }
+        copy_dir(from, &moving)?;
+        fs::rename(&moving, &home)?;
+        File::open(home.parent().expect("a disk path"))?.sync_all()?;
+        info!("moved the Raft state from {} to {}", from.display(), home.display());
+    }
+    for old in elsewhere {
+        fs::remove_dir_all(&old)?;
+    }
+    Ok(home)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_dir(&e.path(), &target)?;
+        } else {
+            fs::copy(e.path(), &target)?;
+            File::open(&target)?.sync_all()?;
+        }
+    }
+    File::open(to)?.sync_all()
 }
 
 /// Batch ids start anywhere: an entry this node proposed before a restart may commit after it,
@@ -231,7 +273,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
     let from = req.headers().get("x-objelith-node").and_then(|v| v.to_str().ok()?.parse::<Id>().ok());
     let stopped = || io::Error::other("the Raft driver stopped");
     if path == "/_node/v1/snapshot" {
-        let dir = node.local.first().expect("a node has a local disk").join("raft");
+        let dir = node.raft_dir.get().expect("set before the driver").clone();
         static RECEIVED: tokio::sync::Mutex<bool> = tokio::sync::Mutex::const_new(false);
         let Ok(mut received) = RECEIVED.try_lock() else { return Ok(reply(StatusCode::SERVICE_UNAVAILABLE, "already receiving a snapshot")) };
         if *received {
@@ -372,12 +414,8 @@ async fn receive_snapshot(raft: &Path, body: Incoming) -> io::Result<()> {
 /// and keeps of the Raft log only what follows it. A snapshot this node is already past (it
 /// arrived late, or the node caught up before restarting) is dropped instead.
 pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
-    let Some(first) = (0..disks.len()).find_map(|d| disks.local(d)) else { return Ok(()) };
-    let raft = first.join("raft");
+    let Some(raft) = local_raft_dirs(disks).find(|r| r.join("snapshot").exists()) else { return Ok(()) };
     let snap = raft.join("snapshot");
-    if !snap.exists() {
-        return Ok(());
-    }
     let (index, term) = store::Applier::snapshot_at(&snap).map_err(|e| io::Error::other(e.message))?;
     let installed = trim_log(&raft, index, term)?;
     if installed {

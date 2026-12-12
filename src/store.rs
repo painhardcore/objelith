@@ -1070,6 +1070,8 @@ impl Store {
         let (jobs, queue) = mpsc::channel();
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
         let logs = Arc::new(LogConfigs::default());
+        // Before Raft starts: its state stays off pools being emptied.
+        disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
         let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let node = match cluster {

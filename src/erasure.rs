@@ -1150,6 +1150,30 @@ impl Disks {
         out
     }
 
+    /// The local disk this node keeps its Raft state on: the first of a pool not being emptied,
+    /// so that the state never sits on a pool about to leave.
+    pub fn raft_home(&self) -> Option<&Path> {
+        let draining = self.draining.lock().expect("draining lock").clone();
+        let local = |p: &Pool| p.disks().find_map(|d| self.local(d));
+        self.pools.iter().filter(|p| !draining.contains(&p.tag)).find_map(local).or_else(|| self.pools.iter().find_map(local))
+    }
+
+    /// A disk of the pool with `tag` that a node keeps its Raft state on, if any; an error if
+    /// one can't be asked. Blocking.
+    pub fn pool_keeps_raft(&self, tag: u16) -> io::Result<Option<&Endpoint>> {
+        let pool = self.pools.iter().find(|p| p.tag == tag).ok_or_else(|| io::Error::other(format!("no pool {tag:04x}")))?;
+        for d in pool.disks() {
+            let keeps = match &self.endpoints[d] {
+                Endpoint::Local(dir) => dir.join("raft").exists(),
+                Endpoint::Remote { node, path } => self.block_on(node.keeps_raft(path))?,
+            };
+            if keeps {
+                return Ok(Some(&self.endpoints[d]));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether any disk of the pool with `tag` holds a shard file, finished or still being
     /// written; an error if one can't be asked. Blocking.
     pub fn pool_holds_shards(&self, tag: u16) -> io::Result<bool> {

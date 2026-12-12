@@ -355,9 +355,11 @@ async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
             format!("{blobs} blobs are left to move")
         } else {
             let disks = disks.clone();
-            match tokio::task::spawn_blocking(move || disks.pool_holds_shards(tag)).await? {
-                Ok(false) => "ready".to_owned(),
-                Ok(true) => "shard files remain on its disks: writes that chose it before every node knew it was draining may still be landing".to_owned(),
+            let checked = tokio::task::spawn_blocking(move || Ok::<_, std::io::Error>((disks.pool_holds_shards(tag)?, disks.pool_keeps_raft(tag)?.map(|e| e.to_string())))).await?;
+            match checked {
+                Ok((false, None)) => "ready".to_owned(),
+                Ok((false, Some(disk))) => format!("{disk} keeps its node's Raft state: restart that node with this pool still listed, and the state moves to another pool's disk"),
+                Ok((true, _)) => "shard files remain on its disks: writes that chose it before every node knew it was draining may still be landing".to_owned(),
                 Err(e) => format!("not every disk answered: {e}"),
             }
         };

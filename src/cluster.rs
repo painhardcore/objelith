@@ -182,6 +182,8 @@ pub struct Node {
     /// first pool.
     pub voters: usize,
     pub raft: std::sync::OnceLock<std::sync::mpsc::Sender<crate::consensus::Input>>,
+    /// Where the Raft driver keeps its state.
+    pub raft_dir: std::sync::OnceLock<PathBuf>,
 }
 
 impl Node {
@@ -218,7 +220,7 @@ impl Node {
             return Err(format!("OBJELITH_VOTERS={voters}: there are {} nodes", peers.len()));
         }
         let keys = remote.map(|n| [Some(n.key.clone()), previous.map(|p| node_key(p, &n.set))].into_iter().flatten().collect()).unwrap_or_default();
-        Ok(Node { local, keys, set, peers, id: id.unwrap_or(0), voters, raft: Default::default() })
+        Ok(Node { local, keys, set, peers, id: id.unwrap_or(0), voters, raft: Default::default(), raft_dir: Default::default() })
     }
 }
 
@@ -502,6 +504,12 @@ impl Peer {
         Ok(body.as_ref() != b"0")
     }
 
+    /// Whether the node keeps its Raft state on disk `path`.
+    pub async fn keeps_raft(&self, path: &str) -> io::Result<bool> {
+        let body = self.get(&format!("/_node/v1/keeps-raft?disk={}", utf8_percent_encode(path, NON_ALPHANUMERIC))).await?;
+        Ok(body.as_ref() != b"0")
+    }
+
     /// Shard files on disk `path` last written over `age` ago: (id, bytes). The node removes its
     /// temporary files that old.
     pub async fn old_shards(&self, path: &str, age: Duration) -> io::Result<Vec<(u128, u64)>> {
@@ -636,6 +644,9 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         let dir = disk.clone();
         let holds = tokio::task::spawn_blocking(move || crate::erasure::holds_shards(&dir)).await.map_err(io::Error::other)??;
         return Ok(reply(StatusCode::OK, if holds { "1" } else { "0" }.to_owned()));
+    }
+    if req.uri().path() == "/_node/v1/keeps-raft" {
+        return Ok(reply(StatusCode::OK, if disk.join("raft").exists() { "1" } else { "0" }.to_owned()));
     }
     if req.uri().path() == "/_node/v1/shards" {
         let age = Duration::from_secs(get("older").and_then(|s| s.parse().ok()).ok_or_else(|| bad("bad age"))?);
