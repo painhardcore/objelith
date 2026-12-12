@@ -3174,7 +3174,8 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
 
 /// Expires `targets` unless they changed since the scan that chose them: a version replaced,
 /// no longer current or retagged stays, and with the bucket's rules changed, they all stay.
-/// The next scan decides again.
+/// A key's purge targets come newest first, each the newest once those before it are gone, so
+/// a version written since the scan stops the purge. The next scan decides again.
 /// Each expired target's key, whether it was a noncurrent version, and what deleting it did.
 type Expired = Vec<(String, bool, Result<Deleted, S3Error>)>;
 
@@ -3186,7 +3187,7 @@ fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], target
     for t in targets {
         let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
         let seen = match latest_in(&objs, bucket, &t.key)? {
-            _ if t.purge => find_version(&objs, &versions, bucket, &t.key, t.version)?,
+            l if t.purge => l.filter(|l| l.is(t.version)),
             l if t.current => l,
             Some(l) if l.is(t.version) => (l.delete_marker && newest_older(&versions, bucket, &t.key)?.is_none()).then_some(l),
             _ => find_version(&objs, &versions, bucket, &t.key, t.version)?,

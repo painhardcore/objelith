@@ -647,14 +647,16 @@ mod tests {
         let (rules, _) = due(&store, "purge", unix_ms(), day).unwrap();
         let targets: Vec<Expiry> = purges(2).into_iter().map(|e| Expiry { proposed_marker_seq: store.next_seq(), ..e }).collect();
         assert_eq!(targets.iter().filter(|e| e.key == "all/a").count(), 3);
+        // A version of all/a written after the scan stops its purge: none of its versions go.
+        put("all/a").await.unwrap();
         let done = store.expire("purge", rules, targets).await.unwrap();
-        assert_eq!(done.iter().filter(|d| d.is_ok()).count(), 6);
+        assert_eq!(done.iter().filter(|d| d.is_ok()).count(), 3);
         let left = store.list_versions("purge", "", None, "", None, 1000).unwrap();
         let keys: Vec<_> = left.entries.iter().filter_map(|e| match e {
             VersionEntry::Version { key, .. } => Some(key.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(keys, ["kept/y", "kept/y", "kept/y"], "no delete markers are left behind");
+        assert_eq!(keys, ["all/a", "all/a", "all/a", "all/a", "kept/y", "kept/y", "kept/y"], "no delete markers are left behind");
 
         let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new, &BTreeMap::new()).unwrap_err().code;
         assert_eq!(bad("<Status>Enabled</Status><Expiration><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>"), "InvalidArgument");
