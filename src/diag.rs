@@ -47,8 +47,6 @@ pub fn node(dirs: &[PathBuf]) -> Value {
     })
 }
 
-/// Where `dir` lives: the mount holding it, as `/proc/self/mountinfo` has it, the model of the
-/// device under that, and the file system's space.
 fn disk(dir: &Path) -> Value {
     let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();

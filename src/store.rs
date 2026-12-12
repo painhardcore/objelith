@@ -3172,13 +3172,12 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
     }
 }
 
-/// Expires `targets` unless they changed since the scan that chose them: a version replaced,
-/// no longer current or retagged stays, and with the bucket's rules changed, they all stay.
-/// A key's purge targets come newest first, each the newest once those before it are gone, so
-/// a version written since the scan stops the purge. The next scan decides again.
 /// Each expired target's key, whether it was a noncurrent version, and what deleting it did.
 type Expired = Vec<(String, bool, Result<Deleted, S3Error>)>;
 
+/// Expires `targets` unless they changed since the scan that chose them: a version replaced,
+/// no longer current or retagged stays, and with the bucket's rules changed, they all stay.
+/// The next scan decides again.
 fn expire(tx: &WriteTransaction, bucket: &str, rules: &[lifecycle::Rule], targets: Vec<Expiry>, now: i64) -> Result<Expired, S3Error> {
     if require_bucket(tx, bucket)?.lifecycle != rules {
         return Ok(Vec::new());

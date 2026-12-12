@@ -16,8 +16,7 @@ use crate::sse;
 use crate::store::{DeleteTarget, Expect, ObjectMeta, Tags, VersionChange, VersionEntry, VersionRef};
 
 const PAGE: usize = 1000;
-/// Rewrapped data keys of one page being stored at once.
-const ROTATING: usize = 16;
+const REWRAPS_IN_FLIGHT: usize = 16;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,7 +327,7 @@ async fn work(st: &Arc<State>, mut job: Job) -> Result<(), S3Error> {
         };
         let mut rotating = tokio::task::JoinSet::new();
         for ((key, version, seq, from), new) in rotations.into_iter().zip(news) {
-            if rotating.len() >= ROTATING {
+            if rotating.len() >= REWRAPS_IN_FLIGHT {
                 let r = rotating.join_next().await.expect("rotations are running");
                 tally(&mut job.progress, r.map_err(|e| S3Error::internal(e.to_string()))?);
             }

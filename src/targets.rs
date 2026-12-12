@@ -168,7 +168,6 @@ pub struct Pooled {
 }
 
 impl Pooled {
-    /// Publishes `records` down one connection; `done` counts those confirmed, in order.
     async fn attempt(&mut self, records: &[Vec<u8>], done: &mut usize) -> Result<(), String> {
         let go = async {
             if self.conn.is_none() {
@@ -294,11 +293,11 @@ async fn publish(b: &Broker, conn: &mut Conn, records: &[Vec<u8>], done: &mut us
                     Format::Access => {
                         let v: serde_json::Value = serde_json::from_str(record).ctx("record")?;
                         let time = v["Records"][0]["eventTime"].as_str().unwrap_or_default();
-                        pg_execute(&format!("INSERT INTO {table} (event_time, event_data) VALUES ($1, $2)"), &[time, record])
+                        pg_statement(&format!("INSERT INTO {table} (event_time, event_data) VALUES ($1, $2)"), &[time, record])
                     }
                     Format::Namespace => match object_of(r)? {
-                        (object, true) => pg_execute(&format!("DELETE FROM {table} WHERE key = $1"), &[&object]),
-                        (object, false) => pg_execute(&format!("INSERT INTO {table} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"), &[&object, record]),
+                        (object, true) => pg_statement(&format!("DELETE FROM {table} WHERE key = $1"), &[&object]),
+                        (object, false) => pg_statement(&format!("INSERT INTO {table} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"), &[&object, record]),
                     },
                 });
             }
@@ -555,12 +554,11 @@ fn scram_final(password: &str, nonce: &str, client_first: &str, server_first: &s
 
 /// Runs `sql` with text `params` through the extended protocol, and waits for it to finish.
 async fn pg_query(io: &mut Io, sql: &str, params: &[&str]) -> Result<(), String> {
-    send(io, &[pg_execute(sql, params), pg_msg(b'S', b"")].concat()).await?;
+    send(io, &[pg_statement(sql, params), pg_msg(b'S', b"")].concat()).await?;
     pg_ready(io).await
 }
 
-/// Parse, Bind and Execute of `sql`, to be followed by a Sync.
-fn pg_execute(sql: &str, params: &[&str]) -> Vec<u8> {
+fn pg_statement(sql: &str, params: &[&str]) -> Vec<u8> {
     let mut parse = format!("\0{sql}\0").into_bytes();
     parse.extend_from_slice(&0i16.to_be_bytes());
     let mut bind = b"\0\0".to_vec();
@@ -574,7 +572,6 @@ fn pg_execute(sql: &str, params: &[&str]) -> Vec<u8> {
     [pg_msg(b'P', &parse), pg_msg(b'B', &bind), pg_msg(b'E', b"\0\0\0\0\0")].concat()
 }
 
-/// Reads up to ReadyForQuery: the first error before it, if any.
 async fn pg_ready(io: &mut Io) -> Result<(), String> {
     let mut error = None;
     loop {
@@ -714,8 +711,7 @@ fn amqp_publish(out: &mut Vec<u8>, frame_max: usize, exchange: &str, routing_key
     }
 }
 
-/// Reads the publisher confirms of the `n` records tagged from `first`; `done` counts those
-/// confirmed, in order. A returned record fails the rest: a return does not say which it was.
+/// A returned record fails the rest: a return does not say which it was.
 async fn amqp_confirms(io: &mut Io, first: u64, n: usize, done: &mut usize) -> Result<(), String> {
     let mut acked = vec![false; n];
     while *done < n {

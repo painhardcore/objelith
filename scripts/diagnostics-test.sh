@@ -27,8 +27,10 @@ names = z.namelist()
 leaks = [n for n in names for s in (b"rootsecret123", b"hooktoken", b"hookpass") if s in z.read(n)]
 nodes = json.loads(z.read("summary.json"))["nodes"]
 reported = sum(n["reported"] for n in nodes)
-# A system counts once it names the file system of each of its disks.
-systems = sum(1 for n in names if n.endswith("/system.json") and all(d["fs_type"] for d in json.loads(z.read(n))["disks"] or [{"fs_type": None}]))
+def names_its_disks(name):
+    disks = json.loads(z.read(name))["disks"]
+    return disks and all(d["fs_type"] for d in disks)
+systems = sum(1 for n in names if n.endswith("/system.json") and names_its_disks(n))
 print(f"{len(names)} files, {reported} of {len(nodes)} nodes reported, {systems} systems, profile {'profile.json' in names}, leaks {leaks or 'none'}")
 EOF
 }
@@ -46,7 +48,10 @@ got=$(check "$(cut -d: -f1 out.txt)")
 echo "ok: with node 3 stopped: $got"
 
 kill -9 "${PIDS[2]}"; wait "${PIDS[2]}" 2>/dev/null
-sleep 3 # past an election timeout, so node 1 knows there is no leader
+# Null once a follower has given up on the old leader; a leader that lost both peers keeps leading.
+leaderless() { curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "http://127.0.0.1:$((BASE + 1))/_admin/v1/cluster" | tr -d ' \n' | grep -q '"leader":null'; }
+for _ in $(seq 100); do leaderless && break; sleep 0.1; done
+leaderless || fail "node 1 still follows a leader"
 rm -f objelith-diagnostics-*.zip
 OBJELITH_ENDPOINT=http://127.0.0.1:$((BASE + 1)) "$BIN" admin diagnostics > out.txt || fail "diagnostics without a leader: $(cat out.txt)"
 got=$(check "$(cut -d: -f1 out.txt)")

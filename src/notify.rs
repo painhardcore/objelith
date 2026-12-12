@@ -233,8 +233,6 @@ pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event
         .collect()
 }
 
-// A record's fields, declared in the order serde_json sorts a map's keys, so records read as they
-// did when built as maps.
 #[derive(Serialize)]
 struct Records<'a> {
     #[serde(rename = "Records")]
