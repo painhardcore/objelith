@@ -2,8 +2,10 @@
 //! 0-9-1, each configured as `OBJELITH_NOTIFY_<KIND>_<FIELD>_<ID>` (the fields are in
 //! `settings::KINDS`) with ARN `arn:objelith:sqs::<ID>:<kind>`. A record counts as sent only once the broker confirms it:
 //! an MQTT PUBACK (or, at QoS 0, the PINGRESP after it), a Redis reply, PostgreSQL's
-//! ReadyForQuery after the statement, an AMQP publisher confirm. Every target asks for no idle
-//! timeout; a reused connection that fails anyway is replaced and the record sent again at once.
+//! ReadyForQuery after the statement, an AMQP publisher confirm. A batch of records goes out
+//! without waiting between them, and is confirmed as a whole; a batch that fails goes on one
+//! record at a time. Every target asks for no idle timeout; a reused connection that fails anyway
+//! is replaced and the record sent again at once.
 
 use std::fmt::Display;
 use std::time::Duration;
@@ -166,12 +168,13 @@ pub struct Pooled {
 }
 
 impl Pooled {
-    async fn attempt(&mut self, record: &[u8]) -> Result<(), String> {
+    /// Publishes `records` down one connection; `done` counts those confirmed, in order.
+    async fn attempt(&mut self, records: &[Vec<u8>], done: &mut usize) -> Result<(), String> {
         let go = async {
             if self.conn.is_none() {
                 self.conn = Some(connect(&self.broker).await?);
             }
-            publish(&self.broker, self.conn.as_mut().expect("connected above"), record).await
+            publish(&self.broker, self.conn.as_mut().expect("connected above"), records, done).await
         };
         let r = tokio::time::timeout(Duration::from_secs(10), go).await.unwrap_or_else(|_| Err("no answer within 10 s".into()));
         if r.is_err() {
@@ -184,11 +187,27 @@ impl Pooled {
 impl Sink for Pooled {
     async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
         let reused = self.conn.is_some();
-        match self.attempt(&record).await {
-            Err(_) if reused => self.attempt(&record).await,
+        let records = [record];
+        match self.attempt(&records, &mut 0).await {
+            Err(_) if reused => self.attempt(&records, &mut 0).await,
             r => r,
         }
         .map_err(Failure::Down)
+    }
+
+    async fn send_many(&mut self, records: Vec<Vec<u8>>) -> (usize, Option<Failure>) {
+        let mut done = 0;
+        if self.attempt(&records, &mut done).await.is_ok() {
+            return (records.len(), None);
+        }
+        let n = records.len();
+        for r in records.into_iter().skip(done) {
+            if let Err(e) = self.send(r).await {
+                return (done, Some(e));
+            }
+            done += 1;
+        }
+        (n, None)
     }
 }
 
@@ -225,37 +244,82 @@ fn object_of(record: &[u8]) -> Result<(String, bool), String> {
     Ok((key, v["Records"][0]["eventName"].as_str().is_some_and(|e| e.starts_with("ObjectRemoved"))))
 }
 
-async fn publish(b: &Broker, conn: &mut Conn, record: &[u8]) -> Result<(), String> {
+async fn publish(b: &Broker, conn: &mut Conn, records: &[Vec<u8>], done: &mut usize) -> Result<(), String> {
+    let mut out = Vec::new();
     match (b, conn) {
-        (Broker::Mqtt { topic, qos, .. }, Conn::Mqtt(io, next)) => mqtt_publish(io, next, topic, *qos, record).await,
-        (Broker::Redis { key, format, .. }, Conn::Redis(io)) => {
-            let command = match format {
-                Format::Access => resp(&[b"RPUSH".as_slice(), key.as_bytes(), record]),
-                Format::Namespace => match object_of(record)? {
-                    (object, true) => resp(&[b"HDEL".as_slice(), key.as_bytes(), object.as_bytes()]),
-                    (object, false) => resp(&[b"HSET".as_slice(), key.as_bytes(), object.as_bytes(), record]),
-                },
-            };
-            send(io, &command).await?;
-            redis_reply(io).await
-        }
-        (Broker::Postgres { table, format, .. }, Conn::Postgres(io)) => {
-            let record = std::str::from_utf8(record).ctx("record")?;
-            match format {
-                Format::Access => {
-                    let v: serde_json::Value = serde_json::from_str(record).ctx("record")?;
-                    let time = v["Records"][0]["eventTime"].as_str().unwrap_or_default().to_owned();
-                    pg_query(io, &format!("INSERT INTO {table} (event_time, event_data) VALUES ($1, $2)"), &[&time, record]).await
+        (Broker::Mqtt { topic, qos, .. }, Conn::Mqtt(io, next)) => {
+            let mut ids = Vec::with_capacity(records.len());
+            for r in records {
+                ids.push(*next);
+                mqtt_publish(&mut out, next, topic, *qos, r);
+            }
+            if *qos == 0 {
+                // The broker answers a PINGREQ after handling the PUBLISHes before it.
+                out.extend_from_slice(&[0xc0, 0]);
+            }
+            send(io, &out).await?;
+            while *done < records.len() {
+                if *qos == 1 && *done > 0 && io.buffer().is_empty() {
+                    // Mosquitto holds small replies, by default, until its last one is ACKed;
+                    // a PINGREQ carries that ACK rather than waiting for a delayed one.
+                    send(io, &[0xc0, 0]).await?;
                 }
-                Format::Namespace => match object_of(record.as_bytes())? {
-                    (object, true) => pg_query(io, &format!("DELETE FROM {table} WHERE key = $1"), &[&object]).await,
-                    (object, false) => pg_query(io, &format!("INSERT INTO {table} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"), &[&object, record]).await,
-                },
+                match mqtt_read(io).await? {
+                    (0x40, b) if *qos == 1 && b == ids[*done].to_be_bytes() => *done += 1,
+                    (0xd0, _) if *qos == 0 => *done = records.len(),
+                    _ => {}
+                }
             }
         }
-        (Broker::Amqp { exchange, routing_key, .. }, Conn::Amqp { io, frame_max, tag }) => amqp_publish(io, *frame_max, tag, exchange, routing_key, record).await,
+        (Broker::Redis { key, format, .. }, Conn::Redis(io)) => {
+            for r in records {
+                out.extend(match format {
+                    Format::Access => resp(&[b"RPUSH".as_slice(), key.as_bytes(), r]),
+                    Format::Namespace => match object_of(r)? {
+                        (object, true) => resp(&[b"HDEL".as_slice(), key.as_bytes(), object.as_bytes()]),
+                        (object, false) => resp(&[b"HSET".as_slice(), key.as_bytes(), object.as_bytes(), r]),
+                    },
+                });
+            }
+            send(io, &out).await?;
+            while *done < records.len() {
+                redis_reply(io).await?;
+                *done += 1;
+            }
+        }
+        (Broker::Postgres { table, format, .. }, Conn::Postgres(io)) => {
+            for r in records {
+                let record = std::str::from_utf8(r).ctx("record")?;
+                out.extend(match format {
+                    Format::Access => {
+                        let v: serde_json::Value = serde_json::from_str(record).ctx("record")?;
+                        let time = v["Records"][0]["eventTime"].as_str().unwrap_or_default();
+                        pg_execute(&format!("INSERT INTO {table} (event_time, event_data) VALUES ($1, $2)"), &[time, record])
+                    }
+                    Format::Namespace => match object_of(r)? {
+                        (object, true) => pg_execute(&format!("DELETE FROM {table} WHERE key = $1"), &[&object]),
+                        (object, false) => pg_execute(&format!("INSERT INTO {table} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"), &[&object, record]),
+                    },
+                });
+            }
+            // One Sync: the batch commits as one implicit transaction, or not at all.
+            out.extend(pg_msg(b'S', b""));
+            send(io, &out).await?;
+            pg_ready(io).await?;
+            *done = records.len();
+        }
+        (Broker::Amqp { exchange, routing_key, .. }, Conn::Amqp { io, frame_max, tag }) => {
+            for r in records {
+                amqp_publish(&mut out, *frame_max, exchange, routing_key, r);
+            }
+            let first = *tag + 1;
+            *tag += records.len() as u64;
+            send(io, &out).await?;
+            amqp_confirms(io, first, records.len(), done).await?;
+        }
         _ => unreachable!("a broker's connection is of its kind"),
     }
+    Ok(())
 }
 
 fn mqtt_str(out: &mut Vec<u8>, s: &[u8]) {
@@ -323,7 +387,7 @@ async fn mqtt_connect(c: &Common) -> Result<Conn, String> {
     }
 }
 
-async fn mqtt_publish(io: &mut Io, next: &mut u16, topic: &str, qos: u8, record: &[u8]) -> Result<(), String> {
+fn mqtt_publish(out: &mut Vec<u8>, next: &mut u16, topic: &str, qos: u8, record: &[u8]) {
     let id = *next;
     *next = next.checked_add(1).unwrap_or(1);
     let mut body = Vec::with_capacity(topic.len() + record.len() + 4);
@@ -332,19 +396,7 @@ async fn mqtt_publish(io: &mut Io, next: &mut u16, topic: &str, qos: u8, record:
         body.extend_from_slice(&id.to_be_bytes());
     }
     body.extend_from_slice(record);
-    let mut out = mqtt_packet(0x30 | qos << 1, &body);
-    if qos == 0 {
-        // The broker answers a PINGREQ after handling the PUBLISH before it.
-        out.extend_from_slice(&[0xc0, 0]);
-    }
-    send(io, &out).await?;
-    loop {
-        match mqtt_read(io).await? {
-            (0x40, b) if qos == 1 && b == id.to_be_bytes() => return Ok(()),
-            (0xd0, _) if qos == 0 => return Ok(()),
-            _ => {}
-        }
-    }
+    out.extend(mqtt_packet(0x30 | qos << 1, &body));
 }
 
 fn resp<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
@@ -503,6 +555,12 @@ fn scram_final(password: &str, nonce: &str, client_first: &str, server_first: &s
 
 /// Runs `sql` with text `params` through the extended protocol, and waits for it to finish.
 async fn pg_query(io: &mut Io, sql: &str, params: &[&str]) -> Result<(), String> {
+    send(io, &[pg_execute(sql, params), pg_msg(b'S', b"")].concat()).await?;
+    pg_ready(io).await
+}
+
+/// Parse, Bind and Execute of `sql`, to be followed by a Sync.
+fn pg_execute(sql: &str, params: &[&str]) -> Vec<u8> {
     let mut parse = format!("\0{sql}\0").into_bytes();
     parse.extend_from_slice(&0i16.to_be_bytes());
     let mut bind = b"\0\0".to_vec();
@@ -513,12 +571,15 @@ async fn pg_query(io: &mut Io, sql: &str, params: &[&str]) -> Result<(), String>
         bind.extend_from_slice(p.as_bytes());
     }
     bind.extend_from_slice(&0i16.to_be_bytes());
-    let out = [pg_msg(b'P', &parse), pg_msg(b'B', &bind), pg_msg(b'E', b"\0\0\0\0\0"), pg_msg(b'S', b"")].concat();
-    send(io, &out).await?;
+    [pg_msg(b'P', &parse), pg_msg(b'B', &bind), pg_msg(b'E', b"\0\0\0\0\0")].concat()
+}
+
+/// Reads up to ReadyForQuery: the first error before it, if any.
+async fn pg_ready(io: &mut Io) -> Result<(), String> {
     let mut error = None;
     loop {
         match pg_read(io).await? {
-            (b'E', body) => error = Some(pg_error(&body)),
+            (b'E', body) => error = error.or(Some(pg_error(&body))),
             (b'Z', _) => return error.map_or(Ok(()), Err),
             _ => {}
         }
@@ -637,13 +698,13 @@ async fn amqp_connect(c: &Common, vhost: &str, exchange: &str, exchange_type: Op
     Ok(Conn::Amqp { io, frame_max: frame_max as usize, tag: 0 })
 }
 
-async fn amqp_publish(io: &mut Io, frame_max: usize, tag: &mut u64, exchange: &str, routing_key: &str, record: &[u8]) -> Result<(), String> {
+fn amqp_publish(out: &mut Vec<u8>, frame_max: usize, exchange: &str, routing_key: &str, record: &[u8]) {
     let mut args = 0u16.to_be_bytes().to_vec();
     short(&mut args, exchange);
     short(&mut args, routing_key);
     // Mandatory: a record no queue takes comes back, instead of vanishing.
     args.push(1);
-    let mut out = method(1, 60, 40, &args);
+    out.extend(method(1, 60, 40, &args));
     let mut header = [&60u16.to_be_bytes()[..], &0u16.to_be_bytes(), &(record.len() as u64).to_be_bytes(), &0x9000u16.to_be_bytes()].concat();
     short(&mut header, "application/json");
     header.push(2);
@@ -651,25 +712,41 @@ async fn amqp_publish(io: &mut Io, frame_max: usize, tag: &mut u64, exchange: &s
     for chunk in record.chunks(frame_max - 8) {
         out.extend(frame(3, 1, chunk));
     }
-    send(io, &out).await?;
-    *tag += 1;
-    let mut returned = None;
-    loop {
+}
+
+/// Reads the publisher confirms of the `n` records tagged from `first`; `done` counts those
+/// confirmed, in order. A returned record fails the rest: a return does not say which it was.
+async fn amqp_confirms(io: &mut Io, first: u64, n: usize, done: &mut usize) -> Result<(), String> {
+    let mut acked = vec![false; n];
+    while *done < n {
         let (kind, p) = amqp_frame(io).await?;
         if kind != 1 || p.len() < 4 {
             continue;
         }
         let args = &p[4..];
-        let acked = || args.get(..8).map(|t| u64::from_be_bytes(t.try_into().expect("8 bytes")));
-        let multiple = args.get(8).is_some_and(|b| b & 1 == 1);
         match (u16::from_be_bytes([p[0], p[1]]), u16::from_be_bytes([p[2], p[3]])) {
-            (60, 50) => returned = Some(amqp_close(args)),
-            (60, 80) if acked() == Some(*tag) || multiple && acked() >= Some(*tag) => return returned.map_or(Ok(()), |r| Err(format!("no queue took the record: {r}"))),
+            (60, 50) => return Err(format!("no queue took the record: {}", amqp_close(args))),
+            (60, 80) => {
+                let tag = args.get(..8).map_or(0, |t| u64::from_be_bytes(t.try_into().expect("8 bytes")));
+                let multiple = args.get(8).is_some_and(|b| b & 1 == 1);
+                let upto = tag.saturating_sub(first).saturating_add(1).min(n as u64) as usize;
+                if tag < first {
+                    continue;
+                } else if multiple {
+                    acked[..upto].fill(true);
+                } else {
+                    acked[upto - 1] = true;
+                }
+                while *done < n && acked[*done] {
+                    *done += 1;
+                }
+            }
             (60, 120) => return Err("the broker refused the record".into()),
             (10, 50) | (20, 40) => return Err(amqp_close(args)),
             _ => {}
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

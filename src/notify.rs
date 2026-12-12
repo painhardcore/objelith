@@ -459,6 +459,19 @@ pub fn spawn(store: Store, targets: &Targets) -> Vec<tokio::task::JoinHandle<()>
 pub trait Sink: Send + 'static {
     /// Delivers one record; an error retries it later, or sets it aside (see [`Failure`]).
     fn send(&mut self, record: Vec<u8>) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// Delivers `records` in order: how many were delivered, and why the next one was not.
+    fn send_many(&mut self, records: Vec<Vec<u8>>) -> impl Future<Output = (usize, Option<Failure>)> + Send {
+        async move {
+            let n = records.len();
+            for (i, r) in records.into_iter().enumerate() {
+                if let Err(e) = self.send(r).await {
+                    return (i, Some(e));
+                }
+            }
+            (n, None)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -655,23 +668,16 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         }
-        let (mut sent, mut failed, mut park) = (None, false, None);
-        for (n, body) in batch {
-            if !store.leads() {
-                break;
+        let (numbers, bodies): (Vec<u64>, Vec<Vec<u8>>) = batch.into_iter().unzip();
+        let (done, failure) = sink.send_many(bodies).await;
+        let (sent, mut failed, mut park) = (done.checked_sub(1).map(|i| numbers[i]), false, None);
+        match failure {
+            Some(e) if strikes.fail(numbers[done], &e) => park = Some((numbers[done], e)),
+            Some(e) => {
+                warn!("{arn}: {e}; retrying in {backoff:?}");
+                failed = true;
             }
-            match sink.send(body).await {
-                Ok(()) => sent = Some(n),
-                Err(e) if strikes.fail(n, &e) => {
-                    park = Some((n, e));
-                    break;
-                }
-                Err(e) => {
-                    warn!("{arn}: {e}; retrying in {backoff:?}");
-                    failed = true;
-                    break;
-                }
-            }
+            None => {}
         }
         if let Some(upto) = sent {
             backoff = Duration::from_millis(100);
