@@ -268,6 +268,11 @@ fn is_local(host: &str) -> Result<bool, String> {
 /// stalling them. Long enough for a node's fsync of a large shard.
 // Fixed limits; make them settings if slow disks or links need more.
 const STALL: Duration = Duration::from_secs(60);
+/// How long a request waits before the node is pinged, how often then, and how long a ping
+/// may take: a node that stops answering fails its requests in seconds, while one that answers
+/// is slow, not hung, and its requests go on up to the stall limit.
+const PING_AFTER: Duration = Duration::from_secs(5);
+const PING_LIMIT: Duration = Duration::from_secs(5);
 /// How long connecting to a node may take: milliseconds on a working network, while a hung
 /// node's full accept queue drops the connection silently.
 const CONNECT: Duration = Duration::from_secs(3);
@@ -387,6 +392,27 @@ impl Peer {
     }
 
     pub async fn request(&self, method: Method, uri: &str, headers: HeaderMap, body: Body) -> io::Result<Response<Incoming>> {
+        tokio::select! {
+            res = self.request_unwatched(method, uri, headers, body) => res,
+            e = self.hung() => Err(e),
+        }
+    }
+
+    /// Resolves once the node fails a ping, sent every [`PING_AFTER`].
+    async fn hung(&self) -> io::Error {
+        loop {
+            tokio::time::sleep(PING_AFTER).await;
+            let ping = self.request_unwatched(Method::GET, "/_health/live", HeaderMap::new(), empty());
+            match tokio::time::timeout(PING_LIMIT, ping).await {
+                Ok(Ok(res)) if res.status().is_success() => {}
+                Ok(Ok(res)) => return io::Error::other(format!("{}: a ping answered {}", self.base, res.status())),
+                Ok(Err(e)) => return io::Error::other(format!("{}: a ping failed: {e}", self.base)),
+                Err(_) => return io::Error::new(io::ErrorKind::TimedOut, format!("{}: no answer to a ping in {PING_LIMIT:?}", self.base)),
+            }
+        }
+    }
+
+    async fn request_unwatched(&self, method: Method, uri: &str, headers: HeaderMap, body: Body) -> io::Result<Response<Incoming>> {
         let mut req = Request::builder().method(method).uri(uri).body(body).map_err(io::Error::other)?;
         *req.headers_mut() = headers;
         let h = req.headers_mut();
@@ -810,6 +836,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_slow_node_that_answers_pings_keeps_its_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Answers pings at once and anything else after the first ping.
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut head, mut buf) = (Vec::new(), [0; 1024]);
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = c.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    if !head.starts_with(b"GET /_health/live ") {
+                        tokio::time::sleep(PING_AFTER + Duration::from_secs(1)).await;
+                    }
+                    c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+                });
+            }
+        });
+        let peer = Peer { base: format!("http://127.0.0.1:{port}"), host: "127.0.0.1".into(), port, tls: false, key: "k".into(), set: "s".into(), pool: Mutex::new(Vec::new()), reachable: true.into(), leads: false.into() };
+        let sent = std::time::Instant::now();
+        let res = peer.request(Method::POST, "/slow", HeaderMap::new(), empty()).await.expect("a slow node that answers pings is waited for");
+        assert!(res.status().is_success() && sent.elapsed() > PING_AFTER);
+    }
 
     #[test]
     fn node_keys_come_from_the_node_secret_alone() {

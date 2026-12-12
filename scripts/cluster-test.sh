@@ -6,6 +6,7 @@
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
 # writes go on.
+# A follower that hangs holds up one write for seconds, not a minute.
 # Requests without the node key are refused. A node that lost its Raft state refuses to start.
 #   scripts/cluster-test.sh
 set -uo pipefail
@@ -81,6 +82,22 @@ echo "ok: node 2's disk came back without a restart and got the shard it missed"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$(ep 2)/_node/v1/shard?disk=$WORK/n2/d1&id=1" -H "Authorization: Node bad")
 expect 403 "$code" "a request with a wrong node key"
 echo "ok: a wrong node key is refused"
+
+# A follower that hangs (SIGSTOP) fails the write that tries it once a ping goes unanswered,
+# rather than at the 60 s stall limit; later writes go around it until it answers again.
+Z=; W=; for n in 1 2 3; do [ "$n" = "$L" ] && continue; if [ -z "$Z" ]; then Z=$n; else W=$n; fi; done
+head -c 300000 /dev/urandom > "$WORK/mid"
+timed_put() { curl -sS -o /dev/null -w '%{http_code} %{time_total}' -m 120 --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -T "$WORK/mid" "$(ep "$W")/bkt/$1"; }
+kill -STOP "${PIDS[$Z]}"
+read -r code first <<< "$(timed_put frozen1)"; expect 200 "$code" "PUT with node $Z frozen"
+read -r code second <<< "$(timed_put frozen2)"; expect 200 "$code" "second PUT with node $Z frozen"
+awk -v a="$first" -v b="$second" 'BEGIN { exit !(a < 20 && b < 2) }' || fail "PUTs with node $Z frozen took ${first}s and ${second}s, want under 20 s and 2 s"
+kill -CONT "${PIDS[$Z]}"
+for _ in $(seq 200); do rg -q "n$Z/d2 is back online" "$WORK/n$W.log" && break; sleep 0.1; done
+rg -q "n$Z/d2 is back online" "$WORK/n$W.log" || fail "node $Z's disks did not come back after it resumed"
+same "$Z" frozen2 "$WORK/mid" || fail "node $Z reads back the write it missed"
+for k in frozen1 frozen2; do expect 204 "$(s3 -X DELETE "$(ep "$W")/bkt/$k")" "DELETE $k"; done
+echo "ok: with node $Z frozen, PUTs took ${first}s, then ${second}s; its disks came back once it resumed"
 
 kill -9 "${PIDS[$L]}"; wait "${PIDS[$L]}" 2>/dev/null
 mapfile -t REST < <(printf '%s\n' 1 2 3 | rg -v "^$L$")
