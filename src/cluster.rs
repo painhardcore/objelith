@@ -286,24 +286,27 @@ pub(crate) struct Stall<T> {
     io: T,
     limit: Duration,
     timer: Pin<Box<tokio::time::Sleep>>,
-    armed: bool,
+    /// The clock runs from here. hyper waits for a response on the read it polled before
+    /// sending the request, so the deadline must follow the last bytes, not the last poll.
+    moved_at: tokio::time::Instant,
 }
 
 impl<T> Stall<T> {
     pub(crate) fn new(io: T, limit: Duration) -> Self {
-        Stall { io, limit, timer: Box::pin(tokio::time::sleep(limit)), armed: false }
+        let now = tokio::time::Instant::now();
+        Stall { io, limit, timer: Box::pin(tokio::time::sleep_until(now + limit)), moved_at: now }
     }
 
     fn watch<R>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<R>>, moved: bool) -> Poll<io::Result<R>> {
         if poll.is_ready() {
             if moved {
-                self.armed = false;
+                self.moved_at = tokio::time::Instant::now();
             }
             return poll;
         }
-        if !self.armed {
-            self.timer.as_mut().reset(tokio::time::Instant::now() + self.limit);
-            self.armed = true;
+        let deadline = self.moved_at + self.limit;
+        if self.timer.deadline() != deadline {
+            self.timer.as_mut().reset(deadline);
         }
         match self.timer.as_mut().poll(cx) {
             Poll::Ready(()) => Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, format!("no progress in {:?}", self.limit)))),
@@ -782,6 +785,28 @@ mod tests {
         });
         let err = tokio::time::timeout(limit * 5, waited).await.expect("flushes kept a dead connection alive").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_request_to_a_silent_node_fails_one_limit_after_its_last_bytes() {
+        let limit = Duration::from_millis(200);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accepts and then neither reads nor answers, as a frozen node's kernel does.
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(listener.accept().await.unwrap());
+            }
+        });
+        let io = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(Stall::new(io, limit))).await.unwrap();
+        tokio::spawn(conn);
+        let req = Request::builder().method(Method::PUT).uri("/x").header(header::HOST, "x").body(Full::new(Bytes::from_static(b"shard")).map_err(|e| match e {}).boxed_unsync()).unwrap();
+        let sent = std::time::Instant::now();
+        assert!(sender.send_request(req).await.is_err());
+        let took = sent.elapsed();
+        assert!(took >= limit && took < limit * 3 / 2, "failed after {took:?}, want one limit of {limit:?}");
     }
 
     use super::*;

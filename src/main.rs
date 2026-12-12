@@ -196,6 +196,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cluster = (node.peers.len() > 1).then(|| node.clone());
     if cluster.is_some() {
         tokio::spawn(rate::tell(node.clone()));
+        tokio::spawn(erasure::watch_nodes(disks.clone()));
     }
     let pools_whose_removal_changes_voters = node.pools_whose_removal_changes_voters(&disks, voters);
     let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, connections: std::sync::RwLock::new((u64::MAX, Arc::new(env_only))), pools_whose_removal_changes_voters });

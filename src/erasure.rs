@@ -39,7 +39,10 @@ use crate::{
 /// Bytes of blob per block. Shards of a block are read and written whole.
 pub const BLOCK: usize = 1 << 20;
 
-const REMOTE_RETRY_MS: u64 = 10_000;
+/// How often the disks of a node that failed are checked for an answer, and how long the
+/// answer may take.
+const NODE_PROBE_EVERY: Duration = Duration::from_secs(10);
+const NODE_PROBE_LIMIT: Duration = Duration::from_secs(3);
 /// How long a node may take to accept the next chunk of a shard upload: a node that takes
 /// longer is written around, as an offline disk is, rather than holding up the whole write.
 const REMOTE_SEND: std::time::Duration = std::time::Duration::from_secs(10);
@@ -270,6 +273,33 @@ pub async fn watch_free(disks: Arc<Disks>) {
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+/// Brings back the disks of a node that failed once the node answers again. Until then writes
+/// go around them: a node that hangs would hold up each write that tried it for the stall
+/// limit.
+pub async fn watch_nodes(disks: Arc<Disks>) {
+    loop {
+        tokio::time::sleep(NODE_PROBE_EVERY).await;
+        let mut asked = Vec::new();
+        for d in 0..disks.len() {
+            let Endpoint::Remote { node, path } = &disks.endpoints[d] else { continue };
+            if disks.down_until[d].load(Ordering::Acquire) != u64::MAX || asked.contains(&&node.base) {
+                continue;
+            }
+            asked.push(&node.base);
+            if !matches!(tokio::time::timeout(NODE_PROBE_LIMIT, node.free(path)).await, Ok(Ok(_))) {
+                continue;
+            }
+            // Set first, so the healer's next look finds the node's disks online.
+            disks.missed.store(true, Ordering::Release);
+            for e in (0..disks.len()).filter(|&e| matches!(&disks.endpoints[e], Endpoint::Remote { node: n, .. } if n.base == node.base)) {
+                if disks.down_until[e].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    info!("disk {} is back online", disks.endpoints[e]);
+                }
+            }
+        }
     }
 }
 
@@ -753,8 +783,9 @@ impl Disks {
     }
 
     /// Takes a local disk offline until it passes a probe (or until restart), after an error
-    /// that leaves it out of date, or a remote disk for a while, with the node's other disks:
-    /// a node that hangs would otherwise make reads wait on each of its disks in turn.
+    /// that leaves it out of date, or a remote disk until its node answers ([`watch_nodes`]),
+    /// with the node's other disks: a node that hangs would otherwise make reads wait on each
+    /// of its disks in turn.
     pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
         self.missed.store(true, Ordering::Release);
         let (until, how, disks): (_, _, Vec<usize>) = match &self.endpoints[disk] {
@@ -762,7 +793,7 @@ impl Disks {
             Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned(), vec![disk]),
             Endpoint::Remote { node, .. } => {
                 let same = |d: &usize| matches!(&self.endpoints[*d], Endpoint::Remote { node: n, .. } if n.base == node.base);
-                (now_ms() + REMOTE_RETRY_MS, format!("unreachable; retrying in {} s", REMOTE_RETRY_MS / 1000), (0..self.len()).filter(same).collect())
+                (u64::MAX, "unreachable until its node answers".to_owned(), (0..self.len()).filter(same).collect())
             }
         };
         for d in disks {
