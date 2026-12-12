@@ -223,7 +223,7 @@ enum Proj {
 }
 
 #[derive(Debug)]
-struct Query {
+pub(crate) struct Query {
     projs: Vec<Proj>,
     /// Each aggregate's kind and argument; COUNT(*) has none.
     aggs: Vec<(AggKind, Option<Expr>)>,
@@ -238,7 +238,18 @@ struct Parser {
     toks: Vec<Tok>,
     i: usize,
     aggs: Vec<(AggKind, Option<Expr>)>,
+    /// Parentheses, calls, NOTs and minus signs open now, and operators so far: see
+    /// [`MAX_NEST`] and [`MAX_OPS`].
+    nest: usize,
+    ops: usize,
 }
+
+/// How deep an expression may nest, and how many operators it may hold. Parsing nested
+/// expressions recurses, and evaluating or dropping one recurses as deep as its tree, which an
+/// operator chain deepens too: past these, a request could overflow a thread's stack, and that
+/// aborts the server.
+const MAX_NEST: usize = 64;
+const MAX_OPS: usize = 1000;
 
 const RESERVED: [&str; 16] = ["select", "from", "where", "as", "and", "or", "not", "like", "in", "between", "is", "null", "limit", "escape", "true", "false"];
 
@@ -290,34 +301,65 @@ impl Parser {
         }
     }
 
-    fn expr(&mut self) -> Result<Expr, S3Error> {
-        let mut e = self.and()?;
-        while self.kw("or") {
-            e = Expr::Bin(Op::Or, Box::new(e), Box::new(self.and()?));
+    /// Runs `f` one level deeper.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, S3Error>) -> Result<T, S3Error> {
+        if self.nest == MAX_NEST {
+            return Err(parse_error(format!("The expression nests deeper than {MAX_NEST} levels")));
         }
-        Ok(e)
+        self.nest += 1;
+        let out = f(self);
+        self.nest -= 1;
+        out
+    }
+
+    /// Counts an operator.
+    fn op(&mut self) -> Result<(), S3Error> {
+        self.ops += 1;
+        if self.ops > MAX_OPS {
+            return Err(parse_error(format!("The expression has more than {MAX_OPS} operators")));
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self) -> Result<Expr, S3Error> {
+        self.nested(|p| {
+            let mut e = p.and()?;
+            while p.kw("or") {
+                p.op()?;
+                e = Expr::Bin(Op::Or, Box::new(e), Box::new(p.and()?));
+            }
+            Ok(e)
+        })
     }
 
     fn and(&mut self) -> Result<Expr, S3Error> {
         let mut e = self.not()?;
         while self.kw("and") {
+            self.op()?;
             e = Expr::Bin(Op::And, Box::new(e), Box::new(self.not()?));
         }
         Ok(e)
     }
 
     fn not(&mut self) -> Result<Expr, S3Error> {
-        if self.kw("not") { Ok(Expr::Not(Box::new(self.not()?))) } else { self.cmp() }
+        if self.kw("not") {
+            self.op()?;
+            Ok(Expr::Not(Box::new(self.nested(Self::not)?)))
+        } else {
+            self.cmp()
+        }
     }
 
     fn cmp(&mut self) -> Result<Expr, S3Error> {
         let e = self.add()?;
         for (s, op) in [("=", Op::Eq), ("!=", Op::Ne), ("<>", Op::Ne), ("<=", Op::Le), (">=", Op::Ge), ("<", Op::Lt), (">", Op::Gt)] {
             if self.sym(s) {
+                self.op()?;
                 return Ok(Expr::Bin(op, Box::new(e), Box::new(self.add()?)));
             }
         }
         if self.kw("is") {
+            self.op()?;
             let neg = self.kw("not");
             if !self.kw("null") && !self.kw("missing") {
                 return Err(parse_error("Expected NULL or MISSING after IS"));
@@ -327,14 +369,17 @@ impl Parser {
         let neg = self.kw("not");
         let e = Box::new(e);
         if self.kw("like") {
+            self.op()?;
             let pattern = Box::new(self.add()?);
             let escape = if self.kw("escape") { Some(Box::new(self.add()?)) } else { None };
             Ok(Expr::Like { e, pattern, escape, neg })
         } else if self.kw("in") {
+            self.op()?;
             self.expect_sym("(")?;
             let list = self.list()?;
             Ok(Expr::In { e, list, neg })
         } else if self.kw("between") {
+            self.op()?;
             let lo = Box::new(self.add()?);
             self.expect_kw("and")?;
             Ok(Expr::Between { e, lo, hi: Box::new(self.add()?), neg })
@@ -372,6 +417,7 @@ impl Parser {
             } else {
                 return Ok(e);
             };
+            self.op()?;
             e = Expr::Bin(op, Box::new(e), Box::new(self.mul()?));
         }
     }
@@ -388,12 +434,18 @@ impl Parser {
             } else {
                 return Ok(e);
             };
+            self.op()?;
             e = Expr::Bin(op, Box::new(e), Box::new(self.unary()?));
         }
     }
 
     fn unary(&mut self) -> Result<Expr, S3Error> {
-        if self.sym("-") { Ok(Expr::Neg(Box::new(self.unary()?))) } else { self.primary() }
+        if self.sym("-") {
+            self.op()?;
+            Ok(Expr::Neg(Box::new(self.nested(Self::unary)?)))
+        } else {
+            self.primary()
+        }
     }
 
     fn primary(&mut self) -> Result<Expr, S3Error> {
@@ -500,8 +552,8 @@ impl Parser {
     }
 }
 
-fn parse_sql(sql: &str) -> Result<Query, S3Error> {
-    let mut p = Parser { toks: lex(sql)?, i: 0, aggs: Vec::new() };
+pub(crate) fn parse_sql(sql: &str) -> Result<Query, S3Error> {
+    let mut p = Parser { toks: lex(sql)?, i: 0, aggs: Vec::new(), nest: 0, ops: 0 };
     p.expect_kw("select")?;
     let mut projs = Vec::new();
     loop {
@@ -1170,6 +1222,20 @@ mod tests {
     }
 
     const CSV: &[u8] = b"name,age,city\n# a comment\nAnn,31,\"Oslo, NO\"\r\nbob,25,Rome\n\"Cy \"\"C\"\"\",40,Oslo";
+
+    #[test]
+    fn deep_or_long_expressions_are_refused_not_overflowing() {
+        let parses = |sql: String| parse_sql(&sql).is_ok();
+        let parens = |n| format!("SELECT * FROM S3Object WHERE {}1 = 1{}", "(".repeat(n), ")".repeat(n));
+        assert!(parses(parens(MAX_NEST - 1)));
+        assert!(!parses(parens(MAX_NEST)));
+        let chain = |n| format!("SELECT * FROM S3Object WHERE {}1 = {n}", "1 + ".repeat(n - 1));
+        assert!(parses(chain(MAX_OPS - 1)));
+        assert!(!parses(chain(MAX_OPS + 1)));
+        for deep in [parens(50_000), format!("SELECT * FROM S3Object WHERE {}true", "NOT ".repeat(50_000)), format!("SELECT {}1 FROM S3Object", "-".repeat(50_000))] {
+            assert!(!parses(deep));
+        }
+    }
 
     #[test]
     fn csv_queries() {
