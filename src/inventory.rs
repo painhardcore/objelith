@@ -26,8 +26,6 @@ pub const FIELDS: &[&str] = &[
 ];
 
 const ROWS_PER_FILE: usize = 1_000_000;
-/// A Parquet file is built in memory, so it holds fewer rows than a CSV one.
-const PARQUET_ROWS_PER_FILE: usize = 100_000;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -214,7 +212,7 @@ fn field(name: &str, meta: &ObjectMeta) -> Value {
 #[allow(clippy::type_complexity)]
 fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<VersionRef>)) -> Result<(Vec<u8>, usize, Option<(String, Option<VersionRef>)>), S3Error> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let limit = if c.parquet { PARQUET_ROWS_PER_FILE } else { ROWS_PER_FILE };
+    let limit = if c.parquet { crate::parquet::MAX_ROWS_IN_MEMORY } else { ROWS_PER_FILE };
     let (mut key_marker, mut version_marker) = marker;
     let (mut rows, mut line, mut table) = (0, Vec::new(), Vec::new());
     loop {

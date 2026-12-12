@@ -59,7 +59,6 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static SERVING: RwLock<Option<Arc<CertifiedKey>>> = RwLock::new(None);
 static CHALLENGES: LazyLock<Mutex<HashMap<String, Arc<CertifiedKey>>>> = LazyLock::new(Default::default);
 static LAST: Mutex<(Option<i64>, Option<String>)> = Mutex::new((None, None));
-/// The renewal window the CA last suggested for the certificate served.
 static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static ORDERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -125,9 +124,9 @@ pub async fn renew(force: bool) -> Result<Duration, String> {
     let _one = ORDERING.lock().await;
     if !force {
         match due(cfg).await {
-            Ok(wait) => return Ok(wait),
-            Err(Some(why)) => info!("renewing the TLS certificate as the CA suggests: {why}"),
-            Err(None) => {}
+            Due::Wait(wait) => return Ok(wait),
+            Due::Now(Some(why)) => info!("renewing the TLS certificate as the CA suggests: {why}"),
+            Due::Now(None) => {}
         }
     }
     let result = order(cfg).await;
@@ -144,12 +143,22 @@ fn serving() -> Option<Info> {
     SERVING.read().expect("certificate lock").as_ref().and_then(|k| info(k.cert.first()?))
 }
 
-/// When to check again if no certificate is due; if one is, `Err` with the CA's explanation, if
-/// it gave one.
-async fn due(cfg: &Config) -> Result<Duration, Option<String>> {
-    let cert = serving().filter(|i| cfg.domains.iter().all(|d| i.names.contains(d))).ok_or(None)?;
+enum Due {
+    Wait(Duration),
+    /// With the CA's explanation, if it gave one.
+    Now(Option<String>),
+}
+
+async fn due(cfg: &Config) -> Due {
+    let Some(cert) = serving().filter(|i| cfg.domains.iter().all(|d| i.names.contains(d))) else {
+        return Due::Now(None);
+    };
     let (at, wait) = match renewal_info(cfg, &cert).await {
-        Ok(Some((w, wait))) => (w.at(&cert), wait),
+        Ok(Some((w, wait))) => {
+            let at = w.point_for(&cert);
+            *WINDOW.lock().expect("window lock") = Some(w);
+            (at, wait)
+        }
         Ok(None) => (cert.renew_at(), CHECK_EVERY),
         Err(e) => {
             warn!("asking {} when to renew the TLS certificate: {e}", cfg.directory);
@@ -158,9 +167,9 @@ async fn due(cfg: &Config) -> Result<Duration, Option<String>> {
     };
     let left = at - unix_ms();
     if left > 0 {
-        return Ok(wait.min(Duration::from_millis(left as u64)));
+        return Due::Wait(wait.min(Duration::from_millis(left as u64)));
     }
-    Err(WINDOW.lock().expect("window lock").as_ref().and_then(|w| w.explanation.clone()))
+    Due::Now(WINDOW.lock().expect("window lock").as_ref().and_then(|w| w.explanation.clone()))
 }
 
 #[derive(Clone)]
@@ -171,9 +180,7 @@ struct Window {
 }
 
 impl Window {
-    /// A point in the window, the same at every check of one certificate and spread evenly over
-    /// many.
-    fn at(&self, cert: &Info) -> i64 {
+    fn point_for(&self, cert: &Info) -> i64 {
         let mut h = DefaultHasher::new();
         cert.serial.hash(&mut h);
         self.start + (h.finish() % (self.end - self.start + 1) as u64) as i64
@@ -188,8 +195,6 @@ async fn directory(cfg: &Config) -> Result<Value, String> {
     dir.json()
 }
 
-/// The CA's suggested renewal window for `cert`, kept for the status, and when to ask again;
-/// `None` if the CA offers no renewal info.
 async fn renewal_info(cfg: &Config, cert: &Info) -> Result<Option<(Window, Duration)>, String> {
     let dir = directory(cfg).await?;
     let (Some(base), Some(id)) = (dir["renewalInfo"].as_str(), cert.id()) else {
@@ -208,9 +213,7 @@ async fn renewal_info(cfg: &Config, cert: &Info) -> Result<Option<(Window, Durat
     }
     // RFC 9773 §4.3: ask again no sooner than a minute and no later than a day.
     let wait = r.headers.get("retry-after").and_then(|h| h.to_str().ok()?.parse::<u64>().ok()).map_or(CHECK_EVERY, |s| Duration::from_secs(s.clamp(60, 86_400)));
-    let window = Window { start, end, explanation: v["explanationURL"].as_str().map(str::to_owned) };
-    *WINDOW.lock().expect("window lock") = Some(window.clone());
-    Ok(Some((window, wait)))
+    Ok(Some((Window { start, end, explanation: v["explanationURL"].as_str().map(str::to_owned) }, wait)))
 }
 
 /// Where the certificate served comes from, what it is, and how its last renewal went.
@@ -228,7 +231,7 @@ pub fn status() -> Value {
         "domains": cfg.domains,
         "directory": cfg.directory,
         "certificate": info.as_ref().map(Info::json),
-        "renews": info.map(|i| window.as_ref().map_or_else(|| i.renew_at(), |w| w.at(&i))),
+        "renews": info.map(|i| window.as_ref().map_or_else(|| i.renew_at(), |w| w.point_for(&i))),
         "window": window.map(|w| json!({"start": w.start, "end": w.end, "explanation": w.explanation})),
         "checked": checked,
         "error": error,
@@ -573,9 +576,9 @@ mod tests {
     fn a_renewal_time_falls_in_the_window() {
         let cert = |serial: u8| Info { serial: vec![serial], authority_key: Some(vec![1, 2]), names: vec![], issuer: String::new(), not_before: 0, not_after: 0 };
         let w = Window { start: 1000, end: 2000, explanation: None };
-        assert!((0..50).map(cert).all(|c| (1000..=2000).contains(&w.at(&c))));
-        assert_eq!(w.at(&cert(7)), w.at(&cert(7)));
-        assert_eq!(Window { start: 5, end: 5, explanation: None }.at(&cert(1)), 5);
+        assert!((0..50).map(cert).all(|c| (1000..=2000).contains(&w.point_for(&c))));
+        assert_eq!(w.point_for(&cert(7)), w.point_for(&cert(7)));
+        assert_eq!(Window { start: 5, end: 5, explanation: None }.point_for(&cert(1)), 5);
         assert_eq!(cert(255).id().as_deref(), Some("AQI._w"));
     }
 

@@ -68,7 +68,7 @@ for _ in $(seq 100); do [ "$(served)" != "$second" ] && break; sleep 0.2; done
 third=$(served)
 [ -n "$third" ] && [ "$third" != "$second" ] || fail "a past renewal window did not renew"
 grep -q "as the CA suggests: https://example.org/incident" "$WORK/server.log" || fail "the CA's explanation is not logged"
-docker logs objelith-test-pebble 2>&1 | grep -q "is a replacement of" || fail "the order does not name the certificate it replaces"
+grep -q "is a replacement of" <<< "$(docker logs objelith-test-pebble 2>&1)" || fail "the order does not name the certificate it replaces"
 echo "ok: a renewal window in the past orders a replacement at once, naming the old certificate and logging why"
 stop
 

@@ -21,6 +21,9 @@ pub enum Value {
     Null,
 }
 
+/// The most rows a file is built from: `write` holds the whole file in memory.
+pub const MAX_ROWS_IN_MEMORY: usize = 100_000;
+
 const BOOLEAN: i64 = 0;
 const INT64: i64 = 2;
 const BYTE_ARRAY: i64 = 6;
@@ -58,13 +61,12 @@ impl Kind {
 
 struct Thrift {
     out: Vec<u8>,
-    /// The last field id written, of each struct open.
-    last: Vec<i16>,
+    last_field_ids: Vec<i16>,
 }
 
 impl Thrift {
     fn new() -> Thrift {
-        Thrift { out: Vec::new(), last: vec![0] }
+        Thrift { out: Vec::new(), last_field_ids: vec![0] }
     }
 
     fn varint(&mut self, mut v: u64) {
@@ -80,7 +82,7 @@ impl Thrift {
     }
 
     fn field(&mut self, id: i16, kind: u8) {
-        let last = self.last.last_mut().expect("a struct is open");
+        let last = self.last_field_ids.last_mut().expect("a struct is open");
         let delta = id - *last;
         *last = id;
         if (1..=15).contains(&delta) {
@@ -117,22 +119,22 @@ impl Thrift {
         }
     }
 
-    /// Opens a struct: the value of field `id`, or with `None` an element of a list.
-    fn begin(&mut self, id: Option<i16>) {
-        if let Some(id) = id {
-            self.field(id, STRUCT);
-        }
-        self.last.push(0);
+    fn begin_field(&mut self, id: i16) {
+        self.field(id, STRUCT);
+        self.begin_element();
+    }
+
+    fn begin_element(&mut self) {
+        self.last_field_ids.push(0);
     }
 
     fn end(&mut self) {
         self.out.push(0);
-        self.last.pop();
+        self.last_field_ids.pop();
     }
 }
 
-/// Definition levels of one bit, RLE-encoded, after their length.
-fn levels(present: impl Iterator<Item = bool>) -> Vec<u8> {
+fn rle_definition_levels(present: impl Iterator<Item = bool>) -> Vec<u8> {
     let mut runs = Vec::new();
     let mut run: Option<(bool, u64)> = None;
     for p in present {
@@ -150,7 +152,6 @@ fn levels(present: impl Iterator<Item = bool>) -> Vec<u8> {
     [(t.out.len() as u32).to_le_bytes().to_vec(), t.out].concat()
 }
 
-/// The PLAIN values of column `col` of `rows`, nulls left out.
 fn values(rows: &[Vec<Value>], col: usize, kind: Kind) -> Vec<u8> {
     let mut out = Vec::new();
     let mut bits = 0usize;
@@ -175,24 +176,29 @@ fn values(rows: &[Vec<Value>], col: usize, kind: Kind) -> Vec<u8> {
     out
 }
 
+/// A column's page: where it starts in the file, its size as written, and its size before GZIP.
+struct Chunk {
+    start: usize,
+    packed: usize,
+    plain: usize,
+}
+
 fn gzip(b: &[u8]) -> Vec<u8> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(b).and_then(|()| gz.finish()).expect("writes to memory succeed")
 }
 
-/// `rows` under `columns`, named and typed, as a Parquet file.
 pub fn write(columns: &[(String, Kind)], rows: &[Vec<Value>]) -> Vec<u8> {
     let mut out = b"PAR1".to_vec();
-    // Per column: where its page starts, and its size compressed and not.
-    let mut chunks = Vec::new();
+    let mut chunks: Vec<Chunk> = Vec::new();
     for (i, (_, kind)) in columns.iter().enumerate() {
-        let page = [levels(rows.iter().map(|r| r[i] != Value::Null)), values(rows, i, *kind)].concat();
+        let page = [rle_definition_levels(rows.iter().map(|r| r[i] != Value::Null)), values(rows, i, *kind)].concat();
         let packed = gzip(&page);
         let mut h = Thrift::new();
         h.i32(1, DATA_PAGE);
         h.i32(2, page.len() as i64);
         h.i32(3, packed.len() as i64);
-        h.begin(Some(5));
+        h.begin_field(5);
         h.i32(1, rows.len() as i64);
         h.i32(2, PLAIN);
         h.i32(3, RLE);
@@ -202,17 +208,17 @@ pub fn write(columns: &[(String, Kind)], rows: &[Vec<Value>]) -> Vec<u8> {
         let start = out.len();
         out.extend_from_slice(&h.out);
         out.extend_from_slice(&packed);
-        chunks.push((start, out.len() - start, h.out.len() + page.len()));
+        chunks.push(Chunk { start, packed: out.len() - start, plain: h.out.len() + page.len() });
     }
     let mut f = Thrift::new();
     f.i32(1, 1);
     f.list(2, STRUCT, columns.len() + 1);
-    f.begin(None);
+    f.begin_element();
     f.binary(4, b"schema");
     f.i32(5, columns.len() as i64);
     f.end();
     for (name, kind) in columns {
-        f.begin(None);
+        f.begin_element();
         f.i32(1, kind.physical());
         f.i32(3, OPTIONAL);
         f.binary(4, name.as_bytes());
@@ -223,12 +229,12 @@ pub fn write(columns: &[(String, Kind)], rows: &[Vec<Value>]) -> Vec<u8> {
     }
     f.i64(3, rows.len() as i64);
     f.list(4, STRUCT, 1);
-    f.begin(None);
+    f.begin_element();
     f.list(1, STRUCT, columns.len());
-    for ((name, kind), (start, packed, plain)) in columns.iter().zip(&chunks) {
-        f.begin(None);
+    for ((name, kind), Chunk { start, packed, plain }) in columns.iter().zip(&chunks) {
+        f.begin_element();
         f.i64(2, *start as i64);
-        f.begin(Some(3));
+        f.begin_field(3);
         f.i32(1, kind.physical());
         f.list(2, I32, 2);
         f.zigzag(PLAIN);
@@ -244,7 +250,7 @@ pub fn write(columns: &[(String, Kind)], rows: &[Vec<Value>]) -> Vec<u8> {
         f.end();
         f.end();
     }
-    f.i64(2, chunks.iter().map(|c| c.2 as i64).sum());
+    f.i64(2, chunks.iter().map(|c| c.plain as i64).sum());
     f.i64(3, rows.len() as i64);
     f.end();
     f.binary(6, concat!("objelith ", env!("CARGO_PKG_VERSION")).as_bytes());
@@ -261,7 +267,7 @@ mod tests {
 
     #[test]
     fn levels_run_length_encode() {
-        assert_eq!(levels([true, true, true, false, true].into_iter()), [6, 0, 0, 0, 6, 1, 2, 0, 2, 1]);
+        assert_eq!(rle_definition_levels([true, true, true, false, true].into_iter()), [6, 0, 0, 0, 6, 1, 2, 0, 2, 1]);
     }
 
     #[test]
