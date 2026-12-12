@@ -1158,11 +1158,17 @@ impl Disks {
         self.pools.iter().filter(|p| !draining.contains(&p.tag)).find_map(local).or_else(|| self.pools.iter().find_map(local))
     }
 
-    /// A disk of the pool with `tag` that a node keeps its Raft state on, if any; an error if
-    /// one can't be asked. Blocking.
+    /// A disk of the pool with `tag` that a node staying in the set keeps its Raft state on, if
+    /// any; an error if one can't be asked. A node with no disk in another pool leaves with the
+    /// pool, its Raft state too. Blocking.
     pub fn pool_keeps_raft(&self, tag: u16) -> io::Result<Option<&Endpoint>> {
         let pool = self.pools.iter().find(|p| p.tag == tag).ok_or_else(|| io::Error::other(format!("no pool {tag:04x}")))?;
-        for d in pool.disks() {
+        let node = |d: usize| match &self.endpoints[d] {
+            Endpoint::Local(_) => None,
+            Endpoint::Remote { node, .. } => Some(Arc::as_ptr(node)),
+        };
+        let stays = |d: usize| (0..self.len()).filter(|e| !pool.disks().contains(e)).any(|e| node(e) == node(d));
+        for d in pool.disks().filter(|&d| stays(d)) {
             let keeps = match &self.endpoints[d] {
                 Endpoint::Local(dir) => dir.join("raft").exists(),
                 Endpoint::Remote { node, path } => self.block_on(node.keeps_raft(path))?,
