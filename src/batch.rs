@@ -86,7 +86,6 @@ impl Filter {
 pub struct Progress {
     pub scanned: u64,
     pub matched: u64,
-    /// Bytes of the versions matched.
     pub bytes: u64,
     pub done: u64,
     /// Matched but left as they are: unencrypted or SSE-C versions for a rotation, and versions
@@ -104,7 +103,6 @@ pub struct Job {
     pub filter: Filter,
     /// What a rotation wraps data keys with: "sse-s3" or "kms:<key id>".
     pub to: Option<String>,
-    /// Counts what the job would change, changing nothing.
     pub dry_run: bool,
     pub state: JobState,
     pub error: Option<String>,
@@ -129,7 +127,6 @@ fn conflict(m: String) -> S3Error {
     S3Error::new(StatusCode::CONFLICT, "Conflict", m)
 }
 
-/// The record after `change`, as the store applies it.
 pub fn apply(current: Option<Job>, id: &str, change: Change) -> Result<Option<Job>, S3Error> {
     let missing = || S3Error::new(StatusCode::NOT_FOUND, "NoSuchJob", format!("There is no batch job {id}"));
     match change {
@@ -211,7 +208,6 @@ fn date(s: Option<&str>, name: &str) -> Result<Option<i64>, S3Error> {
     .transpose()
 }
 
-/// What a rotation to `to` wraps data keys with.
 pub fn target(to: &str) -> Option<sse::Request> {
     match to {
         "sse-s3" => Some(sse::Request::S3),
@@ -220,7 +216,6 @@ pub fn target(to: &str) -> Option<sse::Request> {
 }
 
 impl New {
-    /// The job it starts at `now`, checked against what `st` has.
     pub async fn job(self, st: &State, now: i64) -> Result<Job, S3Error> {
         st.store.bucket(&self.bucket)?;
         let cutoff = |days: Option<u32>| days.map(|d| now - i64::from(d) * DAY_MS);
@@ -247,7 +242,6 @@ impl New {
     }
 }
 
-/// The jobs this node is working on.
 static WORKING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Works on every running job, while this node leads.

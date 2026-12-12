@@ -517,9 +517,6 @@ pub static THROTTLED: AtomicU64 = AtomicU64::new(0);
 /// Requests answered 503 SlowDown by a bucket's or an access key's rate limit.
 pub static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 
-/// Takes a turn from the token bucket of a rate-limited bucket or access key, `name`, which
-/// holds up to a second's worth: `rate` requests.
-// ponytail: one lock for every limited name; shard it if it ever shows in a profile.
 fn within_rate(name: String, rate: u32) -> Result<(), S3Error> {
     static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (f64, Instant)>>> = std::sync::LazyLock::new(Default::default);
     let now = Instant::now();
@@ -1020,7 +1017,6 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
         }
     }
-    // DeleteObjects authorizes each key, so it has not read the bucket yet.
     let rate = match &meta {
         Some(m) => m.rate,
         None if method == Method::POST && q.has("delete") => st.store.bucket(&bucket).ok().and_then(|m| m.rate),
@@ -2881,7 +2877,6 @@ fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
     Ok(Some(range))
 }
 
-/// `origin` is the request's, for read events; internal reads have none and send none.
 async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool, origin: Option<&Origin>) -> Result<Response<Body>, S3Error> {
     let version = version_param(q)?;
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
@@ -2973,7 +2968,7 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
         let name = if head { "s3:ObjectAccessed:Head" } else { "s3:ObjectAccessed:Get" };
         let version_id = b.versioned().then(|| meta.version_id());
         let event = notify::Event { name, key: &key, created: Some((meta.size, &meta.etag)), version_id: version_id.as_deref(), seq: meta.seq };
-        notify::read(notify::records(&b.notification, &bucket, &b.owner, origin, &event, unix_ms()));
+        notify::gather_read(notify::records(&b.notification, &bucket, &b.owner, origin, &event, unix_ms()));
     }
     Ok(res.body(body)?)
 }

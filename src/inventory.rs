@@ -24,12 +24,10 @@ pub const FIELDS: &[&str] = &[
     "ObjectLockLegalHoldStatus", "IntelligentTieringAccessTier", "BucketKeyStatus", "ChecksumAlgorithm", "ObjectAccessControlList", "ObjectOwner",
 ];
 
-/// Rows per data file.
-const ROWS: usize = 1_000_000;
+const ROWS_PER_FILE: usize = 1_000_000;
 
 const DAY_MS: i64 = 86_400_000;
 
-/// How long a day lasts; OBJELITH_INVENTORY_DAY_SECS shortens it for testing.
 static DAY: LazyLock<i64> = LazyLock::new(|| std::env::var("OBJELITH_INVENTORY_DAY_SECS").ok().and_then(|s| s.parse::<i64>().ok()).map_or(DAY_MS, |s| s * 1000));
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -37,7 +35,6 @@ pub struct Config {
     pub id: String,
     pub enabled: bool,
     pub destination: String,
-    /// The destination's AccountId, as given.
     pub account: Option<String>,
     /// Where in the destination reports go.
     pub prefix: String,
@@ -56,7 +53,6 @@ fn invalid(m: &str) -> S3Error {
     S3Error::invalid_argument(m)
 }
 
-/// Parses a PutBucketInventoryConfiguration body for the configuration `id`.
 pub fn parse(xml: &str, id: &str) -> Result<Config, S3Error> {
     let one = |within: &str, name: &str| xml_tags(within, name).first().map(|v| xml_unescape(v.trim())).transpose();
     let need = |within: &str, name: &str| one(within, name)?.ok_or_else(S3Error::malformed_xml);
@@ -139,7 +135,6 @@ pub fn render(c: &Config) -> String {
     x + "</InventoryConfiguration>"
 }
 
-/// All of them, as ListBucketInventoryConfigurations answers; no paging, as there are few.
 pub fn render_list(configs: &[Config]) -> String {
     let mut x = format!("{XML_DECL}<ListInventoryConfigurationsResult{XMLNS}>");
     for c in configs {
@@ -188,13 +183,10 @@ fn field(name: &str, meta: &ObjectMeta) -> String {
         "ObjectLockLegalHoldStatus" => if meta.legal_hold { "ON" } else { "OFF" }.into(),
         "BucketKeyStatus" => "DISABLED".into(),
         "ChecksumAlgorithm" => meta.checksum.as_ref().map(|c| c.algo.name().to_ascii_uppercase()).unwrap_or_default(),
-        // Not tracked per object: replication status, tiering tier, ACLs and owners.
         _ => String::new(),
     }
 }
 
-/// A gzipped CSV file of up to [`ROWS`] rows from `marker` on, and the marker to go on from.
-/// Blocking.
 #[allow(clippy::type_complexity)]
 fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<VersionRef>)) -> Result<(Vec<u8>, usize, Option<(String, Option<VersionRef>)>), S3Error> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -223,13 +215,12 @@ fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<Versio
             _ => None,
         };
         match next {
-            Some(n) if rows < ROWS => (key_marker, version_marker) = n,
+            Some(n) if rows < ROWS_PER_FILE => (key_marker, version_marker) = n,
             next => return Ok((gz.finish().map_err(|e| S3Error::internal(e.to_string()))?, rows, next)),
         }
     }
 }
 
-/// The column names, as the manifest lists them.
 fn schema(c: &Config) -> String {
     let mut cols = vec!["Bucket", "Key"];
     if c.all_versions {

@@ -200,7 +200,6 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<Str
         if rule.expire_all_versions && rule.expire_days.is_none() && rule.expire_date.is_none() {
             return Err(invalid("ExpiredObjectAllVersions needs Days or Date in the same Expiration"));
         }
-        // Delete markers have no tags or size to match.
         if rule.delete_marker_days.is_some() && (!rule.filter.tags.is_empty() || rule.filter.size_gt.is_some() || rule.filter.size_lt.is_some()) {
             return Err(invalid("DelMarkerExpiration can only be filtered by prefix"));
         }
@@ -367,9 +366,6 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
         Action::Expire(Expiry { key: key.to_owned(), version, seq: meta.seq, tags: meta.tags.clone(), current, proposed_marker_seq: 0, purge })
     };
     let seen = |key: &str, meta: &ObjectMeta, current: bool| expiry(key, meta, current, false);
-    // The key whose versions all go, as each comes: its newest one decided it.
-    // ponytail: a version written between this scan and the expiry keeps the older ones it saw
-    // going; a per-key check at apply time would close that, if it ever matters.
     let mut purging: Option<String> = None;
     // Versions come newest first per key; a noncurrent version became noncurrent when the
     // version above it was written.
@@ -510,8 +506,6 @@ mod tests {
             store.expire("b", rules, targets).await.unwrap();
             chosen
         };
-        // The marker stays while the version under it does; once that expires the marker is alone,
-        // and the next scan removes it, leaving no trace of the key.
         assert_eq!(run(0).await, []);
         assert_eq!(run(1).await, [VersionRef::parse(&version).unwrap()]);
         let lone = run(1).await;
@@ -647,11 +641,9 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         assert!(purges(0).is_empty());
-        // After a day only gone/x goes: its marker and both versions under it. kept/y has no rule.
         let after_one = purges(1);
         assert!(after_one.iter().all(|e| e.purge && e.key == "gone/x"));
         assert_eq!(after_one.len(), 3);
-        // After two, every version of all/a goes too, the current one included.
         let (rules, _) = due(&store, "purge", unix_ms(), day).unwrap();
         let targets: Vec<Expiry> = purges(2).into_iter().map(|e| Expiry { proposed_marker_seq: store.next_seq(), ..e }).collect();
         assert_eq!(targets.iter().filter(|e| e.key == "all/a").count(), 3);

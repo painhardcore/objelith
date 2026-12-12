@@ -55,7 +55,6 @@ impl Config {
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static SERVING: RwLock<Option<Arc<CertifiedKey>>> = RwLock::new(None);
-/// Challenge certificates by domain, while an order is being validated.
 static CHALLENGES: LazyLock<Mutex<HashMap<String, Arc<CertifiedKey>>>> = LazyLock::new(Default::default);
 static LAST: Mutex<(Option<i64>, Option<String>)> = Mutex::new((None, None));
 static ORDERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -135,7 +134,7 @@ pub async fn renew(force: bool) -> Result<(), String> {
 
 fn due(cfg: &Config) -> bool {
     let serving = SERVING.read().expect("certificate lock").clone();
-    serving.and_then(|k| info(k.cert.first()?)).is_none_or(|i| cfg.domains.iter().any(|d| !i.names.contains(d)) || unix_ms() >= i.renews())
+    serving.and_then(|k| info(k.cert.first()?)).is_none_or(|i| cfg.domains.iter().any(|d| !i.names.contains(d)) || unix_ms() >= i.renew_at())
 }
 
 /// Where the certificate served comes from, what it is, and how its last renewal went.
@@ -152,7 +151,7 @@ pub fn status() -> Value {
         "domains": cfg.domains,
         "directory": cfg.directory,
         "certificate": info.as_ref().map(Info::json),
-        "renews": info.map(|i| i.renews()),
+        "renews": info.map(|i| i.renew_at()),
         "checked": checked,
         "error": error,
     })
@@ -215,7 +214,6 @@ async fn authorize(acct: &mut Account, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Asks for `url` until it is no longer pending or processing.
 async fn poll(acct: &mut Account, url: &str) -> Result<Value, String> {
     for _ in 0..90 {
         let v = acct.post(url, None).await?.json()?;
@@ -297,13 +295,11 @@ fn generate(alg: &'static EcdsaSigningAlgorithm) -> Result<Vec<u8>, String> {
     EcdsaKeyPair::generate_pkcs8(alg, &SystemRandom::new()).map(|d| d.as_ref().to_vec()).map_err(|e| format!("generating a key: {e}"))
 }
 
-/// Writes `data` to `path` readable by the owner only, replacing it whole.
 fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all())).and_then(|_| fs::rename(&tmp, path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-// DER, for the certificate request and the challenge certificate.
 const SEQ: u8 = 0x30;
 const SET: u8 = 0x31;
 const OCTETS: u8 = 0x04;
@@ -347,7 +343,6 @@ fn alt_names(domains: &[String]) -> Vec<u8> {
     extension(SUBJECT_ALT_NAME, false, &der(SEQ, &[&names]))
 }
 
-/// `info`, then its signature by `key`, as a certificate or a certificate request is.
 fn signed(info: &[u8], key: &EcdsaKeyPair) -> Result<Vec<u8>, String> {
     let sig = key.sign(&SystemRandom::new(), info).map_err(|e| e.to_string())?;
     Ok(der(SEQ, &[info, &der(SEQ, &[&oid(ECDSA_SHA256)]), &der(0x03, &[&[0], sig.as_ref()])]))
@@ -357,7 +352,6 @@ fn public_key(key: &EcdsaKeyPair) -> Vec<u8> {
     der(SEQ, &[&der(SEQ, &[&oid(EC_KEY), &oid(P256)]), &der(0x03, &[&[0], key.public_key().as_ref()])])
 }
 
-/// A PKCS #10 request for a certificate naming `domains`.
 fn csr(domains: &[String], key: &EcdsaKeyPair) -> Result<Vec<u8>, String> {
     let attributes = der(0xA0, &[&der(SEQ, &[&oid(EXTENSION_REQUEST), &der(SET, &[&der(SEQ, &[&alt_names(domains)])])])]);
     signed(&der(SEQ, &[&[0x02, 0x01, 0x00], &name(&domains[0]), &public_key(key), &attributes]), key)
@@ -376,7 +370,6 @@ fn challenge_cert(domain: &str, key_authorization: &str) -> Result<Arc<Certified
     Ok(Arc::new(CertifiedKey::new(vec![CertificateDer::from(cert)], signer)))
 }
 
-/// What a certificate says about itself.
 struct Info {
     names: Vec<String>,
     issuer: String,
@@ -385,8 +378,7 @@ struct Info {
 }
 
 impl Info {
-    /// When a third of its lifetime is left.
-    fn renews(&self) -> i64 {
+    fn renew_at(&self) -> i64 {
         self.not_after - (self.not_after - self.not_before) / 3
     }
 
@@ -395,7 +387,6 @@ impl Info {
     }
 }
 
-/// The DER elements in a run of them, as tags and contents.
 struct Der<'a>(&'a [u8]);
 
 impl<'a> Iterator for Der<'a> {
@@ -427,7 +418,7 @@ fn info(cert: &[u8]) -> Option<Info> {
     let mut fields = Der(tbs).skip_while(|(tag, _)| *tag == 0xA0).skip(2);
     let (_, issuer) = fields.next()?;
     let (_, validity) = fields.next()?;
-    let mut validity = Der(validity).filter_map(|(tag, t)| time(tag, t));
+    let mut validity = Der(validity).filter_map(|(tag, t)| der_time_ms(tag, t));
     let (not_before, not_after) = (validity.next()?, validity.next()?);
     let issuer = Der(issuer).filter_map(|(_, set)| Der(set).next()).find_map(|(_, pair)| {
         let mut pair = Der(pair);
@@ -449,8 +440,7 @@ fn info(cert: &[u8]) -> Option<Info> {
     Some(Info { names, issuer: issuer.unwrap_or_default(), not_before, not_after })
 }
 
-/// A UTCTime or GeneralizedTime, in ms since the epoch.
-fn time(tag: u8, t: &[u8]) -> Option<i64> {
+fn der_time_ms(tag: u8, t: &[u8]) -> Option<i64> {
     let t = std::str::from_utf8(t).ok()?;
     let t = match tag {
         0x17 => format!("{}{t}", if t < "50" { "20" } else { "19" }),
@@ -482,6 +472,6 @@ mod tests {
         let encoded = der(OCTETS, &[&big]);
         assert_eq!(&encoded[..4], [OCTETS, 0x82, 0x01, 0x2C]);
         assert_eq!(Der(&encoded).next(), Some((OCTETS, &big[..])));
-        assert_eq!(time(0x18, b"20991231235959Z"), Some((crate::s3::days_from_civil(2100, 1, 1) * 86_400 - 1) * 1000));
+        assert_eq!(der_time_ms(0x18, b"20991231235959Z"), Some((crate::s3::days_from_civil(2100, 1, 1) * 86_400 - 1) * 1000));
     }
 }

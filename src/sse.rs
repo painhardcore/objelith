@@ -136,7 +136,6 @@ pub struct Keys {
 /// Starts a data key Vault wrapped: `transit:<key name>:<Vault's ciphertext>`.
 const TRANSIT: &[u8] = b"transit:";
 
-/// The Vault key that wrapped `wrapped`, and Vault's ciphertext; None if not wrapped by Vault.
 fn transit(wrapped: &[u8]) -> Option<(&str, &[u8])> {
     let rest = wrapped.strip_prefix(TRANSIT)?;
     let colon = rest.iter().position(|b| *b == b':')?;
@@ -178,8 +177,7 @@ impl Keys {
         }
     }
 
-    /// The key that wraps for `req` without Vault.
-    fn kek(&self, req: &Request) -> Result<Aes256Gcm, S3Error> {
+    fn local_kek(&self, req: &Request) -> Result<Aes256Gcm, S3Error> {
         let label = match req {
             Request::Customer { key, .. } => return Ok(Aes256Gcm::new(key.into())),
             Request::S3 => "sse-s3".to_owned(),
@@ -208,7 +206,7 @@ impl Keys {
                 }
                 let nonce = Nonce::generate();
                 let mut wrapped = key.to_vec();
-                self.kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
+                self.local_kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
                 wrapped.splice(0..0, nonce);
                 wrapped
             }
@@ -248,7 +246,7 @@ impl Keys {
         let (nonce, sealed) = sse.wrapped.split_at(12);
         let mut key = sealed.to_vec();
         let nonce = Nonce::try_from(nonce).expect("12 bytes");
-        match self.kek(req)?.decrypt_in_place(&nonce, b"", &mut key) {
+        match self.local_kek(req)?.decrypt_in_place(&nonce, b"", &mut key) {
             Ok(()) => Ok(key),
             Err(_) if matches!(req, Request::Customer { .. }) => Err(S3Error::invalid_argument("The provided encryption key does not match the object's key")),
             Err(_) => Err(S3Error::internal("cannot unwrap a data key: was OBJELITH_KMS_SECRET changed?")),

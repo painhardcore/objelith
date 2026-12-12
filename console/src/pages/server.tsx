@@ -31,7 +31,9 @@ type Kind = 'webhook' | 'kafka' | 'nats' | 'mqtt' | 'redis' | 'postgres' | 'amqp
 type Spec = { key: string; label: string; hint?: string; secret?: boolean; optional?: boolean; type?: string; options?: string[] }
 
 // The fields the admin API's connections/<kind>/<id> takes; a tier's remote and bucket become its ARN.
-// `noun` names the kind mid-sentence; product names keep their case.
+/** What a kind is called mid-sentence: its noun, or its label for product names. */
+const noun = (k: { label: string; noun?: string }) => k.noun ?? k.label
+
 const KINDS: Record<Kind, { label: string; noun?: string; id: string; fields: Spec[] }> = {
   webhook: {
     label: 'Webhook',
@@ -162,7 +164,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
       const body = kind === 'tier' ? { arn: `arn:objelith:s3::${fields.remote}:${fields.bucket}` } : fields
       return client.admin('PUT', `connections/${kind}/${id}`, body)
     },
-    { done: () => `${editing ? 'Saved' : 'Added'} ${(spec.noun ?? spec.label)} ${id}.`, invalidate: [['server-config']] },
+    { done: () => `${editing ? 'Saved' : 'Added'} ${noun(spec)} ${id}.`, invalidate: [['server-config']] },
   )
   const idBad = id !== '' && !/^[A-Za-z0-9_]{1,64}$/.test(id)
   return (
@@ -176,7 +178,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
           }}
         >
           <DialogHeader>
-            <DialogTitle>{editing ? `Change ${(spec.noun ?? spec.label)} ${editing}` : `Add ${kinds.length > 1 ? 'event target' : (spec.noun ?? spec.label)}`}</DialogTitle>
+            <DialogTitle>{editing ? `Change ${noun(spec)} ${editing}` : `Add ${kinds.length > 1 ? 'event target' : noun(spec)}`}</DialogTitle>
             <DialogDescription>Every node uses it at once, and keeps it across restarts.</DialogDescription>
           </DialogHeader>
           <FieldGroup>
@@ -241,7 +243,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
           </FieldGroup>
           <DialogFooter>
             <Button type="submit" disabled={add.isPending || idBad || (kind === 'tier' && !remotes.length)}>
-              {editing ? 'Save' : `Add ${(spec.noun ?? spec.label)}`}
+              {editing ? 'Save' : `Add ${noun(spec)}`}
             </Button>
           </DialogFooter>
         </form>
@@ -254,7 +256,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
 function RemoveCell({ kind, id, from, onEdit }: { kind: Kind; id: string; from: From; onEdit?: () => void }) {
   const { client } = useSession()
   const confirm = useConfirm()
-  const label = KINDS[kind].noun ?? KINDS[kind].label
+  const label = noun(KINDS[kind])
   const remove = useAction(() => client.admin('DELETE', `connections/${kind}/${id}`), { done: () => `Removed ${label} ${id}.`, invalidate: [['server-config']] })
   return (
     <TableCell className="w-0 text-right">

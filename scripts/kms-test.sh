@@ -30,7 +30,6 @@ start() {
 }
 stop() { kill $SERVER; wait $SERVER 2>/dev/null; SERVER=; }
 s3() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
-# The first 40 bytes of a version's wrapped data key, as text.
 wrapped() { "$BIN" admin inspect sec "$1" | tr -d ' \n' | sed -n 's/.*"wrapped":\[\([0-9,]*\)\].*/\1/p' | tr ',' '\n' | head -n 40 | awk '{printf "%c", $1}'; }
 finish() {
   for _ in $(seq 100); do "$BIN" admin job "$1" | grep -q '"state": "done"' && return; sleep 0.1; done

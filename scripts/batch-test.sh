@@ -22,7 +22,6 @@ start() {
 }
 field() { python3 -I -c "import json,sys; j=json.load(sys.stdin); print($1)" 2>/dev/null; }
 job() { "$BIN" admin "$@" | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p'; }
-# Waits for job $1 to finish and prints "state matched done skipped failed".
 finish() {
   for _ in $(seq 100); do
     out=$("$BIN" admin job "$1" | field 'j["state"], *(j["progress"][k] for k in ("matched","done","skipped","failed"))' | tr -d "(),'")
@@ -67,7 +66,6 @@ s3 -I "$EP/sec/big" | grep -qi "x-amz-server-side-encryption-aws-kms-key-id: .*a
 s3 -I "$EP/sec/plain" | grep -qi "x-amz-server-side-encryption" && fail "plain was encrypted"
 echo "ok: rotation wraps 2 SSE-S3 data keys with KMS key archive, both read back, the unencrypted one skipped"
 
-# Retried while the runner, which looks every 2 seconds, takes the job before the pause.
 for _ in $(seq 5); do id=$(job expire logs prefix=keep/ dry-run) && "$BIN" admin job-pause "$id" > /dev/null 2>&1 && break; id=; done
 [ -n "$id" ] || fail "pause"
 kill -9 $SERVER; wait $SERVER 2>/dev/null; start

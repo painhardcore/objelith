@@ -395,12 +395,9 @@ fn peers(st: &State) -> Vec<Arc<Peer>> {
     peers
 }
 
-/// A zip of what an operator is asked for when reporting a problem (see [`crate::diag`]): the
-/// cluster's state as the admin API shows it, secrets hidden, this node's metrics, every node's
-/// report, and with `profile` seconds, a CPU profile of this node over that time.
-async fn diagnostics(st: &State, profile: u64) -> Result<Response<Body>, S3Error> {
+async fn diagnostics(st: &State, profile_secs: u64) -> Result<Response<Body>, S3Error> {
     let taken = unix_ms();
-    let profiling = (profile > 0).then(|| tokio::task::spawn_blocking(move || crate::profile::record(profile)));
+    let profiling = (profile_secs > 0).then(|| tokio::task::spawn_blocking(move || crate::profile::record(profile_secs)));
     let mut reports = tokio::task::JoinSet::new();
     for peer in peers(st) {
         reports.spawn(async move {
@@ -468,7 +465,7 @@ async fn diagnostics(st: &State, profile: u64) -> Result<Response<Body>, S3Error
         "version": env!("CARGO_PKG_VERSION"),
         "answered_by": "this-node",
         "nodes": nodes.iter().map(|(n, r)| json!({"node": n, "reported": r.is_ok()})).collect::<Vec<_>>(),
-        "profile_seconds": (profile > 0).then_some(profile),
+        "profile_seconds": (profile_secs > 0).then_some(profile_secs),
         "files": files,
         "hidden": "Secret keys, passwords, tokens, and the user and password in URLs",
     });

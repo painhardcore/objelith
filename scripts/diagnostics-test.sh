@@ -10,15 +10,13 @@ WORK=$(mktemp -d); PIDS=()
 trap 'kill -9 "${PIDS[@]}" 2>/dev/null; rm -rf "$WORK"' EXIT
 export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123
 export OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_H1=http://hookuser:hookpass@127.0.0.1:1/in OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_H1=hooktoken
-LIST=$(for n in 1 2 3; do printf 'http://127.0.0.1:%s%s/n%s/d1 ' $((BASE + n)) "$WORK" $n; done)
+LIST=(); for n in 1 2 3; do LIST+=("http://127.0.0.1:$((BASE + n))$WORK/n$n/d1"); done
 fail() { echo "FAIL: $*"; tail -n 5 "$WORK"/n*.log; exit 1; }
 start() { # node
-  # shellcheck disable=SC2086 # the list is split into endpoints on purpose
-  OBJELITH_LISTEN=127.0.0.1:$((BASE + $1)) "$BIN" $LIST >> "$WORK/n$1.log" 2>&1 & PIDS[$1]=$!
+  OBJELITH_LISTEN=127.0.0.1:$((BASE + $1)) "$BIN" "${LIST[@]}" >> "$WORK/n$1.log" 2>&1 & PIDS[$1]=$!
 }
 for n in 1 2 3; do start $n; done
 for _ in $(seq 100); do curl -s "http://127.0.0.1:$((BASE + 1))/_health" | grep -q ok && break; sleep 0.1; done
-# Reads a bundle: its files, what summary.json says of each node, and any secret found.
 check() { # zip
   python3 -I - "$1" <<'EOF'
 import json, sys, zipfile

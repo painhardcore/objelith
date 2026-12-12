@@ -35,8 +35,6 @@ cmp -s "$WORK/obj" "$WORK/got1" && cmp -s "$WORK/obj" "$WORK/got2" || fail "down
 curl -s "$EP/_metrics" | grep -q "^objelith_requests_throttled_total 1$" || fail "throttled count: $(curl -s "$EP/_metrics" | grep throttled)"
 echo "ok: turns come back when bodies end; objelith_requests_throttled_total 1"
 
-# Rate limits, without the limit on requests at a time: 20 requests at once against a limit of
-# 5 a second, and about 5 pass.
 kill $SERVER; wait $SERVER 2>/dev/null
 unset OBJELITH_MAX_REQUESTS
 "$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!

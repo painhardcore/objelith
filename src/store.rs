@@ -352,7 +352,6 @@ impl Exclusions {
 }
 
 impl BucketMeta {
-    /// The versioning that applies to `key`.
     pub fn versioning_of(&self, key: &str) -> Versioning {
         match self.versioning {
             Versioning::Enabled if self.versioning_exclusions.excludes(key) => Versioning::Suspended,
@@ -449,7 +448,6 @@ pub enum BucketChange {
     /// Adds or replaces the inventory configuration of that id; a replaced one keeps when it last ran.
     PutInventory(crate::inventory::Config),
     DeleteInventory(String),
-    /// Records when the inventory configuration `id` last delivered a report.
     InventoryRan { id: String, at: i64 },
 }
 

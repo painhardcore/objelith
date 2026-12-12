@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use crate::s3::S3Error;
 use crate::store::{Data, ObjectMeta, Store, VersionEntry, VersionRef};
 
-/// Distinct contents counted at most; past this the estimate covers what it counted.
 const MAX_DISTINCT: usize = 10_000_000;
 const EXAMPLES: usize = 5;
 
@@ -20,7 +19,7 @@ const EXAMPLES: usize = 5;
 pub fn estimate(store: &Store, top: usize) -> Result<Value, S3Error> {
     let mut groups: HashMap<u64, (u64, u64)> = HashMap::new();
     let (mut versions, mut bytes, mut skipped, mut skipped_bytes, mut partial) = (0u64, 0u64, 0u64, 0u64, false);
-    each_version(store, |_, _, meta| {
+    each_object_version(store, |_, _, meta| {
         if !matches!(meta.data, Data::Blobs(_)) || meta.sse.is_some() {
             skipped += 1;
             skipped_bytes += meta.size;
@@ -45,7 +44,7 @@ pub fn estimate(store: &Store, top: usize) -> Result<Value, S3Error> {
     dupes.truncate(top);
     let mut examples: HashMap<u64, Vec<Value>> = dupes.iter().map(|(id, ..)| (*id, Vec::new())).collect();
     if !examples.is_empty() {
-        each_version(store, |bucket, key, meta| {
+        each_object_version(store, |bucket, key, meta| {
             if matches!(meta.data, Data::Blobs(_))
                 && meta.sse.is_none()
                 && let Some(list) = examples.get_mut(&content(meta))
@@ -77,14 +76,12 @@ fn content(meta: &ObjectMeta) -> u64 {
     h.finish()
 }
 
-/// Calls `f` with every version of every bucket that is not a delete marker.
-fn each_version(store: &Store, mut f: impl FnMut(&str, &str, &ObjectMeta)) -> Result<(), S3Error> {
+fn each_object_version(store: &Store, mut f: impl FnMut(&str, &str, &ObjectMeta)) -> Result<(), S3Error> {
     for (bucket, ..) in store.list_buckets()? {
         let (mut key_marker, mut version_marker) = (String::new(), None);
         loop {
             let page = match store.list_versions(&bucket, "", None, &key_marker, version_marker, 1000) {
                 Ok(p) => p,
-                // Deleted while we looked.
                 Err(e) if e.code == "NoSuchBucket" => break,
                 Err(e) => return Err(e),
             };

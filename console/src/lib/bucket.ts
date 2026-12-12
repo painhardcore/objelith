@@ -353,7 +353,6 @@ export const EVENT_TYPES = [
 
 export type InventoryRule = { id: string; enabled: boolean; destination: string; prefix: string; filter: string; allVersions: boolean; fields: string[]; weekly: boolean }
 
-/** The optional report fields the server fills in, with what each holds. */
 export const INVENTORY_FIELDS = [
   ['Size', 'Size'],
   ['LastModifiedDate', 'Last modified'],

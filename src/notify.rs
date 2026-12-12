@@ -246,14 +246,11 @@ pub fn wants_reads(rules: &[Rule]) -> bool {
     rules.iter().any(|r| r.events.iter().any(|e| e.starts_with("s3:ObjectAccessed")))
 }
 
-/// Read records waiting for [`queue_reads`]; past [`READS_MAX`], new ones are dropped and counted
-/// in [`READS_DROPPED`], so a target that falls behind cannot grow memory without bound.
 static READS: std::sync::Mutex<Vec<(String, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
 const READS_MAX: usize = 100_000;
 pub static READS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Gathers the records of a read for [`queue_reads`].
-pub fn read(records: Vec<(String, Vec<u8>)>) {
+pub fn gather_read(records: Vec<(String, Vec<u8>)>) {
     let mut reads = READS.lock().expect("reads lock");
     if reads.len() >= READS_MAX {
         READS_DROPPED.fetch_add(records.len() as u64, std::sync::atomic::Ordering::Relaxed);

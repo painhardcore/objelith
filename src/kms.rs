@@ -26,9 +26,7 @@ pub struct Vault {
     namespace: Option<String>,
     pub sse_s3_key: String,
     auth: Auth,
-    /// An AppRole login's token, and when to log in again.
     token: Mutex<Option<(String, Instant)>>,
-    /// Keys seen to exist.
     known: Mutex<HashSet<String>>,
 }
 
@@ -50,7 +48,7 @@ impl Vault {
             _ => return Err("Vault needs OBJELITH_KMS_VAULT_TOKEN, or OBJELITH_KMS_VAULT_APPROLE_ID and ..._APPROLE_SECRET".into()),
         };
         let sse_s3_key = var("KEY").unwrap_or_else(|| "objelith-sse-s3".into());
-        if !valid(&sse_s3_key) {
+        if !is_path_segment(&sse_s3_key) {
             return Err(format!("OBJELITH_KMS_VAULT_KEY: {sse_s3_key} is not a key name: letters, digits, - _ and ."));
         }
         let mount = var("MOUNT").unwrap_or_else(|| "transit".into()).trim_matches('/').to_owned();
@@ -72,7 +70,6 @@ impl Vault {
         let r = self.send(Method::POST, "auth/approle/login", None, Some(json!({"role_id": role_id, "secret_id": secret_id}))).await?;
         let auth = &r["auth"];
         let token = auth["client_token"].as_str().ok_or_else(|| unavailable("AppRole login gave no token"))?.to_owned();
-        // Logs in again at two thirds of the lease, before the token expires.
         let lease = auth["lease_duration"].as_u64().unwrap_or(3600);
         *self.token.lock().expect("token lock") = Some((token.clone(), Instant::now() + Duration::from_secs(lease * 2 / 3)));
         Ok(token)
@@ -97,8 +94,6 @@ impl Vault {
         }
     }
 
-    /// A call with this server's token; with AppRole, a refused token is renewed and the call
-    /// made again.
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> Result<Value, S3Error> {
         let token = self.token(false).await?;
         match self.send(method.clone(), &format!("{}/{path}", self.mount), Some(&token), body.clone()).await {
@@ -110,9 +105,8 @@ impl Vault {
         }
     }
 
-    /// Fails unless key `name` exists; the SSE-S3 key is created instead.
     async fn require(&self, name: &str) -> Result<(), S3Error> {
-        if !valid(name) {
+        if !is_path_segment(name) {
             return Err(not_found(name));
         }
         if self.known.lock().expect("keys lock").contains(name) {
@@ -148,7 +142,7 @@ impl Vault {
     }
 
     pub async fn create(&self, name: &str) -> Result<(), S3Error> {
-        if !valid(name) {
+        if !is_path_segment(name) {
             return Err(S3Error::invalid_argument("Key names are letters, digits, - _ and ."));
         }
         self.call(Method::POST, &format!("keys/{name}"), Some(json!({"type": "aes256-gcm96"}))).await.map(drop)
@@ -175,7 +169,6 @@ impl Vault {
     }
 }
 
-/// Whether `name` can be a key's name, and so a URL path segment.
-fn valid(name: &str) -> bool {
+fn is_path_segment(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) && name != "." && name != ".."
 }

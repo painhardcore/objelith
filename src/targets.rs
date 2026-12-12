@@ -103,7 +103,6 @@ impl Broker {
         }
     }
 
-    /// Where records go, for people.
     pub fn place(&self) -> String {
         match self {
             Broker::Mqtt { c, topic, .. } => format!("{} topic {topic}", c.address),
@@ -153,7 +152,6 @@ async fn exact(io: &mut Io, n: usize) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
-/// A connection to a broker, with what its protocol needs to remember.
 pub enum Conn {
     Mqtt(Io, u16),
     Redis(Io),
@@ -221,7 +219,6 @@ async fn connect(b: &Broker) -> Result<Conn, String> {
     }
 }
 
-/// The object a record is about, as bucket/key, and whether the record says it was removed.
 fn object_of(record: &[u8]) -> Result<(String, bool), String> {
     let key = crate::notify::record_key(record).ok_or("a record without a bucket and key")?;
     let v: serde_json::Value = serde_json::from_slice(record).ctx("record")?;
@@ -261,8 +258,6 @@ async fn publish(b: &Broker, conn: &mut Conn, record: &[u8]) -> Result<(), Strin
     }
 }
 
-// MQTT 3.1.1.
-
 fn mqtt_str(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(&(s.len() as u16).to_be_bytes());
     out.extend_from_slice(s);
@@ -283,7 +278,6 @@ fn mqtt_packet(first: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The next packet: its type and flags byte, and its body.
 async fn mqtt_read(io: &mut Io) -> Result<(u8, Vec<u8>), String> {
     let first = io.read_u8().await.ctx("read")?;
     let (mut n, mut shift) = (0usize, 0);
@@ -353,8 +347,6 @@ async fn mqtt_publish(io: &mut Io, next: &mut u16, topic: &str, qos: u8, record:
     }
 }
 
-// Redis.
-
 fn resp<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
     let mut out = format!("*{}\r\n", args.len()).into_bytes();
     for a in args {
@@ -366,7 +358,6 @@ fn resp<A: AsRef<[u8]>>(args: &[A]) -> Vec<u8> {
     out
 }
 
-/// Reads one reply, nested ones included; an error reply is an error.
 async fn redis_reply(io: &mut Io) -> Result<(), String> {
     let mut pending = 1i64;
     let mut line = String::new();
@@ -390,8 +381,6 @@ async fn redis_reply(io: &mut Io) -> Result<(), String> {
     Ok(())
 }
 
-// PostgreSQL, protocol 3.0.
-
 fn pg_msg(kind: u8, body: &[u8]) -> Vec<u8> {
     let mut out = vec![kind];
     out.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
@@ -406,7 +395,6 @@ async fn pg_read(io: &mut Io) -> Result<(u8, Vec<u8>), String> {
     Ok((kind, exact(io, len).await?))
 }
 
-/// An ErrorResponse's severity, code and message.
 fn pg_error(body: &[u8]) -> String {
     let field = |t: u8| body.split(|b| *b == 0).find(|f| f.first() == Some(&t)).map(|f| String::from_utf8_lossy(&f[1..]).into_owned()).unwrap_or_default();
     format!("{} {}: {}", field(b'S'), field(b'C'), field(b'M'))
@@ -537,8 +525,6 @@ async fn pg_query(io: &mut Io, sql: &str, params: &[&str]) -> Result<(), String>
     }
 }
 
-// AMQP 0-9-1.
-
 fn short(out: &mut Vec<u8>, s: &str) {
     out.push(s.len().min(255) as u8);
     out.extend_from_slice(&s.as_bytes()[..s.len().min(255)]);
@@ -561,7 +547,6 @@ fn method(channel: u16, class: u16, id: u16, args: &[u8]) -> Vec<u8> {
     frame(1, channel, &[&class.to_be_bytes()[..], &id.to_be_bytes(), args].concat())
 }
 
-/// The next frame: its type and payload.
 async fn amqp_frame(io: &mut Io) -> Result<(u8, Vec<u8>), String> {
     let kind = io.read_u8().await.ctx("read")?;
     let _channel = io.read_u16().await.ctx("read")?;
@@ -573,7 +558,6 @@ async fn amqp_frame(io: &mut Io) -> Result<(u8, Vec<u8>), String> {
     Ok((kind, payload))
 }
 
-/// A Close method's reply code and text.
 fn amqp_close(args: &[u8]) -> String {
     let code = args.get(..2).map_or(0, |c| u16::from_be_bytes([c[0], c[1]]));
     let len = args.get(2).copied().unwrap_or(0) as usize;

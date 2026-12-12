@@ -42,7 +42,6 @@ pub fn line(problem: bool, text: String) {
     drop(LIVE.send(v));
 }
 
-/// This node's kept messages.
 pub fn recent() -> Vec<Value> {
     RECENT.lock().expect("log lock poisoned").iter().map(|v| (**v).clone()).collect()
 }
