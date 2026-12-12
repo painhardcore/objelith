@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Diagnostics bundles from a three-node cluster: node 1's zip holds the cluster's state, every
-# node's system, messages and graph data, and a CPU profile, with no secret in any file. With
+# node's system and disks, messages and graph data, and a CPU profile, with no secret in any file. With
 # node 3 stopped, the bundle still comes, saying node 3 did not report. With node 2 stopped too,
 # the cluster has no leader, and the bundle still comes.
 #   scripts/diagnostics-test.sh
@@ -27,7 +27,8 @@ names = z.namelist()
 leaks = [n for n in names for s in (b"rootsecret123", b"hooktoken", b"hookpass") if s in z.read(n)]
 nodes = json.loads(z.read("summary.json"))["nodes"]
 reported = sum(n["reported"] for n in nodes)
-systems = sum(1 for n in names if n.endswith("/system.json"))
+# A system counts once it names the file system of each of its disks.
+systems = sum(1 for n in names if n.endswith("/system.json") and all(d["fs_type"] for d in json.loads(z.read(n))["disks"] or [{"fs_type": None}]))
 print(f"{len(names)} files, {reported} of {len(nodes)} nodes reported, {systems} systems, profile {'profile.json' in names}, leaks {leaks or 'none'}")
 EOF
 }

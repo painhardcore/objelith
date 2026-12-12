@@ -576,7 +576,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
-        "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node().to_string())),
+        "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
         _ => serve(req, &node.local).await,
     };
     match res {

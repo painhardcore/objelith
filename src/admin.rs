@@ -428,7 +428,8 @@ async fn diagnostics(st: &State, profile_secs: u64) -> Result<Response<Body>, S3
         zip.add(name, crate::diag::without_userinfo(&String::from_utf8_lossy(&data)).as_bytes());
         files.push(name.to_owned());
     }
-    let mut nodes = vec![("this-node".to_owned(), Ok(crate::diag::node()))];
+    let local: Vec<_> = st.store.disks.endpoints.iter().filter_map(|e| if let Endpoint::Local(p) = e { Some(p.clone()) } else { None }).collect();
+    let mut nodes = vec![("this-node".to_owned(), Ok(crate::diag::node(&local)))];
     while let Some(done) = reports.join_next().await {
         nodes.push(done.map_err(|e| S3Error::internal(e.to_string()))?);
     }
@@ -440,7 +441,7 @@ async fn diagnostics(st: &State, profile_secs: u64) -> Result<Response<Body>, S3
         };
         match report {
             Ok(r) => {
-                add("system.json", serde_json::to_vec_pretty(&json!({"system": r["system"], "environment": r["environment"]})).expect("JSON values serialize"));
+                add("system.json", serde_json::to_vec_pretty(&json!({"system": r["system"], "disks": r["disks"], "environment": r["environment"]})).expect("JSON values serialize"));
                 add("logs.jsonl", r["logs"].as_array().into_iter().flatten().map(|l| format!("{l}\n")).collect::<String>().into_bytes());
                 add("history.json", r["history"].to_string().into_bytes());
             }
