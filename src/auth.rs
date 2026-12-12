@@ -67,6 +67,8 @@ pub struct User {
     /// Requests per second this key may make to each node.
     #[serde(default)]
     pub rate: Option<u32>,
+    #[serde(default)]
+    pub limits: crate::rate::Limits,
 }
 
 impl User {
@@ -91,7 +93,7 @@ impl Users {
     /// `{"id": .., "access_key": .., "secret_key": .., "email": .., "policies": [..], "rate": ..}`
     /// objects (email, policies and rate optional), if `file` is given.
     pub fn load(root: Credentials, file: Option<&str>) -> Result<Users, String> {
-        let mut users = vec![User { id: ROOT.into(), email: None, creds: root, policies: Vec::new(), stored: false, disabled: false, expires: None, limit: None, rate: None }];
+        let mut users = vec![User { id: ROOT.into(), email: None, creds: root, policies: Vec::new(), stored: false, disabled: false, expires: None, limit: None, rate: None, limits: Default::default() }];
         if let Some(path) = file {
             let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
             let more: Vec<User> = serde_json::from_str(&text).map_err(|e| format!("parsing {path}: {e}"))?;
@@ -102,7 +104,7 @@ impl Users {
 
     pub fn with_stored(&self, stored: Iam) -> Result<Users, String> {
         let mut all: Vec<User> = self.users.iter().filter(|u| !u.stored).cloned().collect();
-        all.extend(stored.users.iter().map(|u| User { id: u.id.clone(), email: u.email.clone(), creds: Credentials { access_key: u.access_key.clone(), secret_key: u.secret_key.clone() }, policies: u.policies.clone(), stored: true, disabled: u.disabled, expires: None, limit: None, rate: u.rate }));
+        all.extend(stored.users.iter().map(|u| User { id: u.id.clone(), email: u.email.clone(), creds: Credentials { access_key: u.access_key.clone(), secret_key: u.secret_key.clone() }, policies: u.policies.clone(), stored: true, disabled: u.disabled, expires: None, limit: None, rate: u.rate, limits: u.limits }));
         Users::new(all, stored)
     }
 
@@ -140,6 +142,7 @@ impl Users {
                 user.expires = k.expires;
                 user.limit = k.policies.clone();
                 user.rate = k.rate;
+                user.limits = k.limits;
                 keys.push(user);
             }
         }
@@ -806,7 +809,7 @@ mod tests {
 
     #[test]
     fn disabled_users_and_expired_keys_do_not_sign_in() {
-        let key = |access_key: &str, expires| crate::store::AccessKey { access_key: access_key.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires, policies: None, rate: None };
+        let key = |access_key: &str, expires| crate::store::AccessKey { access_key: access_key.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires, policies: None, rate: None, limits: Default::default() };
         let now = crate::s3::unix_ms();
         let user = |id: &str, access_key: &str, disabled| crate::store::IamUser {
             id: id.into(),
@@ -817,6 +820,7 @@ mod tests {
             keys: vec![key(&format!("{access_key}-old"), Some(now - 1)), key(&format!("{access_key}-new"), Some(now + 60_000))],
             disabled,
             rate: None,
+            limits: Default::default(),
         };
         let users = creds().with_stored(Iam { users: vec![user("on", "on", false), user("off", "off", true)], ..Iam::default() }).unwrap();
         assert!(users.get("on").is_some() && users.get("on-new").is_some());
@@ -835,6 +839,7 @@ mod tests {
             expires: None,
             policies: policies.map(|p| p.iter().map(|s| s.to_string()).collect()),
             rate: None,
+            limits: Default::default(),
         };
         let user = crate::store::IamUser {
             id: "u".into(),
@@ -845,6 +850,7 @@ mod tests {
             keys: vec![key("all", None), key("read", Some(&["readonly"])), key("gone", Some(&["deleted-since"]))],
             disabled: false,
             rate: None,
+            limits: Default::default(),
         };
         let users = creds().with_stored(Iam { users: vec![user], ..Iam::default() }).unwrap();
         let count = |access_key: &str| {

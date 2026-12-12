@@ -262,6 +262,8 @@ pub struct IamUser {
     /// Requests per second its own access key may make to each node.
     #[serde(default)]
     pub rate: Option<u32>,
+    #[serde(default)]
+    pub limits: crate::rate::Limits,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -280,6 +282,8 @@ pub struct AccessKey {
     /// Requests per second it may make to each node.
     #[serde(default)]
     pub rate: Option<u32>,
+    #[serde(default)]
+    pub limits: crate::rate::Limits,
 }
 
 /// Users whose members get the group's policies, on top of their own.
@@ -329,6 +333,8 @@ pub struct BucketMeta {
     pub rate: Option<u32>,
     #[serde(default)]
     pub inventory: Vec<crate::inventory::Config>,
+    #[serde(default)]
+    pub limits: crate::rate::Limits,
 }
 
 /// Keys that versioning, while enabled, leaves out: each keeps a single null version, as under
@@ -449,6 +455,7 @@ pub enum BucketChange {
     PutInventory(crate::inventory::Config),
     DeleteInventory(String),
     InventoryRan { id: String, at: i64 },
+    Limits { rate: Option<u32>, limits: crate::rate::Limits },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2907,6 +2914,7 @@ fn create_bucket(tx: &WriteTransaction, bucket: &str, created: i64, object_lock:
         quota: None,
         versioning_exclusions: Exclusions::default(),
         rate: None,
+        limits: Default::default(),
         inventory: Vec::new(),
     })?.as_slice())?;
     Ok(())
@@ -2998,6 +3006,7 @@ fn update_bucket(tx: &WriteTransaction, bucket: &str, change: BucketChange) -> R
         BucketChange::Replication(rules) => meta.replication = rules,
         BucketChange::Quota(q) => meta.quota = q,
         BucketChange::Rate(r) => meta.rate = r,
+        BucketChange::Limits { rate, limits } => (meta.rate, meta.limits) = (rate, limits),
         BucketChange::PutInventory(mut c) => match meta.inventory.iter().position(|o| o.id == c.id) {
             Some(i) => {
                 c.last_run = meta.inventory[i].last_run;
@@ -3921,7 +3930,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stored_users_keep_unique_keys_and_known_policies() {
         let (dir, store) = temp_store();
-        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect(), keys: Vec::new(), disabled: false, rate: None };
+        let user = |id: &str, key: &str, policies: &[&str]| IamUser { id: id.into(), email: None, access_key: key.into(), secret_key: "secret123".into(), policies: policies.iter().map(|p| p.to_string()).collect(), keys: Vec::new(), disabled: false, rate: None, limits: Default::default() };
         store.put_user(user("a", "key-a", &["readonly"])).await.unwrap();
         store.put_user(user("a", "key-a", &[])).await.expect("a user keeps its own key");
         assert_eq!(store.put_user(user("b", "key-a", &[])).await.unwrap_err().code, "Conflict");
@@ -3929,7 +3938,7 @@ mod tests {
         store.put_policy("mine", r#"{"Version":"2012-10-17","Statement":[]}"#).await.unwrap();
         store.put_user(user("b", "key-b", &["mine"])).await.unwrap();
         assert_eq!(store.iam().unwrap().users.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        let key = |k: &str| AccessKey { access_key: k.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires: None, policies: None, rate: None };
+        let key = |k: &str| AccessKey { access_key: k.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires: None, policies: None, rate: None, limits: Default::default() };
         assert_eq!(store.put_user(IamUser { keys: vec![key("key-b")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict", "took b's access key as an extra key");
         assert_eq!(store.put_user(IamUser { keys: vec![key("k2"), key("k2")], ..user("a", "key-a", &[]) }).await.unwrap_err().code, "Conflict");
         store.put_user(IamUser { keys: vec![key("k2")], ..user("a", "key-a", &[]) }).await.unwrap();

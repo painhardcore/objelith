@@ -1,3 +1,5 @@
+import type { Limits } from '@/lib/api'
+
 const nf = new Intl.NumberFormat()
 export const count = (n: number) => nf.format(n)
 export const plural = (n: number, one: string, many = one + 's') => `${count(n)} ${n === 1 ? one : many}`
@@ -25,4 +27,16 @@ export function duration(secs: number) {
 
 export const host = (u: string) => u.replace(/^https?:\/\//, '')
 
-export const rateText = (rate: number | null | undefined) => (rate ? `${rate.toLocaleString()} a second` : 'None')
+/** Rate limits in words, such as "100 requests, 1 MiB read a second", or "None". */
+export function rateText(rate: number | null | undefined, l?: Limits | null) {
+  const parts = [
+    rate && plural(rate, 'request'),
+    l?.reads && plural(l.reads, 'read'),
+    l?.writes && plural(l.writes, 'write'),
+    l?.lists && plural(l.lists, 'listing'),
+    l?.deletes && plural(l.deletes, 'delete'),
+    l?.read_bytes && `${bytes(l.read_bytes)} read`,
+    l?.write_bytes && `${bytes(l.write_bytes)} written`,
+  ].filter(Boolean)
+  return parts.length ? `${parts.join(', ')} a second` : 'None'
+}

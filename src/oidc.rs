@@ -247,6 +247,7 @@ pub fn session_user(headers: &HeaderMap, raw_query: &str, now: i64) -> Result<Op
         expires: None,
         limit: None,
         rate: None,
+        limits: Default::default(),
     }))
 }
 

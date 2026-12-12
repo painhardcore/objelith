@@ -77,19 +77,19 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             json(json!({"access_key": user.access_key, "secret_key": secret}))
         }
         (Method::PUT, ["users", id, "rate"]) => {
-            let rate = rate(&body(&mut payload).await?)?;
+            let (rate, limits) = rate(&body(&mut payload).await?)?;
             change_stored_user(st, id, |u| {
-                u.rate = rate;
+                (u.rate, u.limits) = (rate, limits);
                 Ok(())
             })
             .await
             .map(|_| Response::new(full("")))
         }
         (Method::PUT, ["users", id, "keys", key, "rate"]) => {
-            let rate = rate(&body(&mut payload).await?)?;
+            let (rate, limits) = rate(&body(&mut payload).await?)?;
             change_stored_user(st, id, |u| {
                 let k = u.keys.iter_mut().find(|k| k.access_key == *key).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchEntity", format!("User {id} has no access key {key}")))?;
-                k.rate = rate;
+                (k.rate, k.limits) = (rate, limits);
                 Ok(())
             })
             .await
@@ -228,8 +228,8 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             json(json!({"manifest": crate::inventory::deliver(st, bucket, &config).await?, "bucket": config.destination}))
         }
         (Method::PUT, ["buckets", bucket, "rate"]) => {
-            let rate = rate(&body(&mut payload).await?)?;
-            st.store.update_bucket(bucket, BucketChange::Rate(rate)).await?;
+            let (rate, limits) = rate(&body(&mut payload).await?)?;
+            st.store.update_bucket(bucket, BucketChange::Limits { rate, limits }).await?;
             Ok(Response::new(full("")))
         }
         (Method::PUT, ["buckets", bucket, "quota"]) => {
@@ -756,8 +756,8 @@ fn users(st: &State) -> Result<Response<Body>, S3Error> {
     // Secrets are never shown.
     let list = users.all().iter().map(|u| {
         let groups: Vec<&str> = users.groups().iter().filter(|g| g.members.contains(&u.id)).map(|g| g.name.as_str()).collect();
-        let keys: Vec<Value> = stored.iter().filter(|s| s.id == u.id).flat_map(|s| &s.keys).map(|k| json!({"access_key": k.access_key, "name": k.name, "created": iso8601(k.created), "expires": k.expires.map(iso8601), "policies": k.policies, "rate": k.rate})).collect();
-        json!({"id": u.id, "email": u.email, "access_key": u.creds.access_key, "policies": u.policies, "groups": groups, "keys": keys, "from": if u.stored { "admin" } else { "startup" }, "disabled": u.disabled, "rate": u.rate})
+        let keys: Vec<Value> = stored.iter().filter(|s| s.id == u.id).flat_map(|s| &s.keys).map(|k| json!({"access_key": k.access_key, "name": k.name, "created": iso8601(k.created), "expires": k.expires.map(iso8601), "policies": k.policies, "rate": k.rate, "limits": k.limits})).collect();
+        json!({"id": u.id, "email": u.email, "access_key": u.creds.access_key, "policies": u.policies, "groups": groups, "keys": keys, "from": if u.stored { "admin" } else { "startup" }, "disabled": u.disabled, "rate": u.rate, "limits": u.limits})
     });
     json(list.collect())
 }
@@ -780,17 +780,24 @@ async fn change_stored_user(st: &State, id: &str, change: impl FnOnce(&mut IamUs
     Ok(user)
 }
 
-/// A request rate limit: `{"rate": requests per second, or null for none}`.
-fn rate(body: &str) -> Result<Option<u32>, S3Error> {
+/// Rate limits: `{"rate": requests per second, "reads": .., "writes": .., "lists": ..,
+/// "deletes": .., "read_bytes": bytes per second, "write_bytes": ..}`, each optional, null or
+/// left out for none.
+fn rate(body: &str) -> Result<(Option<u32>, crate::rate::Limits), S3Error> {
     #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Rate {
+        #[serde(default)]
         rate: Option<u32>,
+        #[serde(flatten)]
+        limits: crate::rate::Limits,
     }
-    let r: Rate = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"rate\": requests per second or null}}: {e}")))?;
-    if r.rate == Some(0) {
-        return Err(bad("A rate limit must be at least 1 request per second"));
+    let r: Rate = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"rate\", \"reads\", \"writes\", \"lists\", \"deletes\": requests per second, \"read_bytes\", \"write_bytes\": bytes per second; each optional or null}}: {e}")))?;
+    let l = r.limits;
+    if [r.rate, l.reads, l.writes, l.lists, l.deletes].contains(&Some(0)) || [l.read_bytes, l.write_bytes].contains(&Some(0)) {
+        return Err(bad("A rate limit must be at least 1 a second"));
     }
-    Ok(r.rate)
+    Ok((r.rate, l))
 }
 
 /// A secret key: 40 random hex digits.
@@ -830,7 +837,7 @@ async fn add_key(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3E
     }
     let created = unix_ms();
     let expires = b.days.map(|d| created + i64::from(d) * 86_400_000);
-    let key = AccessKey { access_key: format!("OK{}", &uuid::Uuid::new_v4().simple().to_string()[..18]).to_uppercase(), secret_key: new_secret(), name: b.name, created, expires, policies: b.policies, rate: None };
+    let key = AccessKey { access_key: format!("OK{}", &uuid::Uuid::new_v4().simple().to_string()[..18]).to_uppercase(), secret_key: new_secret(), name: b.name, created, expires, policies: b.policies, rate: None, limits: Default::default() };
     let made = key.clone();
     change_stored_user(st, id, |u| {
         u.keys.push(made);
@@ -900,6 +907,7 @@ async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3
         keys: Vec::new(),
         disabled: old.is_some_and(|u| u.disabled),
         rate: old.and_then(|u| u.rate),
+        limits: old.map(|u| u.limits).unwrap_or_default(),
     };
     if user.access_key.len() < 3 || user.secret_key.len() < 8 {
         return Err(bad("Access keys need at least 3 characters, secret keys at least 8"));
@@ -956,7 +964,7 @@ fn usage(st: &State) -> Result<Response<Body>, S3Error> {
         let block = b.public_block.unwrap_or_default();
         let public = (crate::access::is_public(b.acl.as_ref()) && !block.ignore_public_acls) || (b.policy.as_ref().is_some_and(|p| p.is_public()) && !block.restrict_public_buckets);
         out.push(json!({
-            "bucket": name, "bytes": bytes, "objects": objects, "quota": b.quota, "rate": b.rate,
+            "bucket": name, "bytes": bytes, "objects": objects, "quota": b.quota, "rate": b.rate, "limits": b.limits,
             "versioning": b.versioning, "object_lock": b.object_lock, "encrypted": b.encryption.is_some(),
             "replicated": site || b.replication.iter().any(|r| r.enabled), "lifecycle": b.lifecycle.len(), "events": b.notification.len(), "public": public,
         }));
@@ -1034,9 +1042,14 @@ const USAGE: &str = "usage: objelith admin <command>
   duplicates                                  estimate the bytes stored more than once: object
                                               versions with the same ETag and size, and the
                                               largest such groups (reads every version twice)
-  rate bucket <bucket> <n|none>               requests per second each node serves a bucket,
-  rate user <id> <n|none>                     a user's own access key,
-  rate key <id> <access-key> <n|none>         or one of its extra keys; more get 503 SlowDown
+  rate bucket <bucket> <n|none> [limits]      requests per second each node serves a bucket,
+  rate user <id> <n|none> [limits]            a user's own access key,
+  rate key <id> <access-key> <n|none> [limits]
+                                              or one of its extra keys; limits are reads=,
+                                              writes=, lists=, deletes= a second and
+                                              read-bytes=, write-bytes= bytes a second, and
+                                              those not given are removed; more get 503
+                                              SlowDown with a Retry-After
   pools                                       each pool's disks, free space and contents
   decommission <pool>                         move a pool's blobs to the others, so it can leave
   decommission-cancel <pool>
@@ -1187,14 +1200,21 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["unset", name] => (Method::DELETE, format!("settings/{name}"), None),
         ["inspect", bucket, key, rest @ ..] if rest.len() <= 1 => (Method::GET, format!("inspect/{}/{bucket}/{key}", rest.first().unwrap_or(&"latest")), None),
         ["rate", kind, rest @ ..] => {
-            let (path, n) = match (*kind, rest) {
-                ("bucket", [bucket, n]) => (format!("buckets/{bucket}/rate"), n),
-                ("user", [id, n]) => (format!("users/{id}/rate"), n),
-                ("key", [id, key, n]) => (format!("users/{id}/keys/{key}/rate"), n),
-                _ => return Err("usage: rate bucket <bucket> <n|none>, rate user <id> <n|none> or rate key <id> <access-key> <n|none>".into()),
+            let usage = "usage: rate bucket <bucket>, rate user <id> or rate key <id> <access-key>, then <n|none> [reads=n] [writes=n] [lists=n] [deletes=n] [read-bytes=n] [write-bytes=n]";
+            let (path, args) = match (*kind, rest) {
+                ("bucket", [bucket, args @ ..]) => (format!("buckets/{bucket}/rate"), args),
+                ("user", [id, args @ ..]) => (format!("users/{id}/rate"), args),
+                ("key", [id, key, args @ ..]) => (format!("users/{id}/keys/{key}/rate"), args),
+                _ => return Err(usage.into()),
             };
-            let rate = if *n == "none" { None } else { Some(n.parse::<u32>().map_err(|_| format!("a rate is requests per second or none, not {n}"))?) };
-            (Method::PUT, path, Some(json!({"rate": rate})))
+            let [n, limits @ ..] = args else { return Err(usage.into()) };
+            let number = |v: &str| v.parse::<u64>().map_err(|_| format!("a rate limit is a number a second, not {v}"));
+            let mut body = json!({"rate": if *n == "none" { None } else { Some(number(n)?) }});
+            for l in limits {
+                let (name, v) = l.split_once('=').filter(|(k, _)| ["reads", "writes", "lists", "deletes", "read-bytes", "write-bytes"].contains(k)).ok_or(usage)?;
+                body[name.replace('-', "_")] = json!(number(v)?);
+            }
+            (Method::PUT, path, Some(body))
         }
         ["duplicates"] => (Method::GET, "duplicates".to_owned(), None),
         ["jobs"] => (Method::GET, "jobs".to_owned(), None),

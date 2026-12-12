@@ -3,7 +3,9 @@
 # bodies end, so a third request waits OBJELITH_MAX_REQUESTS_WAIT_MS and gets 503 SlowDown,
 # while admin requests still get through. Once the downloads end, requests pass again.
 # Then rate limits: a bucket's and an access key's, each in requests per second, with a
-# Retry-After on the requests they slow.
+# Retry-After on the requests they slow. Reads, writes and listings are limited apart, as are
+# bytes uploaded and downloaded, which leave a debt to wait out. Default limits apply to buckets
+# without their own and to each client address that does not sign.
 #   scripts/limit-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -40,11 +42,11 @@ kill $SERVER; wait $SERVER 2>/dev/null
 unset OBJELITH_MAX_REQUESTS
 "$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$EP" && break; sleep 0.1; done
-burst() { # url user:secret
-  local pids=; : > "$WORK/codes"
-  for _ in $(seq 20); do curl -s -o /dev/null -w '%{http_code}\n' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$2" "$1" >> "$WORK/codes" & pids="$pids $!"; done
+burst() {
+  local url=$1 user=$2 pids=; shift 2; : > "$WORK/codes"
+  for _ in $(seq 20); do curl -s -o /dev/null -w '%{http_code}\n' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$user" "$@" "$url" >> "$WORK/codes" & pids="$pids $!"; done
   wait $pids
-  echo "$(grep -c 200 "$WORK/codes") passed, $(grep -c 503 "$WORK/codes") slowed"
+  echo "$(grep -cE '^20[04]$' "$WORK/codes") passed, $(grep -c 503 "$WORK/codes") slowed"
 }
 s3 -o /dev/null -X PUT "$EP/other" || fail "create bucket"
 s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/buckets/bkt/rate" -d '{"rate": 5}' || fail "set bucket rate"
@@ -70,3 +72,43 @@ got=$(burst "$EP/other?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
 [ "$got" = "20 passed, 0 slowed" ] || fail "root was limited with app: $got"
 curl -s "$EP/_metrics" | grep -q "^objelith_requests_rate_limited_total [2-3][0-9]$" || fail "rate limited count: $(curl -s "$EP/_metrics" | grep rate_limited)"
 echo "ok: an access key limited to 5 requests a second: $key; other keys pass; the metric counts both"
+
+ROOT="$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY"
+head -c 300000 /dev/urandom > "$WORK/small"
+s3 -sf -o /dev/null -T "$WORK/small" "$EP/other/small" || fail "PUT small"
+"$BIN" admin rate bucket other none reads=5 writes=50 lists=3 deletes=2 > /dev/null || fail "admin rate bucket with limits"
+"$BIN" admin usage | tr -d ' \n' | grep -q '"limits":{"deletes":2,"lists":3,"read_bytes":null,"reads":5,"write_bytes":null,"writes":50}' || fail "limits not listed: $("$BIN" admin usage)"
+reads=$(burst "$EP/other/small" "$ROOT")
+grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$reads" || fail "read burst: $reads"
+writes=$(burst "$EP/other/w" "$ROOT" -X PUT -d x)
+[ "$writes" = "20 passed, 0 slowed" ] || fail "writes were limited with reads: $writes"
+sleep 1.2
+lists=$(burst "$EP/other?list-type=2" "$ROOT")
+grep -qE "^[3-4] passed, 1[6-7] slowed$" <<< "$lists" || fail "list burst: $lists"
+deletes=$(burst "$EP/other/w" "$ROOT" -X DELETE)
+grep -qE "^[2-3] passed, 1[7-8] slowed$" <<< "$deletes" || fail "delete burst: $deletes"
+echo "ok: a bucket limited to 5 reads, 50 writes, 3 listings and 2 deletes a second: reads $reads, writes $writes, listings $lists, deletes $deletes"
+
+"$BIN" admin rate bucket other none read-bytes=100000 write-bytes=100000 > /dev/null || fail "admin rate bucket bytes"
+[ "$(s3 -o /dev/null -w '%{http_code}' -T "$WORK/small" "$EP/other/up1")" = 200 ] || fail "the first 300 KB upload"
+s3 -o /dev/null -D "$WORK/up" -T "$WORK/small" "$EP/other/up2"
+grep -q "^HTTP/1.1 503" "$WORK/up" && grep -qiE "^retry-after: [23]" "$WORK/up" || fail "the second upload: $(cat "$WORK/up")"
+[ "$(s3 -o /dev/null -w '%{http_code}' "$EP/other/small")" = 200 ] || fail "a download while uploads wait"
+s3 -o /dev/null -D "$WORK/down" "$EP/other/small"
+grep -q "^HTTP/1.1 503" "$WORK/down" && grep -qiE "^retry-after: [23]" "$WORK/down" || fail "the second download: $(cat "$WORK/down")"
+sleep 3.2
+[ "$(s3 -o /dev/null -w '%{http_code}' "$EP/other/small")" = 200 ] || fail "a download after the debt is paid"
+echo "ok: at 100 KB a second each way, a 300 KB upload and download each pass, then the next waits $(grep -i retry-after "$WORK/up" | tr -dc 0-9) s"
+
+"$BIN" admin rate bucket other none > /dev/null || fail "remove the bucket's limits"
+"$BIN" admin set OBJELITH_RATE_BUCKET 5 > /dev/null || fail "set OBJELITH_RATE_BUCKET"
+got=$(burst "$EP/other?list-type=2" "$ROOT")
+grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$got" || fail "bucket default: $got"
+"$BIN" admin unset OBJELITH_RATE_BUCKET > /dev/null || fail "unset OBJELITH_RATE_BUCKET"
+"$BIN" admin set OBJELITH_RATE_ANONYMOUS 3 > /dev/null || fail "set OBJELITH_RATE_ANONYMOUS"
+: > "$WORK/codes"; pids=
+for _ in $(seq 20); do curl -s -o /dev/null -w '%{http_code}\n' "$EP/other/small" >> "$WORK/codes" & pids="$pids $!"; done; wait $pids
+anon="$(grep -c 403 "$WORK/codes") denied, $(grep -c 503 "$WORK/codes") slowed"
+grep -qE "^[3-4] denied, 1[6-7] slowed$" <<< "$anon" || fail "anonymous burst: $anon"
+[ "$(burst "$EP/other?list-type=2" "$ROOT")" = "20 passed, 0 slowed" ] || fail "signed requests were limited with anonymous ones"
+echo "ok: defaults: 5 a second for a bucket without its own limit ($got); 3 for an unsigned client ($anon), not signed ones"

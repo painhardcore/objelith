@@ -293,19 +293,20 @@ function RateSection({ bucket }: { bucket: string }) {
   const u = useUsage(bucket)
   const [open, setOpen] = useState(false)
   if (!u.data) return null
-  const rate = u.data.rate
+  const { rate, limits } = u.data
+  const text = rateText(rate, limits)
   return (
     <Section
       title="Request rate"
-      description="Requests to the bucket beyond its limit get 503 SlowDown, so one busy application cannot crowd out the others."
-      status={rate == null ? <Status level="off">No limit</Status> : <Status level="ok">{rateText(rate)}</Status>}
+      description="Requests to the bucket beyond its limits get 503 SlowDown, so one busy application cannot crowd out the others."
+      status={text === 'None' ? <Status level="off">No limit</Status> : <Status level="ok">{text}</Status>}
       actions={
         <Button variant="outline" onClick={() => setOpen(true)}>
-          {rate == null ? 'Set limit' : 'Change limit'}
+          {text === 'None' ? 'Set limits' : 'Change limits'}
         </Button>
       }
     >
-      {open && <RateDialog what={bucket} path={`buckets/${encodeURIComponent(bucket)}/rate`} rate={rate} invalidate="usage" onClose={() => setOpen(false)} />}
+      {open && <RateDialog what={bucket} path={`buckets/${encodeURIComponent(bucket)}/rate`} rate={rate} limits={limits} invalidate="usage" onClose={() => setOpen(false)} />}
     </Section>
   )
 }

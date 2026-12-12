@@ -28,6 +28,7 @@ mod notify;
 mod oidc;
 mod parquet;
 mod raft;
+mod rate;
 mod replicate;
 mod s3;
 mod segment;

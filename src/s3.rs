@@ -37,7 +37,7 @@ use crate::{
     admin,
     policy::{self, Effect, Policy},
     auth::{self, PATH, Payload},
-    cors, iceberg, lifecycle, oidc, post, website,
+    cors, iceberg, lifecycle, oidc, post, rate, website,
     checksum::{Algo, Checksum},
     sse::{self, DataKey, Sse},
     store::{
@@ -514,26 +514,6 @@ static LIMIT: std::sync::OnceLock<Option<Limit>> = std::sync::OnceLock::new();
 
 pub static THROTTLED: AtomicU64 = AtomicU64::new(0);
 
-/// Requests answered 503 SlowDown by a bucket's or an access key's rate limit.
-pub static RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
-
-fn within_rate(name: String, rate: u32) -> Result<(), S3Error> {
-    static TOKENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (f64, Instant)>>> = std::sync::LazyLock::new(Default::default);
-    let now = Instant::now();
-    let rate = f64::from(rate);
-    let mut tokens = TOKENS.lock().expect("rate limit lock poisoned");
-    let (left, at) = tokens.entry(name).or_insert((rate, now));
-    *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(rate);
-    *at = now;
-    if *left < 1.0 {
-        RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
-        let wait = ((1.0 - *left) / rate).ceil().max(1.0);
-        return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate.").with_header("retry-after", format!("{wait}")));
-    }
-    *left -= 1.0;
-    Ok(())
-}
-
 pub fn limit_from_env() -> Result<(), String> {
     let num = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().map_err(|_| format!("{name} must be a number, not {v}"))).transpose();
     let limit = match num("OBJELITH_MAX_REQUESTS")? {
@@ -923,6 +903,17 @@ async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<R
 }
 
 async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Response<Body>, S3Error> {
+    let mut reads = Vec::new();
+    let res = route_limited(st, req, request_id, &mut reads).await?;
+    if let Some(n) = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok()) {
+        for (subject, limits) in &reads {
+            rate::charge_read(subject, limits, n);
+        }
+    }
+    Ok(res)
+}
+
+async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
     let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), replica: false };
@@ -970,10 +961,26 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     if bucket == admin::PREFIX {
         return admin::handle(st, &method, &key, payload, user).await;
     }
-    if let Some(u) = user
-        && let Some(rate) = u.rate
-    {
-        within_rate(format!("key/{}", u.creds.access_key), rate)?;
+    let op = rate::Op {
+        read: matches!(method, Method::GET | Method::HEAD),
+        list: method == Method::GET && !bucket.is_empty() && key.is_empty() && (q.only(LIST_PARAMS) || q.has("versions") || q.has("uploads")),
+        delete: method == Method::DELETE || (method == Method::POST && q.has("delete")),
+        bytes_in: h.get("x-amz-decoded-content-length").or(h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0),
+    };
+    let mut limit = |subject: String, requests: Option<u32>, limits: rate::Limits| {
+        rate::admit(&subject, requests, &limits, &op)?;
+        if op.read && limits.read_bytes.is_some() {
+            reads.push((subject, limits));
+        }
+        Ok::<_, S3Error>(())
+    };
+    if let Some(u) = user {
+        let r = u.rate.or_else(|| rate::default("OBJELITH_RATE_KEY"));
+        if r.is_some() || u.limits != rate::Limits::default() {
+            limit(format!("key/{}", u.creds.access_key), r, u.limits)?;
+        }
+    } else if let (Some(ip), Some(r)) = (ip, rate::default("OBJELITH_RATE_ANONYMOUS")) {
+        limit(format!("ip/{ip}"), Some(r), rate::Limits::default())?;
     }
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
@@ -1018,13 +1025,16 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
             authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
         }
     }
-    let rate = match &meta {
-        Some(m) => m.rate,
-        None if method == Method::POST && q.has("delete") => st.store.bucket(&bucket).ok().and_then(|m| m.rate),
+    let limits = match &meta {
+        Some(m) => Some((m.rate, m.limits)),
+        None if method == Method::POST && q.has("delete") => st.store.bucket(&bucket).ok().map(|m| (m.rate, m.limits)),
         None => None,
     };
-    if let Some(rate) = rate {
-        within_rate(format!("bucket/{bucket}"), rate)?;
+    if let Some((r, l)) = limits {
+        let r = r.or_else(|| rate::default("OBJELITH_RATE_BUCKET"));
+        if r.is_some() || l != rate::Limits::default() {
+            limit(format!("bucket/{bucket}"), r, l)?;
+        }
     }
     if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
         && want.as_bytes() != m.owner.as_bytes()

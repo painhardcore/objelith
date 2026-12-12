@@ -17,7 +17,7 @@ import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { NativeSelect } from '@/components/kit'
 import { Search } from '@/components/search'
-import type { AccessKey, Group, Policy, User } from '@/lib/api'
+import type { AccessKey, Group, Limits, Policy, User } from '@/lib/api'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { useSession } from '@/lib/session'
 import { RateDialog } from '@/components/rate'
@@ -251,10 +251,11 @@ function PolicyEditor({ policy, onClose }: { policy: Policy | null; onClose: () 
   )
 }
 
-function RateButton({ rate, label, onClick }: { rate: number | null; label: string; onClick: () => void }) {
+function RateButton({ rate, limits, label, onClick }: { rate: number | null; limits: Limits; label: string; onClick: () => void }) {
+  const text = rateText(rate, limits)
   return (
-    <Button variant="ghost" size="sm" className="-ml-2.5" aria-label={`${label}: ${rateText(rate)}`} onClick={onClick}>
-      {rate == null ? <span className="text-muted-foreground">None</span> : rateText(rate)}
+    <Button variant="ghost" size="sm" className="-ml-2.5" aria-label={`${label}: ${text}`} onClick={onClick}>
+      {text === 'None' ? <span className="text-muted-foreground">None</span> : text}
     </Button>
   )
 }
@@ -274,7 +275,7 @@ function Keys({ user, onClose }: { user: User; onClose: () => void }) {
     done: () => `${user.id} has a new secret key.`,
     invalidate: [['users']],
   })
-  const [limiting, setLimiting] = useState<{ key: string; path: string; rate: number | null } | null>(null)
+  const [limiting, setLimiting] = useState<{ key: string; path: string; rate: number | null; limits: Limits } | null>(null)
   const revoke = useAction((k: AccessKey) => client.admin('DELETE', `${path}/${encodeURIComponent(k.access_key)}`), { done: (k) => `Revoked ${k.access_key}.`, invalidate: [['users']] })
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -316,9 +317,9 @@ function Keys({ user, onClose }: { user: User; onClose: () => void }) {
                     </TableCell>
                     <TableCell>
                       {user.from === 'admin' ? (
-                        <RateButton rate={user.rate} label={`Rate limit of ${user.access_key}`} onClick={() => setLimiting({ key: user.access_key, path: `users/${encodeURIComponent(user.id)}/rate`, rate: user.rate })} />
+                        <RateButton rate={user.rate} limits={user.limits} label={`Rate limit of ${user.access_key}`} onClick={() => setLimiting({ key: user.access_key, path: `users/${encodeURIComponent(user.id)}/rate`, rate: user.rate, limits: user.limits })} />
                       ) : (
-                        <span className="text-muted-foreground">{rateText(user.rate)}</span>
+                        <span className="text-muted-foreground">{rateText(user.rate, user.limits)}</span>
                       )}
                     </TableCell>
                     <TableCell className="text-right">
@@ -345,7 +346,7 @@ function Keys({ user, onClose }: { user: User; onClose: () => void }) {
                       <TableCell>{!k.expires ? <span className="text-muted-foreground">Never</span> : new Date(k.expires) < new Date() ? <span className="text-destructive">Expired {date(k.expires)}</span> : date(k.expires)}</TableCell>
                       <TableCell>{k.policies ? `Only ${k.policies.join(', ')}` : <span className="text-muted-foreground">All</span>}</TableCell>
                       <TableCell>
-                        <RateButton rate={k.rate} label={`Rate limit of ${k.access_key}`} onClick={() => setLimiting({ key: k.access_key, path: `${path}/${encodeURIComponent(k.access_key)}/rate`, rate: k.rate })} />
+                        <RateButton rate={k.rate} limits={k.limits} label={`Rate limit of ${k.access_key}`} onClick={() => setLimiting({ key: k.access_key, path: `${path}/${encodeURIComponent(k.access_key)}/rate`, rate: k.rate, limits: k.limits })} />
                       </TableCell>
                       <TableCell>
                         <Button
@@ -364,7 +365,7 @@ function Keys({ user, onClose }: { user: User; onClose: () => void }) {
                 </TableBody>
               </Table>
             </div>
-            {limiting && <RateDialog what={limiting.key} path={limiting.path} rate={limiting.rate} invalidate="users" onClose={() => setLimiting(null)} />}
+            {limiting && <RateDialog what={limiting.key} path={limiting.path} rate={limiting.rate} limits={limiting.limits} invalidate="users" onClose={() => setLimiting(null)} />}
             <form
               className="flex items-end gap-2"
               onSubmit={(e) => {
