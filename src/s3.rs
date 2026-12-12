@@ -527,7 +527,8 @@ fn within_rate(name: String, rate: u32) -> Result<(), S3Error> {
     *at = now;
     if *left < 1.0 {
         RATE_LIMITED.fetch_add(1, Ordering::Relaxed);
-        return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."));
+        let wait = ((1.0 - *left) / rate).ceil().max(1.0);
+        return Err(S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate.").with_header("retry-after", format!("{wait}")));
     }
     *left -= 1.0;
     Ok(())

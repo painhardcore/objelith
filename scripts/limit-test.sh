@@ -2,7 +2,8 @@
 # The request limit: with OBJELITH_MAX_REQUESTS=2, two slow downloads hold both turns until their
 # bodies end, so a third request waits OBJELITH_MAX_REQUESTS_WAIT_MS and gets 503 SlowDown,
 # while admin requests still get through. Once the downloads end, requests pass again.
-# Then rate limits: a bucket's and an access key's, each in requests per second.
+# Then rate limits: a bucket's and an access key's, each in requests per second, with a
+# Retry-After on the requests they slow.
 #   scripts/limit-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -49,8 +50,10 @@ s3 -o /dev/null -X PUT "$EP/other" || fail "create bucket"
 s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/buckets/bkt/rate" -d '{"rate": 5}' || fail "set bucket rate"
 got=$(burst "$EP/bkt?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
 grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$got" || fail "bucket burst: $got"
+s3 -s -o /dev/null -D "$WORK/slowed" "$EP/bkt?list-type=2"
+grep -q "^HTTP/1.1 503" "$WORK/slowed" && grep -qi "^retry-after: 1" "$WORK/slowed" || fail "a slowed request has no Retry-After: $(cat "$WORK/slowed")"
 [ "$(s3 -o /dev/null -w '%{http_code}' "$EP/other?list-type=2")" = 200 ] || fail "another bucket was limited"
-echo "ok: a bucket limited to 5 requests a second: $got; other buckets pass"
+echo "ok: a bucket limited to 5 requests a second: $got, told when to retry; other buckets pass"
 sleep 1
 [ "$(s3 -o /dev/null -w '%{http_code}' "$EP/bkt?list-type=2")" = 200 ] || fail "no turn after a second"
 s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/buckets/bkt/rate" -d '{"rate": null}' || fail "remove bucket rate"
