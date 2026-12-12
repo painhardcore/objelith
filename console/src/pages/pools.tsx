@@ -137,21 +137,26 @@ type Duplicates = {
   largest: { copies: number; size: number; saving: number; examples: { bucket: string; key: string; version_id: string }[] }[]
   not_counted: { versions: number; bytes: number }
   partial: boolean
+  read?: { versions: number; bytes: number }
 }
 
 function DuplicateData() {
   const { client } = useSession()
-  const scan = useAction(() => client.admin<Duplicates>('GET', 'duplicates'))
+  const scan = useAction((exact: boolean) => client.admin<Duplicates>('GET', exact ? 'duplicates/exact' : 'duplicates'))
   const d = scan.data
   return (
     <Section
       title="Duplicate data"
-      description="Object versions with the same ETag and size almost surely hold the same bytes. This reads every version's record, not the data, to count how many bytes are stored more than once."
+      description="Object versions with the same ETag and size almost surely hold the same bytes. Counting reads every version's record, not the data. A multipart upload's ETag depends on how it was split, so counting exactly also reads the multipart uploads that share their size with another version."
     >
-      <div>
-        <Button variant="outline" disabled={scan.isPending} onClick={() => scan.mutate()}>
-          {scan.isPending ? <Spinner data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
-          {scan.isPending ? 'Counting…' : d ? 'Count again' : 'Count duplicates'}
+      <div className="flex gap-2">
+        <Button variant="outline" disabled={scan.isPending} onClick={() => scan.mutate(false)}>
+          {scan.isPending && scan.variables === false ? <Spinner data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+          {scan.isPending && scan.variables === false ? 'Counting…' : d ? 'Count again' : 'Count duplicates'}
+        </Button>
+        <Button variant="outline" disabled={scan.isPending} onClick={() => scan.mutate(true)}>
+          {scan.isPending && scan.variables ? <Spinner data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+          {scan.isPending && scan.variables ? 'Reading…' : 'Count exactly'}
         </Button>
       </div>
       {d && (
@@ -161,6 +166,7 @@ function DuplicateData() {
               ['Stored more than once', d.duplicate_bytes ? `${bytes(d.duplicate_bytes)}, ${((d.duplicate_bytes / d.bytes) * 100).toFixed(1)}% of ${bytes(d.bytes)}` : `Nothing, in ${bytes(d.bytes)}`],
               ['Extra copies', `${plural(d.duplicate_versions, 'version')} in ${plural(d.groups, 'group')} of identical ones`],
               ['Not counted', `${plural(d.not_counted.versions, 'version')}, ${bytes(d.not_counted.bytes)}: stored inline, tiered or encrypted`],
+              ...(d.read ? [['Read to compare', `${plural(d.read.versions, 'multipart upload')}, ${bytes(d.read.bytes)}`] as [string, string]] : []),
             ]}
           />
           {d.partial && <p className="text-sm text-warn">More than 10 million distinct objects: the count covers the first 10 million.</p>}

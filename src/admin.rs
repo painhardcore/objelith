@@ -162,9 +162,14 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::cluster(peers(st))).expect("a valid response")),
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
         (Method::GET, ["diagnostics"]) => diagnostics(st, 0).await,
-        (Method::GET, ["duplicates"]) => {
-            let store = st.store.clone();
-            json(tokio::task::spawn_blocking(move || crate::dupes::estimate(&store, 20)).await.map_err(|e| S3Error::internal(e.to_string()))??)
+        (Method::GET, ["duplicates", exact @ ..]) if exact.is_empty() || exact == ["exact"] => {
+            let (md5s, read) = if exact.is_empty() { Default::default() } else { crate::dupes::md5s(st).await? };
+            let (store, hashed) = (st.store.clone(), md5s.len());
+            let mut r = tokio::task::spawn_blocking(move || crate::dupes::estimate(&store, 20, &md5s)).await.map_err(|e| S3Error::internal(e.to_string()))??;
+            if !exact.is_empty() {
+                r["read"] = json!({"versions": hashed, "bytes": read});
+            }
+            json(r)
         }
         (Method::GET, ["diagnostics", seconds]) => {
             let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
@@ -1039,9 +1044,12 @@ const USAGE: &str = "usage: objelith admin <command>
   rotate <bucket> to=sse-s3|kms:<key> [...]   start a batch job wrapping data keys with that key
   jobs | job <id>                             list batch jobs, or show one
   job-pause | job-resume | job-cancel | job-rm <id>
-  duplicates                                  estimate the bytes stored more than once: object
+  duplicates [exact]                          estimate the bytes stored more than once: object
                                               versions with the same ETag and size, and the
-                                              largest such groups (reads every version twice)
+                                              largest such groups (reads every version twice);
+                                              exact also reads multipart uploads that share
+                                              their size with another version, to find the
+                                              same bytes uploaded in other parts
   rate bucket <bucket> <n|none> [limits]      requests per second each node serves a bucket,
   rate user <id> <n|none> [limits]            a user's own access key,
   rate key <id> <access-key> <n|none> [limits]
@@ -1217,6 +1225,7 @@ pub async fn run(args: &[String]) -> Res<()> {
             (Method::PUT, path, Some(body))
         }
         ["duplicates"] => (Method::GET, "duplicates".to_owned(), None),
+        ["duplicates", "exact"] => (Method::GET, "duplicates/exact".to_owned(), None),
         ["jobs"] => (Method::GET, "jobs".to_owned(), None),
         ["job", id] => (Method::GET, format!("jobs/{id}"), None),
         [cmd @ ("job-pause" | "job-resume" | "job-cancel"), id] => (Method::POST, format!("jobs/{id}/{}", &cmd[4..]), None),
