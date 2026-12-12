@@ -26,6 +26,7 @@ mod logging;
 mod metrics;
 mod notify;
 mod oidc;
+mod parquet;
 mod raft;
 mod replicate;
 mod s3;

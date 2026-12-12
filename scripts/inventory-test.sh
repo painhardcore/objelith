@@ -2,11 +2,14 @@
 # Bucket inventory end to end: a configuration is stored, listed and refused when it asks for
 # what is not supported. Delivered at once through the admin API, a report of every version
 # lands in the destination as gzipped CSV, with a manifest whose checksum and file sums hold and
-# whose rows match the bucket. With a 2-second day, a daily report of current objects comes by
-# itself. A deleted configuration is gone.
-#   scripts/inventory-test.sh
+# whose rows match the bucket. A Parquet report reads back in pyarrow and DuckDB with typed
+# columns. With a 2-second day, a daily report of current objects comes by itself. A deleted
+# configuration is gone.
+#   PYTHON=/path/to/venv/bin/python scripts/inventory-test.sh
+# The Python needs pyarrow and duckdb.
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
+PYTHON=${PYTHON:-python3}
 PORT=${PORT:-9560}; EP=http://127.0.0.1:$PORT
 WORK=$(mktemp -d); SERVER=
 trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -54,6 +57,32 @@ done < "$WORK/files"
 grep -q '^"photos","a+b.jpg","[0-9a-f]*","true","false","4","[0-9a-f]*","NOT-SSE"$' "$WORK/rows" || fail "row of a b.jpg: $(cat "$WORK/rows")"
 grep -q '^"photos","trip%2Fc.jpg","[0-9a-f]*","true","true","","",""$' "$WORK/rows" || fail "delete marker row: $(cat "$WORK/rows")"
 echo "ok: a report of 4 versions with matching manifest checksum and file MD5s, keys encoded as S3 encodes them"
+
+s3 -X PUT "$EP/photos?inventory&id=pq" -d "$(config pq All Weekly | sed 's/CSV/Parquet/')" > /dev/null || fail "PUT Parquet inventory"
+s3 "$EP/photos?inventory&id=pq" | grep -q "<Format>Parquet</Format>" || fail "GET Parquet inventory"
+manifest=$("$BIN" admin inventory-run photos pq | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["manifest"])' 2>/dev/null) || fail "inventory-run Parquet"
+s3 -o "$WORK/manifest.json" "$EP/reports/$manifest" || fail "GET Parquet manifest"
+read -r key sum < <(python3 -I -c 'import json,sys; m = json.load(open(sys.argv[1])); assert m["fileFormat"] == "Parquet", m; [print(f["key"], f["MD5checksum"]) for f in m["files"]]' "$WORK/manifest.json" 2>/dev/null)
+[ -n "${key:-}" ] || fail "Parquet manifest: $(cat "$WORK/manifest.json")"
+s3 -o "$WORK/report.parquet" "$EP/reports/$key" || fail "GET $key"
+[ "$(md5sum < "$WORK/report.parquet" | cut -d' ' -f1)" = "$sum" ] || fail "MD5 of $key"
+"$PYTHON" -I - "$WORK/report.parquet" <<'EOF' || fail "the Parquet report does not read back"
+import sys
+import duckdb, pyarrow.parquet as pq
+t = pq.read_table(sys.argv[1])
+assert t.column_names == ["bucket", "key", "version_id", "is_latest", "is_delete_marker", "size", "e_tag", "encryption_status"], t.column_names
+assert str(t.schema.field("size").type) == "int64" and str(t.schema.field("is_latest").type) == "bool", t.schema
+rows = t.to_pylist()
+assert sorted(r["key"] for r in rows) == ["a b.jpg", "a b.jpg", "trip/c.jpg", "trip/c.jpg"], rows
+latest = next(r for r in rows if r["key"] == "a b.jpg" and r["is_latest"])
+assert latest["size"] == 4 and latest["encryption_status"] == "NOT-SSE" and latest["bucket"] == "photos", latest
+marker = next(r for r in rows if r["is_delete_marker"])
+assert marker["key"] == "trip/c.jpg" and marker["size"] is None and marker["e_tag"] is None, marker
+counted = duckdb.sql(f"select count(*), sum(size) from read_parquet('{sys.argv[1]}')").fetchall()[0]
+assert counted == (4, 4 + 4 + 6), counted
+EOF
+s3 -X DELETE "$EP/photos?inventory&id=pq" > /dev/null || fail "DELETE Parquet inventory"
+echo "ok: a Parquet report reads back in pyarrow and DuckDB: 4 typed rows, keys as written, nulls for the delete marker"
 
 s3 -X PUT "$EP/photos?inventory&id=daily" -d "$(config daily Current Daily)" > /dev/null || fail "PUT daily"
 for _ in $(seq 100); do s3 "$EP/reports?list-type=2&prefix=inv/photos/daily/" | grep -q "manifest.json" && break; sleep 0.1; done

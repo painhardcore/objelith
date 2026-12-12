@@ -1,6 +1,6 @@
 //! Bucket inventory, as S3 delivers it: daily or weekly, a list of a bucket's current objects or
-//! all its versions, written to a destination bucket of the same owner as gzipped CSV files, a
-//! `manifest.json` naming them, its `manifest.checksum`, and a Hive `symlink.txt`. The leader
+//! all its versions, written to a destination bucket of the same owner as gzipped CSV or Parquet
+//! files, a `manifest.json` naming them, its `manifest.checksum`, and a Hive `symlink.txt`. The leader
 //! delivers each report when it falls due; the admin API can also deliver one at once.
 
 use std::io::Write;
@@ -15,6 +15,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::parquet::{Kind, Value};
 use crate::s3::{S3Error, State, XML_DECL, XMLNS, iso8601, tag, unix_ms, xml_tags, xml_unescape};
 use crate::store::{BucketChange, Data, ObjectMeta, Store, VersionEntry, VersionRef};
 
@@ -25,6 +26,8 @@ pub const FIELDS: &[&str] = &[
 ];
 
 const ROWS_PER_FILE: usize = 1_000_000;
+/// A Parquet file is built in memory, so it holds fewer rows than a CSV one.
+const PARQUET_ROWS_PER_FILE: usize = 100_000;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -47,6 +50,9 @@ pub struct Config {
     /// When the last report was delivered, in Unix milliseconds.
     #[serde(default)]
     pub last_run: Option<i64>,
+    /// Parquet files rather than gzipped CSV.
+    #[serde(default)]
+    pub parquet: bool,
 }
 
 fn invalid(m: &str) -> S3Error {
@@ -62,9 +68,11 @@ pub fn parse(xml: &str, id: &str) -> Result<Config, S3Error> {
     let dest = xml_tags(xml, "S3BucketDestination").first().copied().ok_or_else(S3Error::malformed_xml)?;
     let arn = need(dest, "Bucket")?;
     let destination = arn.strip_prefix("arn:aws:s3:::").filter(|b| !b.is_empty() && !b.contains('/')).ok_or_else(|| invalid("The destination bucket must be an ARN: arn:aws:s3:::bucket"))?.to_owned();
-    if need(dest, "Format")? != "CSV" {
-        return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Only the CSV format is supported"));
-    }
+    let parquet = match need(dest, "Format")?.as_str() {
+        "CSV" => false,
+        "Parquet" => true,
+        _ => return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Only the CSV and Parquet formats are supported")),
+    };
     if xml_tags(dest, "Encryption").first().is_some_and(|e| !e.trim().is_empty()) {
         return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Encrypting inventory reports is not supported; the destination bucket's default encryption applies"));
     }
@@ -95,7 +103,7 @@ pub fn parse(xml: &str, id: &str) -> Result<Config, S3Error> {
     fields.sort_by_key(|f| FIELDS.iter().position(|k| k == f));
     fields.dedup();
     let filter = xml_tags(xml, "Filter").first().map(|f| one(f, "Prefix")).transpose()?.flatten().unwrap_or_default();
-    Ok(Config { id: id.to_owned(), enabled, destination, account: one(dest, "AccountId")?, prefix: one(dest, "Prefix")?.unwrap_or_default(), filter, all_versions, fields, weekly, last_run: None })
+    Ok(Config { id: id.to_owned(), enabled, destination, account: one(dest, "AccountId")?, prefix: one(dest, "Prefix")?.unwrap_or_default(), filter, all_versions, fields, weekly, last_run: None, parquet })
 }
 
 fn render_one(c: &Config, x: &mut String) {
@@ -104,7 +112,7 @@ fn render_one(c: &Config, x: &mut String) {
         tag(x, "AccountId", a);
     }
     tag(x, "Bucket", &format!("arn:aws:s3:::{}", c.destination));
-    tag(x, "Format", "CSV");
+    tag(x, "Format", if c.parquet { "Parquet" } else { "CSV" });
     if !c.prefix.is_empty() {
         tag(x, "Prefix", &c.prefix);
     }
@@ -148,50 +156,67 @@ pub fn render_list(configs: &[Config]) -> String {
 /// The form encoding S3 gives keys in reports: what `unquote_plus` reads back.
 const KEY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'*').remove(b' ');
 
-fn csv_row(out: &mut Vec<u8>, values: &[&str]) {
+fn csv_row(out: &mut Vec<u8>, values: &[Value]) {
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
+        let text = match v {
+            Value::Text(s) => s.replace('"', "\"\""),
+            Value::Bool(b) => b.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::Millis(ms) => iso8601(*ms),
+            Value::Null => String::new(),
+        };
         out.push(b'"');
-        out.extend_from_slice(v.replace('"', "\"\"").as_bytes());
+        out.extend_from_slice(text.as_bytes());
         out.push(b'"');
     }
     out.push(b'\n');
 }
 
-fn field(name: &str, meta: &ObjectMeta) -> String {
+fn kind(name: &str) -> Kind {
+    match name {
+        "Size" => Kind::Int,
+        "LastModifiedDate" | "ObjectLockRetainUntilDate" => Kind::Millis,
+        "IsLatest" | "IsDeleteMarker" | "IsMultipartUploaded" => Kind::Bool,
+        _ => Kind::Text,
+    }
+}
+
+fn field(name: &str, meta: &ObjectMeta) -> Value {
+    let text = |s: &str| Value::Text(s.to_owned());
     let lock = meta.retention.as_ref();
     match name {
-        "Size" => meta.size.to_string(),
-        "LastModifiedDate" => iso8601(meta.mtime),
+        "Size" => Value::Int(meta.size as i64),
+        "LastModifiedDate" => Value::Millis(meta.mtime),
         "StorageClass" => match &meta.data {
-            Data::Remote(t) => t.class.clone(),
-            _ => "STANDARD".into(),
+            Data::Remote(t) => text(&t.class),
+            _ => text("STANDARD"),
         },
-        "ETag" => meta.etag.clone(),
-        "IsMultipartUploaded" => meta.etag.contains('-').to_string(),
-        "EncryptionStatus" => match meta.sse.as_ref().map(|s| &s.mode) {
+        "ETag" => text(&meta.etag),
+        "IsMultipartUploaded" => Value::Bool(meta.etag.contains('-')),
+        "EncryptionStatus" => text(match meta.sse.as_ref().map(|s| &s.mode) {
             None => "NOT-SSE",
             Some(crate::sse::Mode::S3) => "SSE-S3",
             Some(crate::sse::Mode::Kms(_)) => "SSE-KMS",
             Some(crate::sse::Mode::Customer) => "SSE-C",
-        }
-        .into(),
-        "ObjectLockRetainUntilDate" => lock.map(|r| iso8601(r.until)).unwrap_or_default(),
-        "ObjectLockMode" => lock.map(|r| if r.mode == crate::store::LockMode::Governance { "GOVERNANCE" } else { "COMPLIANCE" }).unwrap_or_default().into(),
-        "ObjectLockLegalHoldStatus" => if meta.legal_hold { "ON" } else { "OFF" }.into(),
-        "BucketKeyStatus" => "DISABLED".into(),
-        "ChecksumAlgorithm" => meta.checksum.as_ref().map(|c| c.algo.name().to_ascii_uppercase()).unwrap_or_default(),
-        _ => String::new(),
+        }),
+        "ObjectLockRetainUntilDate" => lock.map_or(Value::Null, |r| Value::Millis(r.until)),
+        "ObjectLockMode" => lock.map_or(Value::Null, |r| text(if r.mode == crate::store::LockMode::Governance { "GOVERNANCE" } else { "COMPLIANCE" })),
+        "ObjectLockLegalHoldStatus" => text(if meta.legal_hold { "ON" } else { "OFF" }),
+        "BucketKeyStatus" => text("DISABLED"),
+        "ChecksumAlgorithm" => meta.checksum.as_ref().map_or(Value::Null, |c| Value::Text(c.algo.name().to_ascii_uppercase())),
+        _ => Value::Null,
     }
 }
 
 #[allow(clippy::type_complexity)]
 fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<VersionRef>)) -> Result<(Vec<u8>, usize, Option<(String, Option<VersionRef>)>), S3Error> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let limit = if c.parquet { PARQUET_ROWS_PER_FILE } else { ROWS_PER_FILE };
     let (mut key_marker, mut version_marker) = marker;
-    let (mut rows, mut line) = (0, Vec::new());
+    let (mut rows, mut line, mut table) = (0, Vec::new(), Vec::new());
     loop {
         let page = store.list_versions(bucket, &c.filter, None, &key_marker, version_marker, 1000)?;
         for e in &page.entries {
@@ -199,15 +224,20 @@ fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<Versio
             if !c.all_versions && (!latest || meta.delete_marker) {
                 continue;
             }
-            let key = utf8_percent_encode(key, KEY).to_string().replace(' ', "+");
-            let mut values = vec![bucket.to_owned(), key];
+            // CSV reports encode keys as S3's do; Parquet ones keep them as they are.
+            let key = if c.parquet { key.clone() } else { utf8_percent_encode(key, KEY).to_string().replace(' ', "+") };
+            let mut values = vec![Value::Text(bucket.to_owned()), Value::Text(key)];
             if c.all_versions {
-                values.extend([meta.version_id(), latest.to_string(), meta.delete_marker.to_string()]);
+                values.extend([Value::Text(meta.version_id()), Value::Bool(*latest), Value::Bool(meta.delete_marker)]);
             }
-            values.extend(c.fields.iter().map(|f| if meta.delete_marker && f != "LastModifiedDate" { String::new() } else { field(f, meta) }));
-            line.clear();
-            csv_row(&mut line, &values.iter().map(String::as_str).collect::<Vec<_>>());
-            gz.write_all(&line).map_err(|e| S3Error::internal(e.to_string()))?;
+            values.extend(c.fields.iter().map(|f| if meta.delete_marker && f != "LastModifiedDate" { Value::Null } else { field(f, meta) }));
+            if c.parquet {
+                table.push(values);
+            } else {
+                line.clear();
+                csv_row(&mut line, &values);
+                gz.write_all(&line).map_err(|e| S3Error::internal(e.to_string()))?;
+            }
             rows += 1;
         }
         let next = match page.entries.last() {
@@ -215,19 +245,49 @@ fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<Versio
             _ => None,
         };
         match next {
-            Some(n) if rows < ROWS_PER_FILE => (key_marker, version_marker) = n,
+            Some(n) if rows < limit => (key_marker, version_marker) = n,
+            next if c.parquet => return Ok((crate::parquet::write(&columns(c), &table), rows, next)),
             next => return Ok((gz.finish().map_err(|e| S3Error::internal(e.to_string()))?, rows, next)),
         }
     }
 }
 
-fn schema(c: &Config) -> String {
+fn names(c: &Config) -> Vec<&str> {
     let mut cols = vec!["Bucket", "Key"];
     if c.all_versions {
         cols.extend(["VersionId", "IsLatest", "IsDeleteMarker"]);
     }
     cols.extend(c.fields.iter().map(String::as_str));
-    cols.join(", ")
+    cols
+}
+
+/// Parquet's column names, as S3's Parquet reports have them: `LastModifiedDate` is
+/// `last_modified_date`.
+fn columns(c: &Config) -> Vec<(String, Kind)> {
+    let snake = |name: &str| name.chars().enumerate().fold(String::new(), |mut s, (i, ch)| {
+        if ch.is_ascii_uppercase() && i > 0 {
+            s.push('_');
+        }
+        s.push(ch.to_ascii_lowercase());
+        s
+    });
+    names(c).into_iter().map(|n| (snake(n), kind(n))).collect()
+}
+
+fn schema(c: &Config) -> String {
+    if !c.parquet {
+        return names(c).join(", ");
+    }
+    let fields: Vec<String> = columns(c)
+        .iter()
+        .map(|(name, kind)| match kind {
+            Kind::Text => format!("optional binary {name} (UTF8);"),
+            Kind::Bool => format!("optional boolean {name};"),
+            Kind::Int => format!("optional int64 {name};"),
+            Kind::Millis => format!("optional int64 {name} (TIMESTAMP_MILLIS);"),
+        })
+        .collect();
+    format!("message s3.inventory {{ {} }}", fields.join(" "))
 }
 
 async fn put(st: &State, bucket: &str, key: String, body: Vec<u8>, content_type: &'static str) -> Result<(), S3Error> {
@@ -256,10 +316,10 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
         if rows == 0 && !files.is_empty() {
             break;
         }
-        let key = format!("{base}/data/{}.csv.gz", uuid::Uuid::new_v4());
+        let key = format!("{base}/data/{}.{}", uuid::Uuid::new_v4(), if c.parquet { "parquet" } else { "csv.gz" });
         let md5 = hex::encode(Md5::digest(&gz));
         let size = gz.len();
-        put(st, &c.destination, key.clone(), gz, "application/gzip").await?;
+        put(st, &c.destination, key.clone(), gz, if c.parquet { "application/vnd.apache.parquet" } else { "application/gzip" }).await?;
         files.push(json!({"key": key, "size": size, "MD5checksum": md5}));
     }
     let t = iso8601(now);
@@ -269,7 +329,7 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
         "destinationBucket": format!("arn:aws:s3:::{}", c.destination),
         "version": "2016-11-30",
         "creationTimestamp": now.to_string(),
-        "fileFormat": "CSV",
+        "fileFormat": if c.parquet { "Parquet" } else { "CSV" },
         "fileSchema": schema(c),
         "files": files,
     });
@@ -330,7 +390,8 @@ mod tests {
     fn rows_quote_values_and_encode_keys() {
         let mut out = Vec::new();
         let key = utf8_percent_encode("a b/c\"d+é", KEY).to_string().replace(' ', "+");
-        csv_row(&mut out, &["b", &key, "x\"y"]);
-        assert_eq!(String::from_utf8(out).unwrap(), "\"b\",\"a+b%2Fc%22d%2B%C3%A9\",\"x\"\"y\"\n");
+        let text = |s: &str| Value::Text(s.to_owned());
+        csv_row(&mut out, &[text("b"), text(&key), text("x\"y"), Value::Bool(true), Value::Int(4), Value::Millis(0), Value::Null]);
+        assert_eq!(String::from_utf8(out).unwrap(), "\"b\",\"a+b%2Fc%22d%2B%C3%A9\",\"x\"\"y\",\"true\",\"4\",\"1970-01-01T00:00:00.000Z\",\"\"\n");
     }
 }

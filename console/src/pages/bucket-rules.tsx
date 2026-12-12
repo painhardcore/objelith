@@ -564,7 +564,7 @@ function Replication({ bucket }: { bucket: string }) {
   )
 }
 
-const blankInventory = (destination = ''): InventoryRule => ({ id: newId(), enabled: true, destination, prefix: '', filter: '', allVersions: false, fields: ['Size', 'LastModifiedDate', 'ETag', 'StorageClass', 'EncryptionStatus'], weekly: false })
+const blankInventory = (destination = ''): InventoryRule => ({ id: newId(), enabled: true, destination, prefix: '', filter: '', allVersions: false, parquet: false, fields: ['Size', 'LastModifiedDate', 'ETag', 'StorageClass', 'EncryptionStatus'], weekly: false })
 
 function Inventory({ bucket }: { bucket: string }) {
   const { client } = useSession()
@@ -589,7 +589,7 @@ function Inventory({ bucket }: { bucket: string }) {
   return (
     <Section
       title="Inventory reports"
-      description="A list of the bucket's objects, or of all their versions, written daily or weekly to a bucket of yours as gzipped CSV files with a manifest, as S3 Inventory writes them."
+      description="A list of the bucket's objects, or of all their versions, written daily or weekly to a bucket of yours as gzipped CSV or Parquet files with a manifest, as S3 Inventory writes them."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'report') : 'None'}</Status>}
       actions={
         <Button onClick={() => setEdit({ rule: blankInventory(buckets.find((b) => b.name !== bucket)?.name) })}>
@@ -608,7 +608,7 @@ function Inventory({ bucket }: { bucket: string }) {
               onDrop={async (rule) => (await confirm({ title: `Delete inventory report ${rule.id}?`, detail: 'Reports already delivered stay.', action: 'Delete' })) && drop.mutate(rule.id)}
               columns={[
                 ['Report', (x) => <span className="font-mono text-xs">{x.id}</span>],
-                ['Lists', (x) => `${x.allVersions ? 'Every version' : 'Current objects'}${x.filter ? ` under ${x.filter}` : ''}, ${x.weekly ? 'weekly' : 'daily'}`],
+                ['Lists', (x) => `${x.allVersions ? 'Every version' : 'Current objects'}${x.filter ? ` under ${x.filter}` : ''}, ${x.weekly ? 'weekly' : 'daily'}, as ${x.parquet ? 'Parquet' : 'CSV'}`],
                 ['Goes to', (x) => <span className="font-mono text-xs">{x.destination}/{x.prefix ? `${x.prefix.replace(/\/$/, '')}/` : ''}{bucket}/{x.id}/</span>],
                 ['State', (x) => <Status level={x.enabled ? 'ok' : 'warn'}>{x.enabled ? 'On' : 'Paused'}</Status>],
                 [
@@ -682,6 +682,13 @@ function Inventory({ bucket }: { bucket: string }) {
                 <NativeSelect id="inv-weekly" value={r.weekly ? 'weekly' : 'daily'} onChange={(e) => set({ weekly: e.target.value === 'weekly' })}>
                   <option value="daily">Daily</option>
                   <option value="weekly">Weekly</option>
+                </NativeSelect>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="inv-format">Format</FieldLabel>
+                <NativeSelect id="inv-format" value={r.parquet ? 'parquet' : 'csv'} onChange={(e) => set({ parquet: e.target.value === 'parquet' })}>
+                  <option value="csv">CSV</option>
+                  <option value="parquet">Parquet</option>
                 </NativeSelect>
               </Field>
             </div>
