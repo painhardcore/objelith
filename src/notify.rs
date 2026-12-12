@@ -205,40 +205,102 @@ pub fn watch(bucket: Option<String>) -> crate::s3::Body {
 }
 
 pub fn records(rules: &[Rule], bucket: &str, owner: &str, origin: &Origin, event: &Event, now: i64) -> Vec<(String, Vec<u8>)> {
-    let mut object = json!({
-        "key": utf8_percent_encode(event.key, KEY).to_string().replace(' ', "+"),
-        "sequencer": format!("{:016X}", event.seq),
-    });
-    if let Some((size, etag)) = event.created {
-        object["size"] = size.into();
-        object["eTag"] = etag.into();
-    }
-    if let Some(v) = event.version_id {
-        object["versionId"] = v.into();
-    }
+    let object = Object {
+        etag: event.created.map(|c| c.1),
+        key: utf8_percent_encode(event.key, KEY).to_string().replace(' ', "+"),
+        sequencer: format!("{:016X}", event.seq),
+        size: event.created.map(|c| c.0),
+        version_id: event.version_id,
+    };
+    let (time, ip, arn) = (iso8601(now), origin.ip.map(|ip| ip.to_string()).unwrap_or_default(), format!("arn:aws:s3:::{bucket}"));
     rules
         .iter()
         .filter(|r| r.matches(event.name, event.key))
         .map(|r| {
-            let record = json!({
-                "eventVersion": "2.1",
-                "eventSource": "objelith:s3",
-                "awsRegion": "us-east-1",
-                "eventTime": iso8601(now),
-                "eventName": event.name.trim_start_matches("s3:"),
-                "userIdentity": { "principalId": origin.principal },
-                "requestParameters": { "sourceIPAddress": origin.ip.map(|ip| ip.to_string()).unwrap_or_default() },
-                "responseElements": { "x-amz-request-id": origin.request_id },
-                "s3": {
-                    "s3SchemaVersion": "1.0",
-                    "configurationId": r.id,
-                    "bucket": { "name": bucket, "ownerIdentity": { "principalId": owner }, "arn": format!("arn:aws:s3:::{bucket}") },
-                    "object": object,
-                },
-            });
-            (r.arn.clone(), json!({ "Records": [record] }).to_string().into_bytes())
+            let record = EventRecord {
+                aws_region: "us-east-1",
+                event_name: event.name.trim_start_matches("s3:"),
+                event_source: "objelith:s3",
+                event_time: &time,
+                event_version: "2.1",
+                request_parameters: SourceIp { source_ip_address: &ip },
+                response_elements: RequestId { request_id: &origin.request_id },
+                s3: S3 { bucket: BucketRef { arn: &arn, name: bucket, owner_identity: Principal { principal_id: owner } }, configuration_id: &r.id, object: &object, schema: "1.0" },
+                user_identity: Principal { principal_id: &origin.principal },
+            };
+            (r.arn.clone(), serde_json::to_vec(&Records { records: [record] }).expect("a record serializes"))
         })
         .collect()
+}
+
+// A record's fields, declared in the order serde_json sorts a map's keys, so records read as they
+// did when built as maps.
+#[derive(Serialize)]
+struct Records<'a> {
+    #[serde(rename = "Records")]
+    records: [EventRecord<'a>; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EventRecord<'a> {
+    aws_region: &'static str,
+    event_name: &'a str,
+    event_source: &'static str,
+    event_time: &'a str,
+    event_version: &'static str,
+    request_parameters: SourceIp<'a>,
+    response_elements: RequestId<'a>,
+    s3: S3<'a>,
+    user_identity: Principal<'a>,
+}
+
+#[derive(Serialize)]
+struct SourceIp<'a> {
+    #[serde(rename = "sourceIPAddress")]
+    source_ip_address: &'a str,
+}
+
+#[derive(Serialize)]
+struct RequestId<'a> {
+    #[serde(rename = "x-amz-request-id")]
+    request_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Principal<'a> {
+    principal_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct S3<'a> {
+    bucket: BucketRef<'a>,
+    #[serde(rename = "configurationId")]
+    configuration_id: &'a str,
+    object: &'a Object<'a>,
+    #[serde(rename = "s3SchemaVersion")]
+    schema: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BucketRef<'a> {
+    arn: &'a str,
+    name: &'a str,
+    owner_identity: Principal<'a>,
+}
+
+#[derive(Serialize)]
+struct Object<'a> {
+    #[serde(rename = "eTag", skip_serializing_if = "Option::is_none")]
+    etag: Option<&'a str>,
+    key: String,
+    sequencer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    #[serde(rename = "versionId", skip_serializing_if = "Option::is_none")]
+    version_id: Option<&'a str>,
 }
 
 /// Whether any of `rules` sends reads: only then do GET and HEAD build records.
@@ -711,6 +773,18 @@ mod tests {
         let ev = Event { name: "s3:ObjectCreated:Put", key: "dir/a b+c", created: None, version_id: None, seq: 1 };
         assert_eq!(record_key(&records(&rules, "bkt", "o", &origin, &ev, 0)[0].1).as_deref(), Some("bkt/dir/a b+c"));
         assert_eq!(record_key(b"not json"), None);
+    }
+
+    #[test]
+    fn records_keep_the_key_order_of_a_json_map() {
+        let rules = [Rule { id: "r".into(), arn: "a".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: String::new(), suffix: String::new() }];
+        let origin = Origin { request_id: "R".into(), ip: Some([10, 0, 0, 1].into()), principal: "u".into(), replica: false };
+        for (created, version_id) in [(Some((5, "e")), Some("v")), (None, None)] {
+            let ev = Event { name: "s3:ObjectCreated:Put", key: "k", created, version_id, seq: 1 };
+            let record = records(&rules, "bkt", "o", &origin, &ev, 0).remove(0).1;
+            let as_map: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            assert_eq!(String::from_utf8(serde_json::to_vec(&as_map).unwrap()).unwrap(), String::from_utf8(record).unwrap());
+        }
     }
 
     #[test]
