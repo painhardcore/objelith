@@ -16,6 +16,8 @@ use crate::sse;
 use crate::store::{DeleteTarget, Expect, ObjectMeta, Tags, VersionChange, VersionEntry, VersionRef};
 
 const PAGE: usize = 1000;
+/// Rewrapped data keys of one page being stored at once.
+const ROTATING: usize = 16;
 const DAY_MS: i64 = 86_400_000;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -279,7 +281,7 @@ pub async fn run(st: Arc<State>) {
     }
 }
 
-async fn work(st: &State, mut job: Job) -> Result<(), S3Error> {
+async fn work(st: &Arc<State>, mut job: Job) -> Result<(), S3Error> {
     info!("batch job {}: {:?} of {} from {:?}", job.id, job.action, job.bucket, job.marker);
     let to = job.to.as_deref().and_then(target);
     let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:batch".into(), replica: false };
@@ -292,6 +294,7 @@ async fn work(st: &State, mut job: Job) -> Result<(), S3Error> {
         let page = tokio::task::spawn_blocking(move || store.list_versions(&bucket, &prefix, None, &key_marker, version_marker, PAGE)).await.map_err(|e| S3Error::internal(e.to_string()))??;
         let p = &mut job.progress;
         let mut deletes = Vec::new();
+        let mut rotations = Vec::new();
         for e in &page.entries {
             let VersionEntry::Version { key, meta, latest } = e else { continue };
             p.scanned += 1;
@@ -309,14 +312,7 @@ async fn work(st: &State, mut job: Job) -> Result<(), S3Error> {
                         p.skipped += 1;
                     }
                 }
-                Action::Rotate => {
-                    let from = meta.sse.clone().expect("matched above");
-                    let result = match st.keys.rewrap(&from, to.as_ref().expect("checked when the job was made")).await {
-                        Ok(new) => st.store.update_version(&job.bucket, key, version, VersionChange::Rewrap { seq: meta.seq, from, to: new }).await.map(drop),
-                        Err(e) => Err(e),
-                    };
-                    tally(p, result);
-                }
+                Action::Rotate => rotations.push((key.clone(), version, meta.seq, meta.sse.clone().expect("matched above"))),
                 Action::Expire if job.dry_run => p.done += 1,
                 Action::Expire => {
                     let current = *latest && !meta.delete_marker && job.filter.versions == Versions::Current;
@@ -324,6 +320,23 @@ async fn work(st: &State, mut job: Job) -> Result<(), S3Error> {
                     deletes.push(DeleteTarget { key: key.clone(), version: (!current).then_some(version).flatten(), proposed_seq: st.store.next_seq(), expect, bypass_governance: false });
                 }
             }
+        }
+        let news = if rotations.is_empty() {
+            Vec::new()
+        } else {
+            st.keys.rewrap_many(&rotations.iter().map(|r| r.3.clone()).collect::<Vec<_>>(), to.as_ref().expect("checked when the job was made")).await
+        };
+        let mut rotating = tokio::task::JoinSet::new();
+        for ((key, version, seq, from), new) in rotations.into_iter().zip(news) {
+            if rotating.len() >= ROTATING {
+                let r = rotating.join_next().await.expect("rotations are running");
+                tally(&mut job.progress, r.map_err(|e| S3Error::internal(e.to_string()))?);
+            }
+            let (st, bucket) = (st.clone(), job.bucket.clone());
+            rotating.spawn(async move { st.store.update_version(&bucket, &key, version, VersionChange::Rewrap { seq, from, to: new? }).await.map(drop) });
+        }
+        while let Some(r) = rotating.join_next().await {
+            tally(&mut job.progress, r.map_err(|e| S3Error::internal(e.to_string()))?);
         }
         if !deletes.is_empty() {
             let meta = st.store.bucket(&job.bucket)?;

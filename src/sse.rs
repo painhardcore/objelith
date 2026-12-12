@@ -7,6 +7,7 @@
 //! by a key-encryption key: the client's own key for SSE-C; for SSE-S3 and each SSE-KMS key id,
 //! a Vault Transit key, or a key derived from the server secret (`OBJELITH_KMS_SECRET`).
 
+use std::collections::BTreeMap;
 use std::io;
 
 use aes_gcm::aead::{AeadInOut, Generate};
@@ -214,25 +215,66 @@ impl Keys {
         Ok(Sse { mode: req.mode(), wrapped })
     }
 
-    /// The SSE-S3 or SSE-KMS data key of `sse`, wrapped as `to` asks instead. Kept with the same
-    /// Vault key, it is wrapped again with that key's newest version inside Vault.
-    pub async fn rewrap(&self, sse: &Sse, to: &Request) -> Result<Sse, S3Error> {
-        if sse.mode == Mode::Customer {
-            return Err(S3Error::invalid_request("SSE-C keys are the client's to change"));
-        }
-        if let (Some(v), Some((name, ciphertext))) = (&self.vault, transit(&sse.wrapped)) {
-            let target = match to {
-                Request::S3 => Some(v.sse_s3_key.as_str()),
-                Request::Kms(id) => Some(id.as_str()),
-                Request::Customer { .. } => None,
-            };
-            if target == Some(name) {
-                let wrapped = [TRANSIT, name.as_bytes(), b":", &v.rewrap(name, ciphertext).await?].concat();
-                return Ok(Sse { mode: to.mode(), wrapped });
+    /// The SSE-S3 or SSE-KMS data keys of `from`, each wrapped as `to` asks instead, with a
+    /// result for each. With Vault, each Vault key involved takes one call rather than one per
+    /// data key, and a data key kept with the same Vault key is wrapped again with that key's
+    /// newest version inside Vault.
+    pub async fn rewrap_many(&self, from: &[Sse], to: &Request) -> Vec<Result<Sse, S3Error>> {
+        let mut out: Vec<Option<Result<Sse, S3Error>>> = (0..from.len()).map(|_| None).collect();
+        let target = match (to, &self.vault) {
+            (Request::S3, Some(v)) => Some(v.sse_s3_key.as_str()),
+            (Request::Kms(id), Some(_)) => Some(id.as_str()),
+            _ => None,
+        };
+        let (mut same, mut by_key, mut plain) = (BTreeMap::<&str, Vec<usize>>::new(), BTreeMap::<&str, Vec<usize>>::new(), Vec::new());
+        for (i, sse) in from.iter().enumerate() {
+            match (&sse.mode, transit(&sse.wrapped)) {
+                (Mode::Customer, _) => out[i] = Some(Err(S3Error::invalid_request("SSE-C keys are the client's to change"))),
+                (_, Some((name, _))) if target == Some(name) => same.entry(name).or_default().push(i),
+                (_, Some((name, _))) => by_key.entry(name).or_default().push(i),
+                (mode, None) => match self.unwrap(sse, &Request::from_mode(mode).expect("not SSE-C")).await {
+                    Ok(key) => plain.push((i, key)),
+                    Err(e) => out[i] = Some(Err(e)),
+                },
             }
         }
-        let key = self.unwrap(sse, &Request::from_mode(&sse.mode).expect("not SSE-C")).await?;
-        self.wrap(&key, to).await
+        let ciphertexts = |idx: &[usize]| idx.iter().map(|&i| transit(&from[i].wrapped).expect("grouped by it").1).collect::<Vec<_>>();
+        let as_sse = |name: &str, ciphertext: Vec<u8>| Sse { mode: to.mode(), wrapped: [TRANSIT, name.as_bytes(), b":", &ciphertext].concat() };
+        let no_vault = || S3Error::internal("the data key was wrapped by Vault, which is not configured");
+        for (name, idx) in same {
+            let v = self.vault.as_ref().expect("a Vault target");
+            match v.rewrap_many(name, &ciphertexts(&idx)).await {
+                Ok(answers) => idx.into_iter().zip(answers).for_each(|(i, a)| out[i] = Some(a.map(|c| as_sse(name, c)))),
+                Err(e) => idx.into_iter().for_each(|i| out[i] = Some(Err(e.clone()))),
+            }
+        }
+        for (name, idx) in by_key {
+            match self.vault.as_ref().ok_or_else(no_vault) {
+                Ok(v) => match v.unwrap_many(name, &ciphertexts(&idx)).await {
+                    Ok(answers) => idx.into_iter().zip(answers).for_each(|(i, a)| match a {
+                        Ok(key) => plain.push((i, key)),
+                        Err(e) => out[i] = Some(Err(e)),
+                    }),
+                    Err(e) => idx.into_iter().for_each(|i| out[i] = Some(Err(e.clone()))),
+                },
+                Err(e) => idx.into_iter().for_each(|i| out[i] = Some(Err(e.clone()))),
+            }
+        }
+        match (target, &self.vault) {
+            (Some(name), Some(v)) if !plain.is_empty() => {
+                let (idx, keys): (Vec<usize>, Vec<Vec<u8>>) = plain.into_iter().unzip();
+                match v.wrap_many(name, &keys).await {
+                    Ok(answers) => idx.into_iter().zip(answers).for_each(|(i, a)| out[i] = Some(a.map(|c| as_sse(name, c)))),
+                    Err(e) => idx.into_iter().for_each(|i| out[i] = Some(Err(e.clone()))),
+                }
+            }
+            _ => {
+                for (i, key) in plain {
+                    out[i] = Some(self.wrap(&key, to).await);
+                }
+            }
+        }
+        out.into_iter().map(|o| o.expect("every data key has a result")).collect()
     }
 
     async fn unwrap(&self, sse: &Sse, req: &Request) -> Result<Vec<u8>, S3Error> {

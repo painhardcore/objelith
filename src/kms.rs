@@ -30,6 +30,10 @@ pub struct Vault {
     known: Mutex<HashSet<String>>,
 }
 
+fn ciphertexts(wrapped: &[&[u8]]) -> Result<Vec<String>, S3Error> {
+    wrapped.iter().map(|w| std::str::from_utf8(w).map(str::to_owned).map_err(|_| S3Error::internal("a Vault-wrapped key that is not text"))).collect()
+}
+
 fn unavailable(e: impl std::fmt::Display) -> S3Error {
     S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "KMS.KMSInternalException", format!("The KMS failed: {e}"))
 }
@@ -134,11 +138,46 @@ impl Vault {
         B64.decode(r["data"]["plaintext"].as_str().ok_or_else(|| unavailable("no plaintext"))?).map_err(unavailable)
     }
 
-    /// `wrapped` wrapped again with the newest version of its key, without leaving Vault.
-    pub async fn rewrap(&self, name: &str, wrapped: &[u8]) -> Result<Vec<u8>, S3Error> {
-        let ciphertext = std::str::from_utf8(wrapped).map_err(|_| S3Error::internal("a Vault-wrapped key that is not text"))?;
-        let r = self.call(Method::POST, &format!("rewrap/{name}"), Some(json!({"ciphertext": ciphertext}))).await?;
-        Ok(r["data"]["ciphertext"].as_str().ok_or_else(|| unavailable("no ciphertext"))?.as_bytes().to_vec())
+    /// Each of `plaintexts` wrapped with key `name`, in one call.
+    pub async fn wrap_many(&self, name: &str, plaintexts: &[Vec<u8>]) -> Result<Vec<Result<Vec<u8>, S3Error>>, S3Error> {
+        self.require(name).await?;
+        let answers = self.batch("encrypt", name, "plaintext", plaintexts.iter().map(|p| B64.encode(p)).collect()).await?;
+        Ok(answers.into_iter().map(|a| a.map(String::into_bytes)).collect())
+    }
+
+    /// Each of `wrapped` unwrapped with key `name`, in one call.
+    pub async fn unwrap_many(&self, name: &str, wrapped: &[&[u8]]) -> Result<Vec<Result<Vec<u8>, S3Error>>, S3Error> {
+        let answers = self.batch("decrypt", name, "ciphertext", ciphertexts(wrapped)?).await?;
+        Ok(answers.into_iter().map(|a| a.and_then(|p| B64.decode(p).map_err(unavailable))).collect())
+    }
+
+    /// Each of `wrapped` wrapped again with the newest version of key `name`, in one call and
+    /// without leaving Vault.
+    pub async fn rewrap_many(&self, name: &str, wrapped: &[&[u8]]) -> Result<Vec<Result<Vec<u8>, S3Error>>, S3Error> {
+        let answers = self.batch("rewrap", name, "ciphertext", ciphertexts(wrapped)?).await?;
+        Ok(answers.into_iter().map(|a| a.map(String::into_bytes)).collect())
+    }
+
+    /// Transit's `op` on each of `items`, given as `field`, in one call: Vault answers each with
+    /// its plaintext (decrypt) or ciphertext, or its own error. Encrypt and decrypt answer 400
+    /// when any item fails unless told otherwise; rewrap always answers per item.
+    async fn batch(&self, op: &str, name: &str, field: &str, items: Vec<String>) -> Result<Vec<Result<String, S3Error>>, S3Error> {
+        let n = items.len();
+        let input: Vec<Value> = items.into_iter().map(|i| Value::Object(serde_json::Map::from_iter([(field.to_owned(), Value::String(i))]))).collect();
+        let mut body = json!({"batch_input": input});
+        if op != "rewrap" {
+            body["partial_failure_response_code"] = json!(200);
+        }
+        let r = self.call(Method::POST, &format!("{op}/{name}"), Some(body)).await.map_err(|e| if e.code == "NotFound" { not_found(name) } else { e })?;
+        let answer = if op == "decrypt" { "plaintext" } else { "ciphertext" };
+        let results = r["data"]["batch_results"].as_array().filter(|a| a.len() == n).ok_or_else(|| unavailable("Vault did not answer each item of the batch"))?;
+        Ok(results
+            .iter()
+            .map(|x| match x["error"].as_str().filter(|e| !e.is_empty()) {
+                Some(e) => Err(unavailable(e)),
+                None => x[answer].as_str().map(str::to_owned).ok_or_else(|| unavailable(format!("a batch result without its {answer}"))),
+            })
+            .collect())
     }
 
     pub async fn create(&self, name: &str) -> Result<(), S3Error> {

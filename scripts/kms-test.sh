@@ -3,7 +3,7 @@
 # host network. An object encrypted under OBJELITH_KMS_SECRET stays readable once Vault is set.
 # New SSE-S3 and SSE-KMS objects get data keys Vault wraps; an unknown key id is refused.
 # Keys are created, listed and rotated, and a rotation job moves the old object to Vault and
-# re-wraps another with its key's new version. Restarted with only an AppRole login, the server
+# re-wraps another with its key's new version, and one more with another Vault key. Restarted with only an AppRole login, the server
 # reads everything. With Vault gone, encrypted reads and writes fail; plain ones go on.
 #   scripts/kms-test.sh
 set -uo pipefail
@@ -62,7 +62,10 @@ finish "$(job rotate sec to=sse-s3 prefix=old)"
 "$BIN" admin kms-key-rotate app-key > /dev/null || fail "kms-key-rotate"
 finish "$(job rotate sec to=kms:app-key prefix=kms)"
 [ "$(wrapped kms | head -c 25)" = "transit:app-key:vault:v2:" ] || fail "kms is wrapped as: $(wrapped kms)"
-echo "ok: a rotation job moves the old object to Vault, and re-wraps another with app-key's version 2"
+finish "$(job rotate sec to=kms:app-key prefix=new)"
+[ "$(wrapped new | head -c 25)" = "transit:app-key:vault:v2:" ] || fail "new is wrapped as: $(wrapped new)"
+[ "$(s3 "$EP/sec/new")" = new ] || fail "new does not read after moving to app-key"
+echo "ok: a rotation job moves the old object to Vault, re-wraps another with app-key's version 2, and moves one from the SSE-S3 key to app-key"
 stop
 
 start OBJELITH_KMS_VAULT_ENDPOINT=$VAULT OBJELITH_KMS_VAULT_APPROLE_ID="$ROLE_ID" OBJELITH_KMS_VAULT_APPROLE_SECRET="$SECRET_ID"
