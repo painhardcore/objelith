@@ -112,3 +112,28 @@ anon="$(grep -c 403 "$WORK/codes") denied, $(grep -c 503 "$WORK/codes") slowed"
 grep -qE "^[3-4] denied, 1[6-7] slowed$" <<< "$anon" || fail "anonymous burst: $anon"
 [ "$(burst "$EP/other?list-type=2" "$ROOT")" = "20 passed, 0 slowed" ] || fail "signed requests were limited with anonymous ones"
 echo "ok: defaults: 5 a second for a bucket without its own limit ($got); 3 for an unsigned client ($anon), not signed ones"
+
+kill $SERVER; wait $SERVER 2>/dev/null; SERVER=
+LIST=$(for n in 1 2 3; do printf 'http://127.0.0.1:%s%s/n%s ' $((PORT + 10 + n)) "$WORK" $n; done)
+for n in 1 2 3; do
+  # shellcheck disable=SC2086 # the list is split into endpoints on purpose
+  OBJELITH_LISTEN=127.0.0.1:$((PORT + 10 + n)) "$BIN" $LIST >> "$WORK/server.log" 2>&1 & SERVER="$SERVER $!"
+done
+node() { echo "http://127.0.0.1:$((PORT + 10 + $1))"; }
+for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$(node 1)/_health")" = 200 ] && break; sleep 0.1; done
+s3 -sf -o /dev/null -X PUT "$(node 1)/bkt" && s3 -sf -o /dev/null -T "$WORK/small" "$(node 1)/bkt/small" || fail "cluster bucket"
+OBJELITH_ENDPOINT=$(node 2) "$BIN" admin rate bucket bkt none reads=10 > /dev/null || fail "cluster bucket limit"
+load() { # seconds node...: 4 clients a node for that long; prints the reads that passed
+  local until=$(($(date +%s%N) + $1 * 1000000000)) pids=; shift; : > "$WORK/codes"
+  for n in "$@"; do for _ in 1 2 3 4; do
+    (while [ "$(date +%s%N)" -lt $until ]; do s3 -s -o /dev/null -w '%{http_code}\n' "$(node "$n")/bkt/small"; done >> "$WORK/codes") & pids="$pids $!"
+  done; done
+  wait $pids; grep -c '^200$' "$WORK/codes"
+}
+sleep 1.2
+spread=$(load 4 1 2 3)
+[ "$spread" -ge 40 ] && [ "$spread" -le 90 ] || fail "10 reads a second over 3 nodes for 4 s let $spread through"
+sleep 1.2
+one=$(load 4 3)
+[ "$one" -ge 45 ] && [ "$one" -le 55 ] || fail "10 reads a second through one node for 4 s let $one through"
+echo "ok: 3 nodes hold a bucket to 10 reads a second together: $spread passed in 4 s with clients on every node, $one with all on one node"

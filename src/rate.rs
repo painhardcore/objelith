@@ -1,14 +1,16 @@
 //! Rate limits on buckets, access keys and unsigned clients: requests a second, of every kind or
 //! of one (reads are GET and HEAD, writes the rest; listings and deletes count again on their
-//! own), and bytes read and written a second. Each node counts the requests it serves. A request
-//! over any limit gets 503 SlowDown with a Retry-After. Bytes count when known: an upload's
+//! own), and bytes read and written a second. A request over any limit gets 503 SlowDown with a
+//! Retry-After. In a cluster each node keeps every allowance and, every 100 ms, tells the other
+//! nodes what it charged, so a limit holds across the nodes however clients spread over them,
+//! within what a node admits in 100 ms. Bytes count when known: an upload's
 //! before it runs, a download's once answered, so a large transfer leaves a debt that later
 //! requests wait out.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -76,7 +78,19 @@ struct Charge {
 /// The allowance slots, in the order `admit` counts them.
 const READ_BYTES: usize = 5;
 
-static LEFT: LazyLock<Mutex<HashMap<String, [Option<Allowance>; 7]>>> = LazyLock::new(Default::default);
+/// What a node charged each allowance of a subject, with the allowance's rate.
+type Charges = [Option<(f64, f64)>; 7];
+
+#[derive(Default)]
+struct Allowances {
+    left: HashMap<String, [Option<Allowance>; 7]>,
+    /// Charges the other nodes have yet to hear of; `None` on a single node.
+    untold: Option<HashMap<String, Charges>>,
+}
+
+static LEFT: LazyLock<Mutex<Allowances>> = LazyLock::new(Default::default);
+
+const TELL_EVERY: Duration = Duration::from_millis(100);
 
 const EVICT_FULL_PAST: usize = 100_000;
 
@@ -102,7 +116,8 @@ pub fn admit(subject: &str, requests: Option<u32>, l: &Limits, op: &Op) -> Resul
         return Ok(());
     }
     let now = Instant::now();
-    let mut subjects = LEFT.lock().expect("rate limit lock");
+    let mut all = LEFT.lock().expect("rate limit lock");
+    let Allowances { left: subjects, untold } = &mut *all;
     if !subjects.contains_key(subject) {
         if subjects.len() > EVICT_FULL_PAST {
             subjects.retain(|_, slots| slots.iter().flatten().any(|a| !a.full(now)));
@@ -127,16 +142,84 @@ pub fn admit(subject: &str, requests: Option<u32>, l: &Limits, op: &Op) -> Resul
             a.left -= c.cost;
         }
     }
+    if let Some(untold) = untold {
+        let charges = counted.map(|c| c.map(|c| (c.rate, c.cost)));
+        match untold.get_mut(subject) {
+            Some(told) => told.iter_mut().zip(charges).for_each(|(t, c)| add(t, c)),
+            None => drop(untold.insert(subject.to_owned(), charges)),
+        }
+    }
     Ok(())
+}
+
+fn add(to: &mut Option<(f64, f64)>, charge: Option<(f64, f64)>) {
+    if let Some((rate, cost)) = charge {
+        to.get_or_insert((rate, 0.0)).1 += cost;
+    }
 }
 
 /// Charges a download's `bytes` to `subject`'s read limit, once its length is known.
 pub fn charge_read(subject: &str, l: &Limits, bytes: u64) {
     let Some(rate) = l.read_bytes else { return };
     let now = Instant::now();
-    let mut subjects = LEFT.lock().expect("rate limit lock");
-    if let Some(slots) = subjects.get_mut(subject) {
+    let mut all = LEFT.lock().expect("rate limit lock");
+    let Allowances { left, untold } = &mut *all;
+    if let Some(slots) = left.get_mut(subject) {
         Allowance::refill(&mut slots[READ_BYTES], rate as f64, now).left -= bytes as f64;
+    }
+    if let Some(untold) = untold {
+        add(&mut untold.entry(subject.to_owned()).or_insert([None; 7])[READ_BYTES], Some((rate as f64, bytes as f64)));
+    }
+}
+
+/// Charges what another node admitted.
+pub fn charged_elsewhere(charges: HashMap<String, Charges>) {
+    let now = Instant::now();
+    let mut all = LEFT.lock().expect("rate limit lock");
+    for (subject, charges) in charges {
+        let slots = all.left.entry(subject).or_insert([None; 7]);
+        for (slot, (rate, cost)) in slots.iter_mut().zip(charges).filter_map(|(s, c)| Some((s, c?))) {
+            Allowance::refill(slot, rate, now).left -= cost;
+        }
+    }
+}
+
+/// Tells the other nodes of `node`'s cluster what this node charged, every [`TELL_EVERY`]. A
+/// node still answering an earlier report misses this one.
+pub async fn tell(node: std::sync::Arc<crate::cluster::Node>) {
+    LEFT.lock().expect("rate limit lock").untold = Some(HashMap::new());
+    let peers: Vec<_> = node.peers.iter().flatten().map(|p| (p.clone(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))).collect();
+    let failing = std::sync::Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let mut every = tokio::time::interval(TELL_EVERY);
+    loop {
+        every.tick().await;
+        let charges = std::mem::take(LEFT.lock().expect("rate limit lock").untold.as_mut().expect("set above"));
+        if charges.is_empty() {
+            continue;
+        }
+        let body = crate::codec::encode(&charges);
+        for (peer, busy) in &peers {
+            if busy.swap(true, Ordering::Relaxed) {
+                continue;
+            }
+            let (peer, busy, body, failing) = (peer.clone(), busy.clone(), body.clone(), failing.clone());
+            tokio::spawn(async move {
+                let sent = tokio::time::timeout(Duration::from_secs(1), peer.post("/_node/v1/rate", Default::default(), body)).await;
+                let err = match sent {
+                    Ok(Ok(r)) if r.status().is_success() => None,
+                    Ok(Ok(r)) => Some(format!("it answered {}", r.status())),
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some("timed out".to_owned()),
+                };
+                let mut f = failing.lock().expect("failing peers lock");
+                match err {
+                    Some(e) if f.insert(peer.base.clone()) => warn!("rate limits: cannot tell node {} what this node admitted: {e}", peer.base),
+                    None if f.remove(&peer.base) => info!("rate limits: node {} hears this node's charges again", peer.base),
+                    _ => {}
+                }
+                busy.store(false, Ordering::Relaxed);
+            });
+        }
     }
 }
 

@@ -59,7 +59,7 @@ export function RateDialog({ what, path, rate, limits, invalidate, onClose }: { 
               </Field>
             ))}
           </div>
-          <FieldDescription>Each node counts what it serves, so a cluster of 3 nodes serves up to 3 times as much. A large transfer can exceed a byte limit; later requests then wait until it is paid off.</FieldDescription>
+          <FieldDescription>The nodes of a cluster share each limit. A large transfer can exceed a byte limit; later requests then wait until it is paid off.</FieldDescription>
           <DialogFooter>
             {limited && (
               <Button type="button" variant="outline" disabled={save.isPending} onClick={() => save.mutate(none, { onSuccess: onClose })}>

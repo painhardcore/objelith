@@ -1050,7 +1050,7 @@ const USAGE: &str = "usage: objelith admin <command>
                                               exact also reads multipart uploads that share
                                               their size with another version, to find the
                                               same bytes uploaded in other parts
-  rate bucket <bucket> <n|none> [limits]      requests per second each node serves a bucket,
+  rate bucket <bucket> <n|none> [limits]      requests per second the cluster serves a bucket,
   rate user <id> <n|none> [limits]            a user's own access key,
   rate key <id> <access-key> <n|none> [limits]
                                               or one of its extra keys; limits are reads=,

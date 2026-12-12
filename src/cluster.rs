@@ -563,7 +563,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// `GET /_node/v1/speed?disk=<path>&bytes=<n>` for its write and read speeds over a file of `n` bytes, `GET /_node/v1/shards?disk=<path>&older=<s>`
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]),
-/// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), and its Raft driver, through
+/// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), `POST /_node/v1/rate`
+/// for what another node charged rate limits (see [`crate::rate`]), and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
@@ -575,6 +576,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let res = match req.uri().path() {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
+        "/_node/v1/rate" => charged(req).await,
         "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
         "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
         _ => serve(req, &node.local).await,
@@ -590,6 +592,12 @@ async fn reading(req: Request<Incoming>) -> io::Result<Response<Body>> {
     let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
     let ids = parse_hex_lines(&body).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad blob ids"))?;
     Ok(reply(StatusCode::OK, hex_lines(&crate::erasure::read_here(&ids))))
+}
+
+async fn charged(req: Request<Incoming>) -> io::Result<Response<Body>> {
+    let body = req.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
+    crate::rate::charged_elsewhere(crate::codec::decode(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?);
+    Ok(reply(StatusCode::OK, ""))
 }
 
 fn hex_lines(ids: &[u128]) -> String {
