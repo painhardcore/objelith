@@ -4215,7 +4215,7 @@ mod tests {
 
     /// Copies the files a crash would leave: redb as of its last durable commit, the log as written.
     fn crash_copy(dir: &Path) -> PathBuf {
-        let copy = dir.with_extension("crashed");
+        let copy = dir.with_file_name(format!("objelith-crashed-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(copy.join("segments")).unwrap();
         fs::copy(dir.join("meta.redb"), copy.join("meta.redb")).unwrap();
         for e in fs::read_dir(dir.join("segments")).unwrap() {
@@ -4362,6 +4362,70 @@ mod tests {
         assert!(recovered.next_seq() > VersionRef::parse(&v).map(|v| if let VersionRef::Seq(s) = v { s } else { 0 }).unwrap());
         fs::remove_dir_all(dir).unwrap();
         fs::remove_dir_all(copy).unwrap();
+    }
+
+    /// Random writes, overwrites and deletes, then a crash: redb as last made durable, the log
+    /// as written, and the tail of its last segment torn by a write that was never
+    /// acknowledged. The store reopens with every acknowledged write and nothing else, and
+    /// again from a crash right after that replay.
+    #[test]
+    fn fuzz_crash_recovery() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::fuzz::run("fuzz_crash_recovery", 20, |rng| {
+            rt.block_on(async {
+                let (dir, store) = temp_store();
+                store.create_bucket("b", false, "o", None, None).await.unwrap();
+                let mut want: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
+                for _ in 0..rng.below(60) + 1 {
+                    let key = format!("k{}", rng.below(12));
+                    match rng.below(10) {
+                        0 => {
+                            delete_one(&store, &key, None).await;
+                            want.insert(key, None);
+                        }
+                        1 if rng.chance(5) => store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap(),
+                        _ => {
+                            let body = rng.data(4000);
+                            put_small(&store, "b", key.clone(), body.clone()).await.unwrap();
+                            want.insert(key, Some(body));
+                        }
+                    }
+                }
+                let copy = crash_copy(&dir);
+                let segs = copy.join("segments");
+                let last = fs::read_dir(&segs).unwrap().map(|e| e.unwrap().path()).max().unwrap();
+                let tail = match rng.below(3) {
+                    0 => Vec::new(),
+                    1 => {
+                        let len = rng.len(200);
+                        let op = rng.bytes(len);
+                        let record = segment::encode("b", "torn", rng.next(), &rng.data(4000), &op);
+                        record[..rng.below(record.len())].to_vec()
+                    }
+                    _ => rng.data(300),
+                };
+                std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&last).unwrap(), &tail).unwrap();
+                let check = |store: &Store, when: &str| {
+                    for (key, body) in &want {
+                        match (body, store.get("b", key, None, true)) {
+                            (Some(b), Ok(got)) => assert!(got.1.as_deref() == Some(b.as_slice()), "{key} reads back wrong {when}"),
+                            (None, Err(_)) => {}
+                            (b, got) => panic!("{key} {when}: want {:?} bytes, got {:?}", b.as_ref().map(Vec::len), got.map(|g| g.1.map(|b| b.len()))),
+                        }
+                    }
+                    let listed = store.list("b", "", None, "", 1000).unwrap().objects.len();
+                    assert_eq!(listed, want.values().flatten().count(), "objects listed {when}");
+                };
+                let open = |dir: &Path| Store::open(Arc::new(Disks::open(vec![dir.to_path_buf()], None).unwrap()), 1 << 20).unwrap();
+                let recovered = open(&copy);
+                check(&recovered, "after the crash");
+                let again = crash_copy(&copy);
+                check(&open(&again), "after a crash right after replay");
+                for d in [dir, copy, again] {
+                    fs::remove_dir_all(d).unwrap();
+                }
+            });
+        });
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the storage fuzz tests (the segment log, O_DIRECT shard writes, damaged shard files,
-# compressed frames) on many cases from a fresh seed. A failing case prints the seed that
+# compressed frames, crash recovery) on many cases from a fresh seed. A failing case prints the seed that
 # replays it.
 #   scripts/fuzz.sh [CASES] [SEED]
 set -euo pipefail
