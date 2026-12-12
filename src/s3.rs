@@ -585,7 +585,7 @@ pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Respon
     let uri = req.uri().clone();
     let target = uri.path();
     // What an operator reads to find out why the cluster is stuck needs no leader to answer.
-    let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace"].contains(&target);
+    let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace", "/_admin/v1/diagnostics"].contains(&target);
     let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
     let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().filter(|b| !b.is_empty());

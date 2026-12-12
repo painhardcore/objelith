@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Diagnostics bundles from a three-node cluster: node 1's zip holds the cluster's state, every
 # node's system, messages and graph data, and a CPU profile, with no secret in any file. With
-# node 3 stopped, the bundle still comes, saying node 3 did not report.
+# node 3 stopped, the bundle still comes, saying node 3 did not report. With node 2 stopped too,
+# the cluster has no leader, and the bundle still comes.
 #   scripts/diagnostics-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -42,3 +43,11 @@ OBJELITH_ENDPOINT=http://127.0.0.1:$((BASE + 1)) "$BIN" admin diagnostics > out.
 got=$(check "$(cut -d: -f1 out.txt)")
 [[ "$got" == *"2 of 3 nodes reported, 2 systems, profile False, leaks none" ]] || fail "bundle without node 3: $got"
 echo "ok: with node 3 stopped: $got"
+
+kill -9 "${PIDS[2]}"; wait "${PIDS[2]}" 2>/dev/null
+sleep 3 # past an election timeout, so node 1 knows there is no leader
+rm -f objelith-diagnostics-*.zip
+OBJELITH_ENDPOINT=http://127.0.0.1:$((BASE + 1)) "$BIN" admin diagnostics > out.txt || fail "diagnostics without a leader: $(cat out.txt)"
+got=$(check "$(cut -d: -f1 out.txt)")
+[[ "$got" == *"1 of 3 nodes reported, 1 systems, profile False, leaks none" ]] || fail "bundle with no leader: $got"
+echo "ok: with no leader: $got"
