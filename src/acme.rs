@@ -1,11 +1,13 @@
 //! TLS certificates from an ACME CA such as Let's Encrypt (RFC 8555), proved with the TLS-ALPN-01
 //! challenge (RFC 8737) on the server's own TLS port. The account key, certificate and key are
-//! kept in `acme/` on the first local disk, and the certificate is renewed when a third of its
-//! lifetime is left or the domains change.
+//! kept in `acme/` on the first local disk. The certificate is renewed within the window the CA
+//! suggests through ACME Renewal Info (RFC 9773), or without one when a third of its lifetime is
+//! left, and when the domains change.
 
 use std::{
     collections::HashMap,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -57,6 +59,8 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 static SERVING: RwLock<Option<Arc<CertifiedKey>>> = RwLock::new(None);
 static CHALLENGES: LazyLock<Mutex<HashMap<String, Arc<CertifiedKey>>>> = LazyLock::new(Default::default);
 static LAST: Mutex<(Option<i64>, Option<String>)> = Mutex::new((None, None));
+/// The renewal window the CA last suggested for the certificate served.
+static WINDOW: Mutex<Option<Window>> = Mutex::new(None);
 static ORDERING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads OBJELITH_TLS_ACME_*, and the certificate an earlier run got. Returns whether ACME is on.
@@ -104,23 +108,27 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
-/// Renews the certificate when due, checking twice a day, and every 15 minutes after a failure.
+/// Renews the certificate when due, checking when the CA says to or twice a day, and every 15
+/// minutes after a failure.
 pub async fn run() {
     if CONFIG.get().is_none() {
         return;
     }
     loop {
-        let wait = if renew(false).await.is_ok() { CHECK_EVERY } else { RETRY_AFTER };
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(renew(false).await.unwrap_or(RETRY_AFTER)).await;
     }
 }
 
-/// Orders a certificate if `force` or one is due.
-pub async fn renew(force: bool) -> Result<(), String> {
+/// Orders a certificate if `force` or one is due, and says when to check again.
+pub async fn renew(force: bool) -> Result<Duration, String> {
     let cfg = CONFIG.get().ok_or("TLS certificates come from files or nowhere: set OBJELITH_TLS_ACME_DOMAINS to get them from an ACME CA")?;
     let _one = ORDERING.lock().await;
-    if !force && !due(cfg) {
-        return Ok(());
+    if !force {
+        match due(cfg).await {
+            Ok(wait) => return Ok(wait),
+            Err(Some(why)) => info!("renewing the TLS certificate as the CA suggests: {why}"),
+            Err(None) => {}
+        }
     }
     let result = order(cfg).await;
     CHALLENGES.lock().expect("challenge lock").clear();
@@ -129,12 +137,80 @@ pub async fn renew(force: bool) -> Result<(), String> {
         Err(e) => warn!("ordering a TLS certificate for {}: {e}", cfg.domains.join(", ")),
     }
     *LAST.lock().expect("status lock") = (Some(unix_ms()), result.as_ref().err().cloned());
-    result
+    result.map(|()| CHECK_EVERY)
 }
 
-fn due(cfg: &Config) -> bool {
-    let serving = SERVING.read().expect("certificate lock").clone();
-    serving.and_then(|k| info(k.cert.first()?)).is_none_or(|i| cfg.domains.iter().any(|d| !i.names.contains(d)) || unix_ms() >= i.renew_at())
+fn serving() -> Option<Info> {
+    SERVING.read().expect("certificate lock").as_ref().and_then(|k| info(k.cert.first()?))
+}
+
+/// When to check again if no certificate is due; if one is, `Err` with the CA's explanation, if
+/// it gave one.
+async fn due(cfg: &Config) -> Result<Duration, Option<String>> {
+    let cert = serving().filter(|i| cfg.domains.iter().all(|d| i.names.contains(d))).ok_or(None)?;
+    let (at, wait) = match renewal_info(cfg, &cert).await {
+        Ok(Some((w, wait))) => (w.at(&cert), wait),
+        Ok(None) => (cert.renew_at(), CHECK_EVERY),
+        Err(e) => {
+            warn!("asking {} when to renew the TLS certificate: {e}", cfg.directory);
+            (cert.renew_at(), CHECK_EVERY)
+        }
+    };
+    let left = at - unix_ms();
+    if left > 0 {
+        return Ok(wait.min(Duration::from_millis(left as u64)));
+    }
+    Err(WINDOW.lock().expect("window lock").as_ref().and_then(|w| w.explanation.clone()))
+}
+
+#[derive(Clone)]
+struct Window {
+    start: i64,
+    end: i64,
+    explanation: Option<String>,
+}
+
+impl Window {
+    /// A point in the window, the same at every check of one certificate and spread evenly over
+    /// many.
+    fn at(&self, cert: &Info) -> i64 {
+        let mut h = DefaultHasher::new();
+        cert.serial.hash(&mut h);
+        self.start + (h.finish() % (self.end - self.start + 1) as u64) as i64
+    }
+}
+
+async fn directory(cfg: &Config) -> Result<Value, String> {
+    let dir = http::request(Method::GET, &cfg.directory, &[], None).await?;
+    if !dir.status.is_success() {
+        return Err(format!("{}: {} {}", cfg.directory, dir.status, dir.text()));
+    }
+    dir.json()
+}
+
+/// The CA's suggested renewal window for `cert`, kept for the status, and when to ask again;
+/// `None` if the CA offers no renewal info.
+async fn renewal_info(cfg: &Config, cert: &Info) -> Result<Option<(Window, Duration)>, String> {
+    let dir = directory(cfg).await?;
+    let (Some(base), Some(id)) = (dir["renewalInfo"].as_str(), cert.id()) else {
+        return Ok(None);
+    };
+    let url = format!("{}/{id}", base.trim_end_matches('/'));
+    let r = http::request(Method::GET, &url, &[], None).await?;
+    if !r.status.is_success() {
+        return Err(format!("{url}: {} {}", r.status, r.text()));
+    }
+    let v = r.json()?;
+    let time = |k: &str| v["suggestedWindow"][k].as_str().and_then(crate::s3::parse_iso8601_ms).ok_or_else(|| format!("{url}: no suggestedWindow.{k}"));
+    let (start, end) = (time("start")?, time("end")?);
+    if end < start {
+        return Err(format!("{url}: the suggested window ends before it starts"));
+    }
+    // RFC 9773 §4.3: ask again no sooner than a minute and no later than a day.
+    let wait = r.headers.get("retry-after").and_then(|h| h.to_str().ok()?.parse::<u64>().ok()).map_or(CHECK_EVERY, |s| Duration::from_secs(s.clamp(60, 86_400)));
+    let window = Window { start, end, explanation: v["explanationURL"].as_str().map(str::to_owned) };
+    *WINDOW.lock().expect("window lock") = Some(window.clone());
+    Ok(Some((window, wait)))
 }
 
 /// Where the certificate served comes from, what it is, and how its last renewal went.
@@ -144,25 +220,23 @@ pub fn status() -> Value {
         let info = cert.as_deref().and_then(|p| CertificateDer::pem_file_iter(p).ok()?.next()?.ok()).and_then(|c| info(&c));
         return json!({"source": if cert.is_some() { "files" } else { "none" }, "certificate": info.map(|i| i.json())});
     };
-    let info = SERVING.read().expect("certificate lock").as_ref().and_then(|k| info(k.cert.first()?));
+    let info = serving();
+    let window = WINDOW.lock().expect("window lock").clone();
     let (checked, error) = LAST.lock().expect("status lock").clone();
     json!({
         "source": "acme",
         "domains": cfg.domains,
         "directory": cfg.directory,
         "certificate": info.as_ref().map(Info::json),
-        "renews": info.map(|i| i.renew_at()),
+        "renews": info.map(|i| window.as_ref().map_or_else(|| i.renew_at(), |w| w.at(&i))),
+        "window": window.map(|w| json!({"start": w.start, "end": w.end, "explanation": w.explanation})),
         "checked": checked,
         "error": error,
     })
 }
 
 async fn order(cfg: &Config) -> Result<(), String> {
-    let dir = http::request(Method::GET, &cfg.directory, &[], None).await?;
-    if !dir.status.is_success() {
-        return Err(format!("{}: {} {}", cfg.directory, dir.status, dir.text()));
-    }
-    let dir = dir.json()?;
+    let dir = directory(cfg).await?;
     let url = |k: &str| dir[k].as_str().map(str::to_owned).ok_or_else(|| format!("{}: no {k}", cfg.directory));
     let mut acct = Account::open(&cfg.dir.join("account.key"), url("newNonce")?)?;
     let mut new = json!({"termsOfServiceAgreed": true});
@@ -172,7 +246,20 @@ async fn order(cfg: &Config) -> Result<(), String> {
     let r = acct.post(&url("newAccount")?, Some(&new)).await?;
     acct.kid = Some(location(&r)?);
     let ids: Vec<Value> = cfg.domains.iter().map(|d| json!({"type": "dns", "value": d})).collect();
-    let r = acct.post(&url("newOrder")?, Some(&json!({"identifiers": ids}))).await?;
+    let mut new_order = json!({"identifiers": ids});
+    let replaces = serving().filter(|i| i.names.iter().any(|n| cfg.domains.contains(n))).and_then(|i| i.id());
+    if let Some(id) = &replaces {
+        new_order["replaces"] = json!(id);
+    }
+    let r = match acct.post(&url("newOrder")?, Some(&new_order)).await {
+        Err(e) if replaces.is_some() => {
+            // A replacement order left pending by a crash blocks another; order a plain one.
+            warn!("ordering a TLS certificate to replace {}: {e}; ordering without replaces", new_order["replaces"]);
+            new_order.as_object_mut().expect("an object").remove("replaces");
+            acct.post(&url("newOrder")?, Some(&new_order)).await?
+        }
+        r => r?,
+    };
     let order_url = location(&r)?;
     let order = r.json()?;
     for a in order["authorizations"].as_array().ok_or("the order has no authorizations")? {
@@ -192,6 +279,7 @@ async fn order(cfg: &Config) -> Result<(), String> {
     write(&files.key, format!("-----BEGIN PRIVATE KEY-----\n{pem}\n-----END PRIVATE KEY-----\n").as_bytes())?;
     write(&files.cert, &chain.body)?;
     *SERVING.write().expect("certificate lock") = Some(files.load()?.1);
+    *WINDOW.lock().expect("window lock") = None;
     Ok(())
 }
 
@@ -308,6 +396,7 @@ const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 const ECDSA_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
+const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
 const EXTENSION_REQUEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E];
 const ACME_IDENTIFIER: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1F];
 
@@ -371,6 +460,8 @@ fn challenge_cert(domain: &str, key_authorization: &str) -> Result<Arc<Certified
 }
 
 struct Info {
+    serial: Vec<u8>,
+    authority_key: Option<Vec<u8>>,
     names: Vec<String>,
     issuer: String,
     not_before: i64,
@@ -378,6 +469,11 @@ struct Info {
 }
 
 impl Info {
+    /// RFC 9773's certificate identifier: the issuer's key identifier and the serial number.
+    fn id(&self) -> Option<String> {
+        Some(format!("{}.{}", B64.encode(self.authority_key.as_ref()?), B64.encode(&self.serial)))
+    }
+
     fn renew_at(&self) -> i64 {
         self.not_after - (self.not_after - self.not_before) / 3
     }
@@ -415,7 +511,9 @@ impl<'a> Iterator for Der<'a> {
 fn info(cert: &[u8]) -> Option<Info> {
     let (_, cert) = Der(cert).next()?;
     let (_, tbs) = Der(cert).next()?;
-    let mut fields = Der(tbs).skip_while(|(tag, _)| *tag == 0xA0).skip(2);
+    let mut fields = Der(tbs).skip_while(|(tag, _)| *tag == 0xA0);
+    let (_, serial) = fields.next()?;
+    fields.next()?;
     let (_, issuer) = fields.next()?;
     let (_, validity) = fields.next()?;
     let mut validity = Der(validity).filter_map(|(tag, t)| der_time_ms(tag, t));
@@ -425,19 +523,24 @@ fn info(cert: &[u8]) -> Option<Info> {
         (pair.next()?.1 == COMMON_NAME).then_some(())?;
         Some(String::from_utf8_lossy(pair.next()?.1).into_owned())
     });
-    let names = fields
+    let extensions: Vec<(&[u8], &[u8])> = fields
         .find(|(tag, _)| *tag == 0xA3)
         .and_then(|(_, ext)| Der(ext).next())
         .into_iter()
         .flat_map(|(_, list)| Der(list))
         .filter_map(|(_, ext)| {
             let mut ext = Der(ext);
-            (ext.next()?.1 == SUBJECT_ALT_NAME).then_some(())?;
-            Der(ext.find(|(tag, _)| *tag == OCTETS)?.1).next()
+            let id = ext.next()?.1;
+            Some((id, ext.find(|(tag, _)| *tag == OCTETS)?.1))
         })
+        .collect();
+    let extension = |id: &[u8]| extensions.iter().find(|e| e.0 == id).and_then(|e| Der(e.1).next());
+    let names = extension(SUBJECT_ALT_NAME)
+        .into_iter()
         .flat_map(|(_, names)| Der(names).filter(|(tag, _)| *tag == 0x82).map(|(_, n)| String::from_utf8_lossy(n).into_owned()))
         .collect();
-    Some(Info { names, issuer: issuer.unwrap_or_default(), not_before, not_after })
+    let authority_key = extension(AUTHORITY_KEY_ID).and_then(|(_, aki)| Der(aki).find(|(tag, _)| *tag == 0x80)).map(|(_, id)| id.to_vec());
+    Some(Info { serial: serial.to_vec(), authority_key, names, issuer: issuer.unwrap_or_default(), not_before, not_after })
 }
 
 fn der_time_ms(tag: u8, t: &[u8]) -> Option<i64> {
@@ -464,6 +567,16 @@ mod tests {
         assert_eq!(info.issuer, "example.org");
         assert_eq!(info.not_before, crate::s3::days_from_civil(2020, 1, 1) * 86_400_000);
         assert_eq!(info.not_after, (crate::s3::days_from_civil(2050, 1, 1) * 86_400 - 1) * 1000);
+    }
+
+    #[test]
+    fn a_renewal_time_falls_in_the_window() {
+        let cert = |serial: u8| Info { serial: vec![serial], authority_key: Some(vec![1, 2]), names: vec![], issuer: String::new(), not_before: 0, not_after: 0 };
+        let w = Window { start: 1000, end: 2000, explanation: None };
+        assert!((0..50).map(cert).all(|c| (1000..=2000).contains(&w.at(&c))));
+        assert_eq!(w.at(&cert(7)), w.at(&cert(7)));
+        assert_eq!(Window { start: 5, end: 5, explanation: None }.at(&cert(1)), 5);
+        assert_eq!(cert(255).id().as_deref(), Some("AQI._w"));
     }
 
     #[test]

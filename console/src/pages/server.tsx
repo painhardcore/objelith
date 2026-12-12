@@ -618,7 +618,7 @@ function TlsCertificate() {
             ['Names', cert.names.join(', ')],
             ['Issuer', cert.issuer],
             ['Valid', `${date(cert.not_before)} to ${date(cert.not_after)}`],
-            ...(r?.renews ? [['Renews', date(r.renews)] as [string, string]] : []),
+            ...(r?.renews ? [['Renews', r.window ? `${date(r.renews)}, in the window the CA suggests: ${date(r.window.start)} to ${date(r.window.end)}` : date(r.renews)] as [string, string]] : []),
           ]}
         />
       )}

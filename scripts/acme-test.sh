@@ -2,9 +2,11 @@
 # Certificates from an ACME CA, end to end, against Let's Encrypt's test CA, pebble, in Docker on
 # the host network. Pebble validates the TLS-ALPN-01 challenge on objelith's own port and rejects
 # some nonces on purpose. The certificate is served to clients that trust pebble's root. A forced
-# renewal serves a new one, and a restart serves the stored one without ordering. A domain that
-# can't be validated is reported and leaves the old certificate in place. Setting certificate
-# files as well is refused.
+# renewal serves a new one, and a restart serves the stored one without ordering, showing the
+# renewal window pebble suggests through ACME Renewal Info. When pebble moves that window into the
+# past, the next check orders a replacement and logs the CA's explanation. A domain that can't be
+# validated is reported and leaves the old certificate in place. Setting certificate files as well
+# is refused.
 #   scripts/acme-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -53,15 +55,28 @@ stop
 start OBJELITH_TLS_ACME_DOMAINS=localhost
 [ "$(served)" = "$second" ] || fail "the stored certificate is not served after a restart"
 sleep 1
-grep -q '"checked":null' <<< "$(admin tls)" || fail "a restart ordered again: $(admin tls)"
-echo "ok: after a restart the stored certificate serves, and none is ordered"
+status=$(admin tls)
+grep -q '"checked":null' <<< "$status" || fail "a restart ordered again: $status"
+grep -q '"window":{"end":[0-9]*,"explanation":null,"start":[0-9]*}' <<< "$status" || fail "no renewal window from pebble: $status"
+echo "ok: after a restart the stored certificate serves, none is ordered, and pebble's renewal window shows"
+stop
+
+python3 -I -c 'import json,sys; print(json.dumps({"Certificate": open(sys.argv[1]).read(), "ARIResponse": json.dumps({"suggestedWindow": {"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T00:00:00Z"}, "explanationURL": "https://example.org/incident"})}))' "$WORK/data/acme/cert.pem" > "$WORK/ari.json" 2>/dev/null || fail "ari.json"
+curl -sfk -o /dev/null -d @"$WORK/ari.json" https://localhost:15000/set-renewal-info/ || fail "set-renewal-info"
+start OBJELITH_TLS_ACME_DOMAINS=localhost
+for _ in $(seq 100); do [ "$(served)" != "$second" ] && break; sleep 0.2; done
+third=$(served)
+[ -n "$third" ] && [ "$third" != "$second" ] || fail "a past renewal window did not renew"
+grep -q "as the CA suggests: https://example.org/incident" "$WORK/server.log" || fail "the CA's explanation is not logged"
+docker logs objelith-test-pebble 2>&1 | grep -q "is a replacement of" || fail "the order does not name the certificate it replaces"
+echo "ok: a renewal window in the past orders a replacement at once, naming the old certificate and logging why"
 stop
 
 start OBJELITH_TLS_ACME_DOMAINS=localhost,nowhere.invalid
 for _ in $(seq 100); do grep -q '"error":"' <<< "$(admin tls)" && break; sleep 0.2; done
 status=$(admin tls)
 grep -q '"error":"nowhere.invalid' <<< "$status" || fail "no error for a domain that can't be validated: $status"
-[ "$(served)" = "$second" ] || fail "the old certificate is not served after a failed order"
+[ "$(served)" = "$third" ] || fail "the old certificate is not served after a failed order"
 echo "ok: a domain that can't be validated is reported, and the old certificate stays"
 stop
 

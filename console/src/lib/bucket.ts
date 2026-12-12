@@ -51,6 +51,7 @@ export type TlsStatus = {
   directory?: string
   certificate: { names: string[]; issuer: string; not_before: number; not_after: number } | null
   renews?: number | null
+  window?: { start: number; end: number; explanation: string | null } | null
   checked?: number | null
   error?: string | null
 }
