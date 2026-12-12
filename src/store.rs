@@ -1016,22 +1016,34 @@ impl Store {
         // Every disk's log continues in a segment with the same id.
         let mut next = 1;
         let local = |d: usize| disks.local(d).expect("only local disks hold metadata");
+        // In a cluster the pools' quorums count other nodes' disks, so they can hold with none
+        // of this node's disks open; the node then stops with these reasons.
+        let failures = std::cell::RefCell::new(Vec::new());
+        let failed = |d: usize, e: &dyn std::fmt::Display| {
+            failures.borrow_mut().push(format!("{}: {e}", local(d).display()));
+            disks.fail(d, e);
+        };
         for d in disks.online().filter(|&d| disks.local(d).is_some()).collect::<Vec<_>>() {
             match Segments::open(local(d).join("segments")).and_then(|s| s.ids()) {
                 Ok(ids) => next = next.max(ids.last().map_or(1, |id| id + 1)),
-                Err(e) => disks.fail(d, &e),
+                Err(e) => failed(d, &e),
             }
         }
         let start = Loc { seg: next, offset: 0 };
         let open = |d: usize| match Replica::open(local(d), cache_bytes, start) {
             Ok(r) => Some(r),
             Err(e) => {
-                disks.fail(d, &e);
+                failed(d, &e);
                 None
             }
         };
+        let some_open = |replicas: &[Option<_>]| match replicas.iter().any(Option::is_some) {
+            true => Ok(()),
+            false => Err(format!("no local disk could open its metadata: {}", failures.borrow().join("; "))),
+        };
         let mut replicas: Vec<Option<(Replica, u64, Vec<Blob>)>> = (0..disks.len()).map(|d| if disks.is_online(d) && disks.local(d).is_some() { open(d) } else { None }).collect();
         disks.check_quorum()?;
+        some_open(&replicas)?;
         // Logs are prefixes of one another: every disk gets the same records until it fails.
         let most = replicas.iter().flatten().map(|r| r.1).max().unwrap_or(0);
         let source = replicas.iter().position(|r| r.as_ref().is_some_and(|r| r.1 == most)).expect("a quorum of disks is open");
@@ -1044,7 +1056,7 @@ impl Store {
             for &d in &behind {
                 warn!("disk {} missed writes; copying metadata from {}", local(d).display(), local(source).display());
                 if let Err(e) = copy_meta(local(source), local(d)) {
-                    disks.fail(d, &e);
+                    failed(d, &e);
                 }
             }
             for d in behind.iter().chain([&source]) {
@@ -1053,6 +1065,7 @@ impl Store {
                 }
             }
             disks.check_quorum()?;
+            some_open(&replicas)?;
         }
         let replicas: Vec<Option<Replica>> = replicas.into_iter().map(|r| r.map(|r| r.0)).collect();
         let mut writers = Vec::new();
@@ -1060,11 +1073,14 @@ impl Store {
             if let Some(r) = r {
                 match r.segments.writer_at(next) {
                     Ok(w) => writers.push((d, w)),
-                    Err(e) => disks.fail(d, &e),
+                    Err(e) => failed(d, &e),
                 }
             }
         }
         disks.check_quorum()?;
+        if writers.is_empty() {
+            return Err(format!("no local disk could open its metadata log: {}", failures.borrow().join("; ")).into());
+        }
         let replicas = Arc::new(replicas);
         let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();

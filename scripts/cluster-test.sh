@@ -157,6 +157,15 @@ for _ in $(seq 100); do same 1 copy2 "$WORK/big" && break; sleep 0.1; done
 same 1 copy2 "$WORK/big" || fail "node 1 reads wrong after its Raft state came back"
 echo "ok: a node without its Raft state refuses to start, and starts once it is back"
 
+# A second process on node 1's disks finds their metadata locked. The other nodes' disks still
+# make the pool's quorum, but this node has no metadata of its own: it exits and says why.
+# shellcheck disable=SC2086 # the list is split into endpoints on purpose
+OBJELITH_LISTEN=127.0.0.1:$((BASE + 1)) timeout 20 "$BIN" $LIST > "$WORK/twice.log" 2>&1
+code=$?
+[ "$code" = 1 ] && rg -q "no local disk could open its metadata: .*n1/d1: .*lock" "$WORK/twice.log" || fail "node 1 started twice: exit $code, $(tail -3 "$WORK/twice.log")"
+same 1 copy2 "$WORK/big" || fail "node 1 reads wrong after a second process tried its disks"
+echo "ok: a second process on node 1's disks exits saying they are locked; node 1 serves on"
+
 # With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
 # its diagnostics still answer, and show the dead nodes' disks offline.
 for n in 2 3; do kill -9 "${PIDS[$n]}"; wait "${PIDS[$n]}" 2>/dev/null; done
