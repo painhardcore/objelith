@@ -3466,12 +3466,15 @@ impl Applier {
         if let Err(e) = self.disks.check_meta() {
             return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
         }
-        let DiskApply { results: outcomes, iam_changed, logs_changed, seq } = outcomes.expect("a quorum of disks applied the batch");
+        let DiskApply { results: outcomes, iam_changed, logs_changed, lifecycle_changed, seq } = outcomes.expect("a quorum of disks applied the batch");
         if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
         }
         if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
+        }
+        if lifecycle_changed {
+            crate::lifecycle::RULES_CHANGED.notify_one();
         }
         // Versions other nodes created raise this node's sequence too.
         self.seq.fetch_max(seq, Ordering::Relaxed);
@@ -3597,6 +3600,7 @@ struct DiskApply {
     results: Results,
     iam_changed: bool,
     logs_changed: bool,
+    lifecycle_changed: bool,
     seq: u64,
 }
 
@@ -3614,12 +3618,13 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
     let mut out = Vec::with_capacity(ops.len());
-    let (mut iam, mut logs) = (false, false);
+    let (mut iam, mut logs, mut lifecycle) = (false, false, false);
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         // The IAM generation counts every admin change State reloads: IAM and settings.
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. } | Op::PutGroup { .. } | Op::DeleteGroup { .. } | Op::PutSettings { .. } | Op::ReplaceIam { .. });
         logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
+        lifecycle |= matches!(op, Op::UpdateBucket { change: BucketChange::Lifecycle(_), .. });
         // An op that fails with a client error keeps what it wrote before failing, as the batch
         // commits: ops check everything before they write. (redb has no savepoint to roll one
         // op back to once a table is open.)
@@ -3637,7 +3642,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok(DiskApply { results: out, iam_changed: iam, logs_changed: logs, seq })
+    Ok(DiskApply { results: out, iam_changed: iam, logs_changed: logs, lifecycle_changed: lifecycle, seq })
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {

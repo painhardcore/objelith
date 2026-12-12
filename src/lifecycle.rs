@@ -1,7 +1,9 @@
 //! Bucket lifecycle rules: expiring current versions, noncurrent versions and delete markers,
 //! transitioning versions to remote tiers, and aborting stale multipart uploads. A background
-//! task applies them through the store's ordinary logged deletes, so object lock and conditional
-//! logic apply unchanged.
+//! task on the leader applies them through the store's ordinary logged deletes, so object lock
+//! and conditional logic apply unchanged. It runs every tenth of a lifecycle day (at most hourly),
+//! as soon as a bucket's rules change, and when the next current version falls due, so expired
+//! objects go within about a second.
 
 use std::{
     collections::BTreeMap,
@@ -19,6 +21,9 @@ use crate::{
 };
 
 const DAY_MS: i64 = 86_400_000;
+
+/// Wakes the lifecycle task once changed rules are committed.
+pub static RULES_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// How long a lifecycle "day" lasts. OBJELITH_LIFECYCLE_DAY_SECS shortens it for testing, like
 /// RGW's rgw_lc_debug_interval.
@@ -308,23 +313,34 @@ enum Action {
 
 pub async fn run(state: Arc<State>) {
     let every = Duration::from_millis((*DAY / 10).clamp(1000, 3_600_000) as u64);
+    let mut wait = every;
     loop {
-        tokio::time::sleep(every).await;
-        if state.store.leads()
-            && let Err(e) = apply_all(&state).await
-        {
-            warn!("lifecycle: {e:?}");
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = RULES_CHANGED.notified() => {}
+        }
+        wait = every;
+        if !state.store.leads() {
+            continue;
+        }
+        match apply_all(&state).await {
+            Ok(Some(next)) => wait = wait.min(Duration::from_millis((next - unix_ms()).max(1000) as u64)),
+            Ok(None) => {}
+            Err(e) => warn!("lifecycle: {e:?}"),
         }
     }
 }
 
-async fn apply_all(state: &State) -> Result<(), S3Error> {
+/// Applies every bucket's due rules; returns when the next current version falls due.
+async fn apply_all(state: &State) -> Result<Option<i64>, S3Error> {
     let store = &state.store;
     let s = store.clone();
     let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
+    let mut soonest = None;
     for (bucket, _, _) in buckets {
         let (s, b) = (store.clone(), bucket.clone());
-        let (rules, actions) = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
+        let Due { rules, actions, next } = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
+        soonest = soonest.into_iter().chain(next).min();
         let mut targets = Vec::new();
         let mut tier_down = false;
         for a in actions {
@@ -350,16 +366,23 @@ async fn apply_all(state: &State) -> Result<(), S3Error> {
             }
         }
     }
-    Ok(())
+    Ok(soonest)
 }
 
 /// The rules of `bucket`, and everything in it they expire at time `now`. Blocking.
 // Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
-fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Vec<Action>), S3Error> {
+/// A bucket's rules, what is due, and when its next current version falls due.
+struct Due {
+    rules: Vec<Rule>,
+    actions: Vec<Action>,
+    next: Option<i64>,
+}
+
+fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Due, S3Error> {
     let rules = store.bucket(bucket)?.lifecycle;
-    let mut out = Vec::new();
+    let (mut out, mut next) = (Vec::new(), None);
     if rules.is_empty() {
-        return Ok((rules, out));
+        return Ok(Due { rules, actions: out, next });
     }
     let expiry = |key: &str, meta: &ObjectMeta, current: bool, purge: bool| {
         let version = VersionRef::parse(&meta.version_id()).expect("own version id");
@@ -390,6 +413,9 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
             if *latest {
                 (noncurrent_index, successor_mtime) = (0, meta.mtime);
                 let rule_hits = rules.iter().filter(|r| r.matches(key, meta));
+                if !meta.delete_marker {
+                    next = rule_hits.clone().filter_map(|r| r.expiry(meta, day)).filter(|&t| t > now).chain(next).min();
+                }
                 let marker_expired = |r: &Rule| r.enabled && key.starts_with(&r.filter.prefix) && r.delete_marker_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
                 let all_expired = |r: &&Rule| r.expire_all_versions && r.expiry(meta, day).is_some_and(|t| t <= now);
                 if (meta.delete_marker && rules.iter().any(marker_expired)) || (!meta.delete_marker && rule_hits.clone().any(|r| all_expired(&r))) {
@@ -440,7 +466,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<(Vec<Rule>, Ve
             out.push(Action::Abort(id, up.key));
         }
     }
-    Ok((rules, out))
+    Ok(Due { rules, actions: out, next })
 }
 
 #[cfg(test)]
@@ -497,7 +523,7 @@ mod tests {
         store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new, &BTreeMap::new()).unwrap())).await.unwrap();
         let day = 1000;
         let run = async |days: i64| {
-            let (rules, actions) = due(&store, "b", unix_ms() + days * day, day).unwrap();
+            let Due { rules, actions, .. } = due(&store, "b", unix_ms() + days * day, day).unwrap();
             let targets: Vec<Expiry> = actions.into_iter().map(|a| match a {
                 Action::Expire(e) => Expiry { proposed_marker_seq: store.next_seq(), ..e },
                 a => panic!("unexpected {a:?}"),
@@ -521,11 +547,11 @@ mod tests {
         use md5::{Digest, Md5};
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
-        store.create_bucket("b", false, "o", None, None).await.unwrap();
-        store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        store.create_bucket("scanned", false, "o", None, None).await.unwrap();
+        store.update_bucket("scanned", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
             let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
-            store.put("b", key, meta, Some(b"x"), Expect::default())
+            store.put("scanned", key, meta, Some(b"x"), Expect::default())
         };
         let mut versions = Vec::new();
         for _ in 0..4 {
@@ -535,18 +561,20 @@ mod tests {
         let xml = "<LifecycleConfiguration><Rule><ID>r</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>\
                    <Expiration><Days>2</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays>\
                    <NewerNoncurrentVersions>1</NewerNoncurrentVersions></NoncurrentVersionExpiration></Rule></LifecycleConfiguration>";
-        store.update_bucket("b", BucketChange::Lifecycle(parse(xml, String::new, &BTreeMap::new()).unwrap())).await.unwrap();
+        store.update_bucket("scanned", BucketChange::Lifecycle(parse(xml, String::new, &BTreeMap::new()).unwrap())).await.unwrap();
 
         let day = 1000;
-        let at = |days: i64| due(&store, "b", unix_ms() + days * day, day).unwrap();
+        let at = |days: i64| due(&store, "scanned", unix_ms() + days * day, day).unwrap();
         let seen = |days: i64| {
-            let (_, actions) = at(days);
+            let Due { actions, .. } = at(days);
             actions.into_iter().map(|a| match a {
                 Action::Expire(e) => (e.current, e.version),
                 a => panic!("unexpected {a:?}"),
             }).collect::<Vec<_>>()
         };
         assert_eq!(seen(0), []);
+        let next = at(0).next.expect("the current version falls due");
+        assert!((unix_ms() + day..=unix_ms() + 2 * day).contains(&next), "due in two lifecycle days");
         // After a day the two oldest noncurrent versions go; the newest noncurrent one is kept.
         let v = |i: usize| (false, VersionRef::parse(&versions[i]).unwrap());
         assert_eq!(seen(1), [v(1), v(0)]);
@@ -554,14 +582,14 @@ mod tests {
 
         // A version written after the scan is not what it chose: it stays current, with no
         // delete marker on top. The noncurrent versions it chose go.
-        let (rules, actions) = at(3);
+        let Due { rules, actions, .. } = at(3);
         let latest = put("logs/a").await.unwrap().1.unwrap();
         let targets = actions.into_iter().map(|a| match a {
             Action::Expire(e) => Expiry { proposed_marker_seq: store.next_seq(), ..e },
             a => panic!("unexpected {a:?}"),
         });
-        let mut watch = crate::notify::watch(Some("b".into()));
-        assert_eq!(store.expire("b", rules.clone(), targets.collect()).await.unwrap().len(), 2);
+        let mut watch = crate::notify::watch(Some("scanned".into()));
+        assert_eq!(store.expire("scanned", rules.clone(), targets.collect()).await.unwrap().len(), 2);
         // Watchers hear of the two it expired, not the stale target it skipped. Other tests
         // share the channel, so only lifecycle events count.
         let mut expired = Vec::new();
@@ -574,15 +602,15 @@ mod tests {
             }
         }
         assert_eq!(expired, [versions[1].clone(), versions[0].clone()]);
-        let (meta, ..) = store.get("b", "logs/a", None, false).unwrap();
+        let (meta, ..) = store.get("scanned", "logs/a", None, false).unwrap();
         assert_eq!(meta.version_id(), latest);
-        assert!(store.get("b", "logs/a", VersionRef::parse(&versions[0]), false).is_err());
+        assert!(store.get("scanned", "logs/a", VersionRef::parse(&versions[0]), false).is_err());
         let oldest = put("logs/b").await.unwrap().1.unwrap();
         let mut newer = Vec::new();
         for _ in 0..2 {
             newer.push(put("logs/b").await.unwrap().1.unwrap());
         }
-        let (b_rules, actions) = at(1);
+        let Due { rules: b_rules, actions, .. } = at(1);
         let targets: Vec<Expiry> = actions
             .into_iter()
             .filter_map(|a| match a {
@@ -592,17 +620,17 @@ mod tests {
             .collect();
         assert_eq!(targets.iter().map(|t| t.version).collect::<Vec<_>>(), [VersionRef::parse(&oldest).unwrap()]);
         let removals = newer.iter().map(|v| crate::store::DeleteTarget { key: "logs/b".into(), version: VersionRef::parse(v), proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false });
-        store.delete("b", removals.collect(), None).await.unwrap();
-        assert!(store.expire("b", b_rules, targets).await.unwrap().is_empty());
-        assert_eq!(store.get("b", "logs/b", None, false).unwrap().0.version_id(), oldest);
+        store.delete("scanned", removals.collect(), None).await.unwrap();
+        assert!(store.expire("scanned", b_rules, targets).await.unwrap().is_empty());
+        assert_eq!(store.get("scanned", "logs/b", None, false).unwrap().0.version_id(), oldest);
         // Rules that changed since the scan expire nothing.
-        let (_, actions) = at(3);
-        store.update_bucket("b", BucketChange::Lifecycle(Vec::new())).await.unwrap();
+        let Due { actions, .. } = at(3);
+        store.update_bucket("scanned", BucketChange::Lifecycle(Vec::new())).await.unwrap();
         let targets = actions.into_iter().map(|a| match a {
             Action::Expire(e) => e,
             a => panic!("unexpected {a:?}"),
         });
-        assert!(store.expire("b", rules, targets.collect()).await.unwrap().is_empty());
+        assert!(store.expire("scanned", rules, targets.collect()).await.unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -634,7 +662,7 @@ mod tests {
 
         let day = 1000;
         let purges = |days: i64| {
-            let (_, actions) = due(&store, "purge", unix_ms() + days * day, day).unwrap();
+            let Due { actions, .. } = due(&store, "purge", unix_ms() + days * day, day).unwrap();
             actions.into_iter().map(|a| match a {
                 Action::Expire(e) => e,
                 a => panic!("unexpected {a:?}"),
@@ -644,7 +672,7 @@ mod tests {
         let after_one = purges(1);
         assert!(after_one.iter().all(|e| e.purge && e.key == "gone/x"));
         assert_eq!(after_one.len(), 3);
-        let (rules, _) = due(&store, "purge", unix_ms(), day).unwrap();
+        let Due { rules, .. } = due(&store, "purge", unix_ms(), day).unwrap();
         let targets: Vec<Expiry> = purges(2).into_iter().map(|e| Expiry { proposed_marker_seq: store.next_seq(), ..e }).collect();
         assert_eq!(targets.iter().filter(|e| e.key == "all/a").count(), 3);
         // A version of all/a written after the scan stops its purge: none of its versions go.
