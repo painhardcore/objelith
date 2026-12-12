@@ -1668,6 +1668,107 @@ mod tests {
         fs::remove_file(&path).unwrap();
     }
 
+    /// O_DIRECT writes in random pieces, through staging buffers that earlier writes left dirty,
+    /// read back byte for byte. /var/tmp takes O_DIRECT; the temp dir may refuse it.
+    #[test]
+    fn fuzz_direct_writes() {
+        crate::fuzz::run("fuzz_direct_writes", 40, |rng| {
+            for _ in 0..rng.below(3) {
+                let mut dirty = pooled();
+                dirty.fill(0xEE);
+                recycle(dirty);
+            }
+            let dir: PathBuf = if rng.chance(4) { std::env::temp_dir() } else { "/var/tmp".into() };
+            let data = rng.data(3 * BLOCK);
+            let path = dir.join(format!("objelith-direct-fuzz-{}", uuid::Uuid::new_v4().simple()));
+            let mut w = Direct::new(File::create(&path).unwrap());
+            let mut rest = &data[..];
+            while !rest.is_empty() {
+                let n = rng.len(rest.len());
+                w.write(&rest[..n]).unwrap();
+                rest = &rest[n..];
+            }
+            w.finish().unwrap();
+            drop(w);
+            let got = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(got == data, "{} bytes written in {}, {} read back", data.len(), dir.display(), got.len());
+        });
+    }
+
+    /// Blobs of random sizes on sets of random width and parity, then random damage to the shard
+    /// files of random disks: a read returns the right bytes or an error, never wrong bytes, and
+    /// the right bytes while no more disks are damaged than the parity; a deep heal then rebuilds
+    /// exactly the damaged shards.
+    #[test]
+    fn fuzz_damaged_shards() {
+        crate::fuzz::run("fuzz_damaged_shards", 30, |rng| {
+            let n = rng.below(7) + 2;
+            let parity = rng.below(n / 2) + 1;
+            let base: PathBuf = if rng.chance(2) { "/var/tmp".into() } else { std::env::temp_dir() };
+            let root = base.join(format!("objelith-shards-fuzz-{}", uuid::Uuid::new_v4().simple()));
+            let disks = Arc::new(Disks::open((0..n).map(|i| root.join(format!("d{i}"))).collect(), Some(parity)).unwrap());
+            let id = disks.pools[0].id(rng.next() as u128);
+            let size = rng.len(3 * BLOCK).max(1);
+            let body = rng.bytes(size);
+            let len = body.len() as u64;
+            write(&disks, id, &body);
+
+            let mut order: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                order.swap(i, rng.below(i + 1));
+            }
+            let damaged = &order[..rng.below(n + 1)];
+            for &d in damaged {
+                let path = shard_path(disks.local(d).unwrap(), id);
+                let file_len = fs::metadata(&path).unwrap().len();
+                let f = File::options().write(true).open(&path).unwrap();
+                match rng.below(4) {
+                    0 => fs::remove_file(&path).unwrap(),
+                    1 => f.set_len(rng.below(file_len as usize) as u64).unwrap(),
+                    2 => {
+                        let at = rng.below(file_len as usize) as u64;
+                        let mut byte = [0];
+                        File::open(&path).unwrap().read_exact_at(&mut byte, at).unwrap();
+                        f.write_all_at(&[byte[0] ^ (1 << rng.below(8))], at).unwrap();
+                    }
+                    _ => f
+                        .write_all_at(
+                            &{
+                                let len = rng.below(100) + 1;
+                                rng.bytes(len)
+                            },
+                            file_len,
+                        )
+                        .unwrap(),
+                }
+            }
+            let recoverable = damaged.len() <= parity;
+            for _ in 0..4 {
+                let at = rng.below(body.len()) as u64;
+                let n = rng.len((len - at) as usize);
+                match ShardReader::new(disks.clone(), id, len).read_at(at, n) {
+                    Ok(got) => assert!(got == body[at as usize..at as usize + n], "wrong bytes at {at}+{n}, {} of {n} disks damaged", damaged.len()),
+                    Err(e) => assert!(!recoverable, "{} damaged disks, parity {parity}: {e}", damaged.len()),
+                }
+            }
+            match disks.heal(id, len, true) {
+                Ok(rebuilt) if recoverable => {
+                    assert_eq!(rebuilt, damaged.len(), "shards rebuilt");
+                    let mut r = ShardReader::new(disks.clone(), id, len);
+                    assert!(r.read_at(0, body.len()).unwrap() == body, "healed blob reads back wrong");
+                    assert!(r.bad.is_empty(), "bad after a heal: {:?}", r.bad);
+                    for d in 0..n {
+                        assert_eq!(fs::metadata(shard_path(disks.local(d).unwrap(), id)).unwrap().len(), disks.pools[0].shard_file_len(len));
+                    }
+                }
+                Err(e) if recoverable => panic!("heal with {} of parity {parity} damaged: {e}", damaged.len()),
+                _ => {}
+            }
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
     #[test]
     fn survives_lost_and_corrupt_shards() {
         let (root, disks) = set(6, None);

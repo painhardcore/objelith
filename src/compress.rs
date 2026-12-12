@@ -130,4 +130,47 @@ mod tests {
         assert!(Frames::load(stored.len() as u64 - 1, read).is_err());
         assert!(wanted(Some("text/plain; charset=utf-8"), "a") && wanted(None, "logs/x.JSON") && !wanted(Some("image/png"), "a.png") && !wanted(None, "dir.json/x"));
     }
+
+    /// Random plaintexts, pushed in random pieces, round-trip. Damaged stored bytes make the
+    /// table or a frame fail, or still give each frame at its plaintext length: readers slice
+    /// frames by that length.
+    #[test]
+    fn fuzz_frames() {
+        crate::fuzz::run("fuzz_frames", 60, |rng| {
+            let plain = rng.data(3 * FRAME);
+            let (mut c, mut stored) = (Compressor::default(), Vec::new());
+            let mut rest = &plain[..];
+            while !rest.is_empty() {
+                let n = rng.len(rest.len());
+                c.push(&rest[..n], &mut stored);
+                rest = &rest[n..];
+            }
+            c.finish(&mut stored);
+            let damaged = rng.below(4);
+            match damaged {
+                0 => {}
+                1 => {
+                    let at = rng.below(stored.len());
+                    stored[at] ^= 1 << rng.below(8);
+                }
+                2 => stored.truncate(rng.below(stored.len())),
+                _ => stored = rng.data(stored.len() + 64),
+            }
+            let read = |at: u64, n: usize| match stored.get(at as usize..(at as usize).saturating_add(n)) {
+                Some(b) => Ok(Bytes::copy_from_slice(b)),
+                None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past the end")),
+            };
+            let frames = match Frames::load(stored.len() as u64, read) {
+                Ok(f) => f,
+                Err(e) => return assert!(damaged != 0, "{e}"),
+            };
+            for (i, want) in plain.chunks(FRAME).enumerate() {
+                match frames.frame(i, want.len(), read) {
+                    Ok(got) if damaged == 0 => assert!(got == want, "frame {i}"),
+                    Ok(got) => assert_eq!(got.len(), want.len(), "frame {i} length"),
+                    Err(e) => assert!(damaged != 0, "frame {i}: {e}"),
+                }
+            }
+        });
+    }
 }

@@ -345,4 +345,83 @@ mod tests {
         assert_eq!(scanned(0).unwrap_err().kind(), ErrorKind::InvalidData);
         fs::remove_dir_all(dir).unwrap();
     }
+
+    /// Records with random contents, then a cut, a flipped byte or garbage: a scan yields the
+    /// records before the damage and stops at a torn tail, or reports corruption when whole
+    /// records follow; a body read returns the body or InvalidData. Never a wrong record.
+    #[test]
+    fn fuzz_damaged_segments() {
+        /// Bucket, key, version, body, op.
+        type Rec = (String, String, u64, Vec<u8>, Vec<u8>);
+        let dir = std::env::temp_dir().join(format!("objelith-seg-fuzz-{}", uuid::Uuid::new_v4().simple()));
+        let segs = Arc::new(Segments::open(dir.clone()).unwrap());
+        let mut seg = 0;
+        crate::fuzz::run("fuzz_damaged_segments", 200, |rng| {
+            seg += 1;
+            let records: Vec<Rec> = (0..rng.below(6) + 1)
+                .map(|_| {
+                    let name = |rng: &mut crate::fuzz::Rng, n| (0..rng.below(n) + 1).map(|_| (b'a' + rng.below(26) as u8) as char).collect::<String>();
+                    let (bucket, key) = (name(rng, 8), name(rng, 40));
+                    let (body, op) = (rng.data(5000), {
+                        let len = rng.below(300);
+                        rng.bytes(len)
+                    });
+                    (bucket, key, rng.next(), body, op)
+                })
+                .collect();
+            let encoded: Vec<Vec<u8>> = records.iter().map(|(b, k, v, body, op)| encode(b, k, *v, body, op)).collect();
+            let mut w = segs.writer_at(seg).unwrap();
+            let locs = w.append(&encoded.iter().map(Vec::as_slice).collect::<Vec<_>>(), false).unwrap();
+            let path = segs.path(seg);
+            let mut bytes = fs::read(&path).unwrap();
+            let ends: Vec<usize> = locs.iter().zip(&encoded).map(|(l, e)| l.offset as usize + e.len()).collect();
+            // The first record the damage lands in, whether whole records follow it, and which
+            // records a read by location still finds whole.
+            let (damaged, whole_after, readable): (_, _, Vec<bool>) = match rng.below(3) {
+                0 => {
+                    let cut = rng.below(bytes.len());
+                    bytes.truncate(cut);
+                    (ends.iter().position(|&e| e > cut), false, ends.iter().map(|&e| e <= cut).collect())
+                }
+                1 => {
+                    let at = rng.below(bytes.len());
+                    bytes[at] ^= 1 << rng.below(8);
+                    let i = ends.iter().position(|&e| e > at).unwrap();
+                    (Some(i), i + 1 < records.len(), (0..records.len()).map(|j| j != i).collect())
+                }
+                _ => {
+                    bytes.extend({
+                        let len = rng.below(100) + 1;
+                        rng.bytes(len)
+                    });
+                    (None, false, vec![true; records.len()])
+                }
+            };
+            fs::write(&path, &bytes).unwrap();
+            segs.files.write().unwrap().remove(&seg);
+            let mut seen = Vec::new();
+            let res = scan::<io::Error>(&path, 0, |r| {
+                seen.push((r.bucket, r.key, r.proposed_seq, r.body, r.op));
+                Ok(())
+            });
+            let intact = damaged.unwrap_or(records.len());
+            assert_eq!(seen.len(), intact, "records scanned before the damage");
+            assert!(seen.iter().zip(&records).all(|(a, b)| a == b), "a scanned record differs");
+            match res {
+                Ok(()) => assert!(!whole_after, "corruption before whole records passed as a torn tail"),
+                Err(e) => assert!(whole_after && e.kind() == ErrorKind::InvalidData, "{e}"),
+            }
+            for (i, ((bucket, key, _, body, _), loc)) in records.iter().zip(&locs).enumerate() {
+                match segs.read_body(*loc, bucket, key, body.len() as u64) {
+                    Ok(got) => assert!(readable[i] && got == *body, "record {i} read back wrong"),
+                    Err(e) => assert!(!readable[i] && matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::UnexpectedEof), "record {i}: {e}"),
+                }
+            }
+            // Any bytes at all: a scan ends, with records or an error, and does not panic.
+            let junk = rng.data(3000);
+            fs::write(&path, &junk).unwrap();
+            let _ = scan::<io::Error>(&path, 0, |_| Ok(()));
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

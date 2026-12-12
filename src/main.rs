@@ -15,6 +15,8 @@ mod cors;
 mod diag;
 mod dupes;
 mod erasure;
+#[cfg(test)]
+mod fuzz;
 mod iceberg;
 mod batch;
 mod http;
