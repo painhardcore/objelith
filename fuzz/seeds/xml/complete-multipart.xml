@@ -1,0 +1,1 @@
+<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"old"</ETag></Part><Part><PartNumber>1</PartNumber><ETag>"new"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>"two"</ETag></Part></CompleteMultipartUpload>

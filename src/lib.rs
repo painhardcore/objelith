@@ -17,6 +17,8 @@ mod dupes;
 mod erasure;
 #[cfg(test)]
 mod fuzz;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 mod iceberg;
 mod batch;
 mod http;

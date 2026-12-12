@@ -47,7 +47,7 @@ fn replica_headers() -> HeaderMap {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
-struct Job {
+pub(crate) struct Job {
     bucket: String,
     key: String,
     /// Copy this version, or, with none, delete the key, which leaves a delete marker there.

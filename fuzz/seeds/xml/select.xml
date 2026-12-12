@@ -1,0 +1,1 @@
+<SelectObjectContentRequest><Expression>SELECT s.name FROM S3Object s WHERE s.age &gt; 30</Expression><ExpressionType>SQL</ExpressionType><InputSerialization><CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV></InputSerialization><OutputSerialization><CSV/></OutputSerialization></SelectObjectContentRequest>

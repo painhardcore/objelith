@@ -1,0 +1,1 @@
+<ReplicationConfiguration><Role>x</Role><Rule><ID>r</ID><Status>Enabled</Status><Filter><Prefix>img/</Prefix></Filter><DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication><Destination><Bucket>arn:objelith:s3::R1:dst</Bucket></Destination></Rule></ReplicationConfiguration>

@@ -1,0 +1,1 @@
+select s.name from s3object s where s.age > 30 and city like 'Oslo%'

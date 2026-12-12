@@ -40,6 +40,38 @@ impl Rng {
         self.bytes(n)
     }
 
+    /// `seed` changed a few times: bytes flipped, cut, repeated, or added, random or from
+    /// `words`.
+    pub fn mutate(&mut self, seed: &[u8], words: &[&[u8]]) -> Vec<u8> {
+        let mut out = seed.to_vec();
+        for _ in 0..self.below(4) + 1 {
+            let at = self.below(out.len() + 1);
+            match self.below(6) {
+                0 if at < out.len() => out[at] ^= 1 << self.below(8),
+                1 => out.truncate(at),
+                2 => {
+                    let end = (at + self.below(16)).min(out.len());
+                    out.drain(at..end);
+                }
+                3 => {
+                    let end = (at + self.below(32)).min(out.len());
+                    let piece = out[at..end].to_vec();
+                    out.splice(at..at, piece);
+                }
+                4 => {
+                    let n = self.below(8);
+                    let bytes = self.bytes(n);
+                    out.splice(at..at, bytes);
+                }
+                _ => {
+                    let word = words[self.below(words.len())];
+                    out.splice(at..at, word.iter().copied());
+                }
+            }
+        }
+        out
+    }
+
     /// A length up to `max`, often at or next to the sizes the storage code aligns to: 4 KiB
     /// pages, erasure blocks, and their multiples.
     pub fn len(&mut self, max: usize) -> usize {

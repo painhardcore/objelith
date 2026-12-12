@@ -2145,7 +2145,7 @@ async fn read_tagging(mut payload: Payload, max: usize) -> Result<Tags, S3Error>
     parse_tagging(&body, max)
 }
 
-fn parse_tagging(body: &str, max: usize) -> Result<Tags, S3Error> {
+pub(crate) fn parse_tagging(body: &str, max: usize) -> Result<Tags, S3Error> {
     let mut tags = Vec::new();
     for t in xml_tags(body, "Tag") {
         let field = |name| xml_tags(t, name).first().map(|v| xml_unescape(v)).transpose();
@@ -2778,7 +2778,7 @@ fn encryption_xml(mode: &sse::Mode) -> String {
     x + "</ApplyServerSideEncryptionByDefault><BucketKeyEnabled>false</BucketKeyEnabled></Rule></ServerSideEncryptionConfiguration>"
 }
 
-fn parse_encryption(body: &str) -> Result<sse::Mode, S3Error> {
+pub(crate) fn parse_encryption(body: &str) -> Result<sse::Mode, S3Error> {
     let rule = xml_tags(body, "ApplyServerSideEncryptionByDefault").first().copied().ok_or_else(S3Error::malformed_xml)?;
     let algo = xml_tags(rule, "SSEAlgorithm").first().map(|a| a.trim());
     let id = xml_tags(rule, "KMSMasterKeyID").first().map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
@@ -2869,7 +2869,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
 
 /// Parses a single `bytes=` range into a half-open interval. Unsupported syntax yields `None`
 /// (serve the whole object), as S3 does.
-fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
+pub(crate) fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Error> {
     let unsatisfiable = || S3Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange", "The requested range is not satisfiable");
     let Some((a, b)) = v.strip_prefix("bytes=").filter(|s| !s.contains(',')).and_then(|s| s.split_once('-')) else {
         return Ok(None);
@@ -3255,7 +3255,7 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
 
 /// The parts a CompleteMultipartUpload body lists. A part number listed twice in a row, as by a
 /// client that sent the part again and kept both ETags, counts once, with the ETag listed last.
-fn chosen_parts(body: &str) -> Result<Vec<store::ChosenPart>, S3Error> {
+pub(crate) fn chosen_parts(body: &str) -> Result<Vec<store::ChosenPart>, S3Error> {
     let mut chosen: Vec<store::ChosenPart> = Vec::new();
     for p in xml_tags(body, "Part") {
         let n = xml_tags(p, "PartNumber").first().and_then(|n| n.trim().parse().ok());

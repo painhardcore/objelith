@@ -1,0 +1,1 @@
+SELECT COUNT(*), SUM(CAST(age AS INT)), AVG(age), MIN(name), MAX(age) FROM S3Object

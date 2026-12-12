@@ -1,0 +1,1 @@
+SELECT s.k FROM S3Object[*] s WHERE s.k > 1 LIMIT 3

@@ -1,0 +1,11 @@
+multipart/form-data; boundary=XyZ
+--XyZ
+Content-Disposition: form-data; name="key"
+
+k
+--XyZ
+Content-Disposition: form-data; name="file"; filename="a.txt"
+Content-Type: text/plain
+
+hello
+--XyZ--

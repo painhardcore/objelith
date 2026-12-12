@@ -2177,7 +2177,7 @@ fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result
 /// Variants are encoded by name (see `codec.rs`): new ones may go anywhere, and none is renamed,
 /// here or in any enum an op carries, or existing logs and snapshots stop decoding.
 #[derive(Serialize, Deserialize)]
-enum Op {
+pub(crate) enum Op {
     CreateBucket { bucket: String, created: i64, object_lock: bool, owner: String, acl: Option<Acl> },
     DeleteBucket { bucket: String },
     UpdateBucket { bucket: String, change: BucketChange },
