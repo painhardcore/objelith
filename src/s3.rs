@@ -1283,11 +1283,13 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         Method::GET if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
             let (meta, _, _) = db(st, move |s| s.get(&bucket, &key, version, false)).await?;
-            xml(format!("{XML_DECL}{}", access::render(meta.acl.as_ref(), &owner)))
+            xml(format!("{XML_DECL}{}", access::render(meta.acl.as_ref(), meta.owner.as_deref().unwrap_or(&owner))))
         }
         Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
-            let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, &owner).await?;
+            let (b, k) = (bucket.clone(), key.clone());
+            let object_owner = db(st, move |s| s.get(&b, &k, version, false)).await?.0.owner;
+            let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, object_owner.as_deref().unwrap_or(&owner)).await?;
             st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
             status(StatusCode::OK)
         }
@@ -1445,14 +1447,30 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, mut payload: P
     Ok(Response::builder().header(header::LOCATION, location).body(empty())?)
 }
 
-fn header_acl(st: &State, bucket: &str, h: &HeaderMap) -> Result<Option<access::Acl>, S3Error> {
-    if !h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
-        return Ok(None);
+/// The ACL a write's headers ask for, and the owner of the version it writes when not the bucket
+/// owner: under ObjectWriter, an account other than the bucket owner's owns what it writes, and
+/// its ACL starts from that account's full control.
+fn header_acl(st: &State, bucket: &str, h: &HeaderMap, writer: &str) -> Result<(Option<access::Acl>, Option<String>), S3Error> {
+    let asks = h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-"));
+    let bucket_owner = st.store.bucket(bucket)?.owner;
+    let users = st.users();
+    let writes_own = !writer.is_empty() && users.account(writer) != users.account(&bucket_owner) && st.store.ownership(bucket)? == Some(store::Ownership::ObjectWriter);
+    if writes_own {
+        let owner = users.account(writer).to_owned();
+        let mut acl = access::from_headers(h, &owner)?.unwrap_or_else(|| access::default_acl(&owner));
+        match h.get("x-amz-acl").map(|v| v.as_bytes()) {
+            Some(b"bucket-owner-full-control") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner), perm: Perm::FullControl }),
+            Some(b"bucket-owner-read") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner), perm: Perm::Read }),
+            _ => {}
+        }
+        return Ok((Some(access::resolve(acl, &users)?), Some(owner)));
     }
-    let owner = st.store.bucket(bucket)?.owner;
-    let Some(acl) = access::from_headers(h, &owner)? else { return Ok(None) };
-    acls_allowed(st, bucket, h, &acl, &owner)?;
-    access::resolve(acl, &st.users()).map(Some)
+    if !asks {
+        return Ok((None, None));
+    }
+    let Some(acl) = access::from_headers(h, &bucket_owner)? else { return Ok((None, None)) };
+    acls_allowed(st, bucket, h, &acl, &bucket_owner)?;
+    Ok((Some(access::resolve(acl, &users)?), None))
 }
 
 async fn read_acl(st: &State, bucket: &str, h: &HeaderMap, mut payload: Payload, block_public: bool, owner: &str) -> Result<access::Acl, S3Error> {
@@ -1649,8 +1667,9 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
         r
     };
     let perm = match verdict(meta.as_ref(), r, identity.as_deref(), users) {
-        Verdict::Allow => return Ok(meta),
+        Verdict::Allow if !writer_owned(st, r, bucket, key, q).await? => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
+        Verdict::Allow => acl_permission(r.action).expect("writer_owned checks an object permission").0,
         Verdict::ObjectAcl(p) => p,
     };
     let public = !meta.as_ref().and_then(|m| m.public_block).unwrap_or_default().ignore_public_acls;
@@ -1673,6 +1692,17 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
         }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
+}
+
+/// Whether a request is for an object, or its ACL, that another account wrote into a bucket
+/// whose ownership is ObjectWriter: then the bucket owner and the bucket policy have no say,
+/// only the object's ACL, which grants its owner full control. Root may still do anything.
+async fn writer_owned(st: &State, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<bool, S3Error> {
+    if !matches!(acl_permission(r.action), Some((_, true))) || r.user == Some(auth::ROOT) || st.store.ownership(bucket)? != Some(store::Ownership::ObjectWriter) {
+        return Ok(false);
+    }
+    let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
+    db(st, move |s| Ok(s.get(&b, &k, version, false).is_ok_and(|(m, _, _)| m.owner.is_some()))).await
 }
 
 async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Result<Response<Body>, S3Error> {
@@ -1740,7 +1770,7 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
         tag(&mut x, "ETag", &format!("\"{}\"", meta.etag));
         tag(&mut x, "Size", &meta.size.to_string());
         if !v2 || q.get("fetch-owner") == Some("true") {
-            x += &owner_xml(owner);
+            x += &owner_xml(meta.owner.as_deref().unwrap_or(owner));
         }
         tag(&mut x, "StorageClass", meta.storage_class());
         x += "</Contents>";
@@ -2101,7 +2131,7 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query, owner: &str
                     tag(&mut x, "Size", &meta.size.to_string());
                     tag(&mut x, "StorageClass", meta.storage_class());
                 }
-                x += &owner_xml(owner);
+                x += &owner_xml(meta.owner.as_deref().unwrap_or(owner));
                 x += &format!("</{element}>");
             }
             VersionEntry::Prefix(p) => {
@@ -2489,7 +2519,8 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     let etag = std::str::from_utf8(&quoted[1..33]).expect("hex digits are ASCII");
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl: header_acl(st, &bucket, h)?, ..ObjectMeta::new(seq, stored_headers(h)) };
+    let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
+    let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl, owner, ..ObjectMeta::new(seq, stored_headers(h)) };
     let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
     // Without the barrier, `bm` may predate the bucket's default encryption: apply checks again.
     let check_sse = sse.is_none() && unbarriered();
@@ -2825,6 +2856,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         Some(b"REPLACE") => header_tags(h)?,
         Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
     };
+    let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
     let meta = ObjectMeta {
         size: src.size,
         etag: src.etag.clone(),
@@ -2834,7 +2866,8 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         retention,
         legal_hold,
         sse: sse.clone(),
-        acl: header_acl(st, &bucket, h)?,
+        acl,
+        owner,
         ..ObjectMeta::new(seq, headers)
     };
     let mtime = meta.mtime;
@@ -3135,7 +3168,8 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, o
     let default = db(st, move |s| s.bucket(&b)).await?.encryption;
     let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref()).await?;
     let mode = sse.as_ref().map(|s| s.mode.clone());
-    let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse, acl: header_acl(st, &bucket, h)? };
+    let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
+    let upload = store::Upload { bucket: bucket.clone(), key: k, headers, tags: header_tags(h)?, retention, legal_hold, created: unix_ms(), checksum, sse, acl, owner };
     let id = st.store.create_upload(upload, Some(origin.principal.as_str()).filter(|p| !p.is_empty())).await?;
     let mut x = format!("{XML_DECL}<InitiateMultipartUploadResult{XMLNS}>");
     tag(&mut x, "Bucket", &bucket);

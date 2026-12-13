@@ -2,7 +2,8 @@
 # S3 wire details: huge range ends, an empty multipart part, a part sent again and listed with
 # both ETags, no version id from a suspended bucket, common prefixes in paged upload listings,
 # the location constraint, the declared size of a multipart object, CopyObject's conditions on
-# its destination, bucket ownership controls, and non-ASCII metadata.
+# its destination, bucket ownership controls (with ObjectWriter between two accounts), and
+# non-ASCII metadata.
 #   scripts/wire-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -12,7 +13,8 @@ trap 'kill -9 $PID 2>/dev/null; rm -rf "$WORK"' EXIT
 s3() { curl -sS --aws-sigv4 "aws:amz:eu-west-1:s3" --user "wirekey:wiresecret1" "$@"; }
 code() { s3 -o /dev/null -w '%{http_code}' "$@"; }
 fail() { echo "FAIL: $*"; exit 1; }
-OBJELITH_REGION=eu-west-1 OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ACCESS_KEY=wirekey OBJELITH_SECRET_KEY=wiresecret1 "$BIN" "$WORK/d" > "$WORK/log" 2>&1 & PID=$!
+printf '[{"id": "bob", "access_key": "bobkey", "secret_key": "bobsecret1"}, {"id": "amy", "access_key": "amykey", "secret_key": "amysecret1"}]' > "$WORK/users.json"
+OBJELITH_USERS_FILE=$WORK/users.json OBJELITH_REGION=eu-west-1 OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ACCESS_KEY=wirekey OBJELITH_SECRET_KEY=wiresecret1 "$BIN" "$WORK/d" > "$WORK/log" 2>&1 & PID=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$URL" && break; sleep 0.1; done
 cfg() { echo "<CreateBucketConfiguration><LocationConstraint>$1</LocationConstraint></CreateBucketConfiguration>"; }
 
@@ -61,7 +63,6 @@ echo "ok: CopyObject destination conditions"
 
 own() { echo "<OwnershipControls><Rule><ObjectOwnership>$1</ObjectOwnership></Rule></OwnershipControls>"; }
 [ "$(code "$URL/wire?ownershipControls")" = 404 ] || fail "a bucket without ownership controls has some"
-[ "$(code -X PUT "$URL/wire?ownershipControls" -d "$(own ObjectWriter)")" = 400 ] || fail "ObjectWriter was accepted"
 [ "$(code -X PUT "$URL/wire?ownershipControls" -d "$(own BucketOwnerEnforced)")" = 200 ] || fail "PutBucketOwnershipControls"
 s3 "$URL/wire?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerEnforced</ObjectOwnership>" || fail "GetBucketOwnershipControls"
 s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl" | grep -q AccessControlListNotSupported || fail "an object ACL under BucketOwnerEnforced"
@@ -74,6 +75,28 @@ s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl" | grep -q AccessCo
 [ "$(code -X PUT -H "x-amz-object-ownership: BucketOwnerPreferred" "$URL/owned")" = 200 ] || fail "CreateBucket with x-amz-object-ownership"
 s3 "$URL/owned?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerPreferred</ObjectOwnership>" || fail "the ownership CreateBucket set"
 echo "ok: bucket ownership controls"
+
+# ObjectWriter: bob's bucket lets amy write; what amy writes is hers.
+as() { local who=$1; shift; curl -sS --aws-sigv4 "aws:amz:eu-west-1:s3" --user "${who}key:${who}secret1" "$@"; }
+ascode() { as "$@" -o /dev/null -w '%{http_code}'; }
+[ "$(ascode bob -X PUT -H "x-amz-object-ownership: ObjectWriter" -H 'x-amz-grant-write: id="amy"' -H 'x-amz-grant-full-control: id="bob"' "$URL/shared")" = 200 ] || fail "CreateBucket with ObjectWriter"
+as bob "$URL/shared?ownershipControls" | grep -q "<ObjectOwnership>ObjectWriter</ObjectOwnership>" || fail "GetBucketOwnershipControls shows ObjectWriter"
+[ "$(ascode amy -T "$WORK/ten" "$URL/shared/amys")" = 200 ] || fail "amy writes into bob's bucket"
+[ "$(ascode amy -T "$WORK/ten" -H "x-amz-acl: bucket-owner-read" "$URL/shared/given")" = 200 ] || fail "amy writes with bucket-owner-read"
+[ "$(ascode bob -T "$WORK/ten" "$URL/shared/bobs")" = 200 ] || fail "bob writes into his bucket"
+[ "$(ascode bob "$URL/shared/amys")" = 403 ] || fail "bob read amy's private object"
+[ "$(ascode bob "$URL/shared/amys?acl")" = 403 ] || fail "bob read the ACL of amy's private object"
+[ "$(as bob "$URL/shared/given")" = 0123456789 ] || fail "bob cannot read what amy gave him"
+[ "$(as amy "$URL/shared/amys")" = 0123456789 ] || fail "amy cannot read her object"
+as amy "$URL/shared/amys?acl" | grep -q "<Owner><ID>amy</ID>" || fail "GetObjectAcl does not name amy as owner"
+as bob "$URL/shared?list-type=2&fetch-owner=true" | grep -q "<Key>amys</Key>.*<Owner><ID>amy</ID>.*<Key>bobs</Key>.*<Owner><ID>bob</ID>" || fail "the listing's owners"
+[ "$(ascode amy -X PUT -H 'x-amz-grant-read: id="bob"' "$URL/shared/amys?acl")" = 200 ] || fail "amy grants bob read"
+[ "$(as bob "$URL/shared/amys")" = 0123456789 ] || fail "bob cannot read once amy granted it"
+[ "$(code "$URL/shared/amys")" = 200 ] || fail "root lost access to amy's object"
+[ "$(ascode bob -X DELETE "$URL/shared/amys")" = 204 ] || fail "bob cannot delete amy's object from his bucket"
+[ "$(ascode bob -X PUT "$URL/shared?ownershipControls" -d "$(own BucketOwnerPreferred)")" = 200 ] || fail "back to BucketOwnerPreferred"
+[ "$(ascode amy -T "$WORK/ten" "$URL/shared/later")" = 200 ] && [ "$(as bob "$URL/shared/later")" = 0123456789 ] || fail "under BucketOwnerPreferred bob owns new objects"
+echo "ok: ObjectWriter: a writer from another account owns its objects"
 
 s3 -T "$WORK/ten" -H "x-amz-meta-word: Hello Worldé" -H "x-amz-meta-plain: AMAZONS3" "$URL/wire/meta" > /dev/null
 H=$(s3 -I "$URL/wire/meta" | tr -d '\r')

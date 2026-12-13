@@ -178,13 +178,15 @@ struct LogConfigs {
     map: std::sync::RwLock<HashMap<String, Logging>>,
 }
 
-/// A bucket's object ownership setting. Either way the bucket owner owns every object; under
-/// BucketOwnerEnforced, ACLs are also off. (AWS's ObjectWriter, where writers own their
-/// objects, is not supported.)
+/// A bucket's object ownership setting. Under BucketOwnerEnforced and BucketOwnerPreferred the
+/// bucket owner owns every object, and under BucketOwnerEnforced ACLs are also off. Under
+/// ObjectWriter, an object written by another account than the bucket owner's is that
+/// account's ([`ObjectMeta::owner`]).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Ownership {
     BucketOwnerEnforced,
     BucketOwnerPreferred,
+    ObjectWriter,
 }
 
 impl Ownership {
@@ -192,6 +194,7 @@ impl Ownership {
         match self {
             Ownership::BucketOwnerEnforced => "BucketOwnerEnforced",
             Ownership::BucketOwnerPreferred => "BucketOwnerPreferred",
+            Ownership::ObjectWriter => "ObjectWriter",
         }
     }
 
@@ -199,7 +202,7 @@ impl Ownership {
         match s {
             "BucketOwnerEnforced" => Ok(Ownership::BucketOwnerEnforced),
             "BucketOwnerPreferred" => Ok(Ownership::BucketOwnerPreferred),
-            "ObjectWriter" => Err(S3Error::invalid_request("ObjectWriter is not supported: the bucket owner owns every object; use BucketOwnerEnforced or BucketOwnerPreferred")),
+            "ObjectWriter" => Ok(Ownership::ObjectWriter),
             _ => Err(S3Error::invalid_argument("Invalid object ownership")),
         }
     }
@@ -495,6 +498,10 @@ pub struct ObjectMeta {
     pub sse: Option<Sse>,
     /// `None`: the default, owner-only ACL.
     pub acl: Option<Acl>,
+    /// The account that owns the version, when not the bucket owner: one that wrote it into a
+    /// bucket whose ownership is ObjectWriter.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -521,7 +528,7 @@ pub struct Tiered {
 impl ObjectMeta {
     /// A new version without a body yet; the caller fills in size, etag and data.
     pub fn new(seq: u64, headers: Vec<(String, String)>) -> Self {
-        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new(), sse: None, acl: None }
+        ObjectMeta { seq, null_version: false, delete_marker: false, size: 0, etag: String::new(), mtime: unix_ms(), headers, tags: Vec::new(), retention: None, legal_hold: false, data: Data::Blobs(vec![]), checksum: None, part_checksums: Vec::new(), sse: None, acl: None, owner: None }
     }
 
     /// Bytes the body takes on disk.
@@ -613,6 +620,9 @@ pub struct Upload {
     /// The encryption of every part, and of the object.
     pub sse: Option<Sse>,
     pub acl: Option<Acl>,
+    /// The completed object's [`ObjectMeta::owner`].
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3355,7 +3365,7 @@ fn complete_upload(
     }
     let part_checksums = sums.into_iter().map(|(v, _)| serde_bytes::ByteBuf::from(v)).collect();
     let mode = up.sse.as_ref().map(|s| s.mode.clone());
-    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, mtime, ..ObjectMeta::new(proposed_seq, up.headers) };
+    let meta = ObjectMeta { size, etag: etag.clone(), data: Data::Blobs(blobs), checksum: checksum.clone(), part_checksums, tags: up.tags, retention: up.retention, legal_hold: up.legal_hold, sse: up.sse, acl: up.acl, owner: up.owner, mtime, ..ObjectMeta::new(proposed_seq, up.headers) };
     // The object first: an op that fails leaves what it wrote before, so a put that failed
     // after the upload went would lose it.
     // An upload keeps the encryption it began with, as on S3: default encryption applies when
@@ -3867,7 +3877,7 @@ mod tests {
     async fn uploads_end_with_their_bucket_and_refuse_object_lock_without_it() {
         let (dir, store) = temp_store();
         store.create_bucket("b", false, "o", None, None).await.unwrap();
-        let upload = |legal_hold| Upload { bucket: "b".into(), key: "k".into(), headers: vec![], tags: vec![], retention: None, legal_hold, created: 0, checksum: None, sse: None, acl: None };
+        let upload = |legal_hold| Upload { bucket: "b".into(), key: "k".into(), headers: vec![], tags: vec![], retention: None, legal_hold, created: 0, checksum: None, sse: None, acl: None, owner: None };
         assert_eq!(store.create_upload(upload(true), None).await.unwrap_err().code, "InvalidRequest");
         let id = store.create_upload(upload(false), Some("alt")).await.unwrap();
         let anonymous = store.create_upload(upload(false), None).await.unwrap();
@@ -4286,7 +4296,7 @@ mod tests {
         }
         assert_eq!(paged, all);
 
-        let upload = |bucket: &str, key: &str| Upload { bucket: bucket.into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None };
+        let upload = |bucket: &str, key: &str| Upload { bucket: bucket.into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None, owner: None };
         let mut want = Vec::new();
         for (bucket, key) in [("b", "y"), ("c", "a"), ("b", "x"), ("b", "x"), ("b", "z")] {
             let id = store.create_upload(upload(bucket, key), None).await.unwrap();
@@ -4313,7 +4323,7 @@ mod tests {
     async fn open_rebuilds_a_missing_upload_index() {
         let (dir, store) = temp_store();
         store.create_bucket("b", false, "o", None, None).await.unwrap();
-        let upload = |key: &str| Upload { bucket: "b".into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None };
+        let upload = |key: &str| Upload { bucket: "b".into(), key: key.into(), headers: vec![], tags: vec![], retention: None, legal_hold: false, created: 0, checksum: None, sse: None, acl: None, owner: None };
         let mut want = Vec::new();
         for key in ["y", "x", "x"] {
             want.push((key.to_owned(), store.create_upload(upload(key), None).await.unwrap()));
