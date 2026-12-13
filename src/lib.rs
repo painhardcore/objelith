@@ -30,6 +30,7 @@ mod logging;
 mod metrics;
 mod notify;
 mod oidc;
+mod orc;
 mod parquet;
 mod raft;
 mod rate;

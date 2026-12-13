@@ -2,7 +2,7 @@
 # Bucket inventory end to end: a configuration is stored, listed and refused when it asks for
 # what is not supported. Delivered at once through the admin API, a report of every version
 # lands in the destination as gzipped CSV, with a manifest whose checksum and file sums hold and
-# whose rows match the bucket. A Parquet report reads back in pyarrow and DuckDB with typed
+# whose rows match the bucket. Parquet and ORC reports read back in pyarrow and DuckDB with typed
 # columns. With a 2-second day, a daily report of current objects comes by itself. A deleted
 # configuration is gone.
 #   PYTHON=/path/to/venv/bin/python scripts/inventory-test.sh
@@ -31,9 +31,9 @@ config() { # id versions frequency
 }
 s3 -X PUT "$EP/photos?inventory&id=all" -d "$(config all All Weekly)" > /dev/null || fail "PUT inventory"
 s3 "$EP/photos?inventory&id=all" | grep -q "<IncludedObjectVersions>All</IncludedObjectVersions>" || fail "GET inventory"
-s3 -X PUT "$EP/photos?inventory&id=orc" -d "$(config orc All Weekly | sed 's/CSV/ORC/')" > /dev/null 2>&1 && fail "accepted ORC"
+s3 -X PUT "$EP/photos?inventory&id=json" -d "$(config json All Weekly | sed 's/CSV/JSON/')" > /dev/null 2>&1 && fail "accepted JSON"
 s3 -X PUT "$EP/photos?inventory&id=x" -d "$(config all All Weekly)" > /dev/null 2>&1 && fail "accepted an Id that differs from the id parameter"
-echo "ok: a configuration is stored and read back; ORC and a mismatched Id are refused"
+echo "ok: a configuration is stored and read back; an unknown format and a mismatched Id are refused"
 
 manifest=$("$BIN" admin inventory-run photos all | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["manifest"])' 2>/dev/null) || fail "inventory-run"
 s3 -o "$WORK/manifest.json" "$EP/reports/$manifest" || fail "GET manifest"
@@ -83,6 +83,32 @@ assert counted == (4, 4 + 4 + 6), counted
 EOF
 s3 -X DELETE "$EP/photos?inventory&id=pq" > /dev/null || fail "DELETE Parquet inventory"
 echo "ok: a Parquet report reads back in pyarrow and DuckDB: 4 typed rows, keys as written, nulls for the delete marker"
+
+s3 -X PUT "$EP/photos?inventory&id=orc" -d "$(config orc All Weekly | sed 's/CSV/ORC/; s|<Field>ETag</Field>|<Field>LastModifiedDate</Field><Field>ETag</Field>|')" > /dev/null || fail "PUT ORC inventory"
+manifest=$("$BIN" admin inventory-run photos orc | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["manifest"])' 2>/dev/null) || fail "inventory-run ORC"
+s3 -o "$WORK/manifest.json" "$EP/reports/$manifest" || fail "GET ORC manifest"
+read -r key sum < <(python3 -I -c 'import json,sys; m = json.load(open(sys.argv[1])); assert m["fileFormat"] == "ORC", m; [print(f["key"], f["MD5checksum"]) for f in m["files"]]' "$WORK/manifest.json" 2>/dev/null)
+[ -n "${key:-}" ] || fail "ORC manifest: $(cat "$WORK/manifest.json")"
+s3 -o "$WORK/report.orc" "$EP/reports/$key" || fail "GET $key"
+[ "$(md5sum < "$WORK/report.orc" | cut -d' ' -f1)" = "$sum" ] || fail "MD5 of $key"
+"$PYTHON" -I - "$WORK/report.orc" "$WORK/manifest.json" <<'EOF' || fail "the ORC report does not read back"
+import datetime, json, sys
+import pyarrow.orc as orc
+t = orc.read_table(sys.argv[1])
+assert str(t.schema).replace("\n", ",").replace(": ", ":") == "bucket:string,key:string,version_id:string,is_latest:bool,is_delete_marker:bool,size:int64,last_modified_date:timestamp[ns],e_tag:string,encryption_status:string", t.schema
+assert json.load(open(sys.argv[2]))["fileSchema"] == "struct<bucket:string,key:string,version_id:string,is_latest:boolean,is_delete_marker:boolean,size:bigint,last_modified_date:timestamp,e_tag:string,encryption_status:string>"
+rows = t.to_pylist()
+assert sorted(r["key"] for r in rows) == ["a b.jpg", "a b.jpg", "trip/c.jpg", "trip/c.jpg"], rows
+latest = next(r for r in rows if r["key"] == "a b.jpg" and r["is_latest"])
+assert latest["size"] == 4 and latest["encryption_status"] == "NOT-SSE" and latest["bucket"] == "photos", latest
+age = datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - latest["last_modified_date"]
+assert datetime.timedelta(0) < age < datetime.timedelta(minutes=5), latest
+marker = next(r for r in rows if r["is_delete_marker"])
+assert marker["key"] == "trip/c.jpg" and marker["size"] is None and marker["e_tag"] is None and marker["last_modified_date"] is not None, marker
+assert sum(r["size"] or 0 for r in rows) == 4 + 4 + 6, rows
+EOF
+s3 -X DELETE "$EP/photos?inventory&id=orc" > /dev/null || fail "DELETE ORC inventory"
+echo "ok: an ORC report reads back in pyarrow: 4 typed rows with timestamps, keys as written, nulls for the delete marker"
 
 s3 -X PUT "$EP/photos?inventory&id=daily" -d "$(config daily Current Daily)" > /dev/null || fail "PUT daily"
 for _ in $(seq 100); do s3 "$EP/reports?list-type=2&prefix=inv/photos/daily/" | grep -q "manifest.json" && break; sleep 0.1; done

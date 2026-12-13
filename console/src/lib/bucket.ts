@@ -355,7 +355,7 @@ export const EVENT_TYPES = [
   ['s3:ObjectAccessed:Head', 'Metadata read'],
 ] as const
 
-export type InventoryRule = { id: string; enabled: boolean; destination: string; prefix: string; filter: string; allVersions: boolean; fields: string[]; weekly: boolean; parquet: boolean }
+export type InventoryRule = { id: string; enabled: boolean; destination: string; prefix: string; filter: string; allVersions: boolean; fields: string[]; weekly: boolean; format: 'CSV' | 'Parquet' | 'ORC' }
 
 export const INVENTORY_FIELDS = [
   ['Size', 'Size'],
@@ -384,13 +384,13 @@ export function inventories(body: string | null | undefined): InventoryRule[] {
       allVersions: childText(c, 'IncludedObjectVersions') === 'All',
       fields: all(c, 'Field').map((f) => f.textContent ?? ''),
       weekly: childText(child(c, 'Schedule'), 'Frequency') === 'Weekly',
-      parquet: childText(dest, 'Format') === 'Parquet',
+      format: childText(dest, 'Format') as InventoryRule['format'],
     }
   })
 }
 
 export const inventoryXml = (r: InventoryRule) =>
-  `<InventoryConfiguration><Destination><S3BucketDestination><Bucket>arn:aws:s3:::${escapeXml(r.destination)}</Bucket><Format>${r.parquet ? 'Parquet' : 'CSV'}</Format>${r.prefix ? `<Prefix>${escapeXml(r.prefix)}</Prefix>` : ''}</S3BucketDestination></Destination>` +
+  `<InventoryConfiguration><Destination><S3BucketDestination><Bucket>arn:aws:s3:::${escapeXml(r.destination)}</Bucket><Format>${r.format}</Format>${r.prefix ? `<Prefix>${escapeXml(r.prefix)}</Prefix>` : ''}</S3BucketDestination></Destination>` +
   `<IsEnabled>${r.enabled}</IsEnabled>${r.filter ? `<Filter><Prefix>${escapeXml(r.filter)}</Prefix></Filter>` : ''}<Id>${escapeXml(r.id)}</Id>` +
   `<IncludedObjectVersions>${r.allVersions ? 'All' : 'Current'}</IncludedObjectVersions>` +
   (r.fields.length ? `<OptionalFields>${r.fields.map((f) => `<Field>${f}</Field>`).join('')}</OptionalFields>` : '') +

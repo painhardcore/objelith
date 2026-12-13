@@ -1,6 +1,6 @@
 //! Bucket inventory, as S3 delivers it: daily or weekly, a list of a bucket's current objects or
-//! all its versions, written to a destination bucket of the same owner as gzipped CSV or Parquet
-//! files, a `manifest.json` naming them, its `manifest.checksum`, and a Hive `symlink.txt`. The leader
+//! all its versions, written to a destination bucket of the same owner as gzipped CSV, Parquet or
+//! ORC files, a `manifest.json` naming them, its `manifest.checksum`, and a Hive `symlink.txt`. The leader
 //! delivers each report when it falls due; the admin API can also deliver one at once.
 
 use std::io::Write;
@@ -51,6 +51,24 @@ pub struct Config {
     /// Parquet files rather than gzipped CSV.
     #[serde(default)]
     pub parquet: bool,
+    /// ORC files rather than gzipped CSV.
+    #[serde(default)]
+    pub orc: bool,
+}
+
+impl Config {
+    fn format(&self) -> &'static str {
+        match (self.parquet, self.orc) {
+            (true, _) => "Parquet",
+            (_, true) => "ORC",
+            _ => "CSV",
+        }
+    }
+
+    /// Whether reports are typed tables, built in memory, rather than lines of CSV.
+    fn typed(&self) -> bool {
+        self.parquet || self.orc
+    }
 }
 
 fn invalid(m: &str) -> S3Error {
@@ -66,10 +84,11 @@ pub fn parse(xml: &str, id: &str) -> Result<Config, S3Error> {
     let dest = xml_tags(xml, "S3BucketDestination").first().copied().ok_or_else(S3Error::malformed_xml)?;
     let arn = need(dest, "Bucket")?;
     let destination = arn.strip_prefix("arn:aws:s3:::").filter(|b| !b.is_empty() && !b.contains('/')).ok_or_else(|| invalid("The destination bucket must be an ARN: arn:aws:s3:::bucket"))?.to_owned();
-    let parquet = match need(dest, "Format")?.as_str() {
-        "CSV" => false,
-        "Parquet" => true,
-        _ => return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Only the CSV and Parquet formats are supported")),
+    let (parquet, orc) = match need(dest, "Format")?.as_str() {
+        "CSV" => (false, false),
+        "Parquet" => (true, false),
+        "ORC" => (false, true),
+        _ => return Err(invalid("The format must be CSV, ORC or Parquet")),
     };
     if xml_tags(dest, "Encryption").first().is_some_and(|e| !e.trim().is_empty()) {
         return Err(S3Error::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "Encrypting inventory reports is not supported; the destination bucket's default encryption applies"));
@@ -101,7 +120,7 @@ pub fn parse(xml: &str, id: &str) -> Result<Config, S3Error> {
     fields.sort_by_key(|f| FIELDS.iter().position(|k| k == f));
     fields.dedup();
     let filter = xml_tags(xml, "Filter").first().map(|f| one(f, "Prefix")).transpose()?.flatten().unwrap_or_default();
-    Ok(Config { id: id.to_owned(), enabled, destination, account: one(dest, "AccountId")?, prefix: one(dest, "Prefix")?.unwrap_or_default(), filter, all_versions, fields, weekly, last_run: None, parquet })
+    Ok(Config { id: id.to_owned(), enabled, destination, account: one(dest, "AccountId")?, prefix: one(dest, "Prefix")?.unwrap_or_default(), filter, all_versions, fields, weekly, last_run: None, parquet, orc })
 }
 
 fn render_one(c: &Config, x: &mut String) {
@@ -110,7 +129,7 @@ fn render_one(c: &Config, x: &mut String) {
         tag(x, "AccountId", a);
     }
     tag(x, "Bucket", &format!("arn:aws:s3:::{}", c.destination));
-    tag(x, "Format", if c.parquet { "Parquet" } else { "CSV" });
+    tag(x, "Format", c.format());
     if !c.prefix.is_empty() {
         tag(x, "Prefix", &c.prefix);
     }
@@ -212,7 +231,7 @@ fn field(name: &str, meta: &ObjectMeta) -> Value {
 #[allow(clippy::type_complexity)]
 fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<VersionRef>)) -> Result<(Vec<u8>, usize, Option<(String, Option<VersionRef>)>), S3Error> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let limit = if c.parquet { crate::parquet::MAX_ROWS_IN_MEMORY } else { ROWS_PER_FILE };
+    let limit = if c.typed() { crate::parquet::MAX_ROWS_IN_MEMORY } else { ROWS_PER_FILE };
     let (mut key_marker, mut version_marker) = marker;
     let (mut rows, mut line, mut table) = (0, Vec::new(), Vec::new());
     loop {
@@ -222,14 +241,14 @@ fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<Versio
             if !c.all_versions && (!latest || meta.delete_marker) {
                 continue;
             }
-            // CSV reports encode keys as S3's do; Parquet ones keep them as they are.
-            let key = if c.parquet { key.clone() } else { utf8_percent_encode(key, KEY).to_string().replace(' ', "+") };
+            // CSV reports encode keys as S3's do; Parquet and ORC ones keep them as they are.
+            let key = if c.typed() { key.clone() } else { utf8_percent_encode(key, KEY).to_string().replace(' ', "+") };
             let mut values = vec![Value::Text(bucket.to_owned()), Value::Text(key)];
             if c.all_versions {
                 values.extend([Value::Text(meta.version_id()), Value::Bool(*latest), Value::Bool(meta.delete_marker)]);
             }
             values.extend(c.fields.iter().map(|f| if meta.delete_marker && f != "LastModifiedDate" { Value::Null } else { field(f, meta) }));
-            if c.parquet {
+            if c.typed() {
                 table.push(values);
             } else {
                 line.clear();
@@ -245,6 +264,7 @@ fn chunk(store: &Store, bucket: &str, c: &Config, marker: (String, Option<Versio
         match next {
             Some(n) if rows < limit => (key_marker, version_marker) = n,
             next if c.parquet => return Ok((crate::parquet::write(&columns(c), &table), rows, next)),
+            next if c.orc => return Ok((crate::orc::write(&columns(c), &table), rows, next)),
             next => return Ok((gz.finish().map_err(|e| S3Error::internal(e.to_string()))?, rows, next)),
         }
     }
@@ -259,7 +279,7 @@ fn names(c: &Config) -> Vec<&str> {
     cols
 }
 
-/// Parquet's column names, as S3's Parquet reports have them: `LastModifiedDate` is
+/// Column names, as S3's Parquet and ORC reports have them: `LastModifiedDate` is
 /// `last_modified_date`.
 fn columns(c: &Config) -> Vec<(String, Kind)> {
     let snake = |name: &str| name.chars().enumerate().fold(String::new(), |mut s, (i, ch)| {
@@ -273,6 +293,21 @@ fn columns(c: &Config) -> Vec<(String, Kind)> {
 }
 
 fn schema(c: &Config) -> String {
+    if c.orc {
+        let fields: Vec<String> = columns(c)
+            .iter()
+            .map(|(name, kind)| {
+                let t = match kind {
+                    Kind::Text => "string",
+                    Kind::Bool => "boolean",
+                    Kind::Int => "bigint",
+                    Kind::Millis => "timestamp",
+                };
+                format!("{name}:{t}")
+            })
+            .collect();
+        return format!("struct<{}>", fields.join(","));
+    }
     if !c.parquet {
         return names(c).join(", ");
     }
@@ -314,10 +349,15 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
         if rows == 0 && !files.is_empty() {
             break;
         }
-        let key = format!("{base}/data/{}.{}", uuid::Uuid::new_v4(), if c.parquet { "parquet" } else { "csv.gz" });
+        let (extension, content_type) = match c.format() {
+            "Parquet" => ("parquet", "application/vnd.apache.parquet"),
+            "ORC" => ("orc", "application/octet-stream"),
+            _ => ("csv.gz", "application/gzip"),
+        };
+        let key = format!("{base}/data/{}.{extension}", uuid::Uuid::new_v4());
         let md5 = hex::encode(Md5::digest(&gz));
         let size = gz.len();
-        put(st, &c.destination, key.clone(), gz, if c.parquet { "application/vnd.apache.parquet" } else { "application/gzip" }).await?;
+        put(st, &c.destination, key.clone(), gz, content_type).await?;
         files.push(json!({"key": key, "size": size, "MD5checksum": md5}));
     }
     let t = iso8601(now);
@@ -327,7 +367,7 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
         "destinationBucket": format!("arn:aws:s3:::{}", c.destination),
         "version": "2016-11-30",
         "creationTimestamp": now.to_string(),
-        "fileFormat": if c.parquet { "Parquet" } else { "CSV" },
+        "fileFormat": c.format(),
         "fileSchema": schema(c),
         "files": files,
     });
@@ -379,7 +419,10 @@ mod tests {
         assert_eq!(parse(&render(&c), "daily").unwrap(), c);
         assert_eq!(schema(&c), "Bucket, Key, VersionId, IsLatest, IsDeleteMarker, Size, ETag");
         assert_eq!(parse(xml, "other").unwrap_err().code, "InvalidArgument");
-        assert_eq!(parse(&xml.replace("CSV", "ORC"), "daily").unwrap_err().code, "NotImplemented");
+        let orc = parse(&xml.replace("CSV", "ORC"), "daily").unwrap();
+        assert_eq!(parse(&render(&orc), "daily").unwrap(), orc);
+        assert_eq!(schema(&orc), "struct<bucket:string,key:string,version_id:string,is_latest:boolean,is_delete_marker:boolean,size:bigint,e_tag:string>");
+        assert_eq!(parse(&xml.replace("CSV", "JSON"), "daily").unwrap_err().code, "InvalidArgument");
         assert_eq!(parse(&xml.replace("<Field>Size</Field>", "<Field>Colour</Field>"), "daily").unwrap_err().code, "InvalidArgument");
         assert_eq!(parse(&xml.replace("arn:aws:s3:::reports", "reports"), "daily").unwrap_err().code, "InvalidArgument");
     }
