@@ -1226,7 +1226,10 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::PUT if q.has("replication") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
-                st.store.update_bucket(&bucket, BucketChange::Replication(replicate::parse(&body, &st.remotes())?)).await?;
+                let rules = replicate::parse(&body, &st.remotes())?;
+                let old = st.store.bucket(&bucket)?.replication;
+                st.store.update_bucket(&bucket, BucketChange::Replication(rules.clone())).await?;
+                replicate::backfill(st, &bucket, &old, &rules).await?;
                 status(StatusCode::OK)
             }
             Method::DELETE if q.has("replication") => st.store.update_bucket(&bucket, BucketChange::Replication(Vec::new())).await.and_then(|()| status(StatusCode::NO_CONTENT)),

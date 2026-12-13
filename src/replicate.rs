@@ -36,6 +36,10 @@ pub struct Rule {
     pub remote: String,
     pub bucket: String,
     pub delete_markers: bool,
+    /// ExistingObjectReplication: once the rule is added, the latest version of each key it
+    /// covers that was written before it is copied too ([`backfill`]).
+    #[serde(default)]
+    pub existing: bool,
 }
 
 /// Marks the writes replication makes, so that a server replicating back does not send them
@@ -110,14 +114,15 @@ pub fn parse(xml: &str, remotes: &Remotes) -> Result<Vec<Rule>, S3Error> {
             .and_then(|d| d.split_once(':'))
             .filter(|(id, _)| remotes.servers.contains_key(*id))
             .ok_or_else(|| S3Error::invalid_argument(&format!("The destination {dest} is not arn:objelith:s3::<remote>:<bucket> with a configured remote")))?;
-        let delete_markers = xml_tags(r, "DeleteMarkerReplication").first().map(|d| field(d, "Status")).transpose()?.flatten().as_deref() == Some("Enabled");
+        let status = |name| -> Result<bool, S3Error> { Ok(xml_tags(r, name).first().map(|d| field(d, "Status")).transpose()?.flatten().as_deref() == Some("Enabled")) };
+        let (delete_markers, existing) = (status("DeleteMarkerReplication")?, status("ExistingObjectReplication")?);
         // The prefix is in Filter, or, in the older form, in the rule itself.
         let prefix = match xml_tags(r, "Filter").first() {
             Some(f) => field(f, "Prefix")?,
             None => field(r, "Prefix")?,
         };
         let id = field(r, "ID")?.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-        rules.push(Rule { id, enabled, prefix: prefix.unwrap_or_default(), remote: remote.to_owned(), bucket: bucket.to_owned(), delete_markers });
+        rules.push(Rule { id, enabled, prefix: prefix.unwrap_or_default(), remote: remote.to_owned(), bucket: bucket.to_owned(), delete_markers, existing });
     }
     if rules.is_empty() {
         return Err(S3Error::malformed_xml());
@@ -135,7 +140,11 @@ pub fn render(rules: &[Rule]) -> String {
         tag(&mut x, "Prefix", &r.prefix);
         x += "</Filter><DeleteMarkerReplication>";
         tag(&mut x, "Status", if r.delete_markers { "Enabled" } else { "Disabled" });
-        x += "</DeleteMarkerReplication><Destination>";
+        x += "</DeleteMarkerReplication>";
+        if r.existing {
+            x += "<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>";
+        }
+        x += "<Destination>";
         tag(&mut x, "Bucket", &format!("arn:objelith:s3::{}:{}", r.remote, r.bucket));
         x += "</Destination></Rule>";
     }
@@ -153,6 +162,32 @@ pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, V
     };
     let job = Job { bucket: bucket.to_owned(), key: event.key.to_owned(), version, dest: rule.bucket.clone() };
     Some((queue(&rule.remote), crate::codec::encode(&job)))
+}
+
+/// Queues a copy of the latest version of each key in `bucket` written before the rules that
+/// `rules` adds to `old` with ExistingObjectReplication on; a key goes where it would on a new
+/// write: to the first enabled rule its prefix matches. Returns how many it queued.
+pub async fn backfill(st: &State, bucket: &str, old: &[Rule], rules: &[Rule]) -> Result<u64, S3Error> {
+    let added = |r: &Rule| r.enabled && r.existing && !old.contains(r);
+    if !rules.iter().any(added) {
+        return Ok(0);
+    }
+    let (mut queued, mut after) = (0, String::new());
+    loop {
+        let batch = st.store.latest_versions(bucket, &after, 1000)?;
+        let Some((last, _)) = batch.last() else { return Ok(queued) };
+        after = last.clone();
+        let jobs: Vec<_> = batch
+            .into_iter()
+            .filter_map(|(key, version)| {
+                let rule = rules.iter().find(|r| r.enabled && key.starts_with(&r.prefix)).filter(|r| added(r))?;
+                let job = Job { bucket: bucket.to_owned(), key, version: Some(version), dest: rule.bucket.clone() };
+                Some((queue(&rule.remote), crate::codec::encode(&job)))
+            })
+            .collect();
+        queued += jobs.len() as u64;
+        st.store.queue_events(jobs).await?;
+    }
 }
 
 /// A job that copies `version` of `bucket`/`key` to the same bucket on `remote`.
@@ -327,7 +362,10 @@ mod tests {
                    <DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>\
                    <Destination><Bucket>arn:objelith:s3::R1:dst</Bucket></Destination></Rule></ReplicationConfiguration>";
         let rules = parse(xml, &remotes).unwrap();
-        assert_eq!(rules, vec![Rule { id: "r".into(), enabled: true, prefix: "img/".into(), remote: "R1".into(), bucket: "dst".into(), delete_markers: true }]);
+        assert_eq!(rules, vec![Rule { id: "r".into(), enabled: true, prefix: "img/".into(), remote: "R1".into(), bucket: "dst".into(), delete_markers: true, existing: false }]);
+        let with_existing = parse(&xml.replace("</DeleteMarkerReplication>", "</DeleteMarkerReplication><ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"), &remotes).unwrap();
+        assert!(with_existing[0].existing);
+        assert_eq!(parse(&render(&with_existing), &remotes).unwrap(), with_existing);
         assert_eq!(parse(&render(&rules), &remotes).unwrap(), rules);
         assert!(parse(&xml.replace("::R1:", "::R2:"), &remotes).is_err());
 

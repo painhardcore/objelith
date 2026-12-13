@@ -2601,7 +2601,7 @@ fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc, repl
     if replicate {
         records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
         if let Some(site) = tx.open_table(SETTINGS)?.get(SITE)?.map(|v| v.value().to_owned()) {
-            let mirror = [replicate::Rule { id: String::new(), enabled: true, prefix: String::new(), remote: site, bucket: bucket.clone(), delete_markers: true }];
+            let mirror = [replicate::Rule { id: String::new(), enabled: true, prefix: String::new(), remote: site, bucket: bucket.clone(), delete_markers: true, existing: false }];
             records.extend(events.iter().filter_map(|e| replicate::records(&mirror, &bucket, e)));
         }
     }

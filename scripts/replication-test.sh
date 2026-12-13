@@ -91,3 +91,18 @@ sleep 3
 versions() { "$@" | grep -o "<Key>both</Key>" | wc -l; }
 [ "$(versions src "$EP/bkt?versions&prefix=both")" = 1 ] && [ "$(versions dst "$DST/dst?versions&prefix=both")" = 1 ] || fail "replicas went back and forth between the buckets"
 echo "ok: with replication both ways, a replica is not replicated back"
+
+# A rule with ExistingObjectReplication also copies what its bucket held before it.
+src -X PUT "$EP/old" > /dev/null && src -X PUT "$EP/old?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null || fail "create old"
+dst -X PUT "$DST/old" > /dev/null || fail "create the remote old"
+src -T "$WORK/large" "$EP/old/keep/a" > /dev/null && src -T "$WORK/small" "$EP/old/keep/a" > /dev/null && src -T "$WORK/small" "$EP/old/skip" > /dev/null || fail "PUT into old"
+src -T "$WORK/small" "$EP/old/keep/gone" > /dev/null && src -X DELETE "$EP/old/keep/gone" > /dev/null || fail "PUT and delete keep/gone"
+src -X PUT "$EP/old?replication" -d "<ReplicationConfiguration><Role>r</Role><Rule><ID>keep</ID><Status>Enabled</Status><Filter><Prefix>keep/</Prefix></Filter><ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication><Destination><Bucket>arn:objelith:s3::R1:old</Bucket></Destination></Rule></ReplicationConfiguration>" > /dev/null || fail "PUT replication with existing objects"
+src "$EP/old?replication" | grep -q "<ExistingObjectReplication><Status>Enabled</Status>" || fail "GET replication lost ExistingObjectReplication"
+for _ in $(seq 100); do dst -o "$WORK/got" "$DST/old/keep/a" 2>/dev/null && break; sleep 0.1; done
+cmp -s "$WORK/got" "$WORK/small" || fail "the existing keep/a did not arrive as its latest version"
+sleep 1
+[ "$(dst "$DST/old?versions&prefix=keep/a" | grep -o "<Version>" | wc -l)" = 1 ] || fail "keep/a's older version was copied too"
+dst -o /dev/null "$DST/old/skip" 2>/dev/null && fail "skip, outside the rule's prefix, was copied"
+dst -o /dev/null "$DST/old/keep/gone" 2>/dev/null && fail "keep/gone, deleted, was copied"
+echo "ok: ExistingObjectReplication copies the latest version of each key a new rule covers"

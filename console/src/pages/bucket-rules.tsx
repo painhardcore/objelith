@@ -439,7 +439,7 @@ function Replication({ bucket }: { bucket: string }) {
   const cfg = useServerConfig()
   const confirm = useConfirm()
   const remotes = cfg.data?.remotes ?? []
-  const blank = (): ReplicationRule => ({ id: newId(), enabled: true, prefix: '', remote: remotes[0]?.id ?? '', bucket, deleteMarkers: true })
+  const blank = (): ReplicationRule => ({ id: newId(), enabled: true, prefix: '', remote: remotes[0]?.id ?? '', bucket, deleteMarkers: true, existing: true })
   const [edit, setEdit] = useState<{ rule: ReplicationRule; was?: string } | null>(null)
   const r = edit?.rule
   const there = useRemoteBuckets(r?.remote ?? '')
@@ -449,7 +449,7 @@ function Replication({ bucket }: { bucket: string }) {
   return (
     <Section
       title="Replication"
-      description="Copies each new version, and optionally deletes, to a bucket on another S3 server. Copies wait in a queue that survives restarts and outages."
+      description="Copies each new version, and optionally deletes and the objects already here, to a bucket on another S3 server. Copies wait in a queue that survives restarts and outages."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'rule') : 'Off'}</Status>}
       actions={
         <>
@@ -543,6 +543,12 @@ function Replication({ bucket }: { bucket: string }) {
               <Checkbox id="rp-del" checked={r.deleteMarkers} onCheckedChange={(on) => set({ deleteMarkers: !!on })} />
               <FieldLabel htmlFor="rp-del" className="font-normal">
                 Copy deletes too
+              </FieldLabel>
+            </Field>
+            <Field orientation="horizontal">
+              <Checkbox id="rp-existing" checked={r.existing} onCheckedChange={(on) => set({ existing: !!on })} />
+              <FieldLabel htmlFor="rp-existing" className="font-normal">
+                Copy objects already in the bucket
               </FieldLabel>
             </Field>
             <Field orientation="horizontal">

@@ -236,7 +236,7 @@ export function eventsXml(rules: EventRule[]) {
   return `<NotificationConfiguration>${rules.map(q).join('')}</NotificationConfiguration>`
 }
 
-export type ReplicationRule = { id: string; enabled: boolean; prefix: string; remote: string; bucket: string; deleteMarkers: boolean }
+export type ReplicationRule = { id: string; enabled: boolean; prefix: string; remote: string; bucket: string; deleteMarkers: boolean; existing: boolean }
 
 export function replication(body: string | null | undefined): ReplicationRule[] {
   const d = doc(body)
@@ -252,6 +252,7 @@ export function replication(body: string | null | undefined): ReplicationRule[] 
       remote: dest.slice(0, cut),
       bucket: dest.slice(cut + 1),
       deleteMarkers: childText(child(r, 'DeleteMarkerReplication'), 'Status') === 'Enabled',
+      existing: childText(child(r, 'ExistingObjectReplication'), 'Status') === 'Enabled',
     }
   })
 }
@@ -262,7 +263,9 @@ export const replicationXml = (rules: ReplicationRule[]) =>
       (r) =>
         `<Rule><ID>${escapeXml(r.id)}</ID><Status>${r.enabled ? 'Enabled' : 'Disabled'}</Status><Filter><Prefix>${escapeXml(r.prefix)}</Prefix></Filter><DeleteMarkerReplication><Status>${
           r.deleteMarkers ? 'Enabled' : 'Disabled'
-        }</Status></DeleteMarkerReplication><Destination><Bucket>arn:objelith:s3::${escapeXml(r.remote)}:${escapeXml(r.bucket)}</Bucket></Destination></Rule>`,
+        }</Status></DeleteMarkerReplication>${
+          r.existing ? '<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>' : ''
+        }<Destination><Bucket>arn:objelith:s3::${escapeXml(r.remote)}:${escapeXml(r.bucket)}</Bucket></Destination></Rule>`,
     )
     .join('')}</ReplicationConfiguration>`
 
