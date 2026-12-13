@@ -1,11 +1,14 @@
-//! S3 Select: SelectObjectContent runs a SQL query over a CSV or JSON object and streams the
-//! results back in the AWS event stream format, as the object is read.
+//! S3 Select: SelectObjectContent runs a SQL query over a CSV or JSON object, plain or gzip, and
+//! streams the results back in the AWS event stream format, as the object is read.
 //!
 //! The SQL is the common subset: `SELECT` of `*`, expressions or aggregates (COUNT, SUM, AVG,
 //! MIN, MAX), `FROM S3Object [AS] alias`, `WHERE` with comparisons, AND/OR/NOT, LIKE, IN,
 //! BETWEEN, IS [NOT] NULL, arithmetic, `||`, CAST and a few string functions, and `LIMIT`.
 
-use std::{cmp::Ordering, io};
+use std::{
+    cmp::Ordering,
+    io::{self, Write},
+};
 
 use bytes::Bytes;
 use crc_fast::CrcAlgorithm;
@@ -19,6 +22,8 @@ use crate::s3::{Body, S3Error, xml_tags, xml_unescape};
 pub struct Request {
     query: Query,
     input: Input,
+    /// The object is gzip-compressed.
+    gzip: bool,
     output: Output,
 }
 
@@ -67,10 +72,11 @@ pub fn parse_request(xml: &str) -> Result<Request, S3Error> {
     }
     let query = parse_sql(&field(xml, "Expression")?.ok_or_else(S3Error::malformed_xml)?)?;
     let input_xml = element(xml, "InputSerialization").ok_or_else(S3Error::malformed_xml)?;
-    // GZIP and BZIP2 input need a decompression crate; NotImplemented until one is approved.
-    if field(input_xml, "CompressionType")?.is_some_and(|c| c.trim() != "NONE") {
-        return Err(S3Error::not_implemented());
-    }
+    let gzip = match field(input_xml, "CompressionType")?.as_deref().map(str::trim) {
+        None | Some("NONE") => false,
+        Some("GZIP") => true,
+        _ => return Err(S3Error::not_implemented()),
+    };
     let input = if let Some(c) = element(input_xml, "CSV") {
         if !matches!(field(c, "RecordDelimiter")?.as_deref(), None | Some("\n" | "\r\n")) {
             return Err(S3Error::not_implemented());
@@ -101,7 +107,7 @@ pub fn parse_request(xml: &str) -> Result<Request, S3Error> {
     } else {
         return Err(S3Error::malformed_xml());
     };
-    Ok(Request { query, input, output })
+    Ok(Request { query, input, gzip, output })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1139,6 +1145,10 @@ fn records_event(payload: &[u8]) -> Bytes {
     message(&[(":event-type", "Records"), (":content-type", "application/octet-stream"), (":message-type", "event")], payload)
 }
 
+fn gzip_error(e: io::Error) -> S3Error {
+    bad("InvalidCompressionFormat", format!("The object is not valid gzip: {e}"))
+}
+
 /// The longest input record, as on S3.
 const MAX_RECORD: usize = 1 << 20;
 
@@ -1147,8 +1157,9 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
     tokio::spawn(async move {
         let accs = req.query.aggs.iter().map(|_| Acc::default()).collect();
         let mut run = Run { req, names: Vec::new(), first: true, accs, emitted: 0, out: Vec::new(), returned: 0 };
+        let mut gunzip = run.req.gzip.then(|| flate2::write::MultiGzDecoder::new(Vec::new()));
         let mut buf = Vec::new();
-        let mut scanned = 0u64;
+        let (mut scanned, mut processed) = (0u64, 0u64);
         let result: Result<(), S3Error> = async {
             loop {
                 let chunk = match body.frame().await {
@@ -1156,13 +1167,26 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
                     None => break,
                 };
                 scanned += chunk.len() as u64;
-                buf.extend_from_slice(&chunk);
-                let used = run.feed(&buf, false)?;
-                buf.drain(..used);
-                // What stays is one unfinished record: bounded as on S3, so that a record without
-                // an end neither fills memory nor is parsed again for every chunk.
-                if buf.len() > MAX_RECORD {
-                    return Err(bad("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB."));
+                // Gzip input is inflated a slice at a time, so that a small, very compressible
+                // chunk cannot fill memory: a slice of 8 KiB inflates to at most about 8 MiB.
+                let pieces: Vec<&[u8]> = if gunzip.is_some() { chunk.chunks(8 << 10).collect() } else { vec![&chunk] };
+                for piece in pieces {
+                    let plain = match &mut gunzip {
+                        Some(g) => {
+                            g.write_all(piece).and_then(|()| g.flush()).map_err(gzip_error)?;
+                            std::mem::take(g.get_mut())
+                        }
+                        None => piece.to_vec(),
+                    };
+                    processed += plain.len() as u64;
+                    buf.extend_from_slice(&plain);
+                    let used = run.feed(&buf, false)?;
+                    buf.drain(..used);
+                    // What stays is one unfinished record: bounded as on S3, so that a record
+                    // without an end neither fills memory nor is parsed again for every chunk.
+                    if buf.len() > MAX_RECORD {
+                        return Err(bad("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB."));
+                    }
                 }
                 if run.out.len() >= 64 << 10 && tx.send(Ok(records_event(&std::mem::take(&mut run.out)))).await.is_err() {
                     return Ok(()); // the client left
@@ -1170,6 +1194,11 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
                 if run.done() {
                     return Ok(());
                 }
+            }
+            if let Some(g) = &mut gunzip {
+                g.try_finish().map_err(gzip_error)?;
+                processed += g.get_ref().len() as u64;
+                buf.extend_from_slice(g.get_ref());
             }
             run.feed(&buf, true)?;
             run.finish()
@@ -1181,7 +1210,7 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
         }
         match result {
             Ok(()) => {
-                let stats = format!("<Stats><BytesScanned>{scanned}</BytesScanned><BytesProcessed>{scanned}</BytesProcessed><BytesReturned>{}</BytesReturned></Stats>", run.returned);
+                let stats = format!("<Stats><BytesScanned>{scanned}</BytesScanned><BytesProcessed>{processed}</BytesProcessed><BytesReturned>{}</BytesReturned></Stats>", run.returned);
                 events.push(message(&[(":event-type", "Stats"), (":content-type", "text/xml"), (":message-type", "event")], stats.as_bytes()));
                 events.push(message(&[(":event-type", "End"), (":message-type", "event")], b""));
             }
@@ -1208,7 +1237,7 @@ mod tests {
         let output = if json_out { Output::Json { record: "\n".into() } } else { Output::Csv { delim: ",".into(), record: "\n".into(), quote: '"', always: false } };
         let query = parse_sql(sql)?;
         let accs = query.aggs.iter().map(|_| Acc::default()).collect();
-        let mut run = Run { req: Request { query, input: input_kind, output }, names: Vec::new(), first: true, accs, emitted: 0, out: Vec::new(), returned: 0 };
+        let mut run = Run { req: Request { query, input: input_kind, gzip: false, output }, names: Vec::new(), first: true, accs, emitted: 0, out: Vec::new(), returned: 0 };
         // Feed byte by byte, so every record is split across chunks.
         let mut buf = Vec::new();
         for b in input {
@@ -1271,6 +1300,38 @@ mod tests {
         assert_eq!(code("SELECT nope(a) FROM S3Object"), "UnsupportedFunction");
         assert_eq!(select("SELECT CAST(name AS INT) FROM S3Object", CSV, Some(Header::Use), false).unwrap_err().code, "CastFailed");
         assert!(like("abc", "a%c", None) && like("a%c", "a!%c", Some('!')) && !like("abc", "a_", None) && like("", "%", None));
+    }
+
+    #[tokio::test]
+    async fn gzip_input() {
+        let request = |compression| {
+            parse_request(&format!("<SelectObjectContentRequest><Expression>SELECT s.name FROM S3Object s WHERE CAST(s.age AS INT) &gt; 30</Expression><ExpressionType>SQL</ExpressionType><InputSerialization><CompressionType>{compression}</CompressionType><CSV><FileHeaderInfo>USE</FileHeaderInfo></CSV></InputSerialization><OutputSerialization><CSV/></OutputSerialization></SelectObjectContentRequest>"))
+        };
+        let gzip = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        let events = |object: Vec<u8>| async move {
+            let mut rx = run(request("GZIP").unwrap(), crate::s3::full(object));
+            let mut out = Vec::new();
+            while let Some(e) = rx.recv().await {
+                out.extend_from_slice(&e.unwrap());
+            }
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        // Two members, as when gzip files are concatenated.
+        let rows: String = (0..20_000).map(|i| format!("p{i},{}\n", i % 40)).collect();
+        let mut object = gzip(format!("name,age\nann,31\n{rows}").as_bytes());
+        object.extend(gzip(b"bob,25\ncy,40\n"));
+        let out = events(object.clone()).await;
+        assert!(out.contains("ann\n") && out.contains("p39\n") && out.contains("cy\n") && !out.contains("bob") && out.contains("End"), "{out}");
+        assert!(out.contains(&format!("<BytesScanned>{}</BytesScanned>", object.len())));
+        assert!(out.contains(&format!("<BytesProcessed>{}</BytesProcessed>", 16 + rows.len() + 13)));
+        assert!(events(object[..object.len() - 3].to_vec()).await.contains("InvalidCompressionFormat"));
+        assert!(events(b"name,age\nann,31\n".to_vec()).await.contains("InvalidCompressionFormat"));
+        assert_eq!(request("BZIP2").err().unwrap().code, "NotImplemented");
+        assert!(request("NONE").is_ok());
     }
 
     #[test]

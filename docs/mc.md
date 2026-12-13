@@ -20,7 +20,7 @@ mc alias set objelith http://127.0.0.1:9000 "$OBJELITH_ACCESS_KEY" "$OBJELITH_SE
 | Lifecycle | `ilm rule add`, `ilm rule ls`, `ilm rule rm` |
 | Access | `anonymous set` / `get` / `set-json` / `get-json`, `share download` (presigned URLs) |
 | Encryption | `encrypt set sse-s3`, `encrypt info`, `encrypt clear`, `cp --enc-c` (SSE-C) |
-| Queries | `sql` (S3 Select over CSV and JSON) |
+| Queries | `sql` (S3 Select over CSV and JSON, plain or gzip) |
 | Notifications | `event add`, `event ls`, `event rm`, with a target configured on the server, such as `arn:objelith:sqs::<ID>:webhook` |
 | CORS | `cors set`, `cors get` |
 
