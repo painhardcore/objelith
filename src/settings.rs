@@ -42,6 +42,7 @@ const KINDS: &[(&str, &[(&str, &str)])] = &[
             ("token", "NOTIFY_NATS_TOKEN"),
             ("username", "NOTIFY_NATS_USERNAME"),
             ("password", "NOTIFY_NATS_PASSWORD"),
+            ("jetstream", "NOTIFY_NATS_JETSTREAM"),
         ],
     ),
     (

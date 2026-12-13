@@ -66,6 +66,7 @@ const KINDS: Record<Kind, { label: string; noun?: string; id: string; fields: Sp
       { key: 'token', label: 'Token', secret: true, optional: true },
       { key: 'username', label: 'User', optional: true },
       { key: 'password', label: 'Password', secret: true, optional: true },
+      { key: 'jetstream', label: 'JetStream', options: ['off', 'on'], hint: 'Wait until a stream has stored each record.' },
     ],
   },
   mqtt: {

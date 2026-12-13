@@ -2,7 +2,8 @@
 # Kafka and NATS notification targets and the audit log, end to end, against real brokers in
 # Docker (images nats:2-alpine and apache/kafka, on the host network). A bucket sends its records to a Kafka topic
 # and a NATS subject: both must get every record in order, NATS also across an outage of its
-# server. An audit webhook must get a record for each request.
+# server. A JetStream target holds records until a stream stores them. An audit webhook must get
+# a record for each request.
 #   scripts/targets-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -14,11 +15,12 @@ trap 'kill -9 $SERVER $SUB $AUDIT 2>/dev/null; docker rm -f $NATS $KAFKA > /dev/
 export OBJELITH_ACCESS_KEY=targetskey OBJELITH_SECRET_KEY=targetssecret OBJELITH_LISTEN=127.0.0.1:$PORT
 export OBJELITH_NOTIFY_KAFKA_BROKERS_K1=127.0.0.1:$KAFKA_PORT OBJELITH_NOTIFY_KAFKA_TOPIC_K1=objects
 export OBJELITH_NOTIFY_NATS_ADDRESS_N1=127.0.0.1:$NATS_PORT OBJELITH_NOTIFY_NATS_SUBJECT_N1=objects.events OBJELITH_NOTIFY_NATS_TOKEN_N1=natstoken
+export OBJELITH_NOTIFY_NATS_ADDRESS_J1=127.0.0.1:$NATS_PORT OBJELITH_NOTIFY_NATS_SUBJECT_J1=js.events OBJELITH_NOTIFY_NATS_TOKEN_J1=natstoken OBJELITH_NOTIFY_NATS_JETSTREAM_J1=on
 export OBJELITH_AUDIT_WEBHOOK_ENDPOINT=http://127.0.0.1:$AUDIT_PORT/audit
 s3() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
 fail() { echo "FAIL: $*"; tail -5 "$WORK/server.log"; exit 1; }
 
-docker run -d --name $NATS --network host nats:2-alpine -a 127.0.0.1 -p $NATS_PORT --auth natstoken > /dev/null || fail "cannot start NATS"
+docker run -d --name $NATS --network host nats:2-alpine -js -a 127.0.0.1 -p $NATS_PORT --auth natstoken > /dev/null || fail "cannot start NATS"
 docker run -d --name $KAFKA --network host \
   -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
   -e KAFKA_LISTENERS=PLAINTEXT://127.0.0.1:$KAFKA_PORT,CONTROLLER://127.0.0.1:$((KAFKA_PORT + 1)) -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:$KAFKA_PORT \
@@ -123,3 +125,28 @@ assert any(r["api"] == "DeleteObject" and r["status"] == 204 for r in rs)
 EOF
 curl -s "$EP/_metrics" | grep -q "^objelith_audit_dropped_total 0$" || fail "audit records dropped"
 echo "ok: an audit record per request, with API, bucket, key, status, access key, client and sizes"
+
+# JetStream: a request to the JetStream API, printing the answer.
+cat > "$WORK/js.py" <<'EOF'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1]))); f = s.makefile("rb"); f.readline()
+body = sys.argv[3].encode()
+s.sendall(b'CONNECT {"verbose":false,"auth_token":"natstoken"}\r\nSUB _INBOX.t 1\r\nPUB %s _INBOX.t %d\r\n%s\r\n' % (sys.argv[2].encode(), len(body), body))
+while True:
+    line = f.readline()
+    if line.startswith(b"MSG"):
+        print(f.read(int(line.split()[-1])).decode()); break
+EOF
+js() { python3 -I "$WORK/js.py" $NATS_PORT "$@"; }
+s3 -X PUT "$EP/jsb" > /dev/null && s3 -X PUT "$EP/jsb?notification" -d "<NotificationConfiguration><QueueConfiguration><Id>j</Id><Queue>arn:objelith:sqs::J1:nats</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration></NotificationConfiguration>" > /dev/null || fail "JetStream bucket"
+echo x | s3 -T - "$EP/jsb/early" > /dev/null || fail "PUT early"
+for _ in $(seq 50); do grep -q "J1:nats: no JetStream stream takes subject js.events" "$WORK/server.log" && break; sleep 0.1; done
+grep -q "J1:nats: no JetStream stream takes subject js.events" "$WORK/server.log" || fail "a record without a stream was not held back"
+js '$JS.API.STREAM.CREATE.EVENTS' '{"name":"EVENTS","subjects":["js.events"]}' | grep -q '"type":"io.nats.jetstream.api.v1.stream_create_response"' || fail "create the stream"
+echo y | s3 -T - "$EP/jsb/late" > /dev/null || fail "PUT late"
+for _ in $(seq 100); do js '$JS.API.STREAM.INFO.EVENTS' '' | grep -q '"messages":2,' && break; sleep 0.2; done
+js '$JS.API.STREAM.INFO.EVENTS' '' | grep -q '"messages":2,' || fail "the stream holds $(js '$JS.API.STREAM.INFO.EVENTS' '' | grep -o '"messages":[0-9]*')"
+key() { js '$JS.API.STREAM.MSG.GET.EVENTS' "{\"seq\":$1}" | python3 -Ic 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["message"]["data"]))["Records"][0]["s3"]["object"]["key"])'; }
+[ "$(key 1) $(key 2)" = "early late" ] || fail "the stream holds $(key 1) $(key 2)"
+js '$JS.API.STREAM.MSG.GET.EVENTS' '{"seq":1}' | python3 -Ic 'import base64,json,sys; sys.exit(b"Nats-Msg-Id: " not in base64.b64decode(json.load(sys.stdin)["message"]["hdrs"]))' || fail "no Nats-Msg-Id for duplicate detection"
+echo "ok: JetStream: a record waits for a stream, then the stream stores each record once, in order"

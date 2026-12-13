@@ -1089,7 +1089,7 @@ const USAGE: &str = "usage: objelith admin <command>
                                               [auth_token=]; kafka brokers= topic= [tls=on
                                               sasl_username= sasl_password= sasl_mechanism=];
                                               nats address= subject= [tls=on token= username=
-                                              password=]
+                                              password= jetstream=on]
   connection-rm <kind> <id>                   remove one added with connection-add
 The server is OBJELITH_ENDPOINT (default 127.0.0.1 at the port of OBJELITH_LISTEN, 9000 without
 it, over https with OBJELITH_TLS_CERT set, or the first of OBJELITH_TLS_ACME_DOMAINS over https);

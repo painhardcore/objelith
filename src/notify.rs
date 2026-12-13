@@ -18,7 +18,8 @@
 //! - `OBJELITH_NOTIFY_NATS_ADDRESS_<ID>=host:port` and `OBJELITH_NOTIFY_NATS_SUBJECT_<ID>`, with
 //!   an optional `OBJELITH_NOTIFY_NATS_TOKEN_<ID>`, or `..._USERNAME_<ID>` and `..._PASSWORD_<ID>`;
 //!   ARN `arn:objelith:sqs::<ID>:nats`. TLS is used when the server requires it, or
-//!   `..._TLS_<ID>=on`.
+//!   `..._TLS_<ID>=on`. `..._JETSTREAM_<ID>=on` publishes to JetStream: a record counts as sent
+//!   once a stream has stored it, and a record sent twice is stored once.
 //! - MQTT topics, Redis keys, PostgreSQL tables and AMQP exchanges: see [`crate::targets`].
 //!
 //! TLS trusts the system's CA certificates plus `OBJELITH_TLS_CA`.
@@ -36,7 +37,7 @@ use rskafka::{
     record::Record,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 
@@ -369,7 +370,7 @@ pub enum Target {
     Webhook(Webhook),
     Kafka { brokers: Vec<String>, topic: String, tls: bool, sasl: Option<SaslConfig> },
     /// `connect` is the CONNECT message's JSON, credentials included.
-    Nats { address: String, subject: String, connect: String, tls: bool },
+    Nats { address: String, subject: String, connect: String, tls: bool, jetstream: bool },
     Broker(crate::targets::Broker),
 }
 
@@ -432,7 +433,14 @@ impl Targets {
                     return Err(format!("{name}: expected host:port"));
                 }
                 let tls = on(format!("OBJELITH_NOTIFY_NATS_TLS_{id}"))?;
-                out.insert(format!("arn:objelith:sqs::{id}:nats"), Target::Nats { address: value, subject, connect: connect.to_string(), tls });
+                let jetstream = on(format!("OBJELITH_NOTIFY_NATS_JETSTREAM_{id}"))?;
+                if jetstream {
+                    // JetStream's answers come on our inbox; with no stream for the subject the
+                    // server answers 503 at once, in a message with headers, rather than never.
+                    connect["headers"] = true.into();
+                    connect["no_responders"] = true.into();
+                }
+                out.insert(format!("arn:objelith:sqs::{id}:nats"), Target::Nats { address: value, subject, connect: connect.to_string(), tls, jetstream });
             }
         }
         Ok(Targets(Arc::new(out)))
@@ -447,7 +455,10 @@ pub fn spawn(store: Store, targets: &Targets) -> Vec<tokio::task::JoinHandle<()>
         workers.push(match target.clone() {
             Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
             Target::Kafka { brokers, topic, tls, sasl } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, tls, sasl, client: None })),
-            Target::Nats { address, subject, connect, tls } => tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, conn: None })),
+            Target::Nats { address, subject, connect, tls, jetstream } => {
+                let inbox = jetstream.then(|| format!("_INBOX.objelith.{}", uuid::Uuid::new_v4().simple()));
+                tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, inbox, conn: None }))
+            }
             Target::Broker(b) => tokio::spawn(deliver(store, arn, b.sink())),
         });
     }
@@ -581,12 +592,15 @@ impl Sink for Kafka {
 }
 
 /// A NATS subject, through the core protocol: a record counts as sent once the server answers the
-/// PING after it, as it handles a connection's messages in order.
+/// PING after it, as it handles a connection's messages in order. With JetStream, once the stream
+/// answers on `inbox` that it stored the record; the record's hash is its `Nats-Msg-Id`, so a
+/// stream drops a record sent again within its duplicate window.
 struct Nats {
     address: String,
     subject: String,
     connect: String,
     tls: bool,
+    inbox: Option<String>,
     /// Reads are buffered; writes pass straight through.
     conn: Option<BufReader<Box<dyn tls::Io>>>,
 }
@@ -612,18 +626,50 @@ impl Sink for Nats {
                 };
                 let mut conn = BufReader::new(io);
                 conn.write_all(format!("CONNECT {}\r\n", self.connect).as_bytes()).await.map_err(|e| e.to_string())?;
+                if let Some(inbox) = &self.inbox {
+                    conn.write_all(format!("SUB {inbox} 1\r\n").as_bytes()).await.map_err(|e| e.to_string())?;
+                }
                 self.conn = Some(conn);
             }
             let c = self.conn.as_mut().expect("connected above");
-            let mut msg = format!("PUB {} {}\r\n", self.subject, record.len()).into_bytes();
+            let mut msg = match &self.inbox {
+                None => format!("PUB {} {}\r\n", self.subject, record.len()).into_bytes(),
+                Some(inbox) => {
+                    let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&record)[..16]);
+                    let headers = format!("NATS/1.0\r\nNats-Msg-Id: {id}\r\n\r\n");
+                    format!("HPUB {} {inbox} {} {}\r\n{headers}", self.subject, headers.len(), headers.len() + record.len()).into_bytes()
+                }
+            };
             msg.extend_from_slice(&record);
-            msg.extend_from_slice(b"\r\nPING\r\n");
+            msg.extend_from_slice(if self.inbox.is_some() { b"\r\n" } else { b"\r\nPING\r\n" });
             c.write_all(&msg).await.map_err(|e| e.to_string())?;
             c.flush().await.map_err(|e| e.to_string())?;
             loop {
                 line.clear();
                 if c.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
                     return Err("the server closed the connection".to_owned());
+                }
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words[..] {
+                    // JetStream's answer: {"stream", "seq"} or {"error"}. A timeout drops the
+                    // connection (below), so none of this can answer an earlier record.
+                    ["MSG", _, _, len] | ["HMSG", _, _, _, len] => {
+                        let mut body = vec![0; len.parse::<usize>().map_err(|_| format!("bad message size: {}", line.trim_end()))? + 2];
+                        c.read_exact(&mut body).await.map_err(|e| e.to_string())?;
+                        let body = String::from_utf8_lossy(&body[..body.len() - 2]);
+                        if words[0] == "HMSG" {
+                            return Err(match body.lines().next() {
+                                Some(status) if status.starts_with("NATS/1.0 503") => format!("no JetStream stream takes subject {}", self.subject),
+                                status => format!("JetStream answered {}", status.unwrap_or_default()),
+                            });
+                        }
+                        let ack: serde_json::Value = serde_json::from_str(&body).map_err(|_| format!("JetStream answered {body}"))?;
+                        return match ack.get("error") {
+                            Some(e) => Err(format!("JetStream: {}", e["description"].as_str().unwrap_or(&e.to_string()))),
+                            None => Ok(()),
+                        };
+                    }
+                    _ => {}
                 }
                 match line.trim_end() {
                     "PONG" => return Ok(()),
