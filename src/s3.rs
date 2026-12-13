@@ -32,7 +32,7 @@ use crate::{
     erasure::{self, ShardReader, ShardWriter},
     metrics,
     notify::{self, Origin},
-    replicate, select, tier,
+    parquet, replicate, select, tier,
     access::{self, Perm},
     admin,
     policy::{self, Effect, Policy},
@@ -3026,8 +3026,73 @@ async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, m
     let sse_req = sse::supplied(h)?;
     let (meta, small, _) = db(st, move |s| s.get(&bucket, &key, None, true)).await?;
     let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
+    if req.parquet() {
+        let small = small.map(|data| unseal(data_key.as_ref(), data).map(Bytes::from)).transpose()?;
+        let object = Object { store: st.store.clone(), remotes: st.remotes(), meta, small, key: data_key };
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            if let Err(e) = parquet_groups(&object, &tx).await {
+                let _ = tx.send(Err(e)).await; // a client that left gets nothing
+            }
+        });
+        return Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run_rows(req, rx))))?);
+    }
     let body = object_body(st, &meta, small, 0, meta.size, data_key).await?;
     Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run(req, body))))?)
+}
+
+/// What reading ranges of a version takes, owned, so that a task can go on reading after the
+/// request handler returns. `small` is the plaintext of a version stored inline.
+struct Object {
+    store: Store,
+    remotes: replicate::Remotes,
+    meta: ObjectMeta,
+    small: Option<Bytes>,
+    key: Option<DataKey>,
+}
+
+impl Object {
+    async fn bytes(&self, start: u64, end: u64) -> Result<Bytes, S3Error> {
+        let body = match (&self.small, &self.meta.data) {
+            (Some(b), _) => return Ok(b.slice(start as usize..end as usize)),
+            (None, store::Data::Remote(t)) => tier::read(&self.remotes, t, start, end).await?,
+            (None, _) => stream_blobs(self.store.clone(), self.meta.blobs().to_vec(), start, end, self.key.clone()),
+        };
+        Ok(body.collect().await.map_err(|e| S3Error::internal(format!("reading the object: {e}")))?.to_bytes())
+    }
+}
+
+/// Reads a Parquet object's footer, then sends each row group's rows on `tx`.
+async fn parquet_groups(object: &Object, tx: &mpsc::Sender<Result<select::Rows, S3Error>>) -> Result<(), S3Error> {
+    let bad = |e: parquet::Error| match e {
+        parquet::Error::Invalid(m) => S3Error::new(StatusCode::BAD_REQUEST, "ParquetParsingError", format!("The object is not valid Parquet: {m}")),
+        parquet::Error::Unsupported(m) => S3Error::new(StatusCode::BAD_REQUEST, "UnsupportedParquetType", format!("S3 Select does not read {m}")),
+    };
+    let size = object.meta.size;
+    if size < 12 {
+        return Err(bad(parquet::Error::Invalid("too short".into())));
+    }
+    let len = parquet::footer_len(&object.bytes(size - 8, size).await?).map_err(bad)?;
+    if len > size - 12 || len > 64 << 20 {
+        return Err(bad(parquet::Error::Invalid("a footer longer than the file".into())));
+    }
+    let file = Arc::new(parquet::footer(&object.bytes(size - 8 - len, size - 8).await?, size).map_err(bad)?);
+    let names: Vec<String> = file.columns.iter().map(|c| c.name.clone()).collect();
+    let mut scanned = len + 8;
+    for g in 0..file.groups() {
+        let (start, end) = file.group_range(g);
+        if end - start > 1 << 30 {
+            return Err(bad(parquet::Error::Unsupported("row groups over 1 GiB".into())));
+        }
+        let bytes = object.bytes(start, end).await?;
+        let f = file.clone();
+        let rows = tokio::task::spawn_blocking(move || f.rows(g, &bytes, start)).await.map_err(|e| S3Error::internal(e.to_string()))?.map_err(bad)?;
+        scanned += end - start;
+        if tx.send(Ok(select::Rows { names: names.clone(), rows, bytes: std::mem::take(&mut scanned) })).await.is_err() {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// Bytes `start..end` of a version's body; `small` is its body if it is stored inline.
@@ -3035,7 +3100,7 @@ pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Vec
     Ok(match (small, &meta.data) {
         _ if start == end => empty(),
         (Some(data), _) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
-        (None, store::Data::Remote(t)) => tier::read(st, t, start, end).await?,
+        (None, store::Data::Remote(t)) => tier::read(&st.remotes(), t, start, end).await?,
         (None, _) => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end, data_key),
     })
 }

@@ -148,6 +148,21 @@ pub fn records(data: &[u8]) -> bool {
     .contains(&true)
 }
 
+/// A Parquet file, read as S3 Select reads one.
+pub fn parquet(data: &[u8]) -> bool {
+    let read = || -> Result<(), crate::parquet::Error> {
+        let size = data.len() as u64;
+        let len = crate::parquet::footer_len(data.get(data.len().saturating_sub(8)..).unwrap_or_default())?;
+        let start = usize::try_from(size.checked_sub(8 + len).ok_or(crate::parquet::Error::Invalid("short".into()))?).expect("within data");
+        let file = crate::parquet::footer(&data[start..data.len() - 8], size)?;
+        for g in 0..file.groups() {
+            file.rows(g, data, 0)?;
+        }
+        Ok(())
+    };
+    read().is_ok()
+}
+
 struct InMemory(VecDeque<Bytes>);
 
 impl hyper::body::Body for InMemory {
@@ -166,7 +181,7 @@ mod tests {
     use super::*;
 
     type Target = fn(&[u8]) -> bool;
-    const TARGETS: [(&str, Target); 8] = [
+    const TARGETS: [(&str, Target); 9] = [
         ("xml", |d| xml(d, None)),
         ("policy", policy),
         ("range", range),
@@ -175,6 +190,7 @@ mod tests {
         ("query", query),
         ("chunked", chunked),
         ("frames", frames),
+        ("parquet", parquet),
     ];
 
     /// fuzz/seeds/<target>/*: (file stem, bytes).

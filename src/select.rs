@@ -1,5 +1,6 @@
-//! S3 Select: SelectObjectContent runs a SQL query over a CSV or JSON object, plain or gzip, and
-//! streams the results back in the AWS event stream format, as the object is read.
+//! S3 Select: SelectObjectContent runs a SQL query over a CSV or JSON object, plain or gzip, or a
+//! Parquet object, and streams the results back in the AWS event stream format, as the object is
+//! read.
 //!
 //! The SQL is the common subset: `SELECT` of `*`, expressions or aggregates (COUNT, SUM, AVG,
 //! MIN, MAX), `FROM S3Object [AS] alias`, `WHERE` with comparisons, AND/OR/NOT, LIKE, IN,
@@ -31,6 +32,8 @@ enum Input {
     Csv { header: Header, delim: u8, quote: u8, comment: Option<u8> },
     /// DOCUMENT or LINES: both are read as a sequence of JSON values.
     Json,
+    /// Rows come decoded, from [`run_rows`].
+    Parquet,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +94,11 @@ pub fn parse_request(xml: &str) -> Result<Request, S3Error> {
         Input::Csv { header, delim: single(field(c, "FieldDelimiter")?, b',')?, quote: single(field(c, "QuoteCharacter")?, b'"')?, comment }
     } else if element(input_xml, "JSON").is_some() {
         Input::Json
+    } else if element(input_xml, "Parquet").is_some() {
+        if gzip {
+            return Err(bad("InvalidCompressionFormat", "Parquet objects are compressed by column, not as a whole"));
+        }
+        Input::Parquet
     } else {
         return Err(S3Error::not_implemented());
     };
@@ -108,6 +116,13 @@ pub fn parse_request(xml: &str) -> Result<Request, S3Error> {
         return Err(S3Error::malformed_xml());
     };
     Ok(Request { query, input, gzip, output })
+}
+
+impl Request {
+    /// Whether the object is Parquet: its rows go to [`run_rows`], not [`run`].
+    pub fn parquet(&self) -> bool {
+        matches!(self.input, Input::Parquet)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -624,6 +639,8 @@ pub(crate) fn parse_sql(sql: &str) -> Result<Query, S3Error> {
 
 enum Row<'a> {
     Csv { fields: &'a [String], names: &'a [String] },
+    /// A Parquet row: typed values, named by their columns.
+    Columns { values: &'a [Value], names: &'a [String] },
     Json(&'a Value),
     /// The final row of an aggregate query: only aggregates have values.
     None,
@@ -754,6 +771,16 @@ impl Query {
                         _ => names.iter().position(|h| if *quoted { h == k } else { h.eq_ignore_ascii_case(k) }),
                     };
                     at.and_then(|i| fields.get(i)).map_or(Value::Null, |f| Value::String(f.clone()))
+                }
+                _ => Value::Null,
+            },
+            Row::Columns { values, names } => match path {
+                [Seg::Key(k, quoted)] => {
+                    let at = match k.strip_prefix('_').and_then(|n| n.parse::<usize>().ok()) {
+                        Some(n) if n >= 1 => Some(n - 1),
+                        _ => names.iter().position(|h| if *quoted { h == k } else { h.eq_ignore_ascii_case(k) }),
+                    };
+                    at.and_then(|i| values.get(i)).cloned().unwrap_or(Value::Null)
                 }
                 _ => Value::Null,
             },
@@ -949,6 +976,7 @@ impl Run {
         if let [Proj::Star] = q.projs.as_slice() {
             return Ok(match row {
                 Row::Csv { fields, names } => Out::Named(fields.iter().enumerate().map(|(i, f)| (names.get(i).cloned().unwrap_or_else(|| format!("_{}", i + 1)), Value::String(f.clone()))).collect()),
+                Row::Columns { values, names } => Out::Named(names.iter().cloned().zip(values.iter().cloned()).collect()),
                 Row::Json(v) => Out::Whole((*v).clone()),
                 Row::None => Out::Named(Vec::new()),
             });
@@ -1053,6 +1081,7 @@ impl Run {
                 }
                 Ok(pos)
             }
+            Input::Parquet => Err(S3Error::internal("Parquet rows come decoded, not as bytes")),
         }
     }
 
@@ -1155,8 +1184,7 @@ const MAX_RECORD: usize = 1 << 20;
 pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     tokio::spawn(async move {
-        let accs = req.query.aggs.iter().map(|_| Acc::default()).collect();
-        let mut run = Run { req, names: Vec::new(), first: true, accs, emitted: 0, out: Vec::new(), returned: 0 };
+        let mut run = Run::new(req);
         let mut gunzip = run.req.gzip.then(|| flate2::write::MultiGzDecoder::new(Vec::new()));
         let mut buf = Vec::new();
         let (mut scanned, mut processed) = (0u64, 0u64);
@@ -1188,10 +1216,7 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
                         return Err(bad("OverMaxRecordSize", "The length of a record in the input or result is greater than maxCharsPerRecord of 1 MB."));
                     }
                 }
-                if run.out.len() >= 64 << 10 && tx.send(Ok(records_event(&std::mem::take(&mut run.out)))).await.is_err() {
-                    return Ok(()); // the client left
-                }
-                if run.done() {
+                if !run.flush(&tx).await || run.done() {
                     return Ok(());
                 }
             }
@@ -1204,13 +1229,66 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
             run.finish()
         }
         .await;
+        run.end(&tx, result, scanned, processed).await;
+    });
+    rx
+}
+
+/// A Parquet row group, decoded: its column names and rows, and the bytes read for it.
+pub struct Rows {
+    pub names: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub bytes: u64,
+}
+
+/// Like [`run`], for a Parquet object whose row groups come on `groups`.
+pub fn run_rows(req: Request, mut groups: mpsc::Receiver<Result<Rows, S3Error>>) -> mpsc::Receiver<io::Result<Bytes>> {
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut run = Run::new(req);
+        let mut scanned = 0u64;
+        let result: Result<(), S3Error> = async {
+            while let Some(group) = groups.recv().await {
+                let group = group?;
+                scanned += group.bytes;
+                for row in &group.rows {
+                    if run.done() {
+                        return Ok(());
+                    }
+                    run.record(&Row::Columns { values: row, names: &group.names })?;
+                }
+                if !run.flush(&tx).await {
+                    return Ok(());
+                }
+            }
+            run.finish()
+        }
+        .await;
+        run.end(&tx, result, scanned, scanned).await;
+    });
+    rx
+}
+
+impl Run {
+    fn new(req: Request) -> Run {
+        let accs = req.query.aggs.iter().map(|_| Acc::default()).collect();
+        Run { req, names: Vec::new(), first: true, accs, emitted: 0, out: Vec::new(), returned: 0 }
+    }
+
+    /// Sends the records gathered once there are 64 KiB; false if the client left.
+    async fn flush(&mut self, tx: &mpsc::Sender<io::Result<Bytes>>) -> bool {
+        self.out.len() < 64 << 10 || tx.send(Ok(records_event(&std::mem::take(&mut self.out)))).await.is_ok()
+    }
+
+    /// Sends what is left, then the Stats and End events, or the error.
+    async fn end(&mut self, tx: &mpsc::Sender<io::Result<Bytes>>, result: Result<(), S3Error>, scanned: u64, processed: u64) {
         let mut events = Vec::new();
-        if !run.out.is_empty() {
-            events.push(records_event(&run.out));
+        if !self.out.is_empty() {
+            events.push(records_event(&self.out));
         }
         match result {
             Ok(()) => {
-                let stats = format!("<Stats><BytesScanned>{scanned}</BytesScanned><BytesProcessed>{processed}</BytesProcessed><BytesReturned>{}</BytesReturned></Stats>", run.returned);
+                let stats = format!("<Stats><BytesScanned>{scanned}</BytesScanned><BytesProcessed>{processed}</BytesProcessed><BytesReturned>{}</BytesReturned></Stats>", self.returned);
                 events.push(message(&[(":event-type", "Stats"), (":content-type", "text/xml"), (":message-type", "event")], stats.as_bytes()));
                 events.push(message(&[(":event-type", "End"), (":message-type", "event")], b""));
             }
@@ -1221,8 +1299,7 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
                 break;
             }
         }
-    });
-    rx
+    }
 }
 
 #[cfg(test)]

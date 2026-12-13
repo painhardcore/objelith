@@ -67,9 +67,9 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
 }
 
 // A new connection per read; pool them per remote if tiered reads get hot.
-pub async fn read(st: &State, t: &Tiered, start: u64, end: u64) -> Result<Body, S3Error> {
+pub async fn read(remotes: &crate::replicate::Remotes, t: &Tiered, start: u64, end: u64) -> Result<Body, S3Error> {
     let unavailable = |e: String| S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("storage class {} cannot be read: {e}", t.class));
-    let server = st.remotes().servers.get(&t.remote).cloned().ok_or_else(|| unavailable(format!("remote {} is not configured", t.remote)))?;
+    let server = remotes.servers.get(&t.remote).cloned().ok_or_else(|| unavailable(format!("remote {} is not configured", t.remote)))?;
     let mut h = HeaderMap::new();
     h.insert(header::RANGE, format!("bytes={start}-{}", end - 1).parse().expect("a valid range header"));
     let res = Conn::new(&server).send(Method::GET, &t.bucket, &t.key, &[], h, import::empty()).await.map_err(|e| unavailable(e.to_string()))?;

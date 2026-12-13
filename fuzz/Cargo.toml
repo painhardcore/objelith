@@ -77,3 +77,10 @@ path = "fuzz_targets/records.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parquet"
+path = "fuzz_targets/parquet.rs"
+test = false
+doc = false
+bench = false
