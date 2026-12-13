@@ -17,7 +17,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
-    body::{Frame, Incoming},
+    body::Frame,
     header,
 };
 use md5::{Digest, Md5};
@@ -531,7 +531,11 @@ fn website_domain() -> Option<String> {
     settings::var("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty())
 }
 
-pub async fn handle(st: Arc<State>, mut req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+/// Serves one S3 request: from a connection, or made in-process, as SFTP makes them.
+pub async fn handle<B>(st: Arc<State>, mut req: Request<B>) -> Result<Response<Body>, Infallible>
+where
+    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
+{
     // Settings changed through the admin API, here or on another node, apply from the next request.
     st.connections();
     // A request to a site: rewritten to its bucket's path, query and credentials dropped.
@@ -737,7 +741,7 @@ impl<F: FnOnce(u64)> Drop for OnDrop<F> {
     }
 }
 
-fn api_name(req: &Request<Incoming>) -> &'static str {
+fn api_name<B>(req: &Request<B>) -> &'static str {
     let path = req.uri().path().trim_start_matches('/');
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     match () {

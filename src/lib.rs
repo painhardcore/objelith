@@ -43,6 +43,7 @@ mod policy;
 mod post;
 mod profile;
 mod settings;
+mod sftp;
 mod site;
 mod sse;
 mod store;
@@ -239,6 +240,16 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         let console = TcpListener::bind(addr).await.map_err(|e| format!("OBJELITH_CONSOLE_LISTEN {addr}: {e}"))?;
         info!("web console on {scheme}://{addr}/_console/");
         tokio::spawn(accept(console, tls.clone(), state.clone(), node.clone(), true));
+    }
+    if let Ok(addr) = std::env::var("OBJELITH_SFTP_LISTEN")
+        && !addr.is_empty()
+    {
+        let addr: SocketAddr = addr.parse().map_err(|e| format!("OBJELITH_SFTP_LISTEN: {e}"))?;
+        let path = std::env::var("OBJELITH_SFTP_HOST_KEY").map_err(|_| "OBJELITH_SFTP_LISTEN needs OBJELITH_SFTP_HOST_KEY: the server's OpenSSH private key file, as `ssh-keygen -t ed25519 -N '' -f FILE` writes")?;
+        let key = russh::keys::load_secret_key(&path, None).map_err(|e| format!("OBJELITH_SFTP_HOST_KEY {path}: {e}"))?;
+        let sftp = TcpListener::bind(addr).await.map_err(|e| format!("OBJELITH_SFTP_LISTEN {addr}: {e}"))?;
+        info!("SFTP on {addr}");
+        tokio::spawn(sftp::serve(sftp, key, state.clone()));
     }
     accept(listener, tls, state, node, false).await;
     Ok(())

@@ -58,7 +58,7 @@ impl Server {
     }
 
     /// A SigV4-signed request for `/bucket/key?query`, with an unsigned payload.
-    fn request(&self, method: Method, bucket: &str, key: &str, query: &[(&str, String)], mut headers: HeaderMap, body: Body) -> Res<Request<Body>> {
+    pub(crate) fn request<B>(&self, method: Method, bucket: &str, key: &str, query: &[(&str, String)], mut headers: HeaderMap, body: B) -> Res<Request<B>> {
         let path = match (bucket, key) {
             ("", _) => "/".to_owned(),
             (b, "") => format!("/{b}"),
