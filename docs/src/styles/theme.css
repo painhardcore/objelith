@@ -1,0 +1,67 @@
+:root {
+  --sl-font: 'Barlow', system-ui, sans-serif;
+  --sl-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --ob-font-heading: 'Barlow Semi Condensed', 'Barlow', system-ui, sans-serif;
+
+  --sl-color-accent-low: #3a2c12;
+  --sl-color-accent: #e3a43c;
+  --sl-color-accent-high: #f2cb85;
+  --sl-color-white: #f4f7f5;
+  --sl-color-gray-1: #dce3df;
+  --sl-color-gray-2: #b9c4bf;
+  --sl-color-gray-3: #8a9a96;
+  --sl-color-gray-4: #4a5a66;
+  --sl-color-gray-5: #26323b;
+  --sl-color-gray-6: #1d2731;
+  --sl-color-black: #141b21;
+
+  --ob-shard: #e3a43c;
+  --ob-shard-muted: #4a5a66;
+
+  --sl-text-h1: 2.75rem;
+  --sl-line-height: 1.65;
+}
+
+:root[data-theme='light'] {
+  --sl-color-accent-low: #f4e2bf;
+  --sl-color-accent: #8a5a10;
+  --sl-color-accent-high: #5c3c0a;
+  --sl-color-white: #141b21;
+  --sl-color-gray-1: #1d2731;
+  --sl-color-gray-2: #33424d;
+  --sl-color-gray-3: #55656f;
+  --sl-color-gray-4: #8a9a96;
+  --sl-color-gray-5: #c9d2cd;
+  --sl-color-gray-6: #e3e8e5;
+  --sl-color-gray-7: #edf0ee;
+  --sl-color-black: #f8f9f7;
+
+  --ob-shard: #c98a1e;
+  --ob-shard-muted: #b9c4bf;
+}
+
+h1,
+h2,
+h3,
+h4,
+.site-title {
+  font-family: var(--ob-font-heading);
+  letter-spacing: -0.005em;
+}
+
+.sl-markdown-content h2 {
+  font-weight: 600;
+}
+
+.site-title {
+  font-weight: 600;
+  font-size: 1.35rem;
+}
+
+.sl-markdown-content :is(p, li) {
+  max-width: 72ch;
+}
+
+.sl-markdown-content td:first-child code {
+  white-space: nowrap;
+}

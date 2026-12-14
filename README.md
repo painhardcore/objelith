@@ -12,13 +12,12 @@ every feature is in this repo.
 - **Built-in web console** for buckets, users, policies and monitoring
 - **Your data stays readable.** The storage format is frozen, so every future release reads today's disks.
 
-## Get started
+## Get started in 30 seconds
 
 ```sh
-docker build -t objelith .
 docker run -d -p 9000:9000 -p 9001:9001 \
   -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
-  -v objelith-data:/data objelith
+  -v objelith-data:/data ghcr.io/painhardcore/objelith
 ```
 
 S3 API on **:9000**, console on **:9001**. Any S3 SDK, `aws` CLI or `mc` works out of the box.
@@ -52,7 +51,7 @@ inventory reports, quotas.
 
 **Analytics.** S3 Select over CSV, JSON and Parquet. A built-in **Apache Iceberg** catalog.
 
-**Events.** Notifications to webhooks, Kafka, NATS, MQTT and PostgreSQL, delivered at least once.
+**Events.** Notifications to webhooks, Kafka, NATS, MQTT, Redis, PostgreSQL and AMQP, delivered at least once.
 
 **Operations.** Prometheus metrics, audit and access logs, one-command diagnostics, SFTP access.
 
@@ -60,10 +59,11 @@ inventory reports, quotas.
 
 ## Docs
 
-- [Using the `mc` client](docs/mc.md)
-- [Single sign-on](docs/sso.md)
-- [Iceberg catalog](docs/iceberg.md)
-- [Storage format](docs/format.md)
+**[painhardcore.github.io/objelith](https://painhardcore.github.io/objelith/)**: install, clusters,
+configuration, migration from MinIO, and the docs for every release.
+
+Prefer binaries? Every [release](https://github.com/painhardcore/objelith/releases) ships
+archives for Linux amd64 and arm64, with checksums and build provenance.
 
 ## License
 

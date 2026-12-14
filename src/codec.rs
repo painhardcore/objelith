@@ -10,7 +10,7 @@
 //!   as MessagePack bin, not as arrays of numbers (which take two bytes for each byte over 127).
 //!
 //! Changes that need more than this bump `FORMAT_VERSION` in `store.rs` and come with code that
-//! upgrades older disks; see docs/format.md.
+//! upgrades older disks; see docs/src/content/docs/reference/storage-format.md.
 
 use serde::{Serialize, de::DeserializeOwned};
 

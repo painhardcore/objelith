@@ -1,0 +1,18 @@
+{
+  "name": "objelith-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --bun astro dev",
+    "build": "bun --bun astro build",
+    "preview": "bun --bun astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.3",
+    "@fontsource/barlow": "^5.3.1",
+    "@fontsource/barlow-semi-condensed": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "astro": "^7.5.1",
+    "sharp": "^0.35.6"
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The `mc` client (MinIO's, or Silo's `mcli`) against objelith: each S3 command that docs/mc.md
+# The `mc` client (MinIO's, or Silo's `mcli`) against objelith: each S3 command that docs/src/content/docs/guides/mc.md
 # lists as working is run and its effect checked. Prints one line per command; fails if any
 # fails.
 #   MC=/path/to/mc scripts/mc-test.sh

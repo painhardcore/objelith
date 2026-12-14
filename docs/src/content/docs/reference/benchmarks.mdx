@@ -1,0 +1,48 @@
+---
+title: Benchmarks
+description: How objelith compares with MinIO, Silo, RustFS and Garage on the same machine.
+---
+
+import BenchTable from '../../../components/BenchTable.astro';
+import { x86, arm64 } from '../../../data/benchmarks';
+
+We ran five S3 servers on the same machine, one at a time, under the same limits, and measured
+each one with [warp](https://github.com/minio/warp). objelith was fastest in every test. It used
+the second least memory at idle; Garage used less.
+
+## Method
+
+- One server at a time in Docker, limited to one CPU core (`--cpus 1`), pinned to its own core.
+  The load generator ran on other cores and reached the server over loopback.
+- Each test ran in three rounds, with the order of servers rotated between rounds. The tables
+  show the median.
+- Servers: objelith 1.0 (pre-release build), MinIO, Silo (`pgsty/silo`, a maintained MinIO fork),
+  RustFS and Garage, each in its default single-node setup.
+- warp v1.8.2. "Mixed" is warp's mixed workload with 16 clients. "GET p99 at 50 req/s" is the
+  99th percentile GET latency under a fixed, light request rate.
+
+## x86-64: AMD EPYC, 1 GiB of RAM per server
+
+December 2026, 4 vCPU host, `--memory 1g`.
+
+<BenchTable rows={x86} />
+
+## arm64: Ampere Altra (Neoverse N1), 4 GiB of RAM per server
+
+December 2026, 2-core host, `--memory 4g`, 45-second runs.
+
+<BenchTable rows={arm64} />
+
+## Run it yourself
+
+Run warp against any of these servers with the same limits:
+
+```sh
+docker run -d --cpus 1 --memory 1g -p 9000:9000 \
+  -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
+  ghcr.io/painhardcore/objelith
+warp get --host 127.0.0.1:9000 --access-key admin --secret-key change-me-please --obj.size 64KiB
+```
+
+Short runs mislead: a 5-second run once showed a fifth of the throughput a 45-second run
+showed. Run each test for at least 45 seconds.

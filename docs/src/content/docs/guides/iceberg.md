@@ -1,4 +1,6 @@
-# Iceberg REST catalog
+---
+title: Iceberg REST catalog
+---
 
 objelith serves an [Apache Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)
 at `/_iceberg` on its S3 port. Engines find, create and commit tables there, then read and write

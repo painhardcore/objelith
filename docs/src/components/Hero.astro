@@ -1,0 +1,150 @@
+---
+import { LinkButton } from '@astrojs/starlight/components';
+import { servers, x86 } from '../data/benchmarks';
+
+const { data } = Astro.locals.starlightRoute.entry;
+const { title = data.title, tagline, actions = [] } = data.hero || {};
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const bench = x86[0].values.map((value, i) => ({ name: servers[i], value })).sort((a, b) => b.value - a.value);
+const max = bench[0].value;
+---
+
+<div class="hero">
+  <div class="copy">
+    <h1 id="_top" data-page-title set:html={title} />
+    {tagline && <p class="tagline" set:html={tagline} />}
+    {actions.length > 0 && (
+      <div class="actions">
+        {actions.map(({ link: href, text, variant }) => (
+          <LinkButton {href} {variant}>{text}</LinkButton>
+        ))}
+      </div>
+    )}
+  </div>
+  <figure class="bench">
+    <figcaption>Objects read per second, 64 KiB each, one CPU core per server</figcaption>
+    <ol>
+      {bench.map(({ name, value }, i) => (
+        <li class:list={{ lead: i === 0 }}>
+          <span class="name">{name}</span>
+          <span class="bar" style={`--w: ${(value / max) * 100}%`} />
+          <span class="value">{value.toLocaleString('en-US')}</span>
+        </li>
+      ))}
+    </ol>
+    <a href={`${base}/reference/benchmarks/`}>How we measured, and every other result</a>
+  </figure>
+</div>
+
+<style>
+  .hero {
+    display: grid;
+    gap: 2.5rem;
+    padding-block: 2rem 1rem;
+  }
+
+  .copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  h1 {
+    font-size: clamp(2.5rem, calc(1rem + 5vw), 4.5rem);
+    line-height: 1.02;
+    font-weight: 600;
+    color: var(--sl-color-white);
+    max-width: 12ch;
+  }
+
+  .tagline {
+    font-size: var(--sl-text-xl);
+    color: var(--sl-color-gray-2);
+    max-width: 34ch;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem 1.5rem;
+    margin-top: 0.5rem;
+  }
+
+  .bench {
+    margin: 0;
+    align-self: center;
+  }
+
+  .bench figcaption {
+    color: var(--sl-color-gray-3);
+    font-size: var(--sl-text-sm);
+    margin-bottom: 1rem;
+  }
+
+  .bench ol {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    gap: 0.6rem;
+  }
+
+  .bench li {
+    display: grid;
+    grid-template-columns: 5.5rem 1fr 3.5rem;
+    align-items: center;
+    gap: 0.75rem;
+    color: var(--sl-color-gray-2);
+  }
+
+  .bar {
+    height: 1.6rem;
+    width: var(--w);
+    background: var(--ob-shard-muted);
+    border-radius: 2px;
+    transform-origin: left;
+    animation: grow 700ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  }
+
+  .lead {
+    color: var(--sl-color-white);
+    font-weight: 600;
+  }
+
+  .lead .bar {
+    background: var(--ob-shard);
+    height: 2.2rem;
+  }
+
+  .value {
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bench a {
+    display: inline-block;
+    margin-top: 1rem;
+    font-size: var(--sl-text-sm);
+  }
+
+  @keyframes grow {
+    from {
+      transform: scaleX(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bar {
+      animation: none;
+    }
+  }
+
+  @media (min-width: 50rem) {
+    .hero {
+      grid-template-columns: 6fr 5fr;
+      gap: 4rem;
+      padding-block: clamp(2.5rem, calc(1rem + 8vmin), 7rem);
+    }
+  }
+</style>

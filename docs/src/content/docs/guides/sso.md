@@ -1,4 +1,6 @@
-# Single sign-on (OpenID Connect)
+---
+title: Single sign-on (OpenID Connect)
+---
 
 objelith can trade an ID token from an OpenID Connect provider (Keycloak, Dex, Authentik,
 Okta, Entra ID, Google, Auth0, Kubernetes service account tokens, ...) for temporary S3 keys.

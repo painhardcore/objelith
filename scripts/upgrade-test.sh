@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks that this build reads data an older build wrote; see docs/format.md. It builds REF in
+# Checks that this build reads data an older build wrote; see docs/src/content/docs/reference/storage-format.md. It builds REF in
 # a temporary worktree, or uses OLD_BIN, and writes to 4 disks with it:
 #   - small, erasure-coded and SSE-S3 objects, with user metadata, tags and checksums;
 #   - versions and a delete marker;

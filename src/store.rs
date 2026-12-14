@@ -67,7 +67,7 @@ use crate::{
     segment::{self, Loc, Segments, Writer},
 };
 
-/// The storage format, frozen at 1: see docs/format.md. Records grow without a bump (see
+/// The storage format, frozen at 1: see docs/src/content/docs/reference/storage-format.md. Records grow without a bump (see
 /// `codec.rs`); a change that needs one comes with code in `open` that upgrades older disks,
 /// and scripts/upgrade-test.sh checks that data an older build wrote still opens and reads.
 /// `open` refuses versions it does not know.

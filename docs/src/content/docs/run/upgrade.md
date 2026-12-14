@@ -1,0 +1,43 @@
+---
+title: Upgrade
+description: Move a server or a cluster to a new objelith release.
+---
+
+Every release reads disks written by any earlier 1.x release: the
+[storage format](../../reference/storage-format/) is frozen. An upgrade swaps the binary and
+restarts the server. There is no migration step.
+
+## Release binary
+
+Replace the binary, then tell the server to restart from the new one:
+
+```sh
+sudo install objelith-v1.0.1-linux-amd64/objelith /usr/local/bin/
+objelith admin restart
+```
+
+`objelith admin restart` stops the node as on SIGTERM, then starts the binary now at its path
+with the same arguments and environment. It reads `OBJELITH_ENDPOINT`, `OBJELITH_ACCESS_KEY` and
+`OBJELITH_SECRET_KEY` to reach the node. If a service manager such as systemd runs objelith,
+restart the service instead.
+
+## Docker
+
+Pull the new tag and recreate the container with the same volumes and settings:
+
+```sh
+docker pull ghcr.io/painhardcore/objelith:1.0.1
+docker rm -f objelith
+docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.0.1
+```
+
+## Clusters
+
+Upgrade one node at a time. After each node restarts, wait until it can take writes again
+before you move to the next:
+
+```sh
+OBJELITH_ENDPOINT=http://node2:9000 objelith admin health
+```
+
+The command exits with an error while the node is not ready.

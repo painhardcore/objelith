@@ -1,4 +1,6 @@
-# Using `mc` with objelith
+---
+title: Using the mc client
+---
 
 `mc`, the MinIO client (or `mcli`, Silo's maintained fork), works with objelith for everything
 that goes through the S3 API. `scripts/mc-test.sh` runs each command below against a fresh
@@ -64,4 +66,4 @@ signs with `OBJELITH_ACCESS_KEY` and `OBJELITH_SECRET_KEY` and talks to `OBJELIT
 | `mc admin replicate add`, `info`, `rm`, `resync` | `objelith admin site-set <ID>`, `site`, `site-off`, `site-resync`: mirrors every bucket, object, delete marker, user, policy and group to remote `<ID>`, another objelith reached with its root keys. Turn it on there too, naming this server, to mirror both ways. Users changed on both sites at once are merged. Deleting a bucket or a version is not mirrored |
 | `mc ilm tier add` | `objelith admin connection-add tier <CLASS> arn=arn:objelith:s3::<remote>:<bucket>` |
 | `mc admin config set ALIAS notify_webhook:<ID>` (also Kafka, NATS) | `objelith admin connection-add webhook <ID> endpoint=<url> [auth_token=...]`; `connection-rm` removes it |
-| `mc idp openid` | `OBJELITH_OIDC_*` settings, see [sso.md](sso.md) |
+| `mc idp openid` | `OBJELITH_OIDC_*` settings, see [Single sign-on](../sso/) |

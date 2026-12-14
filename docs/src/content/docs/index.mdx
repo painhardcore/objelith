@@ -1,0 +1,71 @@
+---
+title: objelith
+description: objelith is a fast, S3-compatible object storage server in one Rust binary. An open-source MinIO alternative with no paid tier.
+template: splash
+hero:
+  title: Object storage, reengineered.
+  tagline: An S3-compatible object store in one Rust binary. Every feature is open source, with no paid tier.
+  actions:
+    - text: Start in one command
+      link: start/quick-start/
+      variant: primary
+    - text: Download 1.0.0
+      link: https://github.com/painhardcore/objelith/releases/latest
+      variant: minimal
+---
+
+## Run it
+
+```sh
+docker run -d -p 9000:9000 -p 9001:9001 \
+  -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
+  -v objelith-data:/data ghcr.io/painhardcore/objelith
+```
+
+The S3 API answers on port 9000 and the web console on port 9001. Any AWS SDK, the `aws` CLI
+and `mc` work with it as they are.
+
+## What's in the binary
+
+<div class="features">
+
+**S3 API.** Versioning, Object Lock, multipart uploads, presigned URLs, POST uploads, CORS and static websites.
+
+**Clusters.** Erasure coding across disks and nodes, Raft for metadata, pools you add and drain while it runs.
+
+**Access.** IAM users, groups and policies, single sign-on through OpenID Connect, and SFTP.
+
+**Encryption.** SSE-S3, SSE-C and SSE-KMS with HashiCorp Vault, and TLS certificates from Let's Encrypt.
+
+**Data management.** Lifecycle rules, tiering, bucket and site replication, inventory reports and quotas.
+
+**Analytics.** S3 Select over CSV, JSON and Parquet, and a built-in Apache Iceberg catalog.
+
+**Events.** Notifications to webhooks, Kafka, NATS, MQTT, Redis, PostgreSQL and AMQP, delivered at least once.
+
+**Operations.** Prometheus metrics, audit and access logs, and a diagnostics bundle in one command.
+
+</div>
+
+## Coming from MinIO
+
+`objelith import` copies your buckets from a running MinIO, with every version, tag, retention
+setting and legal hold. Your clients keep working against the same S3 API.
+[Read the migration guide](guides/migrate/).
+
+<style>{`
+  .features {
+    display: grid;
+    gap: 0.25rem 3rem;
+  }
+  .features p {
+    margin: 0;
+    padding-block: 0.75rem;
+    border-top: 1px solid var(--sl-color-gray-5);
+  }
+  @media (min-width: 50rem) {
+    .features {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+`}</style>

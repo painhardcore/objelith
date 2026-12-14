@@ -1,4 +1,6 @@
-# Storage format
+---
+title: Storage format
+---
 
 objelith's storage format is version 1, and it is frozen. Every later release opens disks
 written at version 1 and serves their data. Each disk's `meta.redb` keeps the version under

@@ -1,0 +1,46 @@
+---
+import Default from '@astrojs/starlight/components/SocialIcons.astro';
+
+const [root, current] = import.meta.env.BASE_URL.match(/^(.*\/)([^/]+)\/?$/)!.slice(1);
+---
+
+<label class="version">
+  <span class="sr-only">Documentation version</span>
+  <select data-root={root} data-current={current}>
+    <option value={current} selected>{current}</option>
+  </select>
+</label>
+<Default />
+
+<script>
+  for (const select of document.querySelectorAll<HTMLSelectElement>('label.version select')) {
+    const { root, current } = select.dataset;
+    fetch(`${root}versions.json`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((list: { versions: string[] } | null) => {
+        if (!list) return;
+        select.replaceChildren(
+          ...['next', ...list.versions].map((v) => new Option(v === 'next' ? 'next (master)' : v, v, false, v === current)),
+        );
+      });
+    select.addEventListener('change', () => {
+      const page = location.pathname.slice(`${root}${current}/`.length);
+      location.href = `${root}${select.value}/${page}`;
+    });
+  }
+</script>
+
+<style>
+  .version select {
+    background: transparent;
+    color: var(--sl-color-gray-2);
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.25rem;
+    padding: 0.2rem 0.4rem;
+    font: inherit;
+    font-size: var(--sl-text-sm);
+  }
+  .version select:hover {
+    color: var(--sl-color-white);
+  }
+</style>

@@ -1,0 +1,26 @@
+---
+import { servers, type Row } from '../data/benchmarks';
+
+const { rows } = Astro.props as { rows: Row[] };
+const format = (v: number, decimals = 0) => v.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+---
+
+<table>
+  <thead>
+    <tr>
+      <th>Test</th>
+      {servers.map((s) => <th style="text-align: right">{s}</th>)}
+    </tr>
+  </thead>
+  <tbody>
+    {rows.map(({ test, values, lowerIsBetter, decimals }) => {
+      const best = lowerIsBetter ? Math.min(...values) : Math.max(...values);
+      return (
+        <tr>
+          <td>{test}</td>
+          {values.map((v) => <td style="text-align: right">{v === best ? <strong>{format(v, decimals)}</strong> : format(v, decimals)}</td>)}
+        </tr>
+      );
+    })}
+  </tbody>
+</table>

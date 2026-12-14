@@ -1,0 +1,99 @@
+---
+title: Disks and clusters
+description: How objelith spreads data over disks and nodes, and how to run a cluster.
+---
+
+objelith takes its disks as arguments. One server can run on one disk, on many disks, or as
+one node of a cluster where every node lists every disk.
+
+## Disks
+
+```sh
+objelith /mnt/disk1 /mnt/disk2 /mnt/disk3 /mnt/disk4
+objelith '/mnt/disk{1...4}'   # the same four disks
+```
+
+`{1...4}` expands to 1, 2, 3 and 4. Quote it so your shell leaves it alone.
+
+Each object is cut into data shards and parity shards, one shard per disk (Reed-Solomon
+erasure coding). Any parity's worth of disks can fail and every object stays readable. Every
+read checks each shard's checksum and rebuilds a damaged or missing shard from the others. A
+scrub also reads every shard once a week and repairs what it finds.
+
+The default parity follows the number of disks in the pool:
+
+| Disks | Parity | Disks that can fail |
+|---:|---:|---:|
+| 1 | 0 | 0 |
+| 2-3 | 1 | 1 |
+| 4-5 | 2 | 2 |
+| 6-7 | 3 | 3 |
+| 8 or more | 4 | 4 |
+
+Set `OBJELITH_PARITY` before the first start to choose another. A pool keeps its parity for
+good. Every disk also holds a full copy of the metadata.
+
+## Clusters
+
+Give every node the same list of disks, as URLs. Each node finds its own disks in the list: a
+URL whose host is this machine and whose port is this node's `OBJELITH_LISTEN` port.
+
+```sh
+# on node1, node2 and node3:
+OBJELITH_ACCESS_KEY=admin OBJELITH_SECRET_KEY=... OBJELITH_NODE_SECRET=... \
+  objelith 'http://node{1...3}:9000/data{1...2}'
+```
+
+That is one pool of 6 disks with 3 parity shards, so any one node can go down. Raft keeps the
+metadata the same on every node, so any node serves any request.
+
+To try it on one machine, `docker/compose.yml` in the repository starts this three-node cluster:
+
+```sh
+printf 'OBJELITH_SECRET_KEY=%s\nOBJELITH_NODE_SECRET=%s\n' \
+  "$(head -c 24 /dev/urandom | base64)" "$(head -c 24 /dev/urandom | base64)" > docker/.env
+docker compose -f docker/compose.yml up -d
+```
+
+### Security between nodes
+
+Nodes sign every request to each other with a key derived from `OBJELITH_NODE_SECRET`, or from
+the root secret key if it is not set. Use a node secret of its own: then the root keys open
+nothing on the node API.
+
+Over `http://` URLs, shards and Raft messages cross the network unencrypted. Use `https://` URLs
+and set `OBJELITH_TLS_CERT` and `OBJELITH_TLS_KEY` on every node, or keep the nodes on a network
+you trust.
+
+To change the node secret without downtime, restart each node with the new
+`OBJELITH_NODE_SECRET` and the old one in `OBJELITH_NODE_SECRET_PREVIOUS`. Remove the old one once
+every node runs with the new secret.
+
+## Pools
+
+Each argument with a `{...}` range is a pool. A cluster grows by adding a pool: restart every
+node with the new argument added to the end.
+
+```sh
+objelith 'http://node{1...3}:9000/data{1...2}' 'http://node{4...6}:9000/data{1...2}'
+```
+
+To remove a pool, move its data to the others first:
+
+```sh
+objelith admin pools                 # each pool's tag, disks, free space and contents
+objelith admin decommission <tag>    # move that pool's objects to the other pools
+```
+
+While it drains, the pool takes no new objects. Once `objelith admin pools` reports its
+`removal` as `ready`, restart the nodes without it.
+
+## Health and repair
+
+| Command | What it shows |
+|---|---|
+| `objelith admin health` | Whether this node can take writes. |
+| `objelith admin pools` | Each pool's disks, free space and contents. |
+| `objelith admin inspect <bucket> <key>` | Where each shard of an object is, and whether it is intact. |
+| `objelith admin speedtest` | Write and read speed of each disk. |
+| `objelith admin diagnostics` | A zip of everything to send when reporting a problem. |
