@@ -72,7 +72,7 @@ pub fn serve(path: &str, headers: &HeaderMap) -> Option<Response<Body>> {
             };
             res.body(full(bytes))
         }
-        (_, None) if ASSETS.is_empty() => res
+        (_, None) if name.is_some() && ASSETS.is_empty() => res
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(full("This objelith was built without its web console. Build it with `bun install && bun run build` in console/, then build objelith again.")),
