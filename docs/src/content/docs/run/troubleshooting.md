@@ -1,0 +1,91 @@
+---
+title: Troubleshooting
+description: What common errors from objelith mean, and how to fix them.
+---
+
+Start with three commands. They show most problems:
+
+```bash
+curl -s http://localhost:9000/_health        # can this node take writes? If not, why
+objelith admin logs                          # recent warnings from every node
+objelith admin trace | jq -c 'select(.status >= 400)'   # failing requests as they happen
+```
+
+## The server does not start
+
+objelith prints the reason and exits. Common ones:
+
+| Message | Fix |
+|---|---|
+| `OBJELITH_ACCESS_KEY must be set` | Set the root user's keys, `OBJELITH_ACCESS_KEY` and `OBJELITH_SECRET_KEY`. |
+| `OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters` | Use a longer secret. |
+| `the set has 4 disks, but 3 were given` | Start with every disk the set was created with, in the same order. A missing disk must still be listed. Mount an empty one at its path. |
+| `Address already in use` | Another process uses the port. Change `OBJELITH_LISTEN`. |
+| `user bob has an unknown policy mypolicy` | Users in `OBJELITH_USERS_FILE` can only name the built-in policies. See [Users from a file](../../security/iam/#users-from-a-file). |
+| `OBJELITH_TLS_CERT and OBJELITH_TLS_KEY must be set together` | Set both, or neither. |
+| `OBJELITH_SCRUB_MIBPS: "0" is not a positive number` | A setting has a value it does not accept. [Configuration](../../reference/configuration/) lists them. |
+
+## Requests fail with 403
+
+| Code | Cause | Fix |
+|---|---|---|
+| `SignatureDoesNotMatch` | The secret key is wrong, or a proxy changed the request. | Check the secret. A proxy must pass the `Host` header and the path through unchanged. |
+| `InvalidAccessKeyId` | The access key does not exist, or its user is disabled, or the extra key expired. | Check `objelith admin users`. |
+| `RequestTimeTooSkewed` | The client's clock is more than 15 minutes off. | Sync the clock with NTP. |
+| `AccessDenied` | A policy does not allow the request, or a bucket policy denies it. | See below. |
+
+To find out why a request is denied, watch it with `objelith admin trace`. Its record shows the
+API, the bucket, the key and the user. Then check that user's policies and groups with
+`objelith admin users`, and the bucket's policy, ACLs and public access block. A
+[user with policies](../../security/iam/#users-without-policies) does not own its buckets: its
+policies must allow each action. [Bucket policies and ACLs](../../security/bucket-access/#bucket-policies)
+describes the order in which objelith decides.
+
+## Requests fail with 404 NoSuchBucket
+
+The client sends virtual-hosted-style requests, with the bucket in the host name. Turn on
+path-style addressing. See [Connect an application](../../start/connect/).
+
+## Requests fail with 503 SlowDown
+
+A [rate limit](../../security/rate-limits/) or `OBJELITH_MAX_REQUESTS` refused the request. The
+response has a `Retry-After` header, and SDKs retry by themselves. `objelith admin usage` and
+`objelith admin users` show the limits. The metrics `objelith_requests_rate_limited_total` and
+`objelith_requests_throttled_total` show which kind is refusing.
+
+## Uploads fail with 500 and the log says a disk is offline
+
+```text
+objelith: warning: disk /data/disk3 is offline until it passes a probe: No such file or directory (os error 2)
+objelith: warning: InternalError /photos/big.bin: only 2 of 4 disks took the write; it needs 3
+```
+
+Too few disks are online to write. `/_health` says the same, and `objelith admin pools` shows
+how many disks each pool has online. Fix or replace the disks, then restart. Reads keep working
+while enough shards are left. See [Self-healing](../healing/#disks-that-fail).
+
+## Buckets cannot be created in a region
+
+```text
+InvalidLocationConstraint: The specified location-constraint is not valid: this server's region is eu-west-1
+```
+
+With `OBJELITH_REGION` set, a bucket's location must be that region. Create the bucket without
+a location, or with that one. Signatures for any region are accepted either way.
+
+## Other common problems
+
+| Problem | Cause |
+|---|---|
+| `400 QuotaExceeded` on upload | The bucket is at its [quota](../../data/quotas/). |
+| `409 BucketNotEmpty` on delete | Delete the objects first, and in a versioned bucket every version. `mc rb --force` does both. |
+| `403 AccessDenied` deleting a version | [Object Lock](../../data/object-lock/) retention or a legal hold protects it. |
+| The console's Sign in button is disabled | The page is plain HTTP from another host. Use [TLS](../../security/tls/) or an SSH tunnel. See [Console](../console/). |
+| Replication or events stopped | Run `objelith admin queue` to see waiting and set-aside jobs with their errors. |
+| Lifecycle rules do nothing yet | Days end at midnight UTC, so a 1-day rule removes an object written on Monday after midnight between Tuesday and Wednesday. The leader checks once an hour. See [Lifecycle](../../manage/lifecycle/). |
+
+## Report a problem
+
+`objelith admin diagnostics` writes a zip with what the maintainers need: every node's system
+details, settings with secrets hidden, recent messages, metrics and the cluster's state. Attach
+it to an issue on GitHub.

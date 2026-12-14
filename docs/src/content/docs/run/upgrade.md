@@ -11,7 +11,7 @@ restarts the server. There is no migration step.
 
 Replace the binary, then tell the server to restart from the new one:
 
-```sh
+```bash
 sudo install objelith-v1.0.1-linux-amd64/objelith /usr/local/bin/
 objelith admin restart
 ```
@@ -25,7 +25,7 @@ restart the service instead.
 
 Pull the new tag and recreate the container with the same volumes and settings:
 
-```sh
+```bash
 docker pull ghcr.io/painhardcore/objelith:1.0.1
 docker rm -f objelith
 docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.0.1
@@ -36,7 +36,7 @@ docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.0.1
 Upgrade one node at a time. After each node restarts, wait until it can take writes again
 before you move to the next:
 
-```sh
+```bash
 OBJELITH_ENDPOINT=http://node2:9000 objelith admin health
 ```
 

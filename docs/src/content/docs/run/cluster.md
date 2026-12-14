@@ -8,7 +8,7 @@ one node of a cluster where every node lists every disk.
 
 ## Disks
 
-```sh
+```bash
 objelith /mnt/disk1 /mnt/disk2 /mnt/disk3 /mnt/disk4
 objelith '/mnt/disk{1...4}'   # the same four disks
 ```
@@ -30,6 +30,10 @@ The default parity follows the number of disks in the pool:
 | 6-7 | 3 | 3 |
 | 8 or more | 4 | 4 |
 
+The table counts failures that reads survive. Writing shards needs one disk more when data and
+parity are equal, so a pool of 4 disks takes uploads with 3 online. See
+[Self-healing](../healing/).
+
 Set `OBJELITH_PARITY` before the first start to choose another. A pool keeps its parity for
 good. Every disk also holds a full copy of the metadata.
 
@@ -38,7 +42,7 @@ good. Every disk also holds a full copy of the metadata.
 Give every node the same list of disks, as URLs. Each node finds its own disks in the list: a
 URL whose host is this machine and whose port is this node's `OBJELITH_LISTEN` port.
 
-```sh
+```bash
 # on node1, node2 and node3:
 OBJELITH_ACCESS_KEY=admin OBJELITH_SECRET_KEY=... OBJELITH_NODE_SECRET=... \
   objelith 'http://node{1...3}:9000/data{1...2}'
@@ -49,7 +53,7 @@ metadata the same on every node, so any node serves any request.
 
 To try it on one machine, `docker/compose.yml` in the repository starts this three-node cluster:
 
-```sh
+```bash
 printf 'OBJELITH_SECRET_KEY=%s\nOBJELITH_NODE_SECRET=%s\n' \
   "$(head -c 24 /dev/urandom | base64)" "$(head -c 24 /dev/urandom | base64)" > docker/.env
 docker compose -f docker/compose.yml up -d
@@ -74,13 +78,13 @@ every node runs with the new secret.
 Each argument with a `{...}` range is a pool. A cluster grows by adding a pool: restart every
 node with the new argument added to the end.
 
-```sh
+```bash
 objelith 'http://node{1...3}:9000/data{1...2}' 'http://node{4...6}:9000/data{1...2}'
 ```
 
 To remove a pool, move its data to the others first:
 
-```sh
+```bash
 objelith admin pools                 # each pool's tag, disks, free space and contents
 objelith admin decommission <tag>    # move that pool's objects to the other pools
 ```

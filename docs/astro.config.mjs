@@ -28,9 +28,43 @@ export default defineConfig({
         Hero: './src/components/Hero.astro',
       },
       sidebar: [
-        { label: 'Start here', items: ['start/quick-start', 'start/install'] },
-        { label: 'Run', items: ['run/cluster', 'run/upgrade'] },
-        { label: 'Guides', items: ['guides/migrate', 'guides/mc', 'guides/sso', 'guides/iceberg'] },
+        {
+          label: 'Start here',
+          items: ['start/introduction', 'start/quick-start', 'start/disk-failure', 'start/connect', 'start/install'],
+        },
+        {
+          label: 'Store data',
+          items: ['data/objects', 'data/versioning', 'data/object-lock', 'data/sharing', 'data/websites', 'data/select', 'data/quotas'],
+        },
+        {
+          label: 'Manage data',
+          items: [
+            'manage/lifecycle',
+            'manage/tiering',
+            'manage/replication',
+            'manage/site-replication',
+            'manage/events',
+            'manage/inventory',
+            'manage/batch-jobs',
+          ],
+        },
+        {
+          label: 'Secure',
+          items: [
+            'security/iam',
+            'security/bucket-access',
+            'security/encryption',
+            'security/tls',
+            'guides/sso',
+            'security/rate-limits',
+            'security/sftp',
+          ],
+        },
+        {
+          label: 'Run',
+          items: ['run/cluster', 'run/upgrade', 'run/healing', 'run/monitoring', 'run/logs', 'run/troubleshooting', 'run/console'],
+        },
+        { label: 'Guides', items: ['guides/migrate', 'guides/mc', 'guides/iceberg'] },
         {
           label: 'Reference',
           items: ['reference/configuration', 'reference/admin-cli', 'reference/storage-format', 'reference/benchmarks'],

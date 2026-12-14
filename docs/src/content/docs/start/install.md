@@ -8,14 +8,14 @@ services.
 
 ## Docker image
 
-```sh
+```bash
 docker pull ghcr.io/painhardcore/objelith:1.0.0
 ```
 
 The image holds the server with its console built in. It serves S3 on port 9000 and the
 console on port 9001, and stores data in `/data`. Pass disks as arguments to use other paths:
 
-```sh
+```bash
 docker run -d -p 9000:9000 -p 9001:9001 \
   -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
   -v /mnt/disk1:/disk1 -v /mnt/disk2:/disk2 \
@@ -33,7 +33,7 @@ sets `OBJELITH_SECRET_KEY` from that file.
 Download the archive for your CPU from the
 [releases page](https://github.com/painhardcore/objelith/releases), check it and unpack it:
 
-```sh
+```bash
 curl -LO https://github.com/painhardcore/objelith/releases/download/v1.0.0/objelith-v1.0.0-linux-amd64.tar.gz
 curl -LO https://github.com/painhardcore/objelith/releases/download/v1.0.0/objelith-v1.0.0-linux-amd64.tar.gz.sha256
 sha256sum -c objelith-v1.0.0-linux-amd64.tar.gz.sha256
@@ -44,13 +44,13 @@ sudo install objelith-v1.0.0-linux-amd64/objelith /usr/local/bin/
 The binary needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12, RHEL 10 and later. Each
 archive has a build provenance attestation. To verify it:
 
-```sh
+```bash
 gh attestation verify objelith-v1.0.0-linux-amd64.tar.gz --repo painhardcore/objelith
 ```
 
 Start it with the disks it should use:
 
-```sh
+```bash
 OBJELITH_ACCESS_KEY=admin OBJELITH_SECRET_KEY=change-me-please \
 OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001 \
   objelith '/mnt/disk{1...4}'
@@ -62,7 +62,7 @@ Outside Docker the console is off until you set `OBJELITH_CONSOLE_LISTEN`.
 
 You need Rust, cmake and [Bun](https://bun.sh).
 
-```sh
+```bash
 git clone https://github.com/painhardcore/objelith
 cd objelith
 (cd console && bun install && bun run build)
