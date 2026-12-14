@@ -1,4 +1,6 @@
 {
-  "latest": "next",
-  "versions": []
+  "latest": "v1.0.0",
+  "versions": [
+    "v1.0.0"
+  ]
 }
