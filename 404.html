@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Page not found</title>
+<script>
+  var known = ["next"];
+  var m = location.pathname.match(/^(\/[^/]+\/)([^/]+)\//) || [null, '/' + location.pathname.split('/')[1] + '/'];
+  location.replace(m[1] + (known.indexOf(m[2]) >= 0 ? m[2] : 'next') + '/');
+</script>
+<p>This page does not exist.</p>
