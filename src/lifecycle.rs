@@ -326,7 +326,7 @@ pub async fn run(state: Arc<State>) {
         match apply_all(&state).await {
             Ok(Some(next)) => wait = wait.min(Duration::from_millis((next - unix_ms()).max(1000) as u64)),
             Ok(None) => {}
-            Err(e) => warn!("lifecycle: {e:?}"),
+            Err(e) => warn!("lifecycle: {e}"),
         }
     }
 }

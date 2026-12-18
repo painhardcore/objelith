@@ -758,7 +758,7 @@ impl Replica {
         }
         tx.commit()?;
         let segments = Arc::new(Segments::open(dir.join("segments"))?);
-        let garbage = replay(&db, &segments, start).map_err(|e| format!("replaying the log: {e:?}"))?;
+        let garbage = replay(&db, &segments, start).map_err(|e| format!("replaying the log: {e}"))?;
         let ops = db.begin_read()?.open_table(META)?.get("ops")?.map_or(0, |g| g.value());
         Ok((Replica { db, segments }, ops, garbage))
     }
@@ -1147,7 +1147,7 @@ impl Store {
             loop {
                 std::thread::sleep(COMPACT_EVERY);
                 if let Err(e) = compactor.compact() {
-                    warn!("compaction: {e:?}");
+                    warn!("compaction: {e}");
                 }
             }
         })?;
@@ -1241,13 +1241,13 @@ impl Store {
         let shards = self.leads().then(|| self.disks.list_old_shards(ORPHAN_AGE)).filter(|_| match self.barrier_blocking() {
             Ok(()) => true,
             Err(e) => {
-                warn!("not removing orphaned shards: {e:?}");
+                warn!("not removing orphaned shards: {e}");
                 false
             }
         });
         let blobs = match self.all_blobs() {
             Ok(b) => b,
-            Err(e) => return warn!("cannot list blobs to check: {e:?}"),
+            Err(e) => return warn!("cannot list blobs to check: {e}"),
         };
         let mibps = crate::settings::var("OBJELITH_SCRUB_MIBPS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
         let (mut rebuilt, mut failed, mut read) = (0, 0, 0);
@@ -1327,7 +1327,7 @@ impl Store {
                     busy = true;
                     info!("decommissioning: moved {moved} blobs, {failed} failed");
                 }
-                Err(e) => warn!("decommissioning: {e:?}"),
+                Err(e) => warn!("decommissioning: {e}"),
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
@@ -3484,7 +3484,7 @@ impl Applier {
                 Ok(o) => {
                     outcomes.get_or_insert(o);
                 }
-                Err(e) => self.disks.fail(d, &format!("{e:?}")),
+                Err(e) => self.disks.fail(d, &e),
             }
         }
         self.writers.retain(|(d, _)| self.disks.meta_current(*d));
@@ -3523,7 +3523,7 @@ impl Applier {
         }
         for (d, w) in &mut self.writers {
             if let Err(err) = checkpoint(&self.replicas[*d].as_ref().expect("disks with writers have replicas").db, w) {
-                self.disks.fail(*d, &format!("checkpoint failed: {err:?}"));
+                self.disks.fail(*d, &format!("checkpoint failed: {err}"));
             }
         }
         self.writers.retain(|(d, _)| self.disks.meta_current(*d));

@@ -144,6 +144,13 @@ pub struct S3Error {
     pub(crate) outcome_unknown: bool,
 }
 
+/// For logs.
+impl std::fmt::Display for S3Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl S3Error {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         S3Error { status, code, message: message.into(), headers: Vec::new(), outcome_unknown: false }

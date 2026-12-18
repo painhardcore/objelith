@@ -134,7 +134,7 @@ pub fn spawn(st: Arc<State>) {
             let site = match st.store.setting(SITE) {
                 Ok(s) => s,
                 Err(e) => {
-                    warn!("cannot read the site replication setting: {e:?}");
+                    warn!("cannot read the site replication setting: {e}");
                     continue;
                 }
             };

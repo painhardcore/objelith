@@ -702,7 +702,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         let batch = match tokio::task::spawn_blocking(move || s.queued_events(&a, 64)).await.expect("event read panicked") {
             Ok(b) => b,
             Err(e) => {
-                warn!("cannot read queued events for {arn}: {e:?}");
+                warn!("cannot read queued events for {arn}: {e}");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -726,13 +726,13 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         if let Some(upto) = sent {
             backoff = Duration::from_millis(100);
             if let Err(e) = store.events_sent(&arn, upto).await {
-                warn!("cannot remove delivered events for {arn}: {e:?}");
+                warn!("cannot remove delivered events for {arn}: {e}");
             }
         }
         if let Some((n, e)) = park {
             warn!("{arn}: setting record {n} aside after {} attempts: {e}", strikes.attempts);
             if let Err(err) = store.park_event(&arn, n, strikes.attempts, e.to_string()).await {
-                warn!("cannot set record {n} of {arn} aside: {err:?}");
+                warn!("cannot set record {n} of {arn} aside: {err}");
                 failed = true;
             }
             backoff = Duration::from_millis(100);
