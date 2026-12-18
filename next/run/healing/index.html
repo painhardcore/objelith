@@ -151,7 +151,8 @@ each object that could not be repaired. See <a href="../monitoring/">Monitoring<
 <div class="sl-heading-wrapper level-h2"><h2 id="disks-that-fail">Disks that fail</h2><a class="sl-anchor-link" href="#disks-that-fail"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Disks that fail”</span></a></div>
 <p>objelith takes a disk offline when an operation on it fails, and keeps serving from the others. It
 also checks every disk each 30 seconds, and takes one offline if its free space cannot be read, or
-if the drive was unmounted or replaced. Every 5 seconds it probes the offline disks:</p>
+if the drive was unmounted or replaced. Every 5 seconds it probes the offline disks, also those
+that were missing when objelith started, such as a drive that got mounted late:</p>
 <ul>
 <li>A disk that works again comes back online. objelith recreates any shard folders that are
 missing, then checks every object for shards the disk missed.</li>
@@ -160,13 +161,16 @@ back online and gets its shards rebuilt.</li>
 </ul>
 <p>A server with a single disk does not probe it. Fix the disk and restart objelith.</p>
 <p>To replace a disk, mount the new, empty drive at the old path while objelith runs. Within about
-35 seconds objelith notices, prepares the new drive and starts rebuilding shards onto it. It does not prepare an empty directory on the system
-disk in place of a mounted drive, because that means the mount failed.</p>
-<p>Every disk also holds a copy of the metadata. A disk that failed keeps a stale copy until the
-next restart, even after it comes back. On a single server, writes need current metadata on as
-many disks as shard writes need, 3 of 4 with 2 + 2. With fewer, writes stop with <code dir="auto">503</code> until
-objelith restarts, and <code dir="auto">/_health</code> says so. Restart after replacing disks: at startup objelith
-copies the metadata onto the disks that missed it.</p>
+35 seconds objelith notices, prepares the new drive, copies the metadata onto it and starts
+rebuilding shards. It does not prepare an empty directory on the system disk in place of a
+mounted drive, because that means the mount failed.</p>
+<p>Every disk also holds a copy of the metadata. When a disk comes back, or a new one takes its
+place, objelith copies the metadata onto it from another disk while reads and writes go on. The
+log says <code dir="auto">has current metadata again</code> when the copy is done.</p>
+<p>On a single server, writes need current metadata on as many disks as shard writes need, 3 of 4
+with 2 + 2. With fewer, writes get <code dir="auto">503</code> and <code dir="auto">/_health</code> says why, until enough disks are back and
+have their copy. Only if every disk failed at once is there no current copy left to start from:
+restart objelith then, and it works out at startup which disk is ahead.</p>
 <p>Writing an object’s shards needs as many online disks as there are data shards, plus one when
 data and parity are equal: 3 of 4 disks with 2 + 2. With fewer, uploads of objects over 128 KiB
 fail with <code dir="auto">503</code>, and reads go on while enough shards are left. See <a href="../troubleshooting/">Troubleshooting</a>.</p>
