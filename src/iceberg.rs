@@ -63,6 +63,7 @@ impl From<S3Error> for Fail {
     fn from(e: S3Error) -> Fail {
         let kind = match e.code {
             "NoSuchBucket" => "NoSuchWarehouseException",
+            "NoSuchKey" => "NoSuchTableException", // dropped or renamed since it was read
             "AccessDenied" => "ForbiddenException",
             "PreconditionFailed" | "ConditionalRequestConflict" => "CommitFailedException",
             _ if e.status.is_server_error() => "ServiceFailureException",
@@ -374,11 +375,22 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
             let (pointer, etag) = cx.read(&table_key(&from_ns, &from)).await?.ok_or_else(|| no_table(&from_ns, &from))?;
             cx.need_namespace(&to_ns).await?;
             // ponytail: two writes, not one: a crash between them leaves the table under both names; dropping either then leaves the other.
-            match cx.write(&table_key(&to_ns, &to), &pointer, None).await {
+            let new = table_key(&to_ns, &to);
+            match cx.write(&new, &pointer, None).await {
                 Err(e) if e.kind == "CommitFailedException" => return Err(fail(StatusCode::CONFLICT, "AlreadyExistsException", format!("Table already exists: {}.{to}", to_ns.join(".")))),
                 r => r?,
             }
-            cx.delete(&table_key(&from_ns, &from), Some(&etag)).await?;
+            if let Err(e) = cx.delete(&table_key(&from_ns, &from), Some(&etag)).await {
+                // Committed to, dropped or renamed since it was read: take the new name back. Not
+                // after a server error, which may have deleted the old name all the same.
+                if e.status.is_client_error()
+                    && let Some((p, etag)) = cx.read(&new).await?
+                    && p == pointer
+                {
+                    cx.delete(&new, Some(&etag)).await?;
+                }
+                return Err(e);
+            }
             no_content()
         }
         _ => Err(not_found()),

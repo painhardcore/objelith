@@ -699,6 +699,8 @@ impl Expect {
 }
 
 pub struct Deleted {
+    /// A conditional delete found nothing to check its conditions on, which S3 clients see as done.
+    pub missing: bool,
     pub version_id: Option<String>,
     pub delete_marker: bool,
     pub garbage: Vec<Blob>,
@@ -3302,7 +3304,7 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
         };
         match target {
             Some(t) => expect.check(&t)?,
-            None => return Ok(Deleted { version_id: None, delete_marker: false, garbage: Vec::new(), seq: proposed_seq }),
+            None => return Ok(Deleted { missing: true, version_id: None, delete_marker: false, garbage: Vec::new(), seq: proposed_seq }),
         }
     }
     let mut garbage = Vec::new();
@@ -3313,18 +3315,18 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
                 release(tx, bucket, key, m, &mut garbage)?;
             }
             let version_id = removed.as_ref().map_or_else(|| if v == VersionRef::Null { "null".into() } else { format!("{:016x}", seq_of(v)) }, ObjectMeta::version_id);
-            Ok(Deleted { version_id: Some(version_id), delete_marker: removed.is_some_and(|m| m.delete_marker), garbage, seq: in_apply_order(tx, proposed_seq)? })
+            Ok(Deleted { missing: false, version_id: Some(version_id), delete_marker: removed.is_some_and(|m| m.delete_marker), garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, Versioning::Unversioned) => {
             if let Some(m) = remove_version(tx, bucket, key, VersionRef::Null)? {
                 release(tx, bucket, key, &m, &mut garbage)?;
             }
-            Ok(Deleted { version_id: None, delete_marker: false, garbage, seq: in_apply_order(tx, proposed_seq)? })
+            Ok(Deleted { missing: false, version_id: None, delete_marker: false, garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, _) => {
             let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), mtime: now, ..ObjectMeta::new(proposed_seq, vec![]) };
             let garbage = add_version(tx, b.quota, bucket, key, &mut marker)?;
-            Ok(Deleted { version_id: Some(marker.version_id()), delete_marker: true, garbage, seq: marker.seq })
+            Ok(Deleted { missing: false, version_id: Some(marker.version_id()), delete_marker: true, garbage, seq: marker.seq })
         }
     }
 }

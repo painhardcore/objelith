@@ -2600,13 +2600,16 @@ pub(crate) async fn write_small(st: &State, bucket: &str, key: &str, body: Vec<u
     put_object(st, bucket.to_owned(), key.to_owned(), &h, Payload::new(body, auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", origin).await.map(drop)
 }
 
-/// Deletes the latest version of a key as a DELETE would, only while its ETag is `if_match`
-/// if given.
+/// Deletes the latest version of a key as a DELETE would. With `if_match`, only while that is its
+/// ETag: the key being gone is an error then.
 pub(crate) async fn delete_small(st: &State, bucket: &str, key: &str, if_match: Option<&str>, origin: &Origin) -> Result<(), S3Error> {
     let bm = st.store.bucket(bucket)?;
     let expect = Expect { if_match: if_match.map(|e| format!("\"{e}\"")), ..Expect::default() };
     let target = store::DeleteTarget { key: key.to_owned(), version: None, proposed_seq: st.store.next_seq(), expect, bypass_governance: false };
     let deleted = st.store.delete(bucket, vec![target], notice(&bm, origin, None)).await?.pop().expect("one result per target")?;
+    if deleted.missing {
+        return Err(S3Error::no_such_key());
+    }
     discard(st, deleted.garbage);
     Ok(())
 }

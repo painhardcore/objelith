@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The Iceberg REST catalog with real clients. PyIceberg: namespaces and their properties,
 # create, append, scan, schema evolution, row deletes, a staged create, a stale commit refused
-# with 409, rename, drop and purge, all of which survive a restart; a read-only user may load
-# but not create. DuckDB's iceberg extension then attaches the catalog and reads a table.
+# with 409, rename (also two at once), drop and purge, all of which survive a restart; a
+# read-only user may load but not create. DuckDB's iceberg extension then attaches the catalog and reads a table.
 #   PYTHON=/path/to/venv/bin/python scripts/iceberg-test.sh
 # The Python needs pyiceberg[pyarrow,duckdb]; DuckDB downloads its iceberg extension.
 set -uo pipefail
@@ -28,6 +28,7 @@ curl -sf -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecr
 
 cat > "$WORK/client.py" <<'EOF'
 import os, sys
+from concurrent.futures import ThreadPoolExecutor
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
 from pyiceberg.exceptions import ForbiddenError, NamespaceNotEmptyError, NoSuchTableError, TableAlreadyExistsError
@@ -96,6 +97,18 @@ if phase == "write":
     try:
         cat.drop_namespace(("sales", "eu")); raise SystemExit("dropped a namespace with a table")
     except NamespaceNotEmptyError: pass
+
+    # Of two renames at once one wins, and the other leaves nothing under its name.
+    def rename(c, to):
+        try: c.rename_table("sales.raced", to); return 1
+        except Exception: return 0
+    for i in range(20):
+        cat.create_table("sales.raced", schema=schema)
+        with ThreadPoolExecutor(2) as pool:
+            won = sum(pool.map(rename, (cat, catalog("rootkey", "rootsecret123")), (f"sales.eu.a{i}", f"sales.eu.b{i}")))
+        names = [t for t in cat.list_tables("sales") + cat.list_tables("sales.eu") if t[-1] in ("raced", f"a{i}", f"b{i}")]
+        assert won == 1 and len(names) == 1, f"{won} renames succeeded, the table is at {names}"
+        cat.drop_table(names[0])
     cat.purge_table("sales.eu.renamed")
     cat.drop_namespace(("sales", "eu"))
 
