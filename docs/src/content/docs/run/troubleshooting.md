@@ -22,6 +22,7 @@ objelith prints the reason and exits. Common ones:
 | `the set has 4 disks, but 3 were given` | Start with every disk the set was created with, in the same order. A missing disk must still be listed. Mount an empty one at its path. |
 | `no disk of /mnt/disk1, /mnt/disk2 holds a pool, and OBJELITH_CREATE_POOLS=off` | Mount the drives. To create a new pool, unset `OBJELITH_CREATE_POOLS`. |
 | `OBJELITH_LISTEN 0.0.0.0:9000: Address already in use (os error 98)` | Another process uses the port. Stop it, or change `OBJELITH_LISTEN`. |
+| `the Raft state is missing (term 0), but this node applied entries up to term 7` | The node's first disk was lost or replaced. See [Replace a node's first disk](../cluster/#replace-a-nodes-first-disk). |
 | `user bob has an unknown policy mypolicy` | Users in `OBJELITH_USERS_FILE` can only name the built-in policies. See [Users from a file](../../security/iam/#users-from-a-file). |
 | `OBJELITH_TLS_CERT and OBJELITH_TLS_KEY must be set together` | Set both, or neither. |
 | `OBJELITH_SCRUB_MIBPS: "0" is not a positive number` | A setting has a value it does not accept. [Configuration](../../reference/configuration/) lists them. |

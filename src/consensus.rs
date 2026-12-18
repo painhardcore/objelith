@@ -424,6 +424,8 @@ pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
                 store::copy_meta(&snap, dir)?;
             }
         }
+        // It missed many writes, so its disks may lack shards.
+        disks.recheck();
     }
     // Only now: a crash before this point installs the snapshot again at the next start.
     fs::remove_dir_all(&snap)?;

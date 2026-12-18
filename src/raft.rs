@@ -80,9 +80,10 @@ pub struct Ready {
 enum Role {
     Follower,
     Candidate { votes: Vec<bool> },
-    /// Per node: the next index to send, the highest index known to match, and the latest
-    /// append (by `seq`) it answered.
-    Leader { next: Vec<u64>, matched: Vec<u64>, acked: Vec<u64> },
+    /// Per node: the next index to send, the highest index that matches once it has installed the
+    /// snapshot sent to it, if any, the highest index it confirmed, and the latest append (by
+    /// `seq`) it answered.
+    Leader { next: Vec<u64>, matched: Vec<u64>, confirmed: Vec<u64>, acked: Vec<u64> },
 }
 
 pub struct Raft {
@@ -275,7 +276,7 @@ impl Raft {
 
     fn become_leader(&mut self) {
         let last = self.last_index();
-        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n], acked: vec![0; self.n] };
+        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n], confirmed: vec![0; self.n], acked: vec![0; self.n] };
         self.leader = Some(self.id);
         self.loyal = true;
         self.elapsed = 0;
@@ -404,16 +405,24 @@ impl Raft {
                 if term != self.hard.term {
                     return;
                 }
-                let Role::Leader { next, matched, acked } = &mut self.role else { return };
+                let Role::Leader { next, matched, confirmed, acked } = &mut self.role else { return };
                 // Either answer means the follower took this node for its leader.
+                let newest = seq > acked[from];
                 acked[from] = acked[from].max(seq);
                 if ok {
                     matched[from] = matched[from].max(index);
+                    confirmed[from] = confirmed[from].max(index);
                     next[from] = next[from].max(index + 1);
                     self.maybe_commit();
                 } else {
-                    // Retry from the follower's hint, but not before what it already matched, and
-                    // never forward: the hint may be from an older probe.
+                    // A follower that falls behind what it confirmed lost it, as when its disks
+                    // were replaced: it starts over from its hint. One that has yet to install a
+                    // snapshot only falls behind that. Should a later append have overtaken an
+                    // earlier one, this sends entries again, and no more.
+                    if newest && index < confirmed[from] {
+                        (matched[from], confirmed[from]) = (index, index);
+                    }
+                    // Never forward: the hint may be from an older probe.
                     next[from] = next[from].min((index + 1).max(matched[from] + 1));
                 }
                 self.send_append(from, false);
@@ -646,7 +655,7 @@ mod tests {
         }
         s.side = vec![false; n];
         let mut done = false;
-        for _ in 0..20_000 {
+        for round in 0..20_000 {
             for i in 0..n {
                 if let Some(r) = s.nodes[i].as_mut() {
                     r.tick();
@@ -656,8 +665,9 @@ mod tests {
             for _ in 0..50 {
                 s.deliver_one();
             }
-            if !done {
-                done = s.propose(u64::MAX);
+            // Again now and then: an entry is lost if its leader is replaced before it commits.
+            if !done || round % 1000 == 0 {
+                done |= s.propose(u64::MAX);
             }
             let has_last = |a: &Vec<Entry>| a.iter().any(|e| e.data[..] == u64::MAX.to_le_bytes());
             if done && s.applied.iter().all(has_last) {
@@ -740,9 +750,15 @@ mod tests {
             let l = s.nodes[leader].as_ref().unwrap();
             (l.first - 1, l.first_term)
         };
+        s.nodes[leader].as_mut().unwrap().snapshot_sent(2, index);
+        // Until it has installed the snapshot it answers as before, and needs no other.
+        s.snap_requests.clear();
+        for _ in 0..50 {
+            round(&mut s);
+        }
+        assert!(s.nodes[leader].as_ref().unwrap().is_leader() && s.snap_requests.is_empty());
         s.nodes[2].as_mut().unwrap().restore(index, term);
         s.applied[2] = s.applied[leader][..index as usize].to_vec();
-        s.nodes[leader].as_mut().unwrap().snapshot_sent(2, index);
         for _ in 0..200 {
             round(&mut s);
         }
@@ -779,6 +795,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_emptied_follower_catches_up_with_the_same_leader() {
+        let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
+        let run = |nodes: &mut Vec<Raft>, ticks: u32| {
+            for _ in 0..ticks {
+                nodes.iter_mut().for_each(Raft::tick);
+                pump(nodes, &[true; 3]);
+            }
+        };
+        run(&mut nodes, 3 * ELECTION);
+        let l = nodes.iter().position(Raft::is_leader).expect("a leader");
+        for i in 0..20u8 {
+            nodes[l].propose(Bytes::from(vec![i])).unwrap();
+        }
+        run(&mut nodes, ELECTION);
+        let (f, last) = ((l + 1) % 3, nodes[l].last_index());
+        assert_eq!((nodes[f].last_index(), nodes[f].commit), (last, last));
+        nodes[f] = Raft::new(f, 3, 3, HardState::default(), 0, 0, Vec::new(), 9);
+        run(&mut nodes, ELECTION);
+        assert!(nodes[l].is_leader());
+        assert_eq!((nodes[f].last_index(), nodes[f].commit), (last, last));
     }
 
     #[test]

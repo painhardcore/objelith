@@ -80,6 +80,25 @@ To change the node secret without downtime, restart each node with the new
 `OBJELITH_NODE_SECRET` and the old one in `OBJELITH_NODE_SECRET_PREVIOUS`. Remove the old one once
 every node runs with the new secret.
 
+### Replace a node's first disk
+
+Any other disk of a node can be replaced while the node runs: see
+[Self-healing](../healing/#disks-that-fail). The first disk also holds the node's Raft state in
+`raft/`: the votes it cast and the latest metadata changes. If that disk fails, the node answers
+`503` until a restart, and the other nodes go on without it. With a new first disk it refuses to
+start, because a node that forgot its votes could help elect a second leader.
+
+If you can still read the old disk, copy its `raft` directory to the new one and start the node.
+If not, start the node over with empty disks:
+
+1. Check that every other node is up: `/_health` on each answers `ok`.
+2. Stop the node and empty all of its disks.
+3. Start it. It copies the metadata from the leader, and its shards are rebuilt from the other
+   nodes.
+
+Do this for one node at a time, and wait until the log of the last one shows no more `rebuilt`
+lines. The shards on the emptied disks are gone, so until then the cluster survives fewer failures.
+
 ## Pools
 
 Each argument with a `{...}` range is a pool. A cluster grows by adding a pool: restart every

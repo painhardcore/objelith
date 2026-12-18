@@ -7,7 +7,8 @@
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
 # writes go on.
 # A follower that hangs holds up one write for seconds, not a minute.
-# Requests without the node key are refused. A node that lost its Raft state refuses to start.
+# Requests without the node key are refused. A node that lost its Raft state refuses to start, and
+# one that loses it while it leads stops leading. A node started on empty disks catches up.
 #   scripts/cluster-test.sh
 set -uo pipefail
 # Shards go as soon as nothing refers to them, so the counts below hold at once.
@@ -182,6 +183,35 @@ code=$?
 [ "$code" = 1 ] && rg -q "no local disk could open its metadata: .*n1/d1: .*lock" "$WORK/twice.log" || fail "node 1 started twice: exit $code, $(tail -3 "$WORK/twice.log")"
 same 1 copy2 "$WORK/big" || fail "node 1 reads wrong after a second process tried its disks"
 echo "ok: a second process on node 1's disks exits saying they are locked; node 1 serves on"
+
+# The leader loses its Raft log as it runs: it stops taking writes, says it is not ready and no
+# longer claims to lead, and another node leads. With the log back, it starts again.
+L=$(leader 1 2 3); Q=$WORK/n$L/d1/raft
+mv "$Q" "$WORK/raft-away"; touch "$Q"
+for i in $(seq 60); do rg -q "the metadata log failed" "$WORK/n$L.log" && break; s3 -T "$WORK/inline" "$(ep "$L")/bkt/lost-log/$i" > /dev/null; done # inline, so the log grows
+rg -q "the metadata log failed" "$WORK/n$L.log" || fail "node $L goes on without its Raft log"
+rg -q "no leader" <<< "$(curl -s "$(ep "$L")/_health")" || fail "node $L, without its Raft log, answers health with: $(curl -s "$(ep "$L")/_health")"
+REST=(); for n in 1 2 3; do [ "$n" = "$L" ] || REST+=("$n"); done
+N=$(leader "${REST[@]}"); [ -n "$N" ] || fail "no node took over from node $L"
+[ "$(leader "$L" "$N")" = "$N" ] || fail "node $L still claims to lead"
+expect 200 "$(s3 -T "$WORK/mid" "$(ep "$N")/bkt/after-lost-log")" "PUT through node $N"
+kill -9 "${PIDS[$L]}"; wait "${PIDS[$L]}" 2>/dev/null; rm "$Q"; mv "$WORK/raft-away" "$Q"; start "$L"
+for _ in $(seq 100); do same "$L" after-lost-log "$WORK/mid" && break; sleep 0.1; done
+same "$L" after-lost-log "$WORK/mid" || fail "node $L did not catch up with its Raft log back"
+echo "ok: node $L lost its Raft log, said so and stopped leading; node $N took over"
+
+# A follower whose disks were all replaced starts over from empty ones, under the same leader.
+L=$(leader 1 2 3); F=$((L % 3 + 1))
+expect 204 "$(s3 -X DELETE "$(ep "$L")/bkt/src")" "DELETE src" # it has no shards to spare: see above
+sleep 4.2 # admin pools shares one scan for 4 s
+want=$(($(OBJELITH_ENDPOINT=$(ep "$L") "$BIN" admin pools | jq '.[0].blobs') * 2)) # one per disk for each blob
+kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null; rm -rf "${WORK:?}/n$F"
+start "$F"
+for _ in $(seq 100); do same "$F" after-lost-log "$WORK/mid" && break; sleep 0.1; done
+same "$F" after-lost-log "$WORK/mid" && same "$F" big "$WORK/big" || fail "node $F did not catch up from empty disks"
+for _ in $(seq 300); do [ "$(shards "$F")" = "$want" ] && break; sleep 0.1; done
+[ "$(shards "$F")" = "$want" ] || fail "node $F holds $(shards "$F") shards after starting over, want $want"
+echo "ok: node $F started over from empty disks, caught up and got its $want shards back"
 
 # With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
 # its diagnostics still answer, and show the dead nodes' disks offline.

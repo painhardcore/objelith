@@ -1312,7 +1312,11 @@ impl Store {
                         }
                         next = every.map(|e| Instant::now() + e);
                     } else if self.disks.take_missed() {
-                        self.check_blobs(None);
+                        // First it catches up: a node that started empty knows of no blobs yet.
+                        match self.barrier_blocking() {
+                            Ok(()) => self.check_blobs(None),
+                            Err(_) => self.disks.recheck(), // no leader: later
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return,

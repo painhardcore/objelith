@@ -428,6 +428,8 @@ struct OpenPool {
     formats: Vec<Option<Format>>,
     /// Whether some of this node's disks are on a file system of their own.
     mounted: bool,
+    /// Whether this node's disks were all empty.
+    new: bool,
 }
 
 fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool, create: bool) -> Result<OpenPool, String> {
@@ -521,7 +523,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
     }
     let tag = u16::from_be_bytes(crate::auth::hmac(b"objelith pool", set.set.as_bytes())[..2].try_into().expect("2 bytes"));
     let formats = endpoints.iter().enumerate().map(|(i, e)| matches!(e, Endpoint::Local(_)).then(|| format(i))).collect();
-    Ok(OpenPool { pool: Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }, down_until, formats, mounted })
+    Ok(OpenPool { pool: Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }, down_until, formats, mounted, new })
 }
 
 /// A shard file written past the page cache (O_DIRECT), so its data reaches the disk while the
@@ -775,9 +777,12 @@ impl Disks {
     pub fn open_set(pools: Vec<(Vec<Endpoint>, Option<String>)>, parity: Option<usize>, create: bool) -> Result<Disks, String> {
         let (mut endpoints, mut down_until, mut formats, mut on_root_ok, mut opened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let cluster = pools.iter().any(|(_, set)| set.is_some());
+        let mut missed = false;
         for (pool, set) in pools {
-            let OpenPool { pool: mut p, down_until: down, formats: wanted, mounted } = open_pool(&pool, parity, set, cluster, create)?;
+            let OpenPool { pool: mut p, down_until: down, formats: wanted, mounted, new } = open_pool(&pool, parity, set, cluster, create)?;
             p.start = endpoints.len();
+            // The others may have had the pool for long, with shards for these disks.
+            missed |= new && cluster;
             if let Some(other) = opened.iter().position(|o: &Pool| o.tag == p.tag) {
                 return Err(format!("pools {} and {} have the same tag {:04x}; change one's endpoint list", other + 1, opened.len() + 1, p.tag));
             }
@@ -796,7 +801,7 @@ impl Disks {
         let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
         let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
-        let disks = Disks { endpoints, down_until, formats, on_root_ok, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
+        let disks = Disks { endpoints, down_until, formats, on_root_ok, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(missed) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
