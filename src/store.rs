@@ -8,11 +8,12 @@
 //!   blobs/<xx>/<id>      one shard of each large object or multipart part, `xx` = low byte of id
 //!
 //! Disks: every disk holds the same metadata and segments. The committer logs and applies each
-//! batch on every online disk, in parallel; a disk that fails drops out of the metadata until
-//! restart, and writes stop when fewer than a write quorum remain. A local disk that comes back
-//! (see `Disks::probe`) holds shards again, but not metadata. At startup a disk whose log ends
-//! early (it missed writes while offline, or is new) gets a copy of the most complete disk's
-//! metadata, and the healer then checks every blob's shards.
+//! batch on every online disk, in parallel; a disk that fails drops out of the metadata, and writes
+//! stop while fewer than a write quorum remain. A local disk that comes back (see
+//! `Disks::probe`) holds shards again, and the healer copies a current disk's metadata onto it
+//! (see `Store::refresh_meta`). At startup a disk whose log ends early (it missed writes while
+//! offline, or is new) gets a copy of the most complete disk's metadata. Either way the healer
+//! then checks every blob's shards.
 //!
 //! Versions: every write gets a sequence number (`seq`) that orders versions and identifies them.
 //! The newest version of a key (possibly a delete marker) lives in OBJECTS, so plain reads and
@@ -36,7 +37,7 @@ use std::{
     io::ErrorKind,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -79,6 +80,7 @@ const COMPACT_EVERY: Duration = Duration::from_secs(10);
 /// How often the healer probes failed local disks and looks for writes that missed a disk now
 /// back.
 const MISSED_EVERY: Duration = Duration::from_secs(5);
+const REFRESH_RETRY: Duration = Duration::from_secs(60);
 
 /// How long a shard file no metadata references must have gone unwritten before the healer
 /// removes it, as well as a temporary one. A write adds to temporary files block by block, and
@@ -767,14 +769,8 @@ impl Replica {
 /// Replaces `to`'s metadata with a copy of `from`'s. Neither may be open. The database goes
 /// last, so a crash midway leaves `to` looking empty, and it is copied again.
 pub(crate) fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::remove_file(to.join("meta.redb")) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    clear_meta(to)?;
     let segs = to.join("segments");
-    if segs.exists() {
-        fs::remove_dir_all(&segs)?;
-    }
     fs::create_dir_all(&segs)?;
     let copy = |from: &Path, to: &Path| -> std::io::Result<()> {
         fs::copy(from, to)?;
@@ -787,6 +783,16 @@ pub(crate) fn copy_meta(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::File::open(&segs)?.sync_all()?;
     copy(&from.join("meta.redb"), &to.join("meta.redb"))?;
     fs::File::open(to)?.sync_all()
+}
+
+fn clear_meta(dir: &Path) -> std::io::Result<()> {
+    for gone in [fs::remove_file(dir.join("meta.redb")), fs::remove_dir_all(dir.join("segments"))] {
+        match gone {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Writes `r`'s metadata as of one read transaction into `to`, laid out like a disk (`meta.redb`,
@@ -809,29 +815,7 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     let to_segs = Segments::open(to.join("segments"))?;
     let db = Database::create(to.join("meta.redb")).map_err(|e| S3Error::internal(e.to_string()))?;
     let tx = db.begin_write()?;
-    copy_table(&src, &tx, META)?;
-    copy_table(&src, &tx, BUCKETS)?;
-    copy_table(&src, &tx, OBJECTS)?;
-    copy_table(&src, &tx, VERSIONS)?;
-    copy_table(&src, &tx, SEGMENTS)?;
-    copy_table(&src, &tx, UPLOADS)?;
-    copy_table(&src, &tx, UPLOAD_KEYS)?;
-    copy_table(&src, &tx, PARTS)?;
-    copy_table(&src, &tx, EVENTS)?;
-    copy_table(&src, &tx, IAM_USERS)?;
-    copy_table(&src, &tx, IAM_POLICIES)?;
-    copy_table(&src, &tx, IAM_GROUPS)?;
-    copy_table(&src, &tx, SETTINGS)?;
-    copy_table(&src, &tx, USAGE)?;
-    copy_table(&src, &tx, WEBSITES)?;
-    copy_table(&src, &tx, PARKED)?;
-    copy_table(&src, &tx, INITIATORS)?;
-    copy_table(&src, &tx, OWNERSHIP)?;
-    copy_table(&src, &tx, LOGGING)?;
-    copy_table(&src, &tx, JOBS)?;
-    if src.list_tables()?.count() != tx.list_tables()?.count() {
-        return Err(S3Error::internal("snapshot: a table is missing from the copy"));
-    }
+    copy_tables(&src, &tx)?;
     // The copy reflects every op logged before the read and none after it, though the segments
     // may hold some of those: replay must start past them all.
     set_checkpoint(&tx, Loc { seg: segs.last().map_or(0, |s| s.0 + 1), offset: 0 })?;
@@ -847,6 +831,50 @@ fn write_snapshot(r: &Replica, to: &Path) -> Result<u64, S3Error> {
     Ok(index)
 }
 
+/// Copies every table `src` sees into the empty database `tx` writes.
+fn copy_tables(src: &redb::ReadTransaction, tx: &WriteTransaction) -> Result<(), S3Error> {
+    copy_table(src, tx, META)?;
+    copy_table(src, tx, BUCKETS)?;
+    copy_table(src, tx, OBJECTS)?;
+    copy_table(src, tx, VERSIONS)?;
+    copy_table(src, tx, SEGMENTS)?;
+    copy_table(src, tx, UPLOADS)?;
+    copy_table(src, tx, UPLOAD_KEYS)?;
+    copy_table(src, tx, PARTS)?;
+    copy_table(src, tx, EVENTS)?;
+    copy_table(src, tx, IAM_USERS)?;
+    copy_table(src, tx, IAM_POLICIES)?;
+    copy_table(src, tx, IAM_GROUPS)?;
+    copy_table(src, tx, SETTINGS)?;
+    copy_table(src, tx, USAGE)?;
+    copy_table(src, tx, WEBSITES)?;
+    copy_table(src, tx, PARKED)?;
+    copy_table(src, tx, INITIATORS)?;
+    copy_table(src, tx, OWNERSHIP)?;
+    copy_table(src, tx, LOGGING)?;
+    copy_table(src, tx, JOBS)?;
+    if src.list_tables()?.count() != tx.list_tables()?.count() {
+        return Err(S3Error::internal("a table is missing from the copy of the metadata"));
+    }
+    Ok(())
+}
+
+/// Appends to `to`'s segments, durably, what `from`'s hold between two places in the log.
+fn copy_log(from: &Segments, to: &Segments, after: Loc, upto: Loc) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    for seg in from.ids()?.into_iter().filter(|s| (after.seg..=upto.seg).contains(s)) {
+        let start = if seg == after.seg { after.offset } else { 0 };
+        let mut src = fs::File::open(from.path(seg))?;
+        let end = if seg == upto.seg { upto.offset } else { src.metadata()?.len() };
+        src.seek(SeekFrom::Start(start))?;
+        let mut dst = fs::OpenOptions::new().create(true).truncate(false).write(true).open(to.path(seg))?;
+        dst.seek(SeekFrom::Start(start))?;
+        std::io::copy(&mut src.take(end.saturating_sub(start)), &mut dst)?;
+        dst.sync_data()?;
+    }
+    to.sync_dir()
+}
+
 fn copy_table<K: redb::Key + 'static, V: redb::Value + 'static>(from: &redb::ReadTransaction, to: &WriteTransaction, def: TableDefinition<K, V>) -> Result<(), S3Error> {
     let mut t = to.open_table(def)?;
     for e in from.open_table(def)?.iter()? {
@@ -856,10 +884,24 @@ fn copy_table<K: redb::Key + 'static, V: redb::Value + 'static>(from: &redb::Rea
     Ok(())
 }
 
+/// By disk; `None` for disks offline since startup, and for one whose metadata is being copied.
+type Replicas = Arc<Vec<RwLock<Option<Arc<Replica>>>>>;
+
+/// A disk with current metadata, and the end of its log.
+struct DiskLog {
+    disk: usize,
+    log: Writer,
+    meta: Arc<Replica>,
+}
+
 #[derive(Clone)]
 pub struct Store {
-    /// By disk; `None` for disks offline since startup.
-    replicas: Arc<Vec<Option<Replica>>>,
+    replicas: Replicas,
+    /// The disks writes go to. Held while a batch is applied, and while a disk joins.
+    writers: Arc<Mutex<Vec<DiskLog>>>,
+    cache_bytes: usize,
+    /// When a disk's metadata may be refreshed next: later, after a refresh failed.
+    refresh_at: Arc<Mutex<Instant>>,
     pub disks: Arc<Disks>,
     jobs: mpsc::Sender<Input>,
     compacting: Arc<Mutex<()>>,
@@ -1077,13 +1119,13 @@ impl Store {
             disks.check_quorum()?;
             some_open(&replicas)?;
         }
-        let replicas: Vec<Option<Replica>> = replicas.into_iter().map(|r| r.map(|r| r.0)).collect();
+        let replicas: Vec<Option<Arc<Replica>>> = replicas.into_iter().map(|r| r.map(|r| Arc::new(r.0))).collect();
         let mut writers = Vec::new();
-        for (d, r) in replicas.iter().enumerate() {
-            if let Some(r) = r {
-                match r.segments.writer_at(next) {
-                    Ok(w) => writers.push((d, w)),
-                    Err(e) => failed(d, &e),
+        for (disk, r) in replicas.iter().enumerate() {
+            if let Some(meta) = r {
+                match meta.segments.writer_at(next) {
+                    Ok(log) => writers.push(DiskLog { disk, log, meta: meta.clone() }),
+                    Err(e) => failed(disk, &e),
                 }
             }
         }
@@ -1091,14 +1133,15 @@ impl Store {
         if writers.is_empty() {
             return Err(format!("no local disk could open its metadata log: {}", failures.borrow().join("; ")).into());
         }
-        let replicas = Arc::new(replicas);
+        let replicas: Replicas = Arc::new(replicas.into_iter().map(RwLock::new).collect());
+        let writers = Arc::new(Mutex::new(writers));
         let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
         let logs = Arc::new(LogConfigs::default());
         // Before Raft starts: its state stays off pools being emptied.
         disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
-        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let node = match cluster {
             Some(c) => {
@@ -1139,7 +1182,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
         store.remove_blobs(&garbage);
         let compactor = store.clone();
         std::thread::Builder::new().name("compactor".into()).spawn(move || {
@@ -1160,14 +1203,86 @@ impl Store {
     }
 
     /// The first metadata that is current, which reads use.
-    fn primary(&self) -> &Replica {
+    fn primary(&self) -> Arc<Replica> {
         Store::primary_of(&self.replicas, &self.disks)
     }
 
-    fn primary_of<'a>(replicas: &'a [Option<Replica>], disks: &Disks) -> &'a Replica {
-        let online = replicas.iter().enumerate().find_map(|(d, r)| r.as_ref().filter(|_| disks.meta_current(d)));
+    fn primary_of(replicas: &Replicas, disks: &Disks) -> Arc<Replica> {
+        let get = |d: usize| replicas[d].read().expect("replica lock").clone();
+        let current = (0..replicas.len()).filter(|&d| disks.meta_current(d)).find_map(get);
         // With every disk offline, writes have stopped; reads go on from the last state.
-        online.or_else(|| replicas.iter().flatten().next()).expect("the store opened with a quorum of disks")
+        current.or_else(|| (0..replicas.len()).find_map(get)).expect("the store opened with a quorum of disks")
+    }
+
+    /// Takes back the local disks that failed and work again, and brings their metadata up to
+    /// date.
+    fn probe(&self) {
+        self.disks.probe();
+        for d in (0..self.disks.len()).filter(|&d| self.disks.needs_meta(d)) {
+            let mut at = self.refresh_at.lock().expect("refresh lock");
+            if *at > Instant::now() {
+                return;
+            }
+            match self.refresh_meta(d) {
+                Ok(()) => info!("disk {} has current metadata again", self.disks.endpoints[d]),
+                Err(e) => {
+                    *at = Instant::now() + REFRESH_RETRY;
+                    warn!("cannot copy the metadata onto disk {}, trying again in {} s: {e}", self.disks.endpoints[d], REFRESH_RETRY.as_secs());
+                }
+            }
+        }
+    }
+
+    /// Replaces disk `d`'s metadata with a current disk's, and lets writes go to it again.
+    /// Writes go on meanwhile: the copy is of one moment, then the log's records since then are
+    /// copied and replayed, and only for the last of them do writes wait.
+    fn refresh_meta(&self, d: usize) -> Result<(), S3Error> {
+        let dir = self.disks.local(d).expect("only local disks hold metadata");
+        let _keeps_every_segment = self.compacting.lock().expect("compaction lock");
+        let (source, view, mut at) = {
+            let mut writers = self.writers.lock().expect("writers lock");
+            let Some(w) = writers.iter().find(|w| w.disk != d && self.disks.meta_current(w.disk)) else {
+                return Err(S3Error::internal("no other disk has current metadata"));
+            };
+            let found = (w.meta.clone(), w.meta.db.begin_read()?, w.log.position());
+            writers.retain(|w| w.disk != d);
+            found
+        };
+        *self.replicas[d].write().expect("replica lock") = None;
+        clear_meta(dir)?;
+        let segments = Arc::new(Segments::open(dir.join("segments"))?);
+        // The database goes last: until then a restart finds this disk behind.
+        copy_log(&source.segments, &segments, Loc { seg: 0, offset: 0 }, at)?;
+        let db = Builder::new().set_cache_size(self.cache_bytes).create(dir.join("meta.redb")).map_err(|e| S3Error::internal(e.to_string()))?;
+        let tx = db.begin_write()?;
+        copy_tables(&view, &tx)?;
+        set_checkpoint(&tx, at)?;
+        tx.commit()?;
+        drop(view); // frees the pages writes since replaced
+        let mut catch_up = |to: Loc| -> Result<(), S3Error> {
+            copy_log(&source.segments, &segments, at, to)?;
+            replay(&db, &segments, to)?; // the blobs it stops referencing were removed by the writes themselves
+            at = to;
+            Ok(())
+        };
+        let end = |writers: &[DiskLog]| writers.first().map(|w| w.log.position()).ok_or_else(stopped);
+        // The first round takes what was written during the copy, the second what was written
+        // during the first.
+        for _ in 0..2 {
+            let to = end(&self.writers.lock().expect("writers lock"))?;
+            catch_up(to)?;
+        }
+        let mut writers = self.writers.lock().expect("writers lock");
+        let to = end(&writers)?;
+        catch_up(to)?;
+        let log = segments.writer_from(to)?;
+        let meta = Arc::new(Replica { db, segments });
+        *self.replicas[d].write().expect("replica lock") = Some(meta.clone());
+        if !self.disks.set_meta_current(d) {
+            return Err(S3Error::internal("the disk went offline"));
+        }
+        writers.push(DiskLog { disk: d, log, meta });
+        Ok(())
     }
 
     /// Checks every blob's shards if `check_all`, then heals the blobs reads report damaged,
@@ -1189,7 +1304,7 @@ impl Store {
             match got {
                 Ok((id, len)) => self.heal_reported(id, len),
                 Err(RecvTimeoutError::Timeout) => {
-                    self.disks.probe();
+                    self.probe();
                     if next.is_some_and(|at| at <= Instant::now()) {
                         // Shards are shared: in a cluster, the leader scrubs them all.
                         if self.leads() {
@@ -1266,7 +1381,7 @@ impl Store {
                 while let Some(wait) = due.checked_duration_since(Instant::now()).filter(|w| !w.is_zero()) {
                     match damaged.recv_timeout(wait.min(MISSED_EVERY)) {
                         Ok((id, len)) => self.heal_reported(id, len),
-                        Err(RecvTimeoutError::Timeout) => self.disks.probe(),
+                        Err(RecvTimeoutError::Timeout) => self.probe(),
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
@@ -1901,7 +2016,7 @@ impl Store {
             // Every disk has the body; the first intact copy wins.
             let (mut failure, mut missing_maybe_compacted) = (None, false);
             for (d, r) in self.replicas.iter().enumerate() {
-                let Some(r) = r.as_ref().filter(|_| self.disks.meta_current(d)) else { continue };
+                let Some(r) = r.read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d)) else { continue };
                 match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
                     Ok(body) => return Ok((meta, Some(body), b)),
                     Err(e) if e.kind() == ErrorKind::NotFound => missing_maybe_compacted = true,
@@ -2077,7 +2192,8 @@ impl Store {
             }
             live
         };
-        let segments = &self.primary().segments;
+        let primary = self.primary();
+        let segments = &primary.segments;
         let active = segments.active();
         for seg in segments.ids()? {
             if seg < active && live.get(&seg).copied().unwrap_or(0) * 2 < segments.size(seg)? {
@@ -2115,7 +2231,7 @@ impl Store {
         };
         if retired {
             for (d, r) in self.replicas.iter().enumerate() {
-                if let Some(r) = r
+                if let Some(r) = r.read().expect("replica lock").as_ref()
                     && let Err(e) = r.segments.remove(seg)
                     && e.kind() != ErrorKind::NotFound
                 {
@@ -3406,7 +3522,7 @@ impl Pending {
     }
 }
 
-/// Replies to a batch's jobs; returns the batch's error, after which writes must stop.
+/// Replies to a batch's jobs; returns the batch's error.
 pub(crate) fn deliver(batch: Vec<Pending>, outcome: Result<Results, S3Error>) -> Option<S3Error> {
     match outcome {
         Ok(results) => {
@@ -3416,8 +3532,6 @@ pub(crate) fn deliver(batch: Vec<Pending>, outcome: Result<Results, S3Error>) ->
             None
         }
         Err(e) => {
-            // The logs may hold the batch, for replay at the next start.
-            let e = e.unknown_outcome();
             for job in batch {
                 job.reply(Err(e.clone()));
             }
@@ -3429,10 +3543,11 @@ pub(crate) fn deliver(batch: Vec<Pending>, outcome: Result<Results, S3Error>) ->
 /// What the committer and the Raft driver share: logs batches of records on every online
 /// disk, applies their ops, and makes them durable at checkpoints.
 pub(crate) struct Applier {
-    replicas: Arc<Vec<Option<Replica>>>,
+    replicas: Replicas,
     pub(crate) disks: Arc<Disks>,
-    /// The disks with current metadata and their log writers.
-    writers: Vec<(usize, Writer)>,
+    writers: Arc<Mutex<Vec<DiskLog>>>,
+    /// Whether too few disks have current metadata.
+    stopped: bool,
     last_checkpoint: Instant,
     dirty: bool,
     iam: Arc<AtomicU64>,
@@ -3444,39 +3559,38 @@ impl Applier {
     /// Logs `records` (each ending in the op of the same place in `ops`) and applies them. With
     /// `sync`, the logged records are durable on return; without, the caller keeps them
     /// elsewhere until [`Applier::sync_logs`]. With `durable`, or once a checkpoint is due, the
-    /// metadata is made durable too. An error means the logs may hold ops the metadata did not
-    /// apply: writes must stop, so nothing builds on that state, and replay at the next start
-    /// applies them.
+    /// metadata is made durable too. An error means too few disks have current metadata: with
+    /// its outcome unknown, the batch is on those that do.
     pub(crate) fn apply(&mut self, records: &[&[u8]], ops: &[&[u8]], durable: bool, sync: bool) -> Result<Results, S3Error> {
+        let writers = self.writers.clone();
+        let mut writers = writers.lock().expect("writers lock");
+        self.check_quorum(&mut writers)?;
         let durable = durable || self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
-        let replicas = &self.replicas;
-        let db = |d: usize| &replicas[d].as_ref().expect("disks with writers have replicas").db;
         let waits_on_fsync = sync || durable;
-        let results: Vec<(usize, Result<DiskApply, S3Error>)> = if self.writers.len() > 1 && waits_on_fsync {
+        let results: Vec<(usize, Result<DiskApply, S3Error>)> = if writers.len() > 1 && waits_on_fsync {
             let owned = |parts: &[&[u8]]| Arc::new(parts.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
             let (records, ops) = (owned(records), owned(ops));
-            let jobs: Vec<_> = std::mem::take(&mut self.writers)
+            let jobs: Vec<_> = std::mem::take(&mut *writers)
                 .into_iter()
-                .map(|(d, mut w)| {
-                    let (replicas, records, ops) = (replicas.clone(), records.clone(), ops.clone());
-                    let job = threads::run(move || {
+                .map(|mut w| {
+                    let (records, ops) = (records.clone(), ops.clone());
+                    threads::run(move || {
                         let (records, ops): (Vec<&[u8]>, Vec<&[u8]>) = (records.iter().map(Vec::as_slice).collect(), ops.iter().map(Vec::as_slice).collect());
-                        let db = &replicas[d].as_ref().expect("disks with writers have replicas").db;
-                        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_on(db, &mut w, &records, &ops, durable, sync)));
+                        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_on(&w.meta.db, &mut w.log, &records, &ops, durable, sync)));
                         (w, applied.unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))
-                    });
-                    (d, job)
+                    })
                 })
                 .collect();
             jobs.into_iter()
-                .map(|(d, job)| {
+                .map(|job| {
                     let (w, applied) = job.recv().expect("a disk's apply catches its panic");
-                    self.writers.push((d, w));
+                    let d = w.disk;
+                    writers.push(w);
                     (d, applied)
                 })
                 .collect()
         } else {
-            self.writers.iter_mut().map(|(d, w)| (*d, apply_on(db(*d), w, records, ops, durable, sync))).collect()
+            writers.iter_mut().map(|w| (w.disk, apply_on(&w.meta.db, &mut w.log, records, ops, durable, sync))).collect()
         };
         let mut outcomes = None;
         for (d, r) in results {
@@ -3487,10 +3601,11 @@ impl Applier {
                 Err(e) => self.disks.fail(d, &e),
             }
         }
-        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
         // The disks' own errors are logged; what the client needs is that writes stopped.
-        self.disks.check_meta()?;
-        let DiskApply { results: outcomes, iam_changed, logs_changed, lifecycle_changed, seq } = outcomes.expect("a quorum of disks applied the batch");
+        let quorum = self.check_quorum(&mut writers).map_err(S3Error::unknown_outcome);
+        let Some(DiskApply { results: outcomes, iam_changed, logs_changed, lifecycle_changed, seq }) = outcomes else {
+            return Err(quorum.expect_err("a quorum of disks applied the batch"));
+        };
         if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
         }
@@ -3512,35 +3627,50 @@ impl Applier {
         } else {
             self.dirty = true;
         }
-        Ok(outcomes)
+        quorum.map(|()| outcomes)
     }
 
-    /// Makes what was applied durable, when there is nothing else to do. An error means writes
-    /// must stop.
-    pub(crate) fn idle(&mut self) -> Result<(), String> {
+    /// Drops the disks that failed, and checks that enough are left to write to.
+    fn check_quorum(&mut self, writers: &mut Vec<DiskLog>) -> Result<(), S3Error> {
+        writers.retain(|w| self.disks.meta_current(w.disk));
+        let quorum = self.disks.check_meta();
+        match &quorum {
+            Err(e) if !self.stopped => warn!("writes stop: {e}"),
+            Ok(()) if self.stopped => info!("writes go on: enough disks have current metadata again"),
+            _ => {}
+        }
+        self.stopped = quorum.is_err();
+        Ok(quorum?)
+    }
+
+    /// Makes what was applied durable, when there is nothing else to do. Fails as
+    /// [`Applier::apply`] does.
+    pub(crate) fn idle(&mut self) -> Result<(), S3Error> {
         if !self.dirty {
             return Ok(());
         }
-        for (d, w) in &mut self.writers {
-            if let Err(err) = checkpoint(&self.replicas[*d].as_ref().expect("disks with writers have replicas").db, w) {
-                self.disks.fail(*d, &format!("checkpoint failed: {err}"));
+        let writers = self.writers.clone();
+        let mut writers = writers.lock().expect("writers lock");
+        for w in writers.iter_mut() {
+            if let Err(err) = checkpoint(&w.meta.db, &mut w.log) {
+                self.disks.fail(w.disk, &format!("checkpoint failed: {err}"));
             }
         }
-        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
-        self.disks.check_meta().map_err(|e| e.to_string())?;
+        // Done with too few disks left too: those that are have it.
         (self.last_checkpoint, self.dirty) = (Instant::now(), false);
-        Ok(())
+        self.check_quorum(&mut writers)
     }
 
-    /// Makes every record logged so far durable. An error means writes must stop.
-    pub(crate) fn sync_logs(&mut self) -> Result<(), String> {
-        for (d, w) in &mut self.writers {
-            if let Err(e) = w.sync() {
-                self.disks.fail(*d, &format!("log sync failed: {e}"));
+    /// Makes every record logged so far durable. Fails as [`Applier::apply`] does.
+    pub(crate) fn sync_logs(&mut self) -> Result<(), S3Error> {
+        let writers = self.writers.clone();
+        let mut writers = writers.lock().expect("writers lock");
+        for w in writers.iter_mut() {
+            if let Err(e) = w.log.sync() {
+                self.disks.fail(w.disk, &format!("log sync failed: {e}"));
             }
         }
-        self.writers.retain(|(d, _)| self.disks.meta_current(*d));
-        self.disks.check_meta().map_err(|e| e.to_string())
+        self.check_quorum(&mut writers)
     }
 
     /// The Raft entry applied last, and its term, from the first online disk's metadata.
@@ -3564,7 +3694,7 @@ impl Applier {
     /// directory while writes go on, and returns the Raft entry it goes through.
     pub(crate) fn snapshot(&self) -> impl FnOnce(&Path) -> Result<u64, S3Error> + Send + 'static {
         let (replicas, disks) = (self.replicas.clone(), self.disks.clone());
-        move |to| write_snapshot(Store::primary_of(&replicas, &disks), to)
+        move |to| write_snapshot(&Store::primary_of(&replicas, &disks), to)
     }
 }
 
@@ -3575,11 +3705,9 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
             Ok(Input::Job(job)) => job,
             Ok(_) => continue, // only the Raft driver takes other inputs
             Err(e) => {
-                // Idle (or shutting down) with commits that are not durable yet.
-                if let Err(err) = ap.idle() {
-                    warn!("writes stop until restart: {err}");
-                    return;
-                }
+                // Idle (or shutting down) with commits that are not durable yet. Too few disks
+                // is logged already, and the next write finds out.
+                let _ = ap.idle();
                 match e {
                     RecvTimeoutError::Timeout => continue,
                     RecvTimeoutError::Disconnected => return,
@@ -3595,10 +3723,7 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
         let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
         let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
         let outcome = ap.apply(&records, &ops, batch.iter().any(|j| j.retire), true);
-        if let Some(e) = deliver(batch, outcome) {
-            warn!("write failed, writes stop until restart: {}", e.message);
-            return;
-        }
+        deliver(batch, outcome);
     }
 }
 
@@ -4256,7 +4381,7 @@ mod tests {
             fs::rename(c, to).unwrap();
         }
         let store = open(&restarted);
-        let ops = |d: usize| store.replicas[d].as_ref().unwrap().db.begin_read().unwrap().open_table(META).unwrap().get("ops").unwrap().unwrap().value();
+        let ops = |d: usize| store.replicas[d].read().unwrap().as_ref().unwrap().db.begin_read().unwrap().open_table(META).unwrap().get("ops").unwrap().unwrap().value();
         assert_eq!(ops(2), ops(0), "the stale disk got a copy");
         assert_eq!(ops(1), ops(0), "the disk that failed late got a copy too");
         // The healed disk alone serves reads; below the write quorum, writes stop.
@@ -4265,6 +4390,72 @@ mod tests {
         assert_eq!(store.get("b", "degraded", None, true).unwrap().1.unwrap(), b"2");
         assert_eq!(store.list("b", "", None, "", 100).unwrap().objects.len(), 22);
         assert!(put_small(&store, "b", "lost".into(), b"3".to_vec()).await.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_disk_that_comes_back_gets_current_metadata_while_writes_go_on() {
+        let root = std::env::temp_dir().join(format!("objelith-refresh-{}", uuid::Uuid::new_v4().simple()));
+        let paths: Vec<PathBuf> = (0..4).map(|i| root.join(format!("d{i}"))).collect();
+        let open = || Store::open(Arc::new(Disks::open(paths.clone(), None).unwrap()), 1 << 20).unwrap();
+        let store = open();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        for i in 0..100 {
+            put_small(&store, "b", format!("k{i:04}"), vec![i as u8; 2000]).await.unwrap(); // fills several segments
+        }
+        store.disks.fail(3, &"test");
+        put_small(&store, "b", "missed".into(), b"1".to_vec()).await.unwrap();
+        fs::remove_dir_all(&paths[3]).unwrap(); // a new, empty drive
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writing = tokio::spawn({
+            let (store, done) = (store.clone(), done.clone());
+            async move {
+                let mut n = 100;
+                while !done.load(Ordering::Relaxed) || n < 200 {
+                    put_small(&store, "b", format!("k{n:04}"), vec![n as u8; 2000]).await.unwrap();
+                    n += 1;
+                }
+                n
+            }
+        });
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.probe()).await.unwrap();
+        assert!(store.disks.meta_current(3));
+        done.store(true, Ordering::Relaxed);
+        let n = writing.await.unwrap();
+
+        // Two more fail: too few for writes, until they are back.
+        store.disks.fail(0, &"test");
+        store.disks.fail(1, &"test");
+        let e = put_small(&store, "b", "refused".into(), b"2".to_vec()).await.unwrap_err();
+        assert_eq!((e.code, e.outcome_unknown), ("ServiceUnavailable", false), "{e:?}");
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.probe()).await.unwrap();
+        put_small(&store, "b", "after".into(), b"3".to_vec()).await.unwrap();
+
+        // Every disk alone has everything, now and after a crash.
+        let check = |store: &Store, when: &str| {
+            for d in 0..4 {
+                (0..4).filter(|&o| o != d).for_each(|o| store.disks.fail(o, &"test"));
+                assert!(store.disks.set_meta_current(d));
+                for i in 0..n {
+                    let (_, body, _) = store.get("b", &format!("k{i:04}"), None, true).unwrap();
+                    assert_eq!(body.unwrap(), vec![i as u8; 2000], "disk {d}, k{i:04}, {when}");
+                }
+                assert_eq!(store.list("b", "", None, "", 1000).unwrap().objects.len(), n + 2, "disk {d}, {when}");
+                store.disks.probe();
+            }
+        };
+        let crashed: Vec<PathBuf> = paths.iter().map(|p| crash_copy(p)).collect();
+        check(&store, "live");
+        for (c, p) in crashed.iter().zip(&paths) {
+            fs::copy(p.join("format.json"), c.join("format.json")).unwrap();
+        }
+        let store = Store::open(Arc::new(Disks::open(crashed, None).unwrap()), 1 << 20).unwrap();
+        let ops = |d: usize| store.replicas[d].read().unwrap().as_ref().unwrap().db.begin_read().unwrap().open_table(META).unwrap().get("ops").unwrap().unwrap().value();
+        assert_eq!([ops(1), ops(2), ops(3)], [ops(0); 3]);
+        check(&store, "after a crash");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4327,7 +4518,7 @@ mod tests {
         want.sort();
         let (s, snap) = (store.clone(), dir.join("snap"));
         let to = snap.clone();
-        tokio::task::spawn_blocking(move || write_snapshot(s.primary(), &to)).await.unwrap().unwrap();
+        tokio::task::spawn_blocking(move || write_snapshot(&s.primary(), &to)).await.unwrap().unwrap();
         let raw = Database::open(snap.join("meta.redb")).unwrap();
         let tx = raw.begin_write().unwrap();
         tx.delete_table(UPLOAD_KEYS).unwrap();
@@ -4475,7 +4666,7 @@ mod tests {
         }
         let (s, snap) = (store.clone(), dir.join("snap"));
         let to = snap.clone();
-        let index = tokio::task::spawn_blocking(move || write_snapshot(s.primary(), &to)).await.unwrap().unwrap();
+        let index = tokio::task::spawn_blocking(move || write_snapshot(&s.primary(), &to)).await.unwrap().unwrap();
         writes.await.unwrap();
 
         // Opening it replays nothing the read did not see.

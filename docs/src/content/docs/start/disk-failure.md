@@ -88,8 +88,8 @@ disks that are left, the read did not need the others, and `inspect` shows them 
 
 On a real server you would swap the failed drives and mount the new, empty ones at the same
 paths. Here the directories are already gone, so they look like new, empty drives. objelith
-probes offline disks every 5 seconds. It finds the two empty disks, prepares them and rebuilds the
-missing shards:
+probes offline disks every 5 seconds. It finds the two empty disks, prepares them, copies the
+metadata onto them and rebuilds the missing shards:
 
 ```bash
 docker logs objelith-lab
@@ -97,29 +97,21 @@ docker logs objelith-lab
 
 ```text
 objelith: disk /data/disk2 was empty, as after a replacement; formatted it as disk 2 of the set
-objelith: disk /data/disk2 is back online for shards; its metadata is refreshed at the next restart
+objelith: disk /data/disk2 is back online for shards
 objelith: disk /data/disk3 was empty, as after a replacement; formatted it as disk 3 of the set
-objelith: disk /data/disk3 is back online for shards; its metadata is refreshed at the next restart
+objelith: disk /data/disk3 is back online for shards
+objelith: disk /data/disk2 has current metadata again
+objelith: disk /data/disk3 has current metadata again
 objelith: checked 1 blobs, rebuilt 2 shards, 0 blobs beyond repair
 ```
 
 Run the `inspect` command from step 2 again and every shard is `ok`.
 
-Each disk also holds a copy of the metadata: the buckets and the list of objects. Two of the four
-copies were lost, and writes need three, so writes have stopped:
+The metadata is the buckets and the list of objects, and each disk holds a copy. Writes need three
+current copies of the four here, so for the few seconds with two disks gone, uploads got `503`.
+They work again now, without a restart:
 
 ```bash
-curl -s http://localhost:9010/_health
-```
-
-```text
-only 2 of 4 disks hold current metadata; writes need 3; writes stop until a restart
-```
-
-Restart the container. At startup objelith copies the metadata onto the new disks:
-
-```bash
-docker restart objelith-lab
 curl -s http://localhost:9010/_health
 ```
 
@@ -135,7 +127,7 @@ ok
 - **A disk goes offline and comes back.** The server notices within seconds, checks every object
   and rebuilds the shards the disk missed.
 - **You replace a disk.** Mount the new drive at the old path. Within about 35 seconds the server
-  prepares it and rebuilds its shards. Restart it afterwards to copy the metadata, as in step 4.
+  prepares it, copies the metadata onto it and rebuilds its shards.
 - **Bits rot on a disk nobody reads.** A weekly scrub reads every shard and repairs damaged ones.
   See [Self-healing](../../run/healing/).
 

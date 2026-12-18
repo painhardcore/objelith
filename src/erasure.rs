@@ -161,15 +161,14 @@ pub struct Disks {
     /// Milliseconds since `START` until which each disk is offline: 0 for an online disk,
     /// `u64::MAX` for a local disk that failed, until it passes a [`Disks::probe`].
     down_until: Vec<AtomicU64>,
-    /// The `format.json` of each local disk, as read at startup, so only the same disk, or an
-    /// empty one replacing it, comes back. `None` for remote disks and disks offline at startup,
-    /// which wait for a restart.
+    /// The `format.json` of each local disk, so only the same disk, or an empty one replacing it,
+    /// comes back. `None` for remote disks.
     formats: Vec<Option<Format>>,
-    /// Per disk, whether it was on the root file system at startup. One that was not, and is now,
+    /// Per disk, whether it belongs on the root file system. One that does not, and is there,
     /// lost its mount: formatting it would put shards on the system disk.
-    on_root: Vec<bool>,
+    on_root_ok: Vec<bool>,
     /// Per disk, whether it holds current metadata: a local disk online at startup, until it
-    /// fails. A disk a probe brought back holds shards again; its metadata waits for a restart.
+    /// fails, and again once the healer has copied the metadata onto it.
     meta_current: Vec<AtomicBool>,
     pub pools: Vec<Pool>,
     /// Per disk, bytes free for blobs, as last seen; `u64::MAX` until known.
@@ -422,7 +421,16 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(path.parent().expect("shard paths have a parent"))?.sync_all()
 }
 
-fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool, create: bool) -> Result<(Vec<AtomicU64>, Pool), String> {
+struct OpenPool {
+    pool: Pool,
+    down_until: Vec<AtomicU64>,
+    /// What each local disk's `format.json` says, or must say once the disk is there.
+    formats: Vec<Option<Format>>,
+    /// Whether some of this node's disks are on a file system of their own.
+    mounted: bool,
+}
+
+fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool, create: bool) -> Result<OpenPool, String> {
     let n = endpoints.len();
     // A disk whose mount failed is an empty directory on the root file system. When another of
     // this node's disks is on a file system of its own, such a directory is not formatted, so
@@ -483,6 +491,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
         let node = if node.is_empty() { "this node" } else { node };
         return Err(format!("{node} holds {c} disks, more than the parity of {}: losing it would lose data; raise OBJELITH_PARITY or spread the disks", set.parity));
     }
+    let format = |index: usize| Format { set: set.set.clone(), disks: n, parity: set.parity, index };
     let mut down_until = Vec::new();
     for (i, (e, f)) in endpoints.iter().zip(formats).enumerate() {
         let up = match (e, f) {
@@ -493,7 +502,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
                 warn!("disk {e} is offline: it is on the root file system, unlike the other disks, so it is not formatted; mount its disk there");
                 false
             }
-            (Endpoint::Local(p), Ok(None)) => match fs::create_dir_all(p).and_then(|()| write_format(p, &Format { set: set.set.clone(), disks: n, parity: set.parity, index: i })) {
+            (Endpoint::Local(p), Ok(None)) => match fs::create_dir_all(p).and_then(|()| write_format(p, &format(i))) {
                 Ok(()) => true,
                 Err(err) => {
                     warn!("disk {e} is offline: {err}");
@@ -511,7 +520,8 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
         info!("created a new, empty pool on {}", names());
     }
     let tag = u16::from_be_bytes(crate::auth::hmac(b"objelith pool", set.set.as_bytes())[..2].try_into().expect("2 bytes"));
-    Ok((down_until, Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }))
+    let formats = endpoints.iter().enumerate().map(|(i, e)| matches!(e, Endpoint::Local(_)).then(|| format(i))).collect();
+    Ok(OpenPool { pool: Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }, down_until, formats, mounted })
 }
 
 /// A shard file written past the page cache (O_DIRECT), so its data reaches the disk while the
@@ -757,22 +767,25 @@ impl Disks {
         Disks::open_set(vec![(paths.into_iter().map(Endpoint::Local).collect(), None)], parity, true)
     }
 
-    /// Opens the pools, formatting this node's fresh disks. A local disk that cannot be read stays
-    /// offline; fresh disks in a formatted pool are replacements, healed by the store. Remote
+    /// Opens the pools, formatting this node's fresh disks. A local disk that cannot be read is
+    /// offline until it passes a probe; fresh disks in a formatted pool are replacements, healed by the store. Remote
     /// disks are their nodes' to format. Each pool comes with the id every node derives for it,
     /// if it has remote disks. `parity`: for new pools. Without `create`, a pool none of whose
     /// local disks is formatted is an error, not a new pool.
     pub fn open_set(pools: Vec<(Vec<Endpoint>, Option<String>)>, parity: Option<usize>, create: bool) -> Result<Disks, String> {
-        let (mut endpoints, mut down_until, mut opened) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut endpoints, mut down_until, mut formats, mut on_root_ok, mut opened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let cluster = pools.iter().any(|(_, set)| set.is_some());
         for (pool, set) in pools {
-            let (down, mut p) = open_pool(&pool, parity, set, cluster, create)?;
+            let OpenPool { pool: mut p, down_until: down, formats: wanted, mounted } = open_pool(&pool, parity, set, cluster, create)?;
             p.start = endpoints.len();
             if let Some(other) = opened.iter().position(|o: &Pool| o.tag == p.tag) {
                 return Err(format!("pools {} and {} have the same tag {:04x}; change one's endpoint list", other + 1, opened.len() + 1, p.tag));
             }
+            // A disk offline now, on the root file system unlike others, waits for its drive.
+            on_root_ok.extend(pool.iter().zip(&down).map(|(e, down)| matches!(e, Endpoint::Local(p) if on_root(p)) && (!mounted || down.load(Ordering::Relaxed) == 0)));
             endpoints.extend(pool);
             down_until.extend(down);
+            formats.extend(wanted);
             opened.push(p);
         }
         let rt = tokio::runtime::Handle::try_current().ok();
@@ -782,16 +795,8 @@ impl Disks {
         let free = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
-        let formats = (0..endpoints.len())
-            .map(|d| match &endpoints[d] {
-                // Read moments ago by `open_pool`: a disk that cannot be read now is not probed.
-                Endpoint::Local(p) if up(d) => read_format(p).ok().flatten(),
-                _ => None,
-            })
-            .collect();
-        let on_root = endpoints.iter().map(|e| matches!(e, Endpoint::Local(p) if on_root(p))).collect();
         let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
-        let disks = Disks { endpoints, down_until, formats, on_root, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
+        let disks = Disks { endpoints, down_until, formats, on_root_ok, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
@@ -819,6 +824,22 @@ impl Disks {
         self.meta_current[d].load(Ordering::Acquire)
     }
 
+    /// Whether disk `d` is back, with metadata that is out of date.
+    pub fn needs_meta(&self, d: usize) -> bool {
+        self.probes(d) && self.is_online(d) && !self.meta_current(d)
+    }
+
+    /// Records that disk `d`'s metadata is current, unless the disk failed meanwhile.
+    pub fn set_meta_current(&self, d: usize) -> bool {
+        // A swap, so it sees the disk offline if `fail` cleared the flag before; after it,
+        // `fail` clears it again.
+        self.meta_current[d].swap(true, Ordering::AcqRel);
+        if !self.is_online(d) {
+            self.meta_current[d].store(false, Ordering::Release);
+        }
+        self.meta_current(d)
+    }
+
     /// Takes a local disk offline until it passes a probe (or until restart), after an error
     /// that leaves it out of date, or a remote disk until its node answers ([`watch_nodes`]),
     /// with the node's other disks: a node that hangs would otherwise make reads wait on each
@@ -834,16 +855,18 @@ impl Disks {
             }
         };
         for d in disks {
+            let was_up = self.down_until[d].swap(until, Ordering::AcqRel) <= now_ms();
+            // After it is offline: see `set_meta_current`.
             self.meta_current[d].store(false, Ordering::Release);
-            if self.down_until[d].swap(until, Ordering::AcqRel) <= now_ms() {
+            if was_up {
                 warn!("disk {} is {how}: {e}", self.endpoints[d]);
             }
         }
     }
 
     /// Whether a probe may bring disk `d` back. A single disk takes writes down with it, so it
-    /// waits for a restart. A disk that comes back keeps stale metadata, which every metadata
-    /// reader skips (see `meta_current`).
+    /// waits for a restart. A disk that comes back has stale metadata, which every metadata
+    /// reader skips (see `meta_current`), until the healer refreshes it.
     fn probes(&self, d: usize) -> bool {
         self.len() > 1 && self.formats[d].is_some()
     }
@@ -864,8 +887,8 @@ impl Disks {
     /// Brings back the local disks that failed and now pass a probe: the disk still has the
     /// `format.json` it had at startup, so it is the same disk, or is empty, so it replaces that
     /// disk and gets its format, and it takes a small file written, synced and removed. A disk
-    /// back holds shards again, and the healer rebuilds those it missed; its metadata stays out
-    /// of date until the next restart copies another disk's.
+    /// back holds shards again, and the healer rebuilds those it missed. Its metadata is out of
+    /// date until the healer copies another disk's: see `needs_meta`.
     pub fn probe(&self) {
         for (d, want) in self.formats.iter().enumerate() {
             let (Some(want), Some(dir)) = (want, self.local(d)) else { continue };
@@ -876,7 +899,7 @@ impl Disks {
             let probe = || -> io::Result<bool> {
                 match read_format(dir)? {
                     Some(f) if f == *want => {}
-                    None if self.on_root[d] || !on_root(dir) => {
+                    None if self.on_root_ok[d] || !on_root(dir) => {
                         fs::create_dir_all(dir)?;
                         write_format(dir, want)?;
                         info!("disk {} was empty, as after a replacement; formatted it as disk {} of the set", self.endpoints[d], d + 1);
@@ -897,7 +920,7 @@ impl Disks {
             // Set first, so the healer's next look finds it with every disk online.
             self.missed.store(true, Ordering::Release);
             if self.down_until[d].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                info!("disk {} is back online for shards; its metadata is refreshed at the next restart", self.endpoints[d]);
+                info!("disk {} is back online for shards", self.endpoints[d]);
             }
         }
     }
@@ -929,7 +952,9 @@ impl Disks {
             for p in &self.pools {
                 let up = p.disks().filter(|&d| self.meta_current(d)).count();
                 if up < p.write_quorum() {
-                    return Err(no_quorum(format!("only {up} of {} disks hold current metadata; writes need {}", p.len, p.write_quorum())));
+                    // With one current copy left, the healer copies it onto the disks that are back.
+                    let restart = if (0..self.len()).any(|d| self.meta_current(d)) { "" } else { "; restart objelith once the disks work" };
+                    return Err(no_quorum(format!("only {up} of {} disks hold current metadata; writes need {}{restart}", p.len, p.write_quorum())));
                 }
             }
             return Ok(());
@@ -1718,6 +1743,18 @@ mod tests {
         (0..4).for_each(|i| mount(i, &format!("old{i}")));
         let disks = Disks::open(paths.clone(), None).unwrap();
         (0..4).for_each(|d| disks.check_format(d));
+        assert_eq!(disks.online().count(), 4);
+        // One was not mounted at startup: its directory stays empty, and the disk joins once it is.
+        drop(disks);
+        fs::remove_file(&paths[2]).unwrap();
+        fs::create_dir(&paths[2]).unwrap();
+        let disks = Disks::open(paths.clone(), None).unwrap();
+        disks.probe();
+        assert_eq!(disks.online().collect::<Vec<_>>(), [0, 1, 3]);
+        assert!(fs::read_dir(&paths[2]).unwrap().next().is_none(), "a mount point was written to");
+        fs::remove_dir(&paths[2]).unwrap();
+        mount(2, "old2");
+        disks.probe();
         assert_eq!(disks.online().count(), 4);
         // Every drive loses its mount at once, so none is left to tell the directories apart.
         for (d, p) in paths.iter().enumerate() {

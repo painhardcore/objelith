@@ -222,6 +222,16 @@ impl Segments {
         Ok(())
     }
 
+    pub fn sync_dir(&self) -> io::Result<()> {
+        File::open(&self.dir)?.sync_all()
+    }
+
+    /// Goes on writing at `at`, the end of the last segment.
+    pub fn writer_from(self: &Arc<Self>, at: Loc) -> io::Result<Writer> {
+        let file = Arc::new(OpenOptions::new().read(true).write(true).open(self.path(at.seg))?);
+        Ok(Writer::on(self.clone(), file, at))
+    }
+
     /// Starts segment `seg`, which must come after all existing ones.
     pub fn writer_at(self: &Arc<Self>, seg: u64) -> io::Result<Writer> {
         Writer::create(self.clone(), seg)
@@ -240,10 +250,14 @@ pub struct Writer {
 impl Writer {
     fn create(segments: Arc<Segments>, seg: u64) -> io::Result<Writer> {
         let file = Arc::new(OpenOptions::new().read(true).write(true).create_new(true).open(segments.path(seg))?);
-        File::open(&segments.dir)?.sync_all()?;
-        segments.files.write().expect("segment map lock").insert(seg, file.clone());
-        segments.active.store(seg, Ordering::Release);
-        Ok(Writer { segments, file, seg, len: 0, unsynced: false, buf: Vec::new() })
+        segments.sync_dir()?;
+        Ok(Writer::on(segments, file, Loc { seg, offset: 0 }))
+    }
+
+    fn on(segments: Arc<Segments>, file: Arc<File>, at: Loc) -> Writer {
+        segments.files.write().expect("segment map lock").insert(at.seg, file.clone());
+        segments.active.store(at.seg, Ordering::Release);
+        Writer { segments, file, seg: at.seg, len: at.offset, unsynced: false, buf: Vec::new() }
     }
 
     pub fn position(&self) -> Loc {

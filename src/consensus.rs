@@ -803,7 +803,7 @@ impl Driver {
             (dropped, through) = (dropped + len, index);
         }
         // A restart replays the store's log, then re-applies the entries it lost.
-        self.ap.sync_logs().map_err(io::Error::other)?;
+        self.ap.sync_logs().map_err(|e| io::Error::other(e.message))?;
         self.raft.compact(through);
         self.log.compact(through)
     }

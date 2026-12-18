@@ -69,7 +69,8 @@ each object that could not be repaired. See [Monitoring](../monitoring/).
 
 objelith takes a disk offline when an operation on it fails, and keeps serving from the others. It
 also checks every disk each 30 seconds, and takes one offline if its free space cannot be read, or
-if the drive was unmounted or replaced. Every 5 seconds it probes the offline disks:
+if the drive was unmounted or replaced. Every 5 seconds it probes the offline disks, also those
+that were missing when objelith started, such as a drive that got mounted late:
 
 - A disk that works again comes back online. objelith recreates any shard folders that are
   missing, then checks every object for shards the disk missed.
@@ -79,14 +80,18 @@ if the drive was unmounted or replaced. Every 5 seconds it probes the offline di
 A server with a single disk does not probe it. Fix the disk and restart objelith.
 
 To replace a disk, mount the new, empty drive at the old path while objelith runs. Within about
-35 seconds objelith notices, prepares the new drive and starts rebuilding shards onto it. It does not prepare an empty directory on the system
-disk in place of a mounted drive, because that means the mount failed.
+35 seconds objelith notices, prepares the new drive, copies the metadata onto it and starts
+rebuilding shards. It does not prepare an empty directory on the system disk in place of a
+mounted drive, because that means the mount failed.
 
-Every disk also holds a copy of the metadata. A disk that failed keeps a stale copy until the
-next restart, even after it comes back. On a single server, writes need current metadata on as
-many disks as shard writes need, 3 of 4 with 2 + 2. With fewer, writes stop with `503` until
-objelith restarts, and `/_health` says so. Restart after replacing disks: at startup objelith
-copies the metadata onto the disks that missed it.
+Every disk also holds a copy of the metadata. When a disk comes back, or a new one takes its
+place, objelith copies the metadata onto it from another disk while reads and writes go on. The
+log says `has current metadata again` when the copy is done.
+
+On a single server, writes need current metadata on as many disks as shard writes need, 3 of 4
+with 2 + 2. With fewer, writes get `503` and `/_health` says why, until enough disks are back and
+have their copy. Only if every disk failed at once is there no current copy left to start from:
+restart objelith then, and it works out at startup which disk is ahead.
 
 Writing an object's shards needs as many online disks as there are data shards, plus one when
 data and parity are equal: 3 of 4 disks with 2 + 2. With fewer, uploads of objects over 128 KiB

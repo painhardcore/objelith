@@ -77,15 +77,20 @@ Fix the disks or mount new ones at their paths. objelith probes offline disks ev
 and takes them back, or prepares new ones, by itself. `objelith admin pools` shows how many disks
 each pool has online. Reads keep working while enough shards are left.
 
-`writes have stopped until a restart` means too few disks hold current metadata, after more disks
-failed than writes allow. `/_health` and the log say the same:
+`only 2 of 4 disks hold current metadata; writes need 3` means more disks failed than writes
+allow. `/_health` and the log say the same:
 
 ```text
-objelith: warning: writes stop until restart: only 2 of 4 disks hold current metadata; writes need 3
+objelith: warning: writes stop: only 2 of 4 disks hold current metadata; writes need 3
 ```
 
-Once the disks are back online, restart objelith. At startup it copies the metadata onto them.
-See [Self-healing](../healing/#disks-that-fail).
+Fix or replace the disks here too. objelith copies the metadata onto them, and logs `writes go on`
+with the first write after that. If the message ends with `restart objelith once the disks work`,
+every disk failed at once and no current copy is left to start from. Restart, and objelith works
+out which disk is ahead.
+
+In a cluster, a node whose metadata log failed answers `writes have stopped until a restart`. Fix
+the disk and restart that node. See [Self-healing](../healing/#disks-that-fail).
 
 ## Downloads fail with 503 ServiceUnavailable or 500 InternalError
 

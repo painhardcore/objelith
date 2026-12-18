@@ -2636,9 +2636,8 @@ pub(crate) fn health(st: &State, write: bool) -> Response<Body> {
             (online < need).then(|| format!("pool {:04x} has {online} disks online; {what} need {need}", p.tag))
         })
         .collect();
-    // Metadata that fell behind catches up only at a restart; writes stop until then.
     if let (true, Err(e)) = (write, disks.check_meta()) {
-        problems.push(format!("{e}; writes stop until a restart"));
+        problems.push(e.to_string());
     }
     let leader = st.store.leads() || disks.endpoints.iter().any(|e| matches!(e, crate::cluster::Endpoint::Remote { node, .. } if node.leads.load(Ordering::Relaxed)));
     if !leader {
