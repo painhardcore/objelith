@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [master]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -18,6 +20,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  scripts:
+    runs-on: ubuntu-latest
+    env:
+      # A quicker build than a release, for the same code.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y fd-find ripgrep && sudo ln -s "$(command -v fdfind)" /usr/local/bin/fd
+      - run: cargo build --release --locked
+      - run: scripts/disk-test.sh
+      - run: scripts/disk-return-test.sh
+      - run: scripts/crash-test.sh
+        env:
+          DISKS: 4
+      - run: scripts/cluster-test.sh
+      - run: scripts/admin-test.sh
 
   console:
     runs-on: ubuntu-latest
