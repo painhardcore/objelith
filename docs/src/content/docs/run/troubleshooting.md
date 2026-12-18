@@ -20,7 +20,7 @@ objelith prints the reason and exits. Common ones:
 | `OBJELITH_ACCESS_KEY must be set` | Set the root user's keys, `OBJELITH_ACCESS_KEY` and `OBJELITH_SECRET_KEY`. |
 | `OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters` | Use a longer secret. |
 | `the set has 4 disks, but 3 were given` | Start with every disk the set was created with, in the same order. A missing disk must still be listed. Mount an empty one at its path. |
-| `Address already in use` | Another process uses the port. Change `OBJELITH_LISTEN`. |
+| `OBJELITH_LISTEN 0.0.0.0:9000: Address already in use (os error 98)` | Another process uses the port. Stop it, or change `OBJELITH_LISTEN`. |
 | `user bob has an unknown policy mypolicy` | Users in `OBJELITH_USERS_FILE` can only name the built-in policies. See [Users from a file](../../security/iam/#users-from-a-file). |
 | `OBJELITH_TLS_CERT and OBJELITH_TLS_KEY must be set together` | Set both, or neither. |
 | `OBJELITH_SCRUB_MIBPS: "0" is not a positive number` | A setting has a value it does not accept. [Configuration](../../reference/configuration/) lists them. |
@@ -53,16 +53,30 @@ response has a `Retry-After` header, and SDKs retry by themselves. `objelith adm
 `objelith admin users` show the limits. The metrics `objelith_requests_rate_limited_total` and
 `objelith_requests_throttled_total` show which kind is refusing.
 
-## Uploads fail with 500 and the log says a disk is offline
+## Uploads fail with 503 ServiceUnavailable
+
+Too few disks can take the write. The error message says which of two cases it is.
+
+`only 2 of 4 disks took the write; it needs 3` means too few disks are online for shards. The
+log names the disks that went offline:
 
 ```text
 objelith: warning: disk /data/disk3 is offline until it passes a probe: No such file or directory (os error 2)
-objelith: warning: InternalError /photos/big.bin: only 2 of 4 disks took the write; it needs 3
 ```
 
-Too few disks are online to write. `/_health` says the same, and `objelith admin pools` shows
-how many disks each pool has online. Fix or replace the disks, then restart. Reads keep working
-while enough shards are left. See [Self-healing](../healing/#disks-that-fail).
+Fix the disks or mount new ones at their paths. objelith probes offline disks every 5 seconds
+and takes them back, or prepares new ones, by itself. `objelith admin pools` shows how many disks
+each pool has online. Reads keep working while enough shards are left.
+
+`writes have stopped until a restart` means too few disks hold current metadata, after more disks
+failed than writes allow. `/_health` and the log say the same:
+
+```text
+objelith: warning: writes stop until restart: only 2 of 4 disks hold current metadata; writes need 3
+```
+
+Once the disks are back online, restart objelith. At startup it copies the metadata onto them.
+See [Self-healing](../healing/#disks-that-fail).
 
 ## Buckets cannot be created in a region
 

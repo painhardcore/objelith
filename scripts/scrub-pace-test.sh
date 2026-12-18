@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Scrub pacing on a 4-disk set: writes about 40 MiB, then checks that a scrub with
-# OBJELITH_SCRUB_MIBPS=8 takes at least 80% of the time its reads need at 8 MiB/s, and that an
-# unpaced one (0) is much faster.
+# OBJELITH_SCRUB_MIBPS=8 takes at least 80% of the time its reads need at 8 MiB/s, and that a
+# scrub with a limit it never reaches is much faster.
 #   scripts/scrub-pace-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -42,6 +42,6 @@ paced=$SECS
 awk -v m="$MIB" -v s="$paced" 'BEGIN { exit !(m >= 40 && s >= m / 8 * 0.8) }' || fail "a scrub of $MIB MiB at 8 MiB/s took $paced s"
 echo "ok: paced at 8 MiB/s, $MIB MiB took $paced s"
 
-scrub 0
-awk -v p="$paced" -v f="$SECS" 'BEGIN { exit !(f * 4 < p) }' || fail "an unpaced scrub took $SECS s, a paced one $paced s"
-echo "ok: unpaced, the same scrub took $SECS s"
+scrub 100000
+awk -v p="$paced" -v f="$SECS" 'BEGIN { exit !(f * 4 < p) }' || fail "a scrub at 100000 MiB/s took $SECS s, a paced one $paced s"
+echo "ok: at 100000 MiB/s, the same scrub took $SECS s"

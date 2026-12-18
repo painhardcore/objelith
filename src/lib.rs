@@ -173,15 +173,15 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     }
     raise_open_files_limit();
-    let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose()?;
-    let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse()?;
+    let parity = std::env::var("OBJELITH_PARITY").ok().map(|p| p.parse::<usize>()).transpose().map_err(|e| format!("OBJELITH_PARITY: {e}"))?;
+    let listen: SocketAddr = std::env::var("OBJELITH_LISTEN").as_deref().unwrap_or("0.0.0.0:9000").parse().map_err(|e| format!("OBJELITH_LISTEN: {e}"))?;
     let root = auth::Credentials { access_key: env("OBJELITH_ACCESS_KEY")?, secret_key: env("OBJELITH_SECRET_KEY")? };
     // Without OBJELITH_NODE_SECRET the root secret also derives the key nodes sign with: an
     // empty or short one is a mistake.
     if root.access_key.is_empty() || root.secret_key.len() < 8 {
         return Err("OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters".into());
     }
-    let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose()?;
+    let voters = std::env::var("OBJELITH_VOTERS").ok().map(|v| v.parse::<usize>()).transpose().map_err(|e| format!("OBJELITH_VOTERS: {e}"))?;
     let (node_secret, previous) = (std::env::var("OBJELITH_NODE_SECRET").ok(), std::env::var("OBJELITH_NODE_SECRET_PREVIOUS").ok());
     let (sign, previous) = cluster::node_secrets(&root.secret_key, node_secret.as_deref(), previous.as_deref())?;
     let pools = cluster::endpoints(&args[1..], listen, sign, voters)?;
@@ -195,7 +195,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
     oidc::init(&root.secret_key)?;
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
-    let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse()?;
+    let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse().map_err(|e| format!("OBJELITH_CACHE_MIB: {e}"))?;
     let grace = std::env::var("OBJELITH_REMOVE_GRACE_SECS").map_or(Ok(store::REMOVE_GRACE), |v| v.parse()).map_err(|e| format!("OBJELITH_REMOVE_GRACE_SECS: {e}"))?;
     let started = (s3::unix_ms() / 1000) as u64;
     let keys = sse::Keys::from_env()?;
@@ -228,7 +228,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     let tls = tls::acceptor(acme)?;
     tokio::spawn(acme::run());
     policy::SECURE_TRANSPORT.store(tls.is_some(), std::sync::atomic::Ordering::Relaxed);
-    let listener = TcpListener::bind(listen).await?;
+    let listener = TcpListener::bind(listen).await.map_err(|e| format!("OBJELITH_LISTEN {listen}: {e}"))?;
     let scheme = if tls.is_some() { "https" } else { "http" };
     let pools: Vec<String> = disks.pools.iter().map(|p| format!("{} disks ({} data + {} parity shards)", p.len, p.data, p.parity)).collect();
     info!("serving {} on {scheme}://{listen}", pools.join(", "));

@@ -67,15 +67,27 @@ each object that could not be repaired. See [Monitoring](../monitoring/).
 
 ## Disks that fail
 
-objelith takes a disk offline when an operation on it fails, and keeps serving from the
-others. It probes offline disks every few seconds and brings them back when they work again, then
-checks every object for shards the disk missed. The disk's copy of the metadata catches up at
-the next restart.
+objelith takes a disk offline when an operation on it fails, or when it cannot read the disk's
+free space, and keeps serving from the others. Every 5 seconds it probes the offline disks:
 
-To replace a disk, mount the new, empty drive at the old path and restart objelith. At
-startup it prepares the empty disk, copies the metadata onto it and rebuilds its shards. A disk
-replaced while the server runs is not prepared until that restart.
+- A disk that works again comes back online. objelith recreates any shard folders that are
+  missing, then checks every object for shards the disk missed.
+- A disk that is now empty, as after a replacement, is formatted as the disk it replaces, comes
+  back online and gets its shards rebuilt.
+
+A server with a single disk does not probe it. Fix the disk and restart objelith.
+
+To replace a disk, mount the new, empty drive at the old path while objelith runs. The next read
+or write that needs the old disk finds it gone. Within seconds of that, objelith prepares the new
+drive and starts rebuilding shards onto it. It does not prepare an empty directory on the system
+disk in place of a mounted drive, because that means the mount failed.
+
+Every disk also holds a copy of the metadata. A disk that failed keeps a stale copy until the
+next restart, even after it comes back. On a single server, writes need current metadata on as
+many disks as shard writes need, 3 of 4 with 2 + 2. With fewer, writes stop with `503` until
+objelith restarts, and `/_health` says so. Restart after replacing disks: at startup objelith
+copies the metadata onto the disks that missed it.
 
 Writing an object's shards needs as many online disks as there are data shards, plus one when
 data and parity are equal: 3 of 4 disks with 2 + 2. With fewer, uploads of objects over 128 KiB
-fail, and reads go on while enough shards are left. See [Troubleshooting](../troubleshooting/).
+fail with `503`, and reads go on while enough shards are left. See [Troubleshooting](../troubleshooting/).

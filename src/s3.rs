@@ -240,6 +240,15 @@ impl S3Error {
     }
 }
 
+impl From<io::Error> for S3Error {
+    fn from(e: io::Error) -> Self {
+        if e.get_ref().is_some_and(|i| i.is::<crate::erasure::NoQuorum>()) {
+            return S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", e.to_string());
+        }
+        S3Error::internal(e.to_string())
+    }
+}
+
 macro_rules! internal_from {
     ($($t:ty),*) => {$(
         impl From<$t> for S3Error {
@@ -248,7 +257,6 @@ macro_rules! internal_from {
     )*};
 }
 internal_from!(
-    io::Error,
     redb::TransactionError,
     redb::TableError,
     redb::StorageError,
@@ -2621,6 +2629,10 @@ pub(crate) fn health(st: &State, write: bool) -> Response<Body> {
             (online < need).then(|| format!("pool {:04x} has {online} disks online; {what} need {need}", p.tag))
         })
         .collect();
+    // Metadata that fell behind catches up only at a restart; writes stop until then.
+    if let (true, Err(e)) = (write, disks.check_meta()) {
+        problems.push(format!("{e}; writes stop until a restart"));
+    }
     let leader = st.store.leads() || disks.endpoints.iter().any(|e| matches!(e, crate::cluster::Endpoint::Remote { node, .. } if node.leads.load(Ordering::Relaxed)));
     if !leader {
         problems.push("no leader is known".to_owned());

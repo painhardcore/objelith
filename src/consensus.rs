@@ -557,7 +557,7 @@ impl Driver {
                 // Not in the Raft log, so durable before the reply.
                 let outcome = self.ap.apply(&records, &ops, local.iter().any(|j| j.retire), true);
                 if let Some(e) = store::deliver(local, outcome) {
-                    return warn!("write failed, writes stop until restart: {e:?}");
+                    return warn!("write failed, writes stop until restart: {}", e.message);
                 }
             }
             if !jobs.is_empty() {

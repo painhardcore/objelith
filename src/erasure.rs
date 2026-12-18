@@ -67,6 +67,23 @@ pub struct Pool {
     pub tag: u16,
 }
 
+/// Too few disks can take a write. Clients get 503, not 500: the server works, the disks are
+/// missing.
+#[derive(Debug)]
+pub struct NoQuorum(String);
+
+impl std::fmt::Display for NoQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoQuorum {}
+
+fn no_quorum(message: String) -> io::Error {
+    io::Error::other(NoQuorum(message))
+}
+
 impl Pool {
     pub fn disks(&self) -> std::ops::Range<usize> {
         self.start..self.start + self.len
@@ -84,7 +101,7 @@ impl Pool {
 
     fn enough(&self, done: usize) -> io::Result<()> {
         if done < self.write_quorum() {
-            return Err(io::Error::other(format!("only {done} of {} disks took the write; it needs {}", self.len, self.write_quorum())));
+            return Err(no_quorum(format!("only {done} of {} disks took the write; it needs {}", self.len, self.write_quorum())));
         }
         Ok(())
     }
@@ -145,9 +162,12 @@ pub struct Disks {
     /// `u64::MAX` for a local disk that failed, until it passes a [`Disks::probe`].
     down_until: Vec<AtomicU64>,
     /// The `format.json` of each local disk that a probe may bring back, as read at startup, so
-    /// only the same disk comes back. `None` for remote disks, disks offline at startup, and
-    /// every disk of a single-disk server or of a cluster node: those wait for a restart.
+    /// only the same disk, or an empty one replacing it, comes back. `None` for remote disks,
+    /// disks offline at startup, and the disk of a single-disk server: those wait for a restart.
     formats: Vec<Option<Format>>,
+    /// Per disk, whether it was on the root file system at startup. One that was not, and is now,
+    /// lost its mount: formatting it would put shards on the system disk.
+    on_root: Vec<bool>,
     /// Per disk, whether it holds current metadata: a local disk online at startup, until it
     /// fails. A disk a probe brought back holds shards again; its metadata waits for a restart.
     meta_current: Vec<AtomicBool>,
@@ -267,8 +287,9 @@ pub async fn watch_free(disks: Arc<Disks>) {
                     disks.free[d].store(free, Ordering::Relaxed);
                     disks.total[d].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
                 }
+                // A local disk that cannot say is failing, or gone, as when it was replaced.
+                Err(e) if disks.local(d).is_some() && disks.is_online(d) => disks.fail(d, &format!("free space: {e}")),
                 // An unreachable node is reported where its disks are used.
-                Err(e) if disks.local(d).is_some() => warn!("free space of disk {}: {e}", disks.endpoints[d]),
                 Err(_) => {}
             }
         }
@@ -385,6 +406,14 @@ fn write_format(dir: &Path, f: &Format) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+fn on_root(dir: &Path) -> bool {
+    device(dir).ok() == fs::metadata("/").map(|m| m.dev()).ok()
+}
+
+fn make_blob_dirs(dir: &Path) -> io::Result<()> {
+    (0..=255u8).try_for_each(|x| fs::create_dir_all(dir.join("blobs").join(format!("{x:02x}"))))
+}
+
 fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(path.parent().expect("shard paths have a parent"))?.sync_all()
 }
@@ -394,9 +423,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
     // A disk whose mount failed is an empty directory on the root file system. When another of
     // this node's disks is on a file system of its own, such a directory is not formatted, so
     // that shards do not fill the system disk.
-    let root = fs::metadata("/").map(|m| m.dev()).ok();
-    let devices: Vec<Option<u64>> = endpoints.iter().map(|e| if let Endpoint::Local(p) = e { device(p).ok() } else { None }).collect();
-    let mounted = devices.iter().flatten().any(|d| Some(*d) != root);
+    let mounted = endpoints.iter().any(|e| matches!(e, Endpoint::Local(p) if !on_root(p)));
     let mut formats = Vec::new();
     for e in endpoints {
         let f = match e {
@@ -452,7 +479,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             (Endpoint::Remote { .. }, _) => true,
             (Endpoint::Local(p), Ok(Some(f))) if f.index != i => return Err(format!("disk {} is disk {} of the set; give the disks in their original order", p.display(), f.index + 1)),
             (Endpoint::Local(_), Ok(Some(_))) => true,
-            (Endpoint::Local(_), Ok(None)) if mounted && devices[i] == root => {
+            (Endpoint::Local(p), Ok(None)) if mounted && on_root(p) => {
                 warn!("disk {e} is offline: it is on the root file system, unlike the other disks, so it is not formatted; mount its disk there");
                 false
             }
@@ -466,9 +493,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             (Endpoint::Local(_), Err(_)) => false,
         };
         if let (true, Endpoint::Local(p)) = (up, e) {
-            for x in 0..=255u8 {
-                fs::create_dir_all(p.join("blobs").join(format!("{x:02x}"))).map_err(|err| format!("{}: {err}", p.display()))?;
-            }
+            make_blob_dirs(p).map_err(|err| format!("{}: {err}", p.display()))?;
         }
         down_until.push(AtomicU64::new(if up { 0 } else { u64::MAX }));
     }
@@ -753,8 +778,9 @@ impl Disks {
                 _ => None,
             })
             .collect();
+        let on_root = endpoints.iter().map(|e| matches!(e, Endpoint::Local(p) if on_root(p))).collect();
         let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
-        let disks = Disks { endpoints, down_until, formats, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
+        let disks = Disks { endpoints, down_until, formats, on_root, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(false) };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
@@ -805,8 +831,8 @@ impl Disks {
     }
 
     /// Brings back the local disks that failed and now pass a probe: the disk still has the
-    /// `format.json` it had at startup, so it is the same disk, and takes a small file written,
-    /// synced and removed. A disk back holds shards again, and the healer rebuilds those it
+    /// `format.json` it had at startup, so it is the same disk, or is empty, so it replaces that
+    /// disk and gets its format, and it takes a small file written, synced and removed. A disk back holds shards again, and the healer rebuilds those it
     /// missed; its metadata stays out of date until the next restart copies another disk's.
     pub fn probe(&self) {
         for (d, want) in self.formats.iter().enumerate() {
@@ -816,9 +842,17 @@ impl Disks {
             }
             // A disk that fails its probe stays offline quietly: it was reported when it failed.
             let probe = || -> io::Result<bool> {
-                if read_format(dir)?.as_ref() != Some(want) {
-                    return Ok(false);
+                match read_format(dir)? {
+                    Some(f) if f == *want => {}
+                    None if self.on_root[d] || !on_root(dir) => {
+                        fs::create_dir_all(dir)?;
+                        write_format(dir, want)?;
+                        info!("disk {} was empty, as after a replacement; formatted it as disk {} of the set", self.endpoints[d], d + 1);
+                    }
+                    _ => return Ok(false),
                 }
+                // Shard writes do not create these, so one removed would fail every write to it.
+                make_blob_dirs(dir)?;
                 let f = dir.join("probe.tmp");
                 fs::write(&f, b"probe")?;
                 File::open(&f)?.sync_all()?;
@@ -845,7 +879,7 @@ impl Disks {
         let up = p.disks().filter(|&d| self.is_online(d)).count();
         if up < p.write_quorum() {
             let of = if self.pools.len() > 1 { format!(" of pool {:04x}", p.tag) } else { String::new() };
-            return Err(io::Error::other(format!("only {up} of {} disks{of} are online; writes need {}", p.len, p.write_quorum())));
+            return Err(no_quorum(format!("only {up} of {} disks{of} are online; writes need {}", p.len, p.write_quorum())));
         }
         Ok(())
     }
@@ -863,12 +897,12 @@ impl Disks {
             for p in &self.pools {
                 let up = p.disks().filter(|&d| self.meta_current(d)).count();
                 if up < p.write_quorum() {
-                    return Err(io::Error::other(format!("only {up} of {} disks hold current metadata; writes need {}", p.len, p.write_quorum())));
+                    return Err(no_quorum(format!("only {up} of {} disks hold current metadata; writes need {}", p.len, p.write_quorum())));
                 }
             }
             return Ok(());
         }
-        if (0..self.len()).any(|d| self.meta_current(d)) { Ok(()) } else { Err(io::Error::other("no local disk is online")) }
+        if (0..self.len()).any(|d| self.meta_current(d)) { Ok(()) } else { Err(no_quorum("no local disk is online".into())) }
     }
 
     pub fn set_draining(&self, tags: Vec<u16>) {
@@ -1341,10 +1375,21 @@ impl Disks {
         if bad.is_empty() {
             return Ok(0);
         }
-        // Rebuilt shards replace the bad ones only once complete.
+        // Rebuilt shards replace the bad ones only once complete. A disk that cannot take one goes
+        // offline: its probe repairs what it can, and the healer then comes back to it.
         let mut sinks = Vec::new();
-        for &d in &bad {
-            sinks.push(self.sink(d, id)?);
+        bad.retain(|&d| match self.sink(d, id) {
+            Ok(s) => {
+                sinks.push(s);
+                true
+            }
+            Err(e) => {
+                self.fail(d, &e);
+                false
+            }
+        });
+        if bad.is_empty() {
+            return Ok(0);
         }
         for b in 0..len.div_ceil(BLOCK as u64) {
             let block = r.block(b)?;
@@ -1602,6 +1647,45 @@ mod tests {
         assert!(!root.exists(), "the unmounted disk's directory was created");
         assert!(paths[0].join("format.json").exists());
         fs::remove_dir_all(&mounted).unwrap();
+    }
+
+    #[test]
+    fn a_probe_formats_a_new_disk_but_not_the_directory_of_one_that_lost_its_mount() {
+        // Needs /var/tmp on the root file system and /dev/shm on another, as on most Linux hosts.
+        let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
+        if dev("/var/tmp") != dev("/") || dev("/dev/shm") == dev("/") || dev("/dev/shm").is_none() {
+            return eprintln!("skipped: needs /var/tmp on / and /dev/shm elsewhere");
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let (mounted, root) = (PathBuf::from(format!("/dev/shm/objelith-{id}")), PathBuf::from(format!("/var/tmp/objelith-{id}")));
+        fs::create_dir(&root).unwrap();
+        // A link to a directory in /dev/shm stands for a mount point with its drive mounted.
+        let paths: Vec<PathBuf> = (0..4).map(|i| root.join(format!("d{i}"))).collect();
+        let mount = |i: usize, drive: &str| {
+            fs::create_dir_all(mounted.join(drive)).unwrap();
+            std::os::unix::fs::symlink(mounted.join(drive), &paths[i]).unwrap();
+        };
+        (0..4).for_each(|i| mount(i, &format!("old{i}")));
+        let disks = Disks::open(paths.clone(), None).unwrap();
+        // Every drive loses its mount at once, so none is left to tell the directories apart.
+        for (d, p) in paths.iter().enumerate() {
+            fs::remove_file(p).unwrap();
+            fs::create_dir(p).unwrap();
+            disks.fail(d, &"gone");
+        }
+        disks.probe();
+        assert_eq!(disks.online().count(), 0);
+        assert!(paths.iter().all(|p| fs::read_dir(p).unwrap().next().is_none()), "a mount point was written to");
+
+        for (i, drive) in [(0, "old0"), (1, "new1")] {
+            fs::remove_dir(&paths[i]).unwrap();
+            mount(i, drive);
+        }
+        disks.probe();
+        assert_eq!(disks.online().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(read_format(&paths[1]).unwrap().unwrap().index, 1);
+        fs::remove_dir_all(&mounted).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn write(disks: &Arc<Disks>, id: u128, body: &[u8]) {

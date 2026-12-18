@@ -1222,13 +1222,13 @@ impl Store {
     /// Checks every blob's shard files and rebuilds the missing ones; with `scrub`, the
     /// healer's queue of damaged blobs, reads every shard and rebuilds corrupt ones too. With one
     /// disk, a scrub can only report. On the leader, then removes shard files no blob references.
-    /// A scrub reads at most `OBJELITH_SCRUB_MIBPS` MiB/s of shards over all disks (default 64;
-    /// 0 for no limit). At 64 MiB/s, a week, the default schedule, scrubs about 38 TiB of
-    /// shards, while the scrub takes a fraction of one hard disk's bandwidth, spread over every
-    /// disk. Between blobs, until its reads fit the budget, it heals the blobs reads report
-    /// damaged, unpaced, and probes failed local disks. A disk that came back, or writes that
-    /// missed one, leave the flag `take_missed` reads: the healer checks every blob after the
-    /// scrub, since blobs scrubbed while the disk was offline are not checked on it.
+    /// A scrub reads at most `OBJELITH_SCRUB_MIBPS` MiB/s of shards over all disks (default 64).
+    /// At 64 MiB/s, a week, the default schedule, scrubs about 38 TiB of shards, while the
+    /// scrub takes a fraction of one hard disk's bandwidth, spread over every disk. Between
+    /// blobs, until its reads fit the budget, it heals the blobs reads report damaged, unpaced,
+    /// and probes failed local disks. A disk that came back, or writes that missed one, leave the
+    /// flag `take_missed` reads: the healer checks every blob after the scrub, since blobs
+    /// scrubbed while the disk was offline are not checked on it.
     // Paces between blobs, so a large blob is read at full speed; pace per block if
     // that hurts foreground traffic.
     fn check_blobs(&self, scrub: Option<&mpsc::Receiver<(u128, u64)>>) {
@@ -1262,7 +1262,7 @@ impl Store {
             }
             if let Some(damaged) = scrub {
                 read += self.disks.pool(b.id).map_or(0, |p| p.shard_file_len(b.stored) * p.len as u64);
-                let due = start + Duration::from_secs_f64(if mibps > 0.0 { read as f64 / (mibps * MIB) } else { 0.0 });
+                let due = start + Duration::from_secs_f64(read as f64 / (mibps * MIB));
                 while let Some(wait) = due.checked_duration_since(Instant::now()).filter(|w| !w.is_zero()) {
                     match damaged.recv_timeout(wait.min(MISSED_EVERY)) {
                         Ok((id, len)) => self.heal_reported(id, len),
@@ -2162,7 +2162,7 @@ fn find_seq(objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8
 /// For a job the committer never got. Once it has one, losing the reply means the job may
 /// still have been logged or committed: `unknown_outcome`, so its blobs stay.
 fn stopped() -> S3Error {
-    S3Error::internal("committer thread stopped")
+    S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "writes have stopped until a restart; the server log says why")
 }
 
 fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<Outcome, S3Error>>>) -> Result<(), S3Error> {
@@ -3478,22 +3478,18 @@ impl Applier {
         } else {
             self.writers.iter_mut().map(|(d, w)| (*d, apply_on(db(*d), w, records, ops, durable, sync))).collect()
         };
-        let (mut outcomes, mut failure) = (None, None);
+        let mut outcomes = None;
         for (d, r) in results {
             match r {
                 Ok(o) => {
                     outcomes.get_or_insert(o);
                 }
-                Err(e) => {
-                    self.disks.fail(d, &format!("{e:?}"));
-                    failure.get_or_insert(e);
-                }
+                Err(e) => self.disks.fail(d, &format!("{e:?}")),
             }
         }
         self.writers.retain(|(d, _)| self.disks.meta_current(*d));
-        if let Err(e) = self.disks.check_meta() {
-            return Err(failure.unwrap_or_else(|| S3Error::internal(e.to_string())));
-        }
+        // The disks' own errors are logged; what the client needs is that writes stopped.
+        self.disks.check_meta()?;
         let DiskApply { results: outcomes, iam_changed, logs_changed, lifecycle_changed, seq } = outcomes.expect("a quorum of disks applied the batch");
         if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
@@ -3600,7 +3596,7 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
         let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
         let outcome = ap.apply(&records, &ops, batch.iter().any(|j| j.retire), true);
         if let Some(e) = deliver(batch, outcome) {
-            warn!("write failed, writes stop until restart: {e:?}");
+            warn!("write failed, writes stop until restart: {}", e.message);
             return;
         }
     }
