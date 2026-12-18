@@ -37,6 +37,13 @@ parity are equal, so a pool of 4 disks takes uploads with 3 online. See
 Set `OBJELITH_PARITY` before the first start to choose another. A pool keeps its parity for
 good. Every disk also holds a full copy of the metadata.
 
+### Keep a failed mount from starting an empty server
+
+On empty disks, objelith creates a new pool and logs `created a new, empty pool on` with their
+names. If no drive got mounted at boot, the empty mount points look the same, and the server would
+start with no buckets. After the first start, set `OBJELITH_CREATE_POOLS=off`. objelith then exits
+with an error instead. Unset it to add a pool, or to start a cluster node whose disks are all new.
+
 ## Clusters
 
 Give every node the same list of disks, as URLs. Each node finds its own disks in the list: a

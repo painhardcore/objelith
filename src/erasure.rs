@@ -418,7 +418,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(path.parent().expect("shard paths have a parent"))?.sync_all()
 }
 
-fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool) -> Result<(Vec<AtomicU64>, Pool), String> {
+fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>, cluster: bool, create: bool) -> Result<(Vec<AtomicU64>, Pool), String> {
     let n = endpoints.len();
     // A disk whose mount failed is an empty directory on the root file system. When another of
     // this node's disks is on a file system of its own, such a directory is not formatted, so
@@ -454,6 +454,12 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
         }
         None => Format { set: set.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()), disks: n, parity: parity.unwrap_or_else(|| default_parity(n)), index: 0 },
     };
+    // Empty disks look the same on a first start and when no drive got mounted.
+    let new = known.is_empty() && endpoints.iter().any(|e| matches!(e, Endpoint::Local(_)));
+    let names = || endpoints.iter().filter(|e| matches!(e, Endpoint::Local(_))).map(|e| e.to_string()).collect::<Vec<_>>().join(", ");
+    if new && !create {
+        return Err(format!("no disk of {} holds a pool, and OBJELITH_CREATE_POOLS=off: check that the drives are mounted, or unset it to create a new, empty pool", names()));
+    }
     if set.parity > n / 2 {
         return Err(format!("parity {} is more than half of {n} disks", set.parity));
     }
@@ -496,6 +502,9 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
             make_blob_dirs(p).map_err(|err| format!("{}: {err}", p.display()))?;
         }
         down_until.push(AtomicU64::new(if up { 0 } else { u64::MAX }));
+    }
+    if new {
+        info!("created a new, empty pool on {}", names());
     }
     let tag = u16::from_be_bytes(crate::auth::hmac(b"objelith pool", set.set.as_bytes())[..2].try_into().expect("2 bytes"));
     Ok((down_until, Pool { start: 0, len: n, data: n - set.parity, parity: set.parity, tag }))
@@ -741,18 +750,19 @@ enum Source {
 impl Disks {
     #[cfg(test)]
     pub fn open(paths: Vec<PathBuf>, parity: Option<usize>) -> Result<Disks, String> {
-        Disks::open_set(vec![(paths.into_iter().map(Endpoint::Local).collect(), None)], parity)
+        Disks::open_set(vec![(paths.into_iter().map(Endpoint::Local).collect(), None)], parity, true)
     }
 
     /// Opens the pools, formatting this node's fresh disks. A local disk that cannot be read stays
     /// offline; fresh disks in a formatted pool are replacements, healed by the store. Remote
     /// disks are their nodes' to format. Each pool comes with the id every node derives for it,
-    /// if it has remote disks. `parity`: for new pools.
-    pub fn open_set(pools: Vec<(Vec<Endpoint>, Option<String>)>, parity: Option<usize>) -> Result<Disks, String> {
+    /// if it has remote disks. `parity`: for new pools. Without `create`, a pool none of whose
+    /// local disks is formatted is an error, not a new pool.
+    pub fn open_set(pools: Vec<(Vec<Endpoint>, Option<String>)>, parity: Option<usize>, create: bool) -> Result<Disks, String> {
         let (mut endpoints, mut down_until, mut opened) = (Vec::new(), Vec::new(), Vec::new());
         let cluster = pools.iter().any(|(_, set)| set.is_some());
         for (pool, set) in pools {
-            let (down, mut p) = open_pool(&pool, parity, set, cluster)?;
+            let (down, mut p) = open_pool(&pool, parity, set, cluster, create)?;
             p.start = endpoints.len();
             if let Some(other) = opened.iter().position(|o: &Pool| o.tag == p.tag) {
                 return Err(format!("pools {} and {} have the same tag {:04x}; change one's endpoint list", other + 1, opened.len() + 1, p.tag));
@@ -1650,6 +1660,20 @@ mod tests {
     }
 
     #[test]
+    fn creates_a_pool_only_when_allowed() {
+        let root = std::env::temp_dir().join(format!("objelith-create-{}", uuid::Uuid::new_v4().simple()));
+        let open = |create| Disks::open_set(vec![((0..4).map(|i| Endpoint::Local(root.join(format!("d{i}")))).collect(), None)], None, create);
+        let e = open(false).err().expect("a pool was created");
+        assert!(e.contains("OBJELITH_CREATE_POOLS=off") && e.contains("/d3"), "{e}");
+        assert!(!root.exists(), "a refused start wrote to the disks");
+        open(true).unwrap();
+        // A formatted pool opens, its replaced disk included.
+        fs::remove_dir_all(root.join("d1")).unwrap();
+        assert_eq!(open(false).unwrap().online().count(), 4);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_probe_formats_a_new_disk_but_not_the_directory_of_one_that_lost_its_mount() {
         // Needs /var/tmp on the root file system and /dev/shm on another, as on most Linux hosts.
         let dev = |p: &str| fs::metadata(p).map(|m| m.dev()).ok();
@@ -1993,13 +2017,13 @@ mod tests {
     fn pools_place_blobs_and_keep_them_when_pools_are_added() {
         let root = std::env::temp_dir().join(format!("objelith-pools-{}", uuid::Uuid::new_v4().simple()));
         let paths = |pool: &str, n: usize| (0..n).map(|i| Endpoint::Local(root.join(format!("{pool}{i}")))).collect::<Vec<_>>();
-        let disks = Arc::new(Disks::open_set(vec![(paths("a", 2), None)], None).unwrap());
+        let disks = Arc::new(Disks::open_set(vec![(paths("a", 2), None)], None, true).unwrap());
         let old = disks.new_id();
         let body: Vec<u8> = (0..BLOCK + 99).map(|i| (i % 253) as u8).collect();
         write(&disks, old, &body);
         let tag = disks.pools[0].tag;
         drop(disks);
-        let disks = Arc::new(Disks::open_set(vec![(paths("a", 2), None), (paths("b", 4), None)], None).unwrap());
+        let disks = Arc::new(Disks::open_set(vec![(paths("a", 2), None), (paths("b", 4), None)], None, true).unwrap());
         assert_eq!((disks.pools[0].tag, disks.pools[1].start, disks.pools[1].data), (tag, 2, 2));
         assert_eq!(ShardReader::new(disks.clone(), old, body.len() as u64).read_at(0, body.len()).unwrap(), body);
         let ids: Vec<u128> = (0..64).map(|_| disks.new_id()).collect();
@@ -2018,7 +2042,7 @@ mod tests {
         disks.remove(a);
         assert_eq!(ShardReader::new(disks.clone(), b, len).read_at(0, body.len()).unwrap(), body);
         drop(disks);
-        let disks = Arc::new(Disks::open_set(vec![(paths("b", 4), None)], None).unwrap());
+        let disks = Arc::new(Disks::open_set(vec![(paths("b", 4), None)], None, true).unwrap());
         assert_eq!(ShardReader::new(disks.clone(), old, body.len() as u64).read_at(0, 10).unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(ShardReader::new(disks.clone(), new, body.len() as u64).read_at(0, body.len()).unwrap(), body);
         fs::remove_dir_all(root).unwrap();

@@ -192,7 +192,12 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             p.base
         );
     }
-    let disks = Arc::new(erasure::Disks::open_set(pools, parity)?);
+    let create = match std::env::var("OBJELITH_CREATE_POOLS").as_deref() {
+        Err(_) | Ok("" | "on") => true,
+        Ok("off") => false,
+        Ok(v) => return Err(format!("OBJELITH_CREATE_POOLS: {v:?} is neither on nor off").into()),
+    };
+    let disks = Arc::new(erasure::Disks::open_set(pools, parity, create)?);
     oidc::init(&root.secret_key)?;
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse().map_err(|e| format!("OBJELITH_CACHE_MIB: {e}"))?;

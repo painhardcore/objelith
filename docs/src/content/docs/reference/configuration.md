@@ -31,6 +31,7 @@ path, such as `OBJELITH_TLS_CERT`.
 | `OBJELITH_SECRET_KEY` | required | Secret key of the root user, at least 8 characters. Changing it ends every SSO session. |
 | `OBJELITH_LISTEN` | `0.0.0.0:9000` | Address of the S3 API, as `ip:port`. Cluster nodes also talk to each other here. |
 | `OBJELITH_PARITY` | by disk count | Parity shards for a new pool: 1 disk gets 0, 2-3 get 1, 4-5 get 2, 6-7 get 3, 8 or more get 4. At most half the pool's disks. Fixed once the pool exists. |
+| `OBJELITH_CREATE_POOLS` | `on` | `off` refuses to start when none of the server's disks in a pool holds one yet, as when no drive got mounted. Set it once the pools exist. |
 | `OBJELITH_CACHE_MIB` | `64` | Metadata cache per disk, in MiB. |
 | `OBJELITH_USERS_FILE` | none | Path to a JSON file of extra users, loaded at startup: an array of `{"id", "access_key", "secret_key", "policies"}`. |
 | `OBJELITH_REGION` | `us-east-1` | Region that bucket locations report. When set, creating a bucket in another region is refused. **set** |

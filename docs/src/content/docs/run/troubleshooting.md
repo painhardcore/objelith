@@ -20,6 +20,7 @@ objelith prints the reason and exits. Common ones:
 | `OBJELITH_ACCESS_KEY must be set` | Set the root user's keys, `OBJELITH_ACCESS_KEY` and `OBJELITH_SECRET_KEY`. |
 | `OBJELITH_ACCESS_KEY must not be empty and OBJELITH_SECRET_KEY must have at least 8 characters` | Use a longer secret. |
 | `the set has 4 disks, but 3 were given` | Start with every disk the set was created with, in the same order. A missing disk must still be listed. Mount an empty one at its path. |
+| `no disk of /mnt/disk1, /mnt/disk2 holds a pool, and OBJELITH_CREATE_POOLS=off` | Mount the drives. To create a new pool, unset `OBJELITH_CREATE_POOLS`. |
 | `OBJELITH_LISTEN 0.0.0.0:9000: Address already in use (os error 98)` | Another process uses the port. Stop it, or change `OBJELITH_LISTEN`. |
 | `user bob has an unknown policy mypolicy` | Users in `OBJELITH_USERS_FILE` can only name the built-in policies. See [Users from a file](../../security/iam/#users-from-a-file). |
 | `OBJELITH_TLS_CERT and OBJELITH_TLS_KEY must be set together` | Set both, or neither. |
@@ -40,6 +41,14 @@ API, the bucket, the key and the user. Then check that user's policies and group
 [user with policies](../../security/iam/#users-without-policies) does not own its buckets: its
 policies must allow each action. [Bucket policies and ACLs](../../security/bucket-access/#bucket-policies)
 describes the order in which objelith decides.
+
+## Every bucket is gone after a restart
+
+If the log says `created a new, empty pool on`, the server found empty disks at its paths. Most
+likely the drives did not get mounted. Stop the server, mount them and start it again. Data on the
+drives is untouched, but anything written in the meantime is in the empty directories under the
+mount points. [Set `OBJELITH_CREATE_POOLS=off`](../cluster/#keep-a-failed-mount-from-starting-an-empty-server)
+to make the server refuse such a start.
 
 ## Requests fail with 404 NoSuchBucket
 
