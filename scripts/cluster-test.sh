@@ -185,6 +185,7 @@ echo "ok: a second process on node 1's disks exits saying they are locked; node 
 
 # With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
 # its diagnostics still answer, and show the dead nodes' disks offline.
+# Node 1 may lead: it steps down once the others stop answering.
 for n in 2 3; do kill -9 "${PIDS[$n]}"; wait "${PIDS[$n]}" 2>/dev/null; done
 sleep 3
 expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$(ep 1)/_health/live")" "liveness with two nodes down"

@@ -24,6 +24,9 @@ const HEARTBEAT: u32 = 2;
 /// A follower that hears from no leader for this many ticks (randomized up to twice as many)
 /// starts an election.
 pub const ELECTION: u32 = 10;
+/// A leader that no quorum has answered for this many ticks steps down. The others have elected
+/// another by then, or cannot, and clients should hear that there is no leader.
+const STEP_DOWN: u32 = 2 * ELECTION;
 /// Entries a leader sends a follower beyond what it has acknowledged.
 const WINDOW: u64 = 256;
 /// Bytes of entry data in one append message, unless a single entry is larger.
@@ -107,6 +110,9 @@ pub struct Raft {
     timeout: u32,
     rng: u64,
     seq: u64,
+    /// On the leader, what `answered` was last, and the ticks since it grew.
+    heard: u64,
+    unanswered: u32,
     messages: Vec<(Id, Msg)>,
     snapshots: Vec<Id>,
 }
@@ -138,6 +144,8 @@ impl Raft {
             durable: last,
             elapsed: 0,
             timeout: ELECTION,
+            heard: 0,
+            unanswered: 0,
             rng: seed | 1,
             seq: 0,
             messages: Vec::new(),
@@ -170,14 +178,17 @@ impl Raft {
     /// they vote for no one else, so while it is recent this node still leads. `None` on
     /// other nodes.
     pub fn read_index(&self) -> Option<(u64, u64)> {
+        let answered = self.answered()?;
+        (self.term_at(self.commit) == Some(self.hard.term)).then_some((self.commit, answered))
+    }
+
+    /// On the leader, the `seq` of the latest append a quorum of voters has answered.
+    fn answered(&self) -> Option<u64> {
         let Role::Leader { acked, .. } = &self.role else { return None };
-        if self.term_at(self.commit) != Some(self.hard.term) {
-            return None;
-        }
         let mut acked = acked[..self.voters].to_vec();
         acked[self.id] = self.seq;
         acked.sort_unstable_by(|a, b| b.cmp(a));
-        Some((self.commit, acked[self.quorum() - 1]))
+        Some(acked[self.quorum() - 1])
     }
 
     /// The term of entry `index`, if the log still holds it (or it is the last compacted one).
@@ -225,7 +236,14 @@ impl Raft {
 
     pub fn tick(&mut self) {
         self.elapsed += 1;
-        if self.is_leader() {
+        if let Some(answered) = self.answered() {
+            self.unanswered += 1;
+            if answered > self.heard || self.quorum() == 1 {
+                (self.heard, self.unanswered) = (answered, 0);
+            }
+            if self.unanswered >= STEP_DOWN {
+                return self.become_follower(self.hard.term, None);
+            }
             if self.elapsed >= HEARTBEAT {
                 self.elapsed = 0;
                 for p in self.peers() {
@@ -261,6 +279,7 @@ impl Raft {
         self.leader = Some(self.id);
         self.loyal = true;
         self.elapsed = 0;
+        (self.heard, self.unanswered) = (0, 0);
         // Entries of earlier terms commit only with one of the leader's own term.
         self.append(Bytes::new());
     }
@@ -802,6 +821,16 @@ mod tests {
             nodes[b].tick();
             pump(&mut nodes, &up);
         }
-        assert!(nodes[a].is_leader() || nodes[b].is_leader());
+        let new = if nodes[a].is_leader() { a } else { b };
+        assert!(nodes[new].is_leader() && nodes[l].is_leader());
+        // Cut off for longer, the old leader steps down. The new one has a quorum, and stays.
+        for _ in 0..STEP_DOWN {
+            for r in nodes.iter_mut() {
+                r.tick();
+            }
+            pump(&mut nodes, &up);
+        }
+        assert!(!nodes[l].is_leader() && nodes[l].leader.is_none());
+        assert!(nodes[new].is_leader());
     }
 }
