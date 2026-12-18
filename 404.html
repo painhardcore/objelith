@@ -2,7 +2,7 @@
 <meta charset="utf-8">
 <title>Page not found</title>
 <script>
-  var known = ["v1.0.0","next"];
+  var known = ["next","v1.0.0"];
   var m = location.pathname.match(/^(\/[^/]+\/)([^/]+)\//) || [null, '/' + location.pathname.split('/')[1] + '/'];
   location.replace(m[1] + (known.indexOf(m[2]) >= 0 ? m[2] : 'v1.0.0') + '/');
 </script>

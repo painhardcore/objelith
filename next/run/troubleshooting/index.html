@@ -88,6 +88,10 @@
 <td>Another process uses the port. Stop it, or change <code dir="auto">OBJELITH_LISTEN</code>.</td>
 </tr>
 <tr>
+<td><code dir="auto">the Raft state is missing (term 0), but this node applied entries up to term 7</code></td>
+<td>The node’s first disk was lost or replaced. See <a href="../cluster/#replace-a-nodes-first-disk">Replace a node’s first disk</a>.</td>
+</tr>
+<tr>
 <td><code dir="auto">user bob has an unknown policy mypolicy</code></td>
 <td>Users in <code dir="auto">OBJELITH_USERS_FILE</code> can only name the built-in policies. See <a href="../../security/iam/#users-from-a-file">Users from a file</a>.</td>
 </tr>
