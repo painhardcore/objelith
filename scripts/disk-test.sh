@@ -2,6 +2,7 @@
 # Disk failures on a 4-disk set (2 data + 2 parity shards): wipes a disk and corrupts shards on
 # another, takes disks offline, and checks after each step that every object reads back intact
 # and that healing rebuilds the shards. Inspect names a damaged object's corrupt and missing shards.
+# An object that cannot be read answers with an error, not with 200 and no body.
 #   scripts/disk-test.sh
 set -uo pipefail
 # Shards go as soon as nothing refers to them, so the counts below hold at once.
@@ -112,3 +113,17 @@ state() { echo "$REPORT" | jq -r --arg d "$1" '.blobs[0].shards[] | select(.disk
 [ "$(echo "$REPORT" | jq -r '.stored_in')" = blobs ] || fail "stored_in: $REPORT"
 echo "ok: inspect finds a corrupt and a missing shard and the intact ones"
 
+# With three of the four shards gone the first block cannot be read: the answer is an error, not a
+# 200 that breaks off. With three of four disks gone it is a 503.
+get() { code=$(curl -s -o "$WORK/answer" -w '%{http_code}' --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/bkt/$1"); }
+put unreadable 3000000
+ID=$(OBJELITH_ENDPOINT=$EP "$BIN" admin inspect bkt unreadable | jq -r '.blobs[0].id')
+fd -t f "^$ID\$" "${DISKS[@]:0:3}" -X rm
+get unreadable
+[ "$code" = 500 ] && grep -q "<Code>InternalError</Code>" "$WORK/answer" || fail "GET with one of four shards answered $code"
+[ "$(grep -c "$ID: block 0 has only 1 of the 2" "$WORK/server.log")" = 1 ] || fail "the failed read was not logged once"
+rm -rf "${DISKS[@]:0:3}"; for d in "${DISKS[@]:0:3}"; do touch "$d"; done # unusable, so no probe formats them
+s3 -o /dev/null -T "$WORK/body" "$EP/bkt/refused" 2>/dev/null && fail "a PUT with one of four disks was accepted" # takes the disks offline
+get while-degraded
+[ "$code" = 503 ] && grep -q "only 1 of 4 disks are online; reads need 2" "$WORK/answer" || fail "GET with one of four disks answered $code: $(cat "$WORK/answer")"
+echo "ok: an object that cannot be read answers 500, or 503 when disks are missing"

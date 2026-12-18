@@ -87,6 +87,25 @@ objelith: warning: writes stop until restart: only 2 of 4 disks hold current met
 Once the disks are back online, restart objelith. At startup it copies the metadata onto them.
 See [Self-healing](../healing/#disks-that-fail).
 
+## Downloads fail with 503 ServiceUnavailable or 500 InternalError
+
+`only 1 of 4 disks are online; reads need 2` with a 503 means too few disks of the object's pool
+are online. Bring the disks back, and the object can be read again.
+
+A 500 means that enough disks are online, but too many of them have lost or damaged their shard
+of this object. The log names the object's blob:
+
+```text
+objelith: warning: InternalError /photos/cat.jpg: blob 019b31c0f5a27c10b8a1b3f0f4f0a7d2: block 0 has only 1 of the 2 intact shards it needs
+```
+
+[`objelith admin inspect`](../../reference/admin-cli/) shows which disks hold the shards. When
+the disks with the missing ones cannot come back, restore the object from a replica or a backup.
+
+objelith answers with these errors when the start of the object cannot be read. When a later
+part cannot, the status is sent already, so the connection closes before the whole body went
+out, and the log says `read failed`. Clients see that as a download cut short.
+
 ## Buckets cannot be created in a region
 
 ```text

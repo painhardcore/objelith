@@ -67,8 +67,8 @@ pub struct Pool {
     pub tag: u16,
 }
 
-/// Too few disks can take a write. Clients get 503, not 500: the server works, the disks are
-/// missing.
+/// Too few disks are online for a read or a write. Clients get 503, not 500: the server works,
+/// the disks are missing.
 #[derive(Debug)]
 pub struct NoQuorum(String);
 
@@ -1629,6 +1629,10 @@ impl ShardReader {
                     }
                 }
                 if parity.len() < missing {
+                    let up = pool.disks().filter(|&d| self.disks.is_online(d)).count();
+                    if up < k {
+                        return Err(no_quorum(format!("only {up} of {} disks are online; reads need {k}", pool.len)));
+                    }
                     return Err(io::Error::new(ErrorKind::InvalidData, format!("blob {:032x}: block {b} has only {} of the {k} intact shards it needs", self.id, k - missing + parity.len())));
                 }
                 let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block.as_ref()[d * s..(d + 1) * s]));

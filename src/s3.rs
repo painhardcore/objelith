@@ -3058,10 +3058,10 @@ async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, m
                 let _ = tx.send(Err(e)).await; // a client that left gets nothing
             }
         });
-        return Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run_rows(req, rx))))?);
+        return Ok(Response::builder().body(channel_body(select::run_rows(req, rx)))?);
     }
     let body = object_body(st, &meta, small, 0, meta.size, data_key).await?;
-    Ok(Response::builder().body(BodyExt::boxed_unsync(ChannelBody(select::run(req, body))))?)
+    Ok(Response::builder().body(channel_body(select::run(req, body)))?)
 }
 
 /// What reading ranges of a version takes, owned, so that a task can go on reading after the
@@ -3124,7 +3124,12 @@ pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Vec
         _ if start == end => empty(),
         (Some(data), _) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
         (None, store::Data::Remote(t)) => tier::read(&st.remotes(), t, start, end).await?,
-        (None, _) => stream_blobs(st.store.clone(), meta.blobs().to_vec(), start, end, data_key),
+        (None, _) => {
+            let mut rx = blob_chunks(st.store.clone(), meta.blobs().to_vec(), start, end, data_key);
+            // The first chunk decides the status: a 200 cannot be taken back.
+            let first = rx.recv().await.transpose()?;
+            BodyExt::boxed_unsync(ChannelBody { first, rx })
+        }
     })
 }
 
@@ -3139,35 +3144,46 @@ fn invalid_part_number() -> S3Error {
     S3Error::new(StatusCode::BAD_REQUEST, "InvalidPart", "The requested part number does not exist")
 }
 
-struct ChannelBody(mpsc::Receiver<io::Result<Bytes>>);
+struct ChannelBody {
+    /// A chunk taken off `rx` already.
+    first: Option<Bytes>,
+    rx: mpsc::Receiver<io::Result<Bytes>>,
+}
 
 impl hyper::body::Body for ChannelBody {
     type Data = Bytes;
     type Error = io::Error;
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        self.0.poll_recv(cx).map(|o| o.map(|r| r.map(Frame::data)))
+        if let Some(chunk) = self.first.take() {
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        self.rx.poll_recv(cx).map(|o| o.map(|r| r.map(Frame::data)))
     }
 }
 
 /// A body of the chunks sent on `rx`, ending when every sender is gone.
 pub(crate) fn channel_body(rx: mpsc::Receiver<io::Result<Bytes>>) -> Body {
-    BodyExt::boxed_unsync(ChannelBody(rx))
+    BodyExt::boxed_unsync(ChannelBody { first: None, rx })
 }
 
 pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
-    BodyExt::boxed_unsync(ChannelBody(blob_chunks(store, blobs, start, end, key)))
+    channel_body(blob_chunks(store, blobs, start, end, key))
 }
 
 /// Reads bytes [start, end) of the object made of `blobs` in the background, decrypted with
 /// `key` if given. A read error is the last item, so a response body built from it ends
-/// truncated rather than wrong.
+/// truncated rather than wrong. One that is not the first item is logged here, as a response
+/// under way cannot report it.
 fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     let reading = crate::erasure::Reading::new(blobs.iter().map(|b| b.id).collect());
     tokio::spawn(async move {
         let _reading = reading;
-        if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx).await {
-            warn!("read failed: {e}");
+        let mut sent = false;
+        if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx, &mut sent).await {
+            if sent {
+                warn!("read failed: {e}");
+            }
             let _ = tx.send(Err(e)).await;
         }
     });
@@ -3201,7 +3217,7 @@ fn read_piece(reader: &mut ShardReader, frames: &mut Option<Frames>, b: &Blob, k
     Ok((reader.read_at(pos, n)?, pos))
 }
 
-async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>) -> io::Result<()> {
+async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>, sent: &mut bool) -> io::Result<()> {
     let mut offset = 0;
     for b in blobs {
         let (bs, be) = (offset, offset + b.len);
@@ -3228,6 +3244,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
             if tx.send(Ok(buf)).await.is_err() {
                 return Ok(()); // client went away
             }
+            *sent = true;
         }
         if !reader.bad.is_empty() {
             store.disks.report_damage(b.id, b.stored);
