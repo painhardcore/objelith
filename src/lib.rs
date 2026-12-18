@@ -288,10 +288,13 @@ async fn accept(listener: TcpListener, tls: Option<tokio_rustls::TlsAcceptor>, s
     }
 }
 
+/// How long a connection stays open for what the client still sends after the last answer.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Serves one connection. The console's port serves the console's page, which keeps the user's
 /// keys, and the S3 API it calls, on an origin of its own: whatever else it answers is
 /// sandboxed, so an object's HTML that opens there runs in an origin of its own instead.
-async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>, console: bool) {
+async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>, console: bool) {
     let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let (state, node) = (state.clone(), node.clone());
         async move {
@@ -322,10 +325,12 @@ async fn serve(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: S
             Ok::<_, std::convert::Infallible>(res)
         }
     });
-    let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(io), svc);
-    if let Err(e) = conn.await
-        && !e.is_incomplete_message()
-    {
-        warn!("connection from {peer}: {e}");
+    let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(&mut io), svc);
+    match conn.await {
+        // An upload refused early is still on its way. Closing with some of it unread resets the
+        // connection, and the client may lose the answer: read on until it closes its side.
+        Ok(()) => drop(tokio::time::timeout(LINGER, tokio::io::copy(&mut io, &mut tokio::io::sink())).await),
+        Err(e) if e.is_incomplete_message() => {}
+        Err(e) => warn!("connection from {peer}: {e}"),
     }
 }

@@ -2,8 +2,8 @@
 # S3 wire details: huge range ends, an empty multipart part, a part sent again and listed with
 # both ETags, no version id from a suspended bucket, common prefixes in paged upload listings,
 # the location constraint, the declared size of a multipart object, CopyObject's conditions on
-# its destination, bucket ownership controls (with ObjectWriter between two accounts), and
-# non-ASCII metadata.
+# its destination, bucket ownership controls (with ObjectWriter between two accounts),
+# non-ASCII metadata, browser POST, and the answer to an upload refused before its body is read.
 #   scripts/wire-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -117,3 +117,10 @@ code=$(curl -sS -o "$WORK/post.out" -w '%{http_code}' "$URL/wire" --form-string 
 [ "$code" = 400 ] && grep -q MaxPostPreDataLengthExceeded "$WORK/post.out" || fail "2 MB of fields before the file: $code $(head -c 300 "$WORK/post.out")"
 [ "$(curl -sS -o /dev/null -w '%{http_code}' "$URL/wire" --form-string key=anon -F "file=@$WORK/abc")" = 403 ] || fail "an anonymous POST to a private bucket"
 echo "ok: browser POST: policy length range, fields cap, private bucket"
+
+# A client that reads no answer before it has sent everything still gets the 403.
+exec 3<> "/dev/tcp/127.0.0.1/$PORT"
+{ printf 'PUT /wire/early HTTP/1.1\r\nHost: x\r\nContent-Length: 30000000\r\n\r\n'; head -c 30000000 /dev/zero; } >&3 || fail "the server cut off a refused upload"
+IFS= read -r -t 10 line <&3; exec 3>&-
+[[ $line = "HTTP/1.1 403"* ]] || fail "a refused upload got '$line', want a 403"
+echo "ok: an upload refused early still gets its answer"
