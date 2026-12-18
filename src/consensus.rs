@@ -491,6 +491,15 @@ struct Driver {
     leads: Arc<AtomicBool>,
 }
 
+/// However the driver ends, this node no longer leads nor knows who does: its leader's work stops,
+/// and `/_health` says so.
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.leads.store(false, Ordering::Relaxed);
+        self.node.peers.iter().flatten().for_each(|p| p.leads.store(false, Ordering::Relaxed));
+    }
+}
+
 impl Driver {
     fn run(mut self, queue: mpsc::Receiver<Input>) {
         loop {
