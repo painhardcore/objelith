@@ -32,6 +32,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y fd-find ripgrep && sudo ln -s "$(command -v fdfind)" /usr/local/bin/fd
+      # The server embeds the console, which admin-test.sh opens.
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: console
       - run: cargo build --release --locked
       - run: scripts/disk-test.sh
       - run: scripts/disk-return-test.sh
