@@ -130,7 +130,7 @@ else
 fi
 
 # The console: SSO is offered, and the code flow ends in keys in the fragment.
-curl -sS "$CONSOLE/_console/oidc.json" | grep -q '"enabled":true' || fail "console does not offer SSO"
+grep -q '"enabled":true' <<< "$(curl -sS "$CONSOLE/_console/oidc.json")" || fail "console does not offer SSO"
 LOC=$(curl -sS -o /dev/null -w '%{redirect_url}' -c "$WORK/jar" "$CONSOLE/_console/oidc/login")
 case $LOC in "$IDP/authorize?"*) ;; *) fail "login redirects to $LOC" ;; esac
 BACK=$(curl -sS -o /dev/null -w '%{redirect_url}' "$LOC")

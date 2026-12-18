@@ -44,7 +44,7 @@ docker run -d --name $KAFKA --network host -v "$WORK/c:/etc/kafka/secrets:ro" \
   apache/kafka:latest > /dev/null || fail "cannot start Kafka"
 KT="docker exec $KAFKA /opt/kafka/bin"; PLAIN=127.0.0.1:$((KAFKA_PORT + 2))
 for _ in $(seq 60); do $KT/kafka-topics.sh --bootstrap-server $PLAIN --create --if-not-exists --topic objects > /dev/null 2>&1 && break; sleep 1; done
-$KT/kafka-topics.sh --bootstrap-server $PLAIN --list 2>/dev/null | grep -qx objects || fail "Kafka did not start: $(docker logs $KAFKA 2>&1 | grep -iE 'error|exception' | head -3)"
+grep -qx objects <<< "$($KT/kafka-topics.sh --bootstrap-server $PLAIN --list 2>/dev/null)" || fail "Kafka did not start: $(docker logs $KAFKA 2>&1 | grep -iE 'error|exception' | head -3)"
 
 # A NATS subscriber over TLS, writing each message's event and key as a line.
 cat > "$WORK/sub.py" <<'EOF'
@@ -90,7 +90,7 @@ for _ in $(seq 150); do [ "$(wc -l < "$WORK/nats")" -ge 3 ] && break; sleep 0.1;
 echo "ok: NATS over TLS got 3 records in order"
 
 for _ in $(seq 100); do grep -q "arn:objelith:sqs::K1:kafka: .*retrying" "$WORK/server.log" && break; sleep 0.2; done
-grep -m1 "arn:objelith:sqs::K1:kafka: .*retrying" "$WORK/server.log" | grep -qi "auth" || fail "wrong password not reported: $(grep K1 "$WORK/server.log" | head -2)"
+grep -qi "auth" <<< "$(grep -m1 "arn:objelith:sqs::K1:kafka: .*retrying" "$WORK/server.log")" || fail "wrong password not reported: $(grep K1 "$WORK/server.log" | head -2)"
 echo "ok: a wrong Kafka password is refused and the records stay queued"
 
 kill $SERVER; wait $SERVER 2>/dev/null

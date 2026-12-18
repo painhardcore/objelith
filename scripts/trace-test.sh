@@ -60,5 +60,5 @@ M=$(curl -sS "$EP/_metrics")
 echo "$M" | grep -q 'bucket="bkt"' && fail "open metrics name a bucket"
 echo "$M" | grep -q "$WORK" && fail "open metrics name a disk path"
 echo "$M" | grep -q 'objelith_disk_online{disk="0"} 1' || fail "open metrics lack the disk gauge: $(echo "$M" | grep disk_online)"
-s3 "$EP/_admin/v1/metrics" | grep -q 'bucket="bkt"' || fail "root's metrics lack the bucket gauges"
+grep -q 'bucket="bkt"' <<< "$(s3 "$EP/_admin/v1/metrics")" || fail "root's metrics lack the bucket gauges"
 echo "ok: open metrics leave out bucket names and disk paths; root sees them"

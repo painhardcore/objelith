@@ -30,7 +30,7 @@ config() { # id versions frequency
   echo "<InventoryConfiguration><Destination><S3BucketDestination><Bucket>arn:aws:s3:::reports</Bucket><Format>CSV</Format><Prefix>inv</Prefix></S3BucketDestination></Destination><IsEnabled>true</IsEnabled><Id>$1</Id><IncludedObjectVersions>$2</IncludedObjectVersions><OptionalFields><Field>ETag</Field><Field>Size</Field><Field>EncryptionStatus</Field></OptionalFields><Schedule><Frequency>$3</Frequency></Schedule></InventoryConfiguration>"
 }
 s3 -X PUT "$EP/photos?inventory&id=all" -d "$(config all All Weekly)" > /dev/null || fail "PUT inventory"
-s3 "$EP/photos?inventory&id=all" | grep -q "<IncludedObjectVersions>All</IncludedObjectVersions>" || fail "GET inventory"
+grep -q "<IncludedObjectVersions>All</IncludedObjectVersions>" <<< "$(s3 "$EP/photos?inventory&id=all")" || fail "GET inventory"
 s3 -X PUT "$EP/photos?inventory&id=json" -d "$(config json All Weekly | sed 's/CSV/JSON/')" > /dev/null 2>&1 && fail "accepted JSON"
 s3 -X PUT "$EP/photos?inventory&id=x" -d "$(config all All Weekly)" > /dev/null 2>&1 && fail "accepted an Id that differs from the id parameter"
 echo "ok: a configuration is stored and read back; an unknown format and a mismatched Id are refused"
@@ -59,7 +59,7 @@ grep -q '^"photos","trip%2Fc.jpg","[0-9a-f]*","true","true","","",""$' "$WORK/ro
 echo "ok: a report of 4 versions with matching manifest checksum and file MD5s, keys encoded as S3 encodes them"
 
 s3 -X PUT "$EP/photos?inventory&id=pq" -d "$(config pq All Weekly | sed 's/CSV/Parquet/')" > /dev/null || fail "PUT Parquet inventory"
-s3 "$EP/photos?inventory&id=pq" | grep -q "<Format>Parquet</Format>" || fail "GET Parquet inventory"
+grep -q "<Format>Parquet</Format>" <<< "$(s3 "$EP/photos?inventory&id=pq")" || fail "GET Parquet inventory"
 manifest=$("$BIN" admin inventory-run photos pq | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["manifest"])' 2>/dev/null) || fail "inventory-run Parquet"
 s3 -o "$WORK/manifest.json" "$EP/reports/$manifest" || fail "GET Parquet manifest"
 read -r key sum < <(python3 -I -c 'import json,sys; m = json.load(open(sys.argv[1])); assert m["fileFormat"] == "Parquet", m; [print(f["key"], f["MD5checksum"]) for f in m["files"]]' "$WORK/manifest.json" 2>/dev/null)
@@ -111,7 +111,7 @@ s3 -X DELETE "$EP/photos?inventory&id=orc" > /dev/null || fail "DELETE ORC inven
 echo "ok: an ORC report reads back in pyarrow: 4 typed rows with timestamps, keys as written, nulls for the delete marker"
 
 s3 -X PUT "$EP/photos?inventory&id=daily" -d "$(config daily Current Daily)" > /dev/null || fail "PUT daily"
-for _ in $(seq 100); do s3 "$EP/reports?list-type=2&prefix=inv/photos/daily/" | grep -q "manifest.json" && break; sleep 0.1; done
+for _ in $(seq 100); do grep -q "manifest.json" <<< "$(s3 "$EP/reports?list-type=2&prefix=inv/photos/daily/")" && break; sleep 0.1; done
 key=$(s3 "$EP/reports?list-type=2&prefix=inv/photos/daily/data/" | grep -o "<Key>[^<]*</Key>" | head -n 1 | sed 's/<[^>]*>//g')
 [ -n "$key" ] || fail "no scheduled report"
 [ "$(s3 "$EP/reports/$key" | gunzip -c | cut -d, -f2 | tr '\n' ' ')" = '"a+b.jpg" ' ] || fail "current report: $(s3 "$EP/reports/$key" | gunzip -c)"

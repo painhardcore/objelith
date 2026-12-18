@@ -32,7 +32,8 @@ pg() { docker exec objelith-test-pg psql -p 15432 -U app -tAc "$1"; }
 ready() { for _ in $(seq 120); do "$@" > /dev/null 2>&1 && return; sleep 0.5; done; fail "not ready: $*"; }
 ready rd ping
 ready pg "select 1"
-ready docker exec objelith-test-rmq rabbitmq-diagnostics -q check_port_connectivity
+# As root, the check could create the Erlang cookie first, which the server then cannot read.
+ready docker exec -u rabbitmq objelith-test-rmq rabbitmq-diagnostics -q check_port_connectivity
 ready docker exec objelith-test-mq mosquitto_pub -p 11883 -t ping -m x
 
 export OBJELITH_ACCESS_KEY=targetkey OBJELITH_SECRET_KEY=targetsecret OBJELITH_LISTEN=127.0.0.1:$PORT
@@ -78,11 +79,11 @@ until_eq 3 pg "select count(*) from events"
 until_eq "bkt/b|ObjectCreated:Put" pg "select key, value->'Records'->0->>'eventName' from objects"
 until_eq 3 pg "select count(*) from tls_events"
 until_eq "1|3" pg "select count(*) filter (where ssl), count(*) from pg_stat_ssl join pg_stat_activity using (pid) where application_name = 'objelith'"
-pg "select event_time from events order by event_time limit 1" | grep -q "^$(date -u +%Y-%m-%d)" || fail "event_time"
+grep -q "^$(date -u +%Y-%m-%d)" <<< "$(pg "select event_time from events order by event_time limit 1")" || fail "event_time"
 echo "ok: PostgreSQL, logging in with SCRAM-SHA-256: 3 rows in events, and over TLS in tls_events; objects holds only bkt/b"
 until_eq "objelith-events	3" docker exec objelith-test-rmq rabbitmqctl -q list_queues name messages --no-table-headers
 echo "ok: AMQP: 3 confirmed records in the durable queue objelith-events"
-"$BIN" admin queue | grep -A2 '"waiting"' | grep -q '"arn:objelith:sqs::AX:amqp": [1-9]' || fail "unroutable records not waiting: $("$BIN" admin queue)"
+grep -q '"arn:objelith:sqs::AX:amqp": [1-9]' <<< "$("$BIN" admin queue | grep -A2 '"waiting"')" || fail "unroutable records not waiting: $("$BIN" admin queue)"
 grep -q "AX:amqp: no queue took the record: 312 NO_ROUTE" "$WORK/server.log" || fail "no NO_ROUTE warning"
 echo "ok: AMQP: a record no queue takes waits, with the broker's NO_ROUTE"
 

@@ -40,7 +40,7 @@ policy() {
 }
 expect 204 "$(code -X PUT "$(ep 1)/logs?policy" -d "$(policy src)")" "the log delivery policy"
 expect 200 "$(code -X PUT "$(ep 1)/src?logging" -d "$(enable logs)")" "PutBucketLogging"
-s3 "$(ep 2)/src?logging" | grep -q "<TargetBucket>logs</TargetBucket><TargetPrefix>log/</TargetPrefix><TargetObjectKeyFormat><SimplePrefix></SimplePrefix>" ||
+grep -q "<TargetBucket>logs</TargetBucket><TargetPrefix>log/</TargetPrefix><TargetObjectKeyFormat><SimplePrefix></SimplePrefix>" <<< "$(s3 "$(ep 2)/src?logging")" ||
   fail "GetBucketLogging on another node: $(s3 "$(ep 2)/src?logging")"
 echo "ok: PutBucketLogging needs the target's policy"
 
@@ -87,7 +87,7 @@ echo "ok: records the target's policy refuses are dropped and counted"
 
 expect 204 "$(code -X PUT "$(ep 1)/logs?policy" -d "$(policy src)")" "the log delivery policy again"
 expect 200 "$(code -X PUT "$(ep 1)/src?logging" -d "<BucketLoggingStatus/>")" "removing the configuration"
-s3 "$(ep 2)/src?logging" | grep -q "LoggingEnabled" && fail "GetBucketLogging after removal: $(s3 "$(ep 2)/src?logging")"
+grep -q "LoggingEnabled" <<< "$(s3 "$(ep 2)/src?logging")" && fail "GetBucketLogging after removal: $(s3 "$(ep 2)/src?logging")"
 sleep 4 # the removal itself is logged, as on AWS
 before=$(log_keys | wc -l)
 for n in 1 2; do code "$(ep $n)/src/a" > /dev/null; done
@@ -102,7 +102,7 @@ for _ in $(seq 60); do
   grep -q audited-1 "$WORK/audit" && grep -q audited-2 "$WORK/audit" && break
   sleep 0.2
 done
-audit_keys | grep -qE '^[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{16}\.ndjson$' || fail "audit object names: $(audit_keys | head -3)"
+grep -qE '^[0-9]{4}/[0-9]{2}/[0-9]{2}/[0-9]{2}/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{6}Z-[0-9a-f]{16}\.ndjson$' <<< "$(audit_keys)" || fail "audit object names: $(audit_keys | head -3)"
 python3 -I - "$WORK/audit" <<'EOF' || fail "audit records: $(head -c 600 "$WORK/audit")"
 import json, sys
 records = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
@@ -110,7 +110,7 @@ probes = {r['object']: r for r in records if (r.get('object') or '').startswith(
 assert set(probes) == {'audited-1', 'audited-2'}, probes
 assert all(r['api'] == 'GetObject' and r['bucket'] == 'src' and r['accessKey'] == 'logkey' for r in probes.values()), probes
 EOF
-curl -s "$(ep 1)/_metrics" | grep -q "^objelith_audit_dropped_total 0$" || fail "audit records dropped"
+grep -q "^objelith_audit_dropped_total 0$" <<< "$(curl -s "$(ep 1)/_metrics")" || fail "audit records dropped"
 echo "ok: audit records of requests to two nodes land in the audit bucket as JSON lines"
 
 OBJELITH_ENDPOINT=$(ep 1) timeout 3 "$BIN" admin logs > "$WORK/cluster-logs" 2>&1
@@ -135,9 +135,9 @@ kill -0 "${PIDS[4]}" 2>/dev/null && fail "the server did not stop within 7 s of 
 grep -q "stopping: writing the audit records and access logs gathered" "$WORK/one.log" || fail "the stop was not logged"
 start_one
 keys() { s3 "$ONE/$1?list-type=2" | grep -o '<Key>[^<]*</Key>' | sed 's:</*Key>::g'; }
-found=; for k in $(keys audit); do s3 "$ONE/audit/$k" | grep -q '"object":"before-stop"' && found=1; done
+found=; for k in $(keys audit); do grep -q '"object":"before-stop"' <<< "$(s3 "$ONE/audit/$k")" && found=1; done
 [ -n "$found" ] || fail "the audit record gathered before the stop was not written"
-found=; for k in $(keys logs); do s3 "$ONE/logs/$k" | grep -q "before-stop" && found=1; done
+found=; for k in $(keys logs); do grep -q "before-stop" <<< "$(s3 "$ONE/logs/$k")" && found=1; done
 [ -n "$found" ] || fail "the access log gathered before the stop was not delivered"
 echo "ok: on SIGTERM a server writes the audit records and access logs it gathered, then exits"
 echo "PASS"

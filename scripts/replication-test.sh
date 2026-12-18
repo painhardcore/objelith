@@ -38,7 +38,7 @@ src -X PUT "$EP/bkt?replication" -d "$CONF" > /dev/null 2>&1 && fail "accepted r
 src -X PUT "$EP/bkt?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null
 src -X PUT "$EP/bkt?replication" -d "${CONF/R1/R9}" > /dev/null 2>&1 && fail "accepted an unknown remote"
 src -X PUT "$EP/bkt?replication" -d "$CONF" > /dev/null || fail "PUT replication"
-src "$EP/bkt?replication" | grep -q "arn:objelith:s3::R1:dst" || fail "GET replication"
+grep -q "arn:objelith:s3::R1:dst" <<< "$(src "$EP/bkt?replication")" || fail "GET replication"
 src -X PUT "$EP/bkt?versioning" -d "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>" > /dev/null 2>&1 && fail "suspended versioning under replication"
 echo "ok: configuration stored; unversioned buckets, unknown remotes and suspending versioning refused"
 
@@ -54,7 +54,7 @@ arrived "a%20b" "$WORK/small"; arrived large "$WORK/large"; arrived multi "$WORK
 H=$(dst -I "$DST/dst/a%20b" | tr -d '\r')
 grep -qi "^x-amz-meta-color: blue" <<< "$H" || fail "metadata not replicated: $H"
 grep -qi "^content-type: text/plain" <<< "$H" || fail "content type not replicated: $H"
-dst "$DST/dst/a%20b?tagging" | grep -q "<Value>v w</Value>" || fail "tags not replicated"
+grep -q "<Value>v w</Value>" <<< "$(dst "$DST/dst/a%20b?tagging")" || fail "tags not replicated"
 etag() { tr -d '\r' | sed -n 's/^[Ee][Tt]ag: //p'; }
 [ "$(dst -I "$DST/dst/multi" | etag)" = "$(src -I "$EP/bkt/multi" | etag)" ] || fail "the multipart version's ETag differs on the remote: it was not copied in its parts"
 echo "ok: small, large and multipart versions replicated with metadata and tags"
@@ -98,7 +98,7 @@ dst -X PUT "$DST/old" > /dev/null || fail "create the remote old"
 src -T "$WORK/large" "$EP/old/keep/a" > /dev/null && src -T "$WORK/small" "$EP/old/keep/a" > /dev/null && src -T "$WORK/small" "$EP/old/skip" > /dev/null || fail "PUT into old"
 src -T "$WORK/small" "$EP/old/keep/gone" > /dev/null && src -X DELETE "$EP/old/keep/gone" > /dev/null || fail "PUT and delete keep/gone"
 src -X PUT "$EP/old?replication" -d "<ReplicationConfiguration><Role>r</Role><Rule><ID>keep</ID><Status>Enabled</Status><Filter><Prefix>keep/</Prefix></Filter><ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication><Destination><Bucket>arn:objelith:s3::R1:old</Bucket></Destination></Rule></ReplicationConfiguration>" > /dev/null || fail "PUT replication with existing objects"
-src "$EP/old?replication" | grep -q "<ExistingObjectReplication><Status>Enabled</Status>" || fail "GET replication lost ExistingObjectReplication"
+grep -q "<ExistingObjectReplication><Status>Enabled</Status>" <<< "$(src "$EP/old?replication")" || fail "GET replication lost ExistingObjectReplication"
 for _ in $(seq 100); do dst -o "$WORK/got" "$DST/old/keep/a" 2>/dev/null && break; sleep 0.1; done
 cmp -s "$WORK/got" "$WORK/small" || fail "the existing keep/a did not arrive as its latest version"
 sleep 1

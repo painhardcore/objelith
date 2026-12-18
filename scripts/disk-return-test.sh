@@ -87,7 +87,7 @@ lines=$(wc -l < "$WORK/server.log")
 rm -rf "${D2:?}"/* "$D3"
 since() { tail -n +$((lines + 1)) "$WORK/server.log"; }
 for d in "$D2" "$D3"; do wait_for "disk $d is back online for shards" 45; done
-for d in "$D2" "$D3"; do since | grep -q "disk $d was empty, as after a replacement; formatted it" || fail "$d was not formatted"; done
+for d in "$D2" "$D3"; do grep -q "disk $d was empty, as after a replacement; formatted it" <<< "$(since)" || fail "$d was not formatted"; done
 for _ in $(seq 300); do [ "$(shards "$D2")$(shards "$D3")" = "$(shards "$D0")$(shards "$D0")" ] && break; sleep 0.1; done
 [ "$(shards "$D2")$(shards "$D3")" = "$(shards "$D0")$(shards "$D0")" ] || fail "the new disks hold $(shards "$D2") and $(shards "$D3") shards, disk 0 $(shards "$D0")"
 check "two disks replaced while the server ran, their shards rebuilt"
@@ -99,7 +99,7 @@ refused() { # size
   [ "$code" = 503 ] && grep -q "<Code>ServiceUnavailable</Code>" "$WORK/answer" || fail "a $1-byte PUT answered $code: $(cat "$WORK/answer")"
 }
 for size in 1000 400000 1000; do refused $size; done
-curl -s "$EP/_health" | grep -q "only 2 of 4 disks hold current metadata; writes need 3; writes stop until a restart" || fail "health: $(curl -s "$EP/_health")"
+grep -q "only 2 of 4 disks hold current metadata; writes need 3; writes stop until a restart" <<< "$(curl -s "$EP/_health")" || fail "health: $(curl -s "$EP/_health")"
 [ "$(curl -s "$EP/_health/read")" = ok ] || fail "read health: $(curl -s "$EP/_health/read")"
 check "writes answer 503 and health says why; reads go on"
 

@@ -17,7 +17,7 @@ start() { # node
   OBJELITH_LISTEN=127.0.0.1:$((BASE + $1)) "$BIN" "${LIST[@]}" >> "$WORK/n$1.log" 2>&1 & PIDS[$1]=$!
 }
 for n in 1 2 3; do start $n; done
-for _ in $(seq 100); do curl -s "http://127.0.0.1:$((BASE + 1))/_health" | grep -q ok && break; sleep 0.1; done
+for _ in $(seq 100); do grep -q ok <<< "$(curl -s "http://127.0.0.1:$((BASE + 1))/_health")" && break; sleep 0.1; done
 check() { # zip
   python3 -I - "$1" <<'EOF'
 import json, sys, zipfile
@@ -49,7 +49,7 @@ echo "ok: with node 3 stopped: $got"
 
 kill -9 "${PIDS[2]}"; wait "${PIDS[2]}" 2>/dev/null
 # Null once a follower has given up on the old leader; a leader that lost both peers keeps leading.
-leaderless() { curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "http://127.0.0.1:$((BASE + 1))/_admin/v1/cluster" | tr -d ' \n' | grep -q '"leader":null'; }
+leaderless() { grep -q '"leader":null' <<< "$(curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "http://127.0.0.1:$((BASE + 1))/_admin/v1/cluster" | tr -d ' \n')"; }
 for _ in $(seq 100); do leaderless && break; sleep 0.1; done
 leaderless || fail "node 1 still follows a leader"
 rm -f objelith-diagnostics-*.zip

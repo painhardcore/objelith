@@ -32,7 +32,7 @@ stop() { kill $SERVER; wait $SERVER 2>/dev/null; SERVER=; }
 s3() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$@"; }
 wrapped() { "$BIN" admin inspect sec "$1" | tr -d ' \n' | sed -n 's/.*"wrapped":\[\([0-9,]*\)\].*/\1/p' | tr ',' '\n' | head -n 40 | awk '{printf "%c", $1}'; }
 finish() {
-  for _ in $(seq 100); do "$BIN" admin job "$1" | grep -q '"state": "done"' && return; sleep 0.1; done
+  for _ in $(seq 100); do grep -q '"state": "done"' <<< "$("$BIN" admin job "$1")" && return; sleep 0.1; done
   fail "job $1 did not finish: $("$BIN" admin job "$1")"
 }
 job() { "$BIN" admin "$@" | sed -n 's/.*"id": *"\([^"]*\)".*/\1/p'; }
@@ -45,9 +45,9 @@ echo old | s3 -T - "${sse[@]}" "$EP/sec/old" > /dev/null || fail "SSE-S3 put wit
 stop
 
 start OBJELITH_KMS_SECRET="$SECRET" OBJELITH_KMS_VAULT_ENDPOINT=$VAULT OBJELITH_KMS_VAULT_TOKEN=root
-"$BIN" admin encryption | grep -q '"test": "ok"' || fail "self-test: $("$BIN" admin encryption)"
+grep -q '"test": "ok"' <<< "$("$BIN" admin encryption)" || fail "self-test: $("$BIN" admin encryption)"
 "$BIN" admin kms-key-add app-key > /dev/null || fail "kms-key-add"
-"$BIN" admin kms-keys | tr -d ' \n' | grep -q '{"name":"app-key","version":1},{"name":"objelith-sse-s3","version":1}' || fail "kms-keys: $("$BIN" admin kms-keys)"
+grep -q '{"name":"app-key","version":1},{"name":"objelith-sse-s3","version":1}' <<< "$("$BIN" admin kms-keys | tr -d ' \n')" || fail "kms-keys: $("$BIN" admin kms-keys)"
 echo "ok: Vault passes the self-test; app-key is created, and listed with the SSE-S3 key"
 echo new | s3 -T - "${sse[@]}" "$EP/sec/new" > /dev/null || fail "SSE-S3 put through Vault"
 echo kms | s3 -T - "${kms[@]}" -H "x-amz-server-side-encryption-aws-kms-key-id: app-key" "$EP/sec/kms" > /dev/null || fail "SSE-KMS put through Vault"

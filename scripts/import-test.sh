@@ -35,12 +35,12 @@ src -X PUT "$SRC/ver?versioning" -d "<VersioningConfiguration><Status>Enabled</S
 src -T "$WORK/one" "$SRC/ver/k" > /dev/null; src -T "$WORK/two" "$SRC/ver/k" > /dev/null; src -X DELETE "$SRC/ver/k" > /dev/null
 
 import
-dst "$DST/plain/tagged?tagging" | grep -q "<Value>v</Value>" || fail "tags not imported"
-dst -I "$DST/plain/tagged" | grep -qi "^x-amz-meta-color: blue" || fail "metadata not imported"
+grep -q "<Value>v</Value>" <<< "$(dst "$DST/plain/tagged?tagging")" || fail "tags not imported"
+grep -qi "^x-amz-meta-color: blue" <<< "$(dst -I "$DST/plain/tagged")" || fail "metadata not imported"
 [ "$(dst -I "$DST/plain/mp1" | etag)" = "$(src -I "$SRC/plain/mp1" | etag)" ] || fail "the one-part multipart object's ETag changed"
 [ "$(versions)" = 3 ] || fail "the target has $(versions) versions of ver/k, want 3"
 NEWEST=$(dst "$DST/ver?versions" | grep -o "<Version><Key>k</Key><VersionId>[^<]*" | head -1 | sed 's/.*<VersionId>//')
-dst "$DST/ver/k?versionId=$NEWEST" | grep -q two || fail "the newest version is not the source's newest"
+grep -q two <<< "$(dst "$DST/ver/k?versionId=$NEWEST")" || fail "the newest version is not the source's newest"
 echo "ok: tags, metadata, a one-part multipart ETag and a version history imported"
 
 import
@@ -49,7 +49,7 @@ echo "ok: a rerun copies no version again"
 
 src -X PUT "$SRC/plain/tagged?tagging" -d "<Tagging><TagSet><Tag><Key>k</Key><Value>changed</Value></Tag></TagSet></Tagging>" > /dev/null
 import
-dst "$DST/plain/tagged?tagging" | grep -q "<Value>changed</Value>" || fail "a rerun missed a changed tag (same ETag)"
+grep -q "<Value>changed</Value>" <<< "$(dst "$DST/plain/tagged?tagging")" || fail "a rerun missed a changed tag (same ETag)"
 echo "ok: a rerun copies an object whose tags changed"
 
 src -X PUT "$SRC/hist" > /dev/null

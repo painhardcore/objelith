@@ -49,7 +49,7 @@ for _ in $(seq 100); do [ "$(class old/big)" = COLD ] && [ "$(class old/multi)" 
 [ "$(class old/big)" = COLD ] && [ "$(class old/multi)" = COLD ] || fail "old/ objects were not transitioned"
 [ -z "$(class old/small)$(class new/big)" ] || fail "small or unmatched objects were transitioned"
 [ "$(tiered)" = 2 ] || fail "tier holds $(tiered) objects, want 2"
-src "$EP/bkt?list-type=2&prefix=old/big" | grep -q "<StorageClass>COLD</StorageClass>" || fail "listing does not show the tier"
+grep -q "<StorageClass>COLD</StorageClass>" <<< "$(src "$EP/bkt?list-type=2&prefix=old/big")" || fail "listing does not show the tier"
 # new/big keeps its blob; old/big's and old/multi's two were removed.
 BLOBS=$(fd -t f . "$WORK/src/blobs" | wc -l)
 [ "$BLOBS" = 1 ] || fail "$BLOBS local blobs left, want 1"

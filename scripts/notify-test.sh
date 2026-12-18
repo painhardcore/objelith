@@ -47,7 +47,7 @@ s3 -X PUT "$EP/bkt" > /dev/null
 s3 -X PUT "$EP/bkt?notification" -d "<NotificationConfiguration><QueueConfiguration><Id>missing</Id><Queue>arn:objelith:sqs::NOPE:webhook</Queue><Event>s3:ObjectCreated:*</Event></QueueConfiguration></NotificationConfiguration>" > /dev/null 2>&1 && fail "accepted an unknown ARN"
 CONF="<NotificationConfiguration><QueueConfiguration><Id>imgs</Id><Queue>$ARN</Queue><Event>s3:ObjectCreated:*</Event><Event>s3:ObjectRemoved:*</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>img/</Value></FilterRule></S3Key></Filter></QueueConfiguration></NotificationConfiguration>"
 s3 -X PUT "$EP/bkt?notification" -d "$CONF" > /dev/null || fail "PUT notification"
-s3 "$EP/bkt?notification" | grep -q "<Queue>$ARN</Queue>" || fail "GET notification"
+grep -q "<Queue>$ARN</Queue>" <<< "$(s3 "$EP/bkt?notification")" || fail "GET notification"
 echo "ok: configuration stored; unknown ARNs refused"
 
 head -c 1000 /dev/urandom > "$WORK/small"; head -c 6000000 /dev/urandom > "$WORK/large"
@@ -96,5 +96,5 @@ wait_events 3
 sleep 0.5
 [ "$(sort "$WORK/got" | cut -d' ' -f2 | tr '\n' ' ')" = "img/during-1 img/during-2 img/during-3 " ] || fail "after the outage: $(cat "$WORK/got")"
 echo "ok: 3 records written during a webhook outage arrived after a server crash and restart"
-curl -s "$EP/_metrics" | grep -q "^objelith_events_queued 0$" || fail "events still queued"
+grep -q "^objelith_events_queued 0$" <<< "$(curl -s "$EP/_metrics")" || fail "events still queued"
 echo "ok: queue empty"

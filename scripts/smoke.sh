@@ -14,8 +14,8 @@ s3 -X PUT "$EP/$B" >/dev/null && ok "create bucket" || fail "create bucket"
 echo -n "hello world" > "$TMP/small"
 s3 -T "$TMP/small" -H "Content-Type: text/plain" -H "x-amz-meta-color: blue" "$EP/$B/dir/small.txt" >/dev/null
 [ "$(s3 "$EP/$B/dir/small.txt")" = "hello world" ] && ok "small put/get" || fail "small put/get"
-s3 -I "$EP/$B/dir/small.txt" | grep -qi "x-amz-meta-color: blue" && ok "user metadata" || fail "user metadata"
-s3 -X PUT -H "x-amz-copy-source: /$B/dir/small.txt" "$EP/$B/copy.txt" | grep -q "<CopyObjectResult" && [ "$(s3 "$EP/$B/copy.txt")" = "hello world" ] && ok "copy object" || fail "copy object"
+grep -qi "x-amz-meta-color: blue" <<< "$(s3 -I "$EP/$B/dir/small.txt")" && ok "user metadata" || fail "user metadata"
+grep -q "<CopyObjectResult" <<< "$(s3 -X PUT -H "x-amz-copy-source: /$B/dir/small.txt" "$EP/$B/copy.txt")" && [ "$(s3 "$EP/$B/copy.txt")" = "hello world" ] && ok "copy object" || fail "copy object"
 echo x | curl -s -o /dev/null -w "%{http_code}" --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" -H "If-None-Match: *" -T - "$EP/$B/copy.txt" | grep -q 412 && ok "conditional put" || fail "conditional put"
 s3 -X DELETE "$EP/$B/copy.txt"
 [ "$(s3 -H "Range: bytes=6-" "$EP/$B/dir/small.txt")" = "world" ] && ok "range on inline object" || fail "range on inline object"
@@ -38,7 +38,7 @@ head -c 5242880 /dev/urandom > "$TMP/p1"; head -c 1048576 /dev/urandom > "$TMP/p
 U=$(s3 -X POST "$EP/$B/mp.bin?uploads" | sed -n 's:.*<UploadId>\(.*\)</UploadId>.*:\1:p')
 E1=$(s3 -T "$TMP/p1" -D - -o /dev/null "$EP/$B/mp.bin?partNumber=1&uploadId=$U" | sed -n 's/^[Ee][Tt]ag: \(.*\)\r$/\1/p')
 E2=$(s3 -T "$TMP/p2" -D - -o /dev/null "$EP/$B/mp.bin?partNumber=2&uploadId=$U" | sed -n 's/^[Ee][Tt]ag: \(.*\)\r$/\1/p')
-s3 -X POST --data-binary "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$E1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$E2</ETag></Part></CompleteMultipartUpload>" "$EP/$B/mp.bin?uploadId=$U" | grep -q -- '-2&quot;' && ok "multipart complete" || fail "multipart complete"
+grep -q -- '-2&quot;' <<< "$(s3 -X POST --data-binary "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$E1</ETag></Part><Part><PartNumber>2</PartNumber><ETag>$E2</ETag></Part></CompleteMultipartUpload>" "$EP/$B/mp.bin?uploadId=$U")" && ok "multipart complete" || fail "multipart complete"
 s3 -o "$TMP/mp.out" "$EP/$B/mp.bin" && cmp -s <(cat "$TMP/p1" "$TMP/p2") "$TMP/mp.out" && ok "multipart get" || fail "multipart get"
 s3 -H "Range: bytes=5242870-5242889" -o "$TMP/mp.range" "$EP/$B/mp.bin"
 cmp -s <(cat "$TMP/p1" "$TMP/p2" | tail -c +5242871 | head -c 20) "$TMP/mp.range" && ok "range across parts" || fail "range across parts"
@@ -53,12 +53,12 @@ s3 -X DELETE "$EP/$B" && ok "delete bucket" || fail "delete bucket"
 V=$B-v
 s3 -X PUT "$EP/$V" >/dev/null
 s3 -X PUT --data-binary '<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>' "$EP/$V?versioning" >/dev/null
-s3 "$EP/$V?versioning" | grep -q "<Status>Enabled</Status>" && ok "enable versioning" || fail "enable versioning"
+grep -q "<Status>Enabled</Status>" <<< "$(s3 "$EP/$V?versioning")" && ok "enable versioning" || fail "enable versioning"
 V1=$(echo one | s3 -T - -D - -o /dev/null "$EP/$V/k" | sed -n 's/^[Xx]-[Aa]mz-[Vv]ersion-[Ii]d: \(.*\)\r$/\1/p')
 V2=$(echo two | s3 -T - -D - -o /dev/null "$EP/$V/k" | sed -n 's/^[Xx]-[Aa]mz-[Vv]ersion-[Ii]d: \(.*\)\r$/\1/p')
 [ -n "$V1" ] && [ "$V1" != "$V2" ] && [ "$(s3 "$EP/$V/k?versionId=$V1")" = one ] && [ "$(s3 "$EP/$V/k")" = two ] && ok "get by version id" || fail "get by version id"
-s3 -X DELETE -D - "$EP/$V/k" | grep -qi "x-amz-delete-marker: true" && ok "delete adds a marker" || fail "delete adds a marker"
-curl -s -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/$V/k" | grep -q "^HTTP/1.1 404" && ok "marker hides the key" || fail "marker hides the key"
+grep -qi "x-amz-delete-marker: true" <<< "$(s3 -X DELETE -D - "$EP/$V/k")" && ok "delete adds a marker" || fail "delete adds a marker"
+grep -q "^HTTP/1.1 404" <<< "$(curl -s -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" "$EP/$V/k")" && ok "marker hides the key" || fail "marker hides the key"
 L=$(s3 "$EP/$V?versions")
 [ "$(grep -o "<Version>" <<<"$L" | wc -l)" = 2 ] && [ "$(grep -o "<DeleteMarker>" <<<"$L" | wc -l)" = 1 ] && ok "list object versions" || fail "list object versions"
 for id in $(grep -o "<VersionId>[^<]*" <<<"$L" | cut -c12-); do s3 -X DELETE "$EP/$V/k?versionId=$id"; done

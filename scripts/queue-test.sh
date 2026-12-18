@@ -21,7 +21,7 @@ eventually() { # what command...
   for _ in $(seq 150); do "$@" && return; sleep 0.1; done
   fail "$what"
 }
-metric() { curl -s "$EP/_metrics" | grep -q "^objelith_$1 $2$"; }
+metric() { grep -q "^objelith_$1 $2$" <<< "$(curl -s "$EP/_metrics")"; }
 hooked() { grep -qx "$1" "$WORK/got"; }
 copied() { dst -o /dev/null "$DST/$1" 2>/dev/null; }
 start_src() {
@@ -96,17 +96,17 @@ number() { # target key
   python3 -I -c 'import json, sys; print(next(j["number"] for j in json.load(open(sys.argv[1]))["jobs"] if j["target"] == sys.argv[2] and j["key"] == sys.argv[3]))' "$WORK/queue.json" "$1" "$2"
 }
 touch "$WORK/accept"
-admin queue-retry "$HOOK_ARN" "$(number "$HOOK_ARN" bkt/bad-1)" | grep -q '"jobs": 1' || fail "queue-retry of one record"
+grep -q '"jobs": 1' <<< "$(admin queue-retry "$HOOK_ARN" "$(number "$HOOK_ARN" bkt/bad-1)")" || fail "queue-retry of one record"
 eventually "the retried record was not delivered" hooked bad-1
 "$BIN" admin queue-retry "$HOOK_ARN" 999999 > /dev/null 2>&1 && fail "retried a record that is not set aside"
 echo "ok: queue-retry of one record delivered it"
 
-admin queue-drop "$REMOTE_ARN" | grep -q '"jobs": 1' || fail "queue-drop of a target's jobs"
+grep -q '"jobs": 1' <<< "$(admin queue-drop "$REMOTE_ARN")" || fail "queue-drop of a target's jobs"
 metric events_parked 0 || fail "a dropped job is still counted"
 src -T "$WORK/body" "$EP/bkt/lost/y" > /dev/null || fail "PUT lost/y"
 eventually "lost/y was not set aside" metric events_parked 1
 dst -X PUT "$DST/missing" > /dev/null || fail "create the missing remote bucket"
-admin queue-retry | grep -q '"jobs": 1' || fail "queue-retry of all"
+grep -q '"jobs": 1' <<< "$(admin queue-retry)" || fail "queue-retry of all"
 eventually "the retried job was not copied" copied missing/lost/y
 copied missing/lost/x && fail "a dropped job was copied"
 echo "ok: queue-drop deleted a target's job; queue-retry of all copied one once its bucket existed"

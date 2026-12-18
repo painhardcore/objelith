@@ -57,10 +57,10 @@ SSL_CERT_FILE="$WORK/ca.pem" OBJELITH_SOURCE_ACCESS_KEY=tlskey OBJELITH_SOURCE_S
 [ "$(s3 "http://127.0.0.1:$PLAIN/bkt/obj" | md5sum)" = "$(md5sum < "$WORK/body")" ] || fail "imported object reads wrong"
 echo "ok: import from an https source"
 
-served | grep -q "CN *= *one" || fail "not serving certificate one"
+grep -q "CN *= *one" <<< "$(served)" || fail "not serving certificate one"
 cp "$WORK/two.key" "$WORK/key.pem"; cp "$WORK/two.pem" "$WORK/cert.pem"
-for _ in $(seq 150); do served | grep -q "CN *= *two" && break; sleep 0.1; done
-served | grep -q "CN *= *two" || fail "the new certificate was not picked up"
+for _ in $(seq 150); do grep -q "CN *= *two" <<< "$(served)" && break; sleep 0.1; done
+grep -q "CN *= *two" <<< "$(served)" || fail "the new certificate was not picked up"
 s3 "$EP/bkt/obj" > /dev/null || fail "GET after the certificate change"
 echo "ok: new certificate picked up without a restart"
 
@@ -68,5 +68,5 @@ cp "$WORK/one.pem" "$WORK/cert.pem" # key.pem is still two's
 sleep 11
 for _ in $(seq 50); do served > /dev/null; grep -q "keeping the old TLS certificate" "$WORK/server.log" && break; sleep 0.1; done
 grep -q "keeping the old TLS certificate.*the key is not the certificate's" "$WORK/server.log" || fail "a certificate without its key was not refused"
-served | grep -q "CN *= *two" || fail "a certificate without its key was loaded"
+grep -q "CN *= *two" <<< "$(served)" || fail "a certificate without its key was loaded"
 echo "ok: a certificate with another's key is refused, and the old pair kept"

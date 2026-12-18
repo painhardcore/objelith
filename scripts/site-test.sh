@@ -33,7 +33,7 @@ echo before | a -T - "$A/old/before" > /dev/null || fail "write before"
 admin_a site-set PEER | jq -e '.queued == 1' > /dev/null || fail "site-set did not queue the existing object"
 admin_b site-set PEER > /dev/null || fail "site-set on b"
 soon b "$B/old/before" || fail "the object written before site replication did not reach b"
-a "$A/old?versioning" | grep -q Enabled || fail "site replication did not turn versioning on"
+grep -q Enabled <<< "$(a "$A/old?versioning")" || fail "site replication did not turn versioning on"
 echo "ok: an object written before site replication is copied, and versioning is on"
 
 a -X PUT "$A/froma" > /dev/null || fail "create bucket froma"
@@ -51,7 +51,7 @@ echo "ok: buckets and objects go both ways, and copies are not sent back"
 
 a -X DELETE "$A/froma/k" > /dev/null || fail "delete on a"
 soon sh -c "! curl -sf --aws-sigv4 aws:amz:us-east-1:s3 --user bkey:bsecret123 $B/froma/k" || fail "the delete marker did not reach b"
-b "$B/froma?versions" | grep -q "<DeleteMarker>" || fail "b has no delete marker"
+grep -q "<DeleteMarker>" <<< "$(b "$B/froma?versions")" || fail "b has no delete marker"
 a -X PUT "$A/froma?versioning" -d '<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>' > /dev/null 2>&1 && fail "suspended versioning under site replication"
 echo "ok: a delete marker follows, and versioning can't be suspended"
 

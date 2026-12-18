@@ -11,8 +11,8 @@
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
 PORT=${PORT:-9700}; EP=http://127.0.0.1:$PORT
-WORK=$(mktemp -d); SERVER=
-trap 'kill -9 $SERVER 2>/dev/null; rm -rf "$WORK"' EXIT
+WORK=$(mktemp -d); SERVER=; LOAD=
+trap 'kill -9 $SERVER $LOAD 2>/dev/null; rm -rf "$WORK"' EXIT
 export OBJELITH_ACCESS_KEY=rootkey OBJELITH_SECRET_KEY=rootsecret123 OBJELITH_LISTEN=127.0.0.1:$PORT OBJELITH_ENDPOINT=$EP
 CONSOLE=http://127.0.0.1:$((PORT + 1)); export OBJELITH_CONSOLE_LISTEN=127.0.0.1:$((PORT + 1))
 fail() { echo "FAIL: $*"; tail -5 "$WORK/server.log"; exit 1; }
@@ -43,14 +43,14 @@ admin policy-add logs-read "$WORK/logs-read.json" > /dev/null || fail "policy-ad
 admin user-add alice alicekey alicesecret1 logs-read > /dev/null || fail "user-add: $(cat "$WORK/admin.err")"
 admin user-add alice2 alicekey alicesecret1 > /dev/null && fail "accepted a repeated access key"
 admin user-add dave davekey davesecret1 nosuch > /dev/null && fail "accepted an unknown policy"
-admin users | grep -q '"id": "alice"' || fail "users does not list alice"
-admin users | grep -q secret && fail "users shows secrets"
+grep -q '"id": "alice"' <<< "$(admin users)" || fail "users does not list alice"
+grep -q secret <<< "$(admin users)" && fail "users shows secrets"
 expect 200 "$(alice "$EP/logs/a")" "alice GET in logs"
 expect 403 "$(alice -T "$WORK/body" "$EP/logs/b")" "alice PUT in logs"
 expect 403 "$(alice "$EP/data?list-type=2")" "alice lists data"
 expect 403 "$(alice -X PUT "$EP/alices")" "alice creates a bucket"
-curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/" | grep -q "<Name>logs</Name>" || fail "alice's bucket list lacks logs"
-curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/" | grep -q "<Name>data</Name>" && fail "alice's bucket list shows data"
+grep -q "<Name>logs</Name>" <<< "$(curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/")" || fail "alice's bucket list lacks logs"
+grep -q "<Name>data</Name>" <<< "$(curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 "$EP/")" && fail "alice's bucket list shows data"
 expect 403 "$(alice "$EP/_admin/v1/users")" "alice uses the admin API"
 echo "ok: a user with an IAM policy gets what it allows and nothing else"
 
@@ -80,8 +80,8 @@ expect 403 "$(eve -T "$WORK/body" -H "x-amz-acl: public-read" "$EP/locked/public
 expect 403 "$(eve -T "$WORK/body" -H "x-amz-object-lock-legal-hold: ON" "$EP/locked/hold")" "eve PUT with a legal hold"
 expect 403 "$(eve -X DELETE -H "x-amz-bypass-governance-retention: true" "$EP/locked/held?versionId=$V")" "eve bypasses governance"
 printf '<Delete><Object><Key>held</Key><VersionId>%s</VersionId></Object></Delete>' "$V" > "$WORK/del.xml"
-curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user evekey:evesecret12 -X POST -H "x-amz-bypass-governance-retention: true" \
-  --data-binary @"$WORK/del.xml" "$EP/locked?delete" | grep -q "<Code>AccessDenied</Code>" || fail "eve bypasses governance through DeleteObjects"
+grep -q "<Code>AccessDenied</Code>" <<< "$(curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user evekey:evesecret12 -X POST -H "x-amz-bypass-governance-retention: true" \
+  --data-binary @"$WORK/del.xml" "$EP/locked?delete")" || fail "eve bypasses governance through DeleteObjects"
 expect 200 "$(root "$EP/locked/held?versionId=$V")" "held version after eve's tries"
 expect 400 "$(eve -X PUT -T "$WORK/body" "$EP/locked/plain?uploadId=x&partNumber=1&tagging")" "two subresources"
 expect 204 "$(root -X DELETE -H "x-amz-bypass-governance-retention: true" "$EP/locked/held?versionId=$V")" "root bypasses governance"
@@ -113,8 +113,8 @@ expect 200 "$(root -T "$WORK/body" -H "x-amz-tagging: protected=true" "$EP/guard
 expect 403 "$(alice -X DELETE "$EP/guarded/keep")" "alice deletes a protected object"
 printf '<Delete><Object><Key>keep</Key></Object></Delete>' > "$WORK/del-keep.xml"
 md5=$(openssl md5 -binary "$WORK/del-keep.xml" | base64)
-curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 -X POST -H "content-md5: $md5" \
-  --data-binary @"$WORK/del-keep.xml" "$EP/guarded?delete" | grep -q "<Code>AccessDenied</Code>" || fail "alice deletes a protected object through DeleteObjects"
+grep -q "<Code>AccessDenied</Code>" <<< "$(curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user alicekey:alicesecret1 -X POST -H "content-md5: $md5" \
+  --data-binary @"$WORK/del-keep.xml" "$EP/guarded?delete")" || fail "alice deletes a protected object through DeleteObjects"
 expect 200 "$(root "$EP/guarded/keep")" "the protected object after alice's tries"
 expect 400 "$(alice -X POST -H "content-md5: AAAAAAAAAAAAAAAAAAAAAA==" --data-binary @"$WORK/del-keep.xml" "$EP/guarded?delete")" "DeleteObjects with a wrong Content-MD5"
 admin user-policies alice readwrite > /dev/null || fail "user-policies alice back"
@@ -134,8 +134,8 @@ expect 200 "$(curl -s -o /dev/null -w '%{http_code}' "$CONSOLE/_console/")" "con
 [ "$(curl -s -o /dev/null -w '%{redirect_url}' "$CONSOLE/")" = "$CONSOLE/_console/" ] || fail "the console's address does not lead to the page"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$EP/_console/")" = 200 ] && fail "the S3 port serves the console"
 headers() { curl -sS -D - -o /dev/null --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$1" | tr -d '\r'; }
-headers "$CONSOLE/logs/page.html" | grep -qix "content-security-policy: sandbox" || fail "an object on the console port is not sandboxed"
-headers "$EP/logs/page.html" | grep -qi "content-security-policy" && fail "an object on the S3 port is sandboxed"
+grep -qix "content-security-policy: sandbox" <<< "$(headers "$CONSOLE/logs/page.html")" || fail "an object on the console port is not sandboxed"
+grep -qi "content-security-policy" <<< "$(headers "$EP/logs/page.html")" && fail "an object on the S3 port is sandboxed"
 echo "ok: the console has a port of its own, where objects are sandboxed"
 
 admin quota data 1000000 > /dev/null || fail "quota: $(cat "$WORK/admin.err")"
@@ -200,9 +200,11 @@ expect 200 "$(root "$EP/data/w")" "a read after an admin restart"
 echo "ok: admin restart starts the node again in the same process, data intact"
 
 # A CPU profile taken while requests come in: the busiest functions, and a flame graph.
-(for _ in $(seq 400); do curl -s -o /dev/null "$EP/"; done) & LOAD=$!
+# Uploads, whose checksums cost CPU time: small requests can pass between the samples.
+head -c 8000000 /dev/urandom > "$WORK/load"
+(while [ ! -e "$WORK/profiled" ]; do root -T "$WORK/load" "$EP/data/load" > /dev/null; done) & LOAD=$!
 out=$(cd "$WORK" && admin profile 2) || fail "profile: $(cat "$WORK/admin.err")"
-wait $LOAD
+touch "$WORK/profiled"; wait $LOAD
 echo "$out" | head -1 | grep -Eq "^[0-9]+ samples over 2 s" || fail "profile printed: $out"
 grep -q "<svg" "$WORK/objelith-profile.svg" || fail "no flame graph"
 admin profile 31 > /dev/null && fail "profiled for longer than 30 seconds"

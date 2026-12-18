@@ -22,7 +22,7 @@ s3 -X PUT "$EP/docs" > /dev/null || fail "create bucket"
 for f in index.html about/index.html 404.html; do echo "page $f" | s3 -T - -H "Content-Type: text/html" "$EP/docs/$f" > /dev/null || fail "PUT $f"; done
 expect "404 *NoSuchWebsiteConfiguration*" docs /
 s3 -X PUT "$EP/docs?website" -d '<WebsiteConfiguration><IndexDocument><Suffix>index.html</Suffix></IndexDocument><ErrorDocument><Key>404.html</Key></ErrorDocument></WebsiteConfiguration>' > /dev/null || fail "PUT website"
-s3 "$EP/docs?website" | grep -q "<Suffix>index.html</Suffix>" || fail "GET website"
+grep -q "<Suffix>index.html</Suffix>" <<< "$(s3 "$EP/docs?website")" || fail "GET website"
 
 # Private objects: the anonymous read is refused, and the error document is private too.
 expect "403 *<h1>403 Forbidden</h1>*AccessDenied*" docs /

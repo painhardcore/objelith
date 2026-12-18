@@ -62,8 +62,8 @@ echo plain | s3 -T - "$EP/sec/plain" > /dev/null
 [ "$(finish "$(job rotate sec to=kms:archive)")" = "done 3 2 1 0" ] || fail "rotation"
 s3 -o "$WORK/big.out" "$EP/sec/big" && cmp -s "$WORK/big" "$WORK/big.out" || fail "big reads back differently"
 [ "$(s3 "$EP/sec/small")" = small ] || fail "small reads back differently"
-s3 -I "$EP/sec/big" | grep -qi "x-amz-server-side-encryption-aws-kms-key-id: .*archive" || fail "big not under the KMS key: $(s3 -I "$EP/sec/big")"
-s3 -I "$EP/sec/plain" | grep -qi "x-amz-server-side-encryption" && fail "plain was encrypted"
+grep -qi "x-amz-server-side-encryption-aws-kms-key-id: .*archive" <<< "$(s3 -I "$EP/sec/big")" || fail "big not under the KMS key: $(s3 -I "$EP/sec/big")"
+grep -qi "x-amz-server-side-encryption" <<< "$(s3 -I "$EP/sec/plain")" && fail "plain was encrypted"
 echo "ok: rotation wraps 2 SSE-S3 data keys with KMS key archive, both read back, the unencrypted one skipped"
 
 for _ in $(seq 5); do id=$(job expire logs prefix=keep/ dry-run) && "$BIN" admin job-pause "$id" > /dev/null 2>&1 && break; id=; done
@@ -74,5 +74,5 @@ kill -9 $SERVER; wait $SERVER 2>/dev/null; start
 [ "$(finish "$id")" = "done 1 1 0 0" ] || fail "resumed job"
 "$BIN" admin job-cancel "$id" > /dev/null 2>&1 && fail "cancelled a finished job"
 "$BIN" admin job-rm "$id" > /dev/null || fail "job-rm"
-"$BIN" admin jobs | grep -q "$id" && fail "job-rm left $id"
+grep -q "$id" <<< "$("$BIN" admin jobs)" && fail "job-rm left $id"
 echo "ok: a paused job survives a restart, resumes and finishes; finished jobs can't be cancelled, and are removed"

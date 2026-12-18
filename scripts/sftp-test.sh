@@ -59,7 +59,7 @@ rmdir photos/2024
 ls photos
 EOF
 grep -qx 'photos/big.bin *' "$WORK/out" || fail "what is left: $(cat "$WORK/out")"
-s3 "$EP/photos?list-type=2" | grep -o '<Key>[^<]*</Key>' | grep -qvx '<Key>big.bin</Key>' && fail "keys left over S3: $(s3 "$EP/photos?list-type=2")"
+grep -qvx '<Key>big.bin</Key>' <<< "$(s3 "$EP/photos?list-type=2" | grep -o '<Key>[^<]*</Key>')" && fail "keys left over S3: $(s3 "$EP/photos?list-type=2")"
 echo "ok: a directory with files stays, empty ones go, files are removed, rename is refused"
 
 echo "ls /photos" | sftp_as bobkey bobsecret1 > /dev/null 2>&1 && fail "bob listed root's bucket"

@@ -20,7 +20,7 @@ cfg() { echo "<CreateBucketConfiguration><LocationConstraint>$1</LocationConstra
 
 [ "$(code -X PUT "$URL/wrong" -d "$(cfg us-west-2)")" = 400 ] || fail "a foreign location constraint was accepted"
 [ "$(code -X PUT "$URL/wire" -d "$(cfg eu-west-1)")" = 200 ] || fail "the server's own location constraint was refused"
-s3 "$URL/wire?location" | grep -q "eu-west-1</LocationConstraint>" || fail "GetBucketLocation does not name the region"
+grep -q "eu-west-1</LocationConstraint>" <<< "$(s3 "$URL/wire?location")" || fail "GetBucketLocation does not name the region"
 echo "ok: location constraint"
 
 echo 0123456789 > "$WORK/ten"; s3 -T "$WORK/ten" "$URL/wire/r" > /dev/null
@@ -46,7 +46,7 @@ done_xml="<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$EB</ET
 echo "ok: a part sent again counts with the ETag listed last"
 
 s3 -X PUT "$URL/wire?versioning" -d "<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>" > /dev/null
-s3 -T "$WORK/ten" -D - -o /dev/null "$URL/wire/s" | tr -d '\r' | grep -qi "^x-amz-version-id:" && fail "a suspended bucket's PUT returned a version id; AWS returns none"
+grep -qi "^x-amz-version-id:" <<< "$(s3 -T "$WORK/ten" -D - -o /dev/null "$URL/wire/s" | tr -d '\r')" && fail "a suspended bucket's PUT returned a version id; AWS returns none"
 echo "ok: no version id from a suspended bucket's PUT, as AWS"
 
 for k in a/1 a/2 a/3 b; do s3 -X POST "$URL/wire/$k?uploads" > /dev/null; done
@@ -64,8 +64,8 @@ echo "ok: CopyObject destination conditions"
 own() { echo "<OwnershipControls><Rule><ObjectOwnership>$1</ObjectOwnership></Rule></OwnershipControls>"; }
 [ "$(code "$URL/wire?ownershipControls")" = 404 ] || fail "a bucket without ownership controls has some"
 [ "$(code -X PUT "$URL/wire?ownershipControls" -d "$(own BucketOwnerEnforced)")" = 200 ] || fail "PutBucketOwnershipControls"
-s3 "$URL/wire?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerEnforced</ObjectOwnership>" || fail "GetBucketOwnershipControls"
-s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl" | grep -q AccessControlListNotSupported || fail "an object ACL under BucketOwnerEnforced"
+grep -q "<ObjectOwnership>BucketOwnerEnforced</ObjectOwnership>" <<< "$(s3 "$URL/wire?ownershipControls")" || fail "GetBucketOwnershipControls"
+grep -q AccessControlListNotSupported <<< "$(s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl")" || fail "an object ACL under BucketOwnerEnforced"
 [ "$(code -X PUT -H "x-amz-acl: private" "$URL/wire?acl")" = 400 ] || fail "PutBucketAcl under BucketOwnerEnforced"
 [ "$(code -T "$WORK/ten" -H "x-amz-acl: bucket-owner-full-control" "$URL/wire/acl")" = 200 ] || fail "bucket-owner-full-control under BucketOwnerEnforced"
 [ "$(code -X DELETE "$URL/wire?ownershipControls")" = 204 ] || fail "DeleteBucketOwnershipControls"
@@ -73,14 +73,14 @@ s3 -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl" | grep -q AccessCo
 [ "$(code -T "$WORK/ten" -H "x-amz-acl: public-read" "$URL/wire/acl")" = 200 ] || fail "an object ACL once ownership controls are gone"
 [ "$(code -X PUT -H "x-amz-object-ownership: BucketOwnerEnforced" -H "x-amz-acl: public-read" "$URL/owned")" = 400 ] || fail "a public bucket ACL with BucketOwnerEnforced"
 [ "$(code -X PUT -H "x-amz-object-ownership: BucketOwnerPreferred" "$URL/owned")" = 200 ] || fail "CreateBucket with x-amz-object-ownership"
-s3 "$URL/owned?ownershipControls" | grep -q "<ObjectOwnership>BucketOwnerPreferred</ObjectOwnership>" || fail "the ownership CreateBucket set"
+grep -q "<ObjectOwnership>BucketOwnerPreferred</ObjectOwnership>" <<< "$(s3 "$URL/owned?ownershipControls")" || fail "the ownership CreateBucket set"
 echo "ok: bucket ownership controls"
 
 # ObjectWriter: bob's bucket lets amy write; what amy writes is hers.
 as() { local who=$1; shift; curl -sS --aws-sigv4 "aws:amz:eu-west-1:s3" --user "${who}key:${who}secret1" "$@"; }
 ascode() { as "$@" -o /dev/null -w '%{http_code}'; }
 [ "$(ascode bob -X PUT -H "x-amz-object-ownership: ObjectWriter" -H 'x-amz-grant-write: id="amy"' -H 'x-amz-grant-full-control: id="bob"' "$URL/shared")" = 200 ] || fail "CreateBucket with ObjectWriter"
-as bob "$URL/shared?ownershipControls" | grep -q "<ObjectOwnership>ObjectWriter</ObjectOwnership>" || fail "GetBucketOwnershipControls shows ObjectWriter"
+grep -q "<ObjectOwnership>ObjectWriter</ObjectOwnership>" <<< "$(as bob "$URL/shared?ownershipControls")" || fail "GetBucketOwnershipControls shows ObjectWriter"
 [ "$(ascode amy -T "$WORK/ten" "$URL/shared/amys")" = 200 ] || fail "amy writes into bob's bucket"
 [ "$(ascode amy -T "$WORK/ten" -H "x-amz-acl: bucket-owner-read" "$URL/shared/given")" = 200 ] || fail "amy writes with bucket-owner-read"
 [ "$(ascode bob -T "$WORK/ten" "$URL/shared/bobs")" = 200 ] || fail "bob writes into his bucket"
@@ -88,8 +88,8 @@ as bob "$URL/shared?ownershipControls" | grep -q "<ObjectOwnership>ObjectWriter<
 [ "$(ascode bob "$URL/shared/amys?acl")" = 403 ] || fail "bob read the ACL of amy's private object"
 [ "$(as bob "$URL/shared/given")" = 0123456789 ] || fail "bob cannot read what amy gave him"
 [ "$(as amy "$URL/shared/amys")" = 0123456789 ] || fail "amy cannot read her object"
-as amy "$URL/shared/amys?acl" | grep -q "<Owner><ID>amy</ID>" || fail "GetObjectAcl does not name amy as owner"
-as bob "$URL/shared?list-type=2&fetch-owner=true" | grep -q "<Key>amys</Key>.*<Owner><ID>amy</ID>.*<Key>bobs</Key>.*<Owner><ID>bob</ID>" || fail "the listing's owners"
+grep -q "<Owner><ID>amy</ID>" <<< "$(as amy "$URL/shared/amys?acl")" || fail "GetObjectAcl does not name amy as owner"
+grep -q "<Key>amys</Key>.*<Owner><ID>amy</ID>.*<Key>bobs</Key>.*<Owner><ID>bob</ID>" <<< "$(as bob "$URL/shared?list-type=2&fetch-owner=true")" || fail "the listing's owners"
 [ "$(ascode amy -X PUT -H 'x-amz-grant-read: id="bob"' "$URL/shared/amys?acl")" = 200 ] || fail "amy grants bob read"
 [ "$(as bob "$URL/shared/amys")" = 0123456789 ] || fail "bob cannot read once amy granted it"
 [ "$(code "$URL/shared/amys")" = 200 ] || fail "root lost access to amy's object"

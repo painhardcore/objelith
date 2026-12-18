@@ -30,7 +30,7 @@ docker run -d --name $KAFKA --network host \
   apache/kafka:latest > /dev/null || fail "cannot start Kafka"
 KT="docker exec $KAFKA /opt/kafka/bin"
 for _ in $(seq 60); do $KT/kafka-topics.sh --bootstrap-server 127.0.0.1:$KAFKA_PORT --create --if-not-exists --topic objects > /dev/null 2>&1 && break; sleep 1; done
-$KT/kafka-topics.sh --bootstrap-server 127.0.0.1:$KAFKA_PORT --list 2>/dev/null | grep -qx objects || fail "Kafka did not start"
+grep -qx objects <<< "$($KT/kafka-topics.sh --bootstrap-server 127.0.0.1:$KAFKA_PORT --list 2>/dev/null)" || fail "Kafka did not start"
 
 # A NATS subscriber that reconnects, writing each message's event and key as a line.
 cat > "$WORK/sub.py" <<'EOF'
@@ -123,7 +123,7 @@ assert p["userAgent"].startswith("curl/") and p["timeToResponseMs"] > 0, p
 assert next(r for r in rs if r["api"] == "PutBucketNotification")["requestBytes"] > 300
 assert any(r["api"] == "DeleteObject" and r["status"] == 204 for r in rs)
 EOF
-curl -s "$EP/_metrics" | grep -q "^objelith_audit_dropped_total 0$" || fail "audit records dropped"
+grep -q "^objelith_audit_dropped_total 0$" <<< "$(curl -s "$EP/_metrics")" || fail "audit records dropped"
 echo "ok: an audit record per request, with API, bucket, key, status, access key, client and sizes"
 
 # JetStream: a request to the JetStream API, printing the answer.
@@ -142,10 +142,10 @@ s3 -X PUT "$EP/jsb" > /dev/null && s3 -X PUT "$EP/jsb?notification" -d "<Notific
 echo x | s3 -T - "$EP/jsb/early" > /dev/null || fail "PUT early"
 for _ in $(seq 50); do grep -q "J1:nats: no JetStream stream takes subject js.events" "$WORK/server.log" && break; sleep 0.1; done
 grep -q "J1:nats: no JetStream stream takes subject js.events" "$WORK/server.log" || fail "a record without a stream was not held back"
-js '$JS.API.STREAM.CREATE.EVENTS' '{"name":"EVENTS","subjects":["js.events"]}' | grep -q '"type":"io.nats.jetstream.api.v1.stream_create_response"' || fail "create the stream"
+grep -q '"type":"io.nats.jetstream.api.v1.stream_create_response"' <<< "$(js '$JS.API.STREAM.CREATE.EVENTS' '{"name":"EVENTS","subjects":["js.events"]}')" || fail "create the stream"
 echo y | s3 -T - "$EP/jsb/late" > /dev/null || fail "PUT late"
-for _ in $(seq 100); do js '$JS.API.STREAM.INFO.EVENTS' '' | grep -q '"messages":2,' && break; sleep 0.2; done
-js '$JS.API.STREAM.INFO.EVENTS' '' | grep -q '"messages":2,' || fail "the stream holds $(js '$JS.API.STREAM.INFO.EVENTS' '' | grep -o '"messages":[0-9]*')"
+for _ in $(seq 100); do grep -q '"messages":2,' <<< "$(js '$JS.API.STREAM.INFO.EVENTS' '')" && break; sleep 0.2; done
+grep -q '"messages":2,' <<< "$(js '$JS.API.STREAM.INFO.EVENTS' '')" || fail "the stream holds $(js '$JS.API.STREAM.INFO.EVENTS' '' | grep -o '"messages":[0-9]*')"
 key() { js '$JS.API.STREAM.MSG.GET.EVENTS' "{\"seq\":$1}" | python3 -Ic 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(sys.stdin)["message"]["data"]))["Records"][0]["s3"]["object"]["key"])'; }
 [ "$(key 1) $(key 2)" = "early late" ] || fail "the stream holds $(key 1) $(key 2)"
 js '$JS.API.STREAM.MSG.GET.EVENTS' '{"seq":1}' | python3 -Ic 'import base64,json,sys; sys.exit(b"Nats-Msg-Id: " not in base64.b64decode(json.load(sys.stdin)["message"]["hdrs"]))' || fail "no Nats-Msg-Id for duplicate detection"

@@ -35,7 +35,7 @@ echo "ok: admin requests are not limited"
 wait $GETS
 cmp -s "$WORK/obj" "$WORK/got1" && cmp -s "$WORK/obj" "$WORK/got2" || fail "downloads differ"
 [ "$(s3 -o /dev/null -w '%{http_code}' "$EP/bkt?list-type=2")" = 200 ] || fail "request after the downloads"
-curl -s "$EP/_metrics" | grep -q "^objelith_requests_throttled_total 1$" || fail "throttled count: $(curl -s "$EP/_metrics" | grep throttled)"
+grep -q "^objelith_requests_throttled_total 1$" <<< "$(curl -s "$EP/_metrics")" || fail "throttled count: $(curl -s "$EP/_metrics" | grep throttled)"
 echo "ok: turns come back when bodies end; objelith_requests_throttled_total 1"
 
 kill $SERVER; wait $SERVER 2>/dev/null
@@ -65,19 +65,19 @@ echo "ok: turns come back; removing the limit lets every request through"
 
 s3 -sf -o /dev/null -X PUT "$EP/_admin/v1/users/app" -d '{"access_key": "appkey", "secret_key": "appsecret1", "policies": ["readwrite"], "create": true}' || fail "add user"
 "$BIN" admin rate user app 5 > /dev/null || fail "admin rate user"
-s3 -sf "$EP/_admin/v1/users" | grep -q '"rate":5' || fail "rate not listed"
+grep -q '"rate":5' <<< "$(s3 -sf "$EP/_admin/v1/users")" || fail "rate not listed"
 key=$(burst "$EP/other?list-type=2" "appkey:appsecret1")
 grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$key" || fail "key burst: $key"
 got=$(burst "$EP/other?list-type=2" "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY")
 [ "$got" = "20 passed, 0 slowed" ] || fail "root was limited with app: $got"
-curl -s "$EP/_metrics" | grep -q "^objelith_requests_rate_limited_total [2-3][0-9]$" || fail "rate limited count: $(curl -s "$EP/_metrics" | grep rate_limited)"
+grep -q "^objelith_requests_rate_limited_total [2-3][0-9]$" <<< "$(curl -s "$EP/_metrics")" || fail "rate limited count: $(curl -s "$EP/_metrics" | grep rate_limited)"
 echo "ok: an access key limited to 5 requests a second: $key; other keys pass; the metric counts both"
 
 ROOT="$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY"
 head -c 300000 /dev/urandom > "$WORK/small"
 s3 -sf -o /dev/null -T "$WORK/small" "$EP/other/small" || fail "PUT small"
 "$BIN" admin rate bucket other none reads=5 writes=50 lists=3 deletes=2 > /dev/null || fail "admin rate bucket with limits"
-"$BIN" admin usage | tr -d ' \n' | grep -q '"limits":{"deletes":2,"lists":3,"read_bytes":null,"reads":5,"write_bytes":null,"writes":50}' || fail "limits not listed: $("$BIN" admin usage)"
+grep -q '"limits":{"deletes":2,"lists":3,"read_bytes":null,"reads":5,"write_bytes":null,"writes":50}' <<< "$("$BIN" admin usage | tr -d ' \n')" || fail "limits not listed: $("$BIN" admin usage)"
 reads=$(burst "$EP/other/small" "$ROOT")
 grep -qE "^[5-7] passed, 1[3-5] slowed$" <<< "$reads" || fail "read burst: $reads"
 writes=$(burst "$EP/other/w" "$ROOT" -X PUT -d x)
