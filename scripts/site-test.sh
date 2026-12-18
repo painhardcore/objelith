@@ -2,7 +2,8 @@
 # Site replication between two servers that name each other as their site: objects written
 # before it was turned on are copied, new buckets and objects go both ways without echoing
 # back, a delete marker follows, users added on one site work on the other, users added on
-# both sites at once are kept on both, and versioning can't be suspended meanwhile.
+# both sites at once, also in the middle of a sync, are kept on both, a set of policies larger
+# than 64 KiB follows, and versioning can't be suspended meanwhile.
 #   scripts/site-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -68,6 +69,21 @@ both() { [ "$(ids admin_a)" = "$want" ] && [ "$(ids admin_b)" = "$want" ]; }
 soon both || fail "users after changes on both sites: a $(ids admin_a), b $(ids admin_b)"
 admin_a site | jq -e '.site == "PEER" and .users_synced and .error == null' > /dev/null || fail "status: $(admin_a site)"
 echo "ok: users added on both sites at once are kept on both"
+
+# The same while the sites keep syncing: an account added in the middle of a sync stays.
+burst() { for i in $(seq 60); do echo "secret-$1-$i" | "admin_$1" user-add "$1$i" "key$1$i" - readonly > /dev/null || echo "$1$i" >> "$WORK/refused"; sleep 0.05; done; }
+burst a & A_BURST=$!; burst b; wait "$A_BURST"
+[ ! -e "$WORK/refused" ] || fail "users refused: $(tr '\n' ' ' < "$WORK/refused")"
+want=$({ echo carol; echo dan; echo eve; echo objelith; for i in $(seq 60); do echo "a$i"; echo "b$i"; done; } | jq -Rnc '[inputs] | sort')
+soon both || fail "lost on a: $(jq -c --argjson w "$want" '$w - .' <<< "$(ids admin_a)"), on b: $(jq -c --argjson w "$want" '$w - .' <<< "$(ids admin_b)")"
+echo "ok: no account is lost when both sites change through several syncs"
+
+# Five policies of 18 KB make a set larger than other admin requests may be.
+jq -nc '{Version: "2012-10-17", Statement: [{Effect: "Allow", Action: "s3:GetObject", Resource: [range(400) | "arn:aws:s3:::bucket-\(.)/some/long/prefix/*"]}]}' > "$WORK/large.json"
+for n in large1 large2 large3 large4 large5; do admin_a policy-add $n "$WORK/large.json" > /dev/null || fail "add policy $n"; done
+has_large() { admin_b policies | grep -q large5; }
+soon has_large || fail "large policies did not reach b: $(admin_a site)"
+echo "ok: a large set of policies follows"
 
 admin_a site-off > /dev/null || fail "site-off"
 admin_a site | jq -e '.site == null' > /dev/null || fail "site replication still on"

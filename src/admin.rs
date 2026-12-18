@@ -141,7 +141,8 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             let site = st.store.setting(store::SITE)?.ok_or_else(|| bad("Site replication is off"))?;
             json(json!({"queued": site::resync(st, &site).await?}))
         }
-        (Method::PUT, ["site", "iam"]) => json(site::receive(st, &body(&mut payload).await?).await?),
+        // Every user, policy and group of the peer, twice: about 500 bytes for a plain user.
+        (Method::PUT, ["site", "iam"]) => json(site::receive(st, &body_to(&mut payload, 64 << 20).await?).await?),
         (Method::GET, ["inspect", version, bucket, key @ ..]) if !key.is_empty() => inspect(st, version, bucket, &key.join("/")).await,
         (Method::GET, ["pools"]) => pools(st).await,
         (Method::GET, ["cluster"]) => cluster(st).await,
@@ -251,7 +252,11 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
 }
 
 async fn body(payload: &mut Payload) -> Result<String, S3Error> {
-    String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| bad("The body must be UTF-8 JSON"))
+    body_to(payload, 64 << 10).await
+}
+
+async fn body_to(payload: &mut Payload, limit: usize) -> Result<String, S3Error> {
+    String::from_utf8(payload.read_all(limit).await?).map_err(|_| bad("The body must be UTF-8 JSON"))
 }
 
 fn bad(msg: &str) -> S3Error {

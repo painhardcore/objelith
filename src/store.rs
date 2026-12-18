@@ -136,7 +136,7 @@ const SETTINGS: TableDefinition<&str, &str> = TableDefinition::new("settings");
 /// The setting naming the remote this site mirrors its buckets, users and policies to; see
 /// `site.rs`. Stored only, never from the environment, so every node applies it alike.
 pub const SITE: &str = "OBJELITH_SITE";
-/// A digest of the users and policies both sites last agreed on.
+/// The users, policies and groups last taken in from the peer site; see `site.rs`.
 pub const SITE_SYNCED: &str = "OBJELITH_SITE_SYNCED";
 /// bucket -> (bytes, object versions) its versions hold, delete markers included
 const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
@@ -1794,12 +1794,6 @@ impl Store {
         Ok(Iam { users, policies, groups })
     }
 
-    /// Replaces the users, policies and groups with `iam`, and records `synced` as the digest
-    /// both sites agree on.
-    pub async fn replace_iam(&self, iam: Iam, synced: String) -> Result<(), S3Error> {
-        self.run(Op::ReplaceIam { iam, synced }, None).await.map(drop)
-    }
-
     pub async fn change_job(&self, id: &str, change: batch::Change) -> Result<(), S3Error> {
         self.run(Op::Job { id: id.to_owned(), change }, None).await.map(drop)
     }
@@ -2338,7 +2332,8 @@ pub(crate) enum Op {
     /// Sets and removes settings in `SETTINGS` at once. Setting [`SITE`] turns versioning on in
     /// every bucket.
     PutSettings { set: Vec<(String, String)>, remove: Vec<String> },
-    /// The users, policies and groups a peer site sent, and the digest they now agree on.
+    /// The users, policies and groups a peer site sent, and the digest they now agree on; still
+    /// read in logs that 1.0.0 wrote.
     ReplaceIam { iam: Iam, synced: String },
     /// A lifecycle transition copied the body of version `seq` to a remote tier.
     Transition { bucket: String, key: String, seq: u64, tiered: Tiered },
