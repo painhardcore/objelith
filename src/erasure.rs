@@ -161,9 +161,9 @@ pub struct Disks {
     /// Milliseconds since `START` until which each disk is offline: 0 for an online disk,
     /// `u64::MAX` for a local disk that failed, until it passes a [`Disks::probe`].
     down_until: Vec<AtomicU64>,
-    /// The `format.json` of each local disk that a probe may bring back, as read at startup, so
-    /// only the same disk, or an empty one replacing it, comes back. `None` for remote disks,
-    /// disks offline at startup, and the disk of a single-disk server: those wait for a restart.
+    /// The `format.json` of each local disk, as read at startup, so only the same disk, or an
+    /// empty one replacing it, comes back. `None` for remote disks and disks offline at startup,
+    /// which wait for a restart.
     formats: Vec<Option<Format>>,
     /// Per disk, whether it was on the root file system at startup. One that was not, and is now,
     /// lost its mount: formatting it would put shards on the system disk.
@@ -286,6 +286,10 @@ pub async fn watch_free(disks: Arc<Disks>) {
                 Ok((free, total)) => {
                     disks.free[d].store(free, Ordering::Relaxed);
                     disks.total[d].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+                    let disks = disks.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || disks.check_format(d)).await {
+                        warn!("checking disk {d}: {e}");
+                    }
                 }
                 // A local disk that cannot say is failing, or gone, as when it was replaced.
                 Err(e) if disks.local(d).is_some() && disks.is_online(d) => disks.fail(d, &format!("free space: {e}")),
@@ -778,13 +782,10 @@ impl Disks {
         let free = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
-        // A single disk takes writes down with it, so it is never probed. A disk that comes back
-        // keeps stale metadata, which every metadata reader skips (see `meta_current`).
-        let probes = endpoints.len() > 1;
         let formats = (0..endpoints.len())
             .map(|d| match &endpoints[d] {
                 // Read moments ago by `open_pool`: a disk that cannot be read now is not probed.
-                Endpoint::Local(p) if probes && up(d) => read_format(p).ok().flatten(),
+                Endpoint::Local(p) if up(d) => read_format(p).ok().flatten(),
                 _ => None,
             })
             .collect();
@@ -825,7 +826,7 @@ impl Disks {
     pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
         self.missed.store(true, Ordering::Release);
         let (until, how, disks): (_, _, Vec<usize>) = match &self.endpoints[disk] {
-            Endpoint::Local(_) if self.formats[disk].is_some() => (u64::MAX, "offline until it passes a probe".to_owned(), vec![disk]),
+            Endpoint::Local(_) if self.probes(disk) => (u64::MAX, "offline until it passes a probe".to_owned(), vec![disk]),
             Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned(), vec![disk]),
             Endpoint::Remote { node, .. } => {
                 let same = |d: &usize| matches!(&self.endpoints[*d], Endpoint::Remote { node: n, .. } if n.base == node.base);
@@ -840,14 +841,35 @@ impl Disks {
         }
     }
 
+    /// Whether a probe may bring disk `d` back. A single disk takes writes down with it, so it
+    /// waits for a restart. A disk that comes back keeps stale metadata, which every metadata
+    /// reader skips (see `meta_current`).
+    fn probes(&self, d: usize) -> bool {
+        self.len() > 1 && self.formats[d].is_some()
+    }
+
+    /// Takes local disk `d` offline if its directory is no longer the disk's: the drive was
+    /// unmounted or replaced. Open files go on working then, so without traffic nothing else
+    /// tells. A file that cannot be read says nothing: reads and writes find a broken disk.
+    fn check_format(&self, d: usize) {
+        let (Some(want), Some(dir)) = (&self.formats[d], self.local(d)) else { return };
+        match read_format(dir) {
+            Ok(Some(f)) if f == *want => {}
+            Ok(Some(_)) if self.is_online(d) => self.fail(d, &"another disk is mounted in its place"),
+            Ok(None) if self.is_online(d) => self.fail(d, &"it has no format.json: the drive was unmounted or replaced"),
+            _ => {}
+        }
+    }
+
     /// Brings back the local disks that failed and now pass a probe: the disk still has the
     /// `format.json` it had at startup, so it is the same disk, or is empty, so it replaces that
-    /// disk and gets its format, and it takes a small file written, synced and removed. A disk back holds shards again, and the healer rebuilds those it
-    /// missed; its metadata stays out of date until the next restart copies another disk's.
+    /// disk and gets its format, and it takes a small file written, synced and removed. A disk
+    /// back holds shards again, and the healer rebuilds those it missed; its metadata stays out
+    /// of date until the next restart copies another disk's.
     pub fn probe(&self) {
         for (d, want) in self.formats.iter().enumerate() {
             let (Some(want), Some(dir)) = (want, self.local(d)) else { continue };
-            if self.down_until[d].load(Ordering::Acquire) != u64::MAX {
+            if !self.probes(d) || self.down_until[d].load(Ordering::Acquire) != u64::MAX {
                 continue;
             }
             // A disk that fails its probe stays offline quietly: it was reported when it failed.
@@ -1691,12 +1713,15 @@ mod tests {
         };
         (0..4).for_each(|i| mount(i, &format!("old{i}")));
         let disks = Disks::open(paths.clone(), None).unwrap();
+        (0..4).for_each(|d| disks.check_format(d));
+        assert_eq!(disks.online().count(), 4);
         // Every drive loses its mount at once, so none is left to tell the directories apart.
         for (d, p) in paths.iter().enumerate() {
             fs::remove_file(p).unwrap();
             fs::create_dir(p).unwrap();
-            disks.fail(d, &"gone");
+            disks.check_format(d);
         }
+        assert_eq!(disks.online().count(), 0, "disks without their drives are still online");
         disks.probe();
         assert_eq!(disks.online().count(), 0);
         assert!(paths.iter().all(|p| fs::read_dir(p).unwrap().next().is_none()), "a mount point was written to");

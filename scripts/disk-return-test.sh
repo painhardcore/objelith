@@ -80,11 +80,11 @@ stop; start
 wait_for "disk $D0 missed writes; copying metadata"
 check "after a restart, disk 0's metadata copied from the others"
 
-# Two disks replaced by empty ones while the server runs. No request touches them: the check of
-# their free space, every 30 s, finds them gone.
+# Two disks replaced by empty ones while the server runs. No request touches them: the check
+# every 30 s finds one directory empty, as a new drive is, and the other gone.
 D2=${DISKS[2]}; D3=${DISKS[3]}
 lines=$(wc -l < "$WORK/server.log")
-rm -rf "$D2" "$D3"
+rm -rf "${D2:?}"/* "$D3"
 since() { tail -n +$((lines + 1)) "$WORK/server.log"; }
 for d in "$D2" "$D3"; do wait_for "disk $d is back online for shards" 45; done
 for d in "$D2" "$D3"; do since | grep -q "disk $d was empty, as after a replacement; formatted it" || fail "$d was not formatted"; done

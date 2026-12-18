@@ -82,7 +82,7 @@ The read also found the two disks broken and took them offline. `inspect` shows 
 
 Each object puts its data shards on different disks. If this file's two data shards were on the
 disks that are left, the read did not need the others, and `inspect` shows them `missing`. Within
-30 seconds the server checks every disk's free space, finds the two gone, and takes them offline.
+30 seconds the server checks every disk, finds the two gone, and takes them offline.
 
 ## 4. Replace the disks
 
@@ -134,9 +134,8 @@ ok
   server rebuilds that shard in the background.
 - **A disk goes offline and comes back.** The server notices within seconds, checks every object
   and rebuilds the shards the disk missed.
-- **You replace a disk.** Mount the new drive at the old path. Once a read or write finds the old
-  disk gone, the server prepares the new one within seconds and rebuilds its shards. Restart it
-  afterwards to copy the metadata, as in step 4.
+- **You replace a disk.** Mount the new drive at the old path. Within about 35 seconds the server
+  prepares it and rebuilds its shards. Restart it afterwards to copy the metadata, as in step 4.
 - **Bits rot on a disk nobody reads.** A weekly scrub reads every shard and repairs damaged ones.
   See [Self-healing](../../run/healing/).
 

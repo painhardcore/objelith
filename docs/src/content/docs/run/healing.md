@@ -67,8 +67,9 @@ each object that could not be repaired. See [Monitoring](../monitoring/).
 
 ## Disks that fail
 
-objelith takes a disk offline when an operation on it fails, or when it cannot read the disk's
-free space, and keeps serving from the others. Every 5 seconds it probes the offline disks:
+objelith takes a disk offline when an operation on it fails, and keeps serving from the others. It
+also checks every disk each 30 seconds, and takes one offline if its free space cannot be read, or
+if the drive was unmounted or replaced. Every 5 seconds it probes the offline disks:
 
 - A disk that works again comes back online. objelith recreates any shard folders that are
   missing, then checks every object for shards the disk missed.
@@ -77,9 +78,8 @@ free space, and keeps serving from the others. Every 5 seconds it probes the off
 
 A server with a single disk does not probe it. Fix the disk and restart objelith.
 
-To replace a disk, mount the new, empty drive at the old path while objelith runs. The next read
-or write that needs the old disk finds it gone. Within seconds of that, objelith prepares the new
-drive and starts rebuilding shards onto it. It does not prepare an empty directory on the system
+To replace a disk, mount the new, empty drive at the old path while objelith runs. Within about
+35 seconds objelith notices, prepares the new drive and starts rebuilding shards onto it. It does not prepare an empty directory on the system
 disk in place of a mounted drive, because that means the mount failed.
 
 Every disk also holds a copy of the metadata. A disk that failed keeps a stale copy until the
