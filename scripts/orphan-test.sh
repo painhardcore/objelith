@@ -56,6 +56,7 @@ sed -i '/^large\/[1-5] /d' "$WORK/objects"
 check "5 deleted with disk 3 offline"
 [ "$(shards "$WORK/away")" = 10 ] || fail "the offline disk holds $(shards "$WORK/away") shards, want 10"
 
+sleep 1.5 # until a checkpoint: replayed deletes would remove the shards before the sweep does
 stop
 rm "${DISKS[3]}" && mv "$WORK/away" "${DISKS[3]}"
 for d in "${DISKS[@]}"; do fd -t f . "$d/blobs" -x touch -d '2 hours ago'; done

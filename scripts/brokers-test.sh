@@ -32,8 +32,9 @@ pg() { docker exec objelith-test-pg psql -p 15432 -U app -tAc "$1"; }
 ready() { for _ in $(seq 120); do "$@" > /dev/null 2>&1 && return; sleep 0.5; done; fail "not ready: $*"; }
 ready rd ping
 ready pg "select 1"
-# As root, the check could create the Erlang cookie first, which the server then cannot read.
-ready docker exec -u rabbitmq objelith-test-rmq rabbitmq-diagnostics -q check_port_connectivity
+# Not with RabbitMQ's own tools: they create the Erlang cookie too, and the server exits if they
+# are first.
+ready bash -c '< /dev/tcp/127.0.0.1/35672'
 ready docker exec objelith-test-mq mosquitto_pub -p 11883 -t ping -m x
 
 export OBJELITH_ACCESS_KEY=targetkey OBJELITH_SECRET_KEY=targetsecret OBJELITH_LISTEN=127.0.0.1:$PORT

@@ -57,6 +57,7 @@ for i in $(seq 12); do
   s3 -o /dev/null -T "$WORK/body" "$(ep $(( i % 4 + 1 )))/bkt/obj$i" || fail "PUT obj$i"
   echo "obj$i $(md5sum < "$WORK/body" | cut -c1-32)" >> "$WORK/objects"
 done
+sleep 4.2 # admin pools shares one scan for 4 s
 TAG=$(pools | jq -r '.[0].pool')
 [ "$(pools | jq '.[0].blobs')" -gt 0 ] || fail "pool A took no blobs: $(pools)"
 
@@ -68,7 +69,7 @@ for n in 3 2 1; do
   stop "$n"; start "$n" "$A" "$B"; ready
   grep -q "moved the Raft state from $WORK/n$n/a/raft to $WORK/n$n/b/raft" "$WORK/n$n.log" || fail "node $n did not move its Raft state"
 done
-sleep 4.2 # admin pools shares one scan for 4 s
+sleep 4.2
 [ "$(removal)" = ready ] || fail "pool A is not ready to leave once every node moved its Raft state: $(removal)"
 [ -d "$WORK/n4/a/raft" ] || fail "node 4 lost its Raft state"
 echo "ok: restarted one at a time, nodes 1 to 3 moved their Raft state to pool B; pool A is ready to leave with node 4"
