@@ -94,11 +94,13 @@ impl Frames {
     pub fn frame(&self, i: usize, plain: usize, read: impl FnOnce(u64, usize) -> io::Result<Bytes>) -> io::Result<Bytes> {
         let &(at, len) = self.0.get(i).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("compressed blob has no frame {i}")))?;
         let stored = read(at, (len & !RAW) as usize)?;
-        if len & RAW != 0 {
-            return Ok(stored);
+        let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, format!("frame {i}: {e}"));
+        let frame = if len & RAW != 0 { stored } else { lz4_flex::block::decompress(&stored, plain).map_err(|e| bad(e.to_string()))?.into() };
+        // Readers slice it by that length, and a damaged frame can decode to fewer bytes.
+        if frame.len() != plain {
+            return Err(bad(format!("{} bytes, not {plain}", frame.len())));
         }
-        let plain = lz4_flex::block::decompress(&stored, plain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("frame {i}: {e}")))?;
-        Ok(plain.into())
+        Ok(frame)
     }
 }
 
