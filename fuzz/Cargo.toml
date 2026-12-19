@@ -84,3 +84,31 @@ path = "fuzz_targets/parquet.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "elf"
+path = "fuzz_targets/elf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hex"
+path = "fuzz_targets/hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kafka"
+path = "fuzz_targets/kafka.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp"
+path = "fuzz_targets/sftp.rs"
+test = false
+doc = false
+bench = false

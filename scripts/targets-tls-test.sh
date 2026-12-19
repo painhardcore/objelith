@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Kafka over TLS with a SASL PLAIN login, and NATS requiring TLS, against real brokers in Docker
-# (nats:2-alpine and apache/kafka, host network), both with a certificate from a test CA that
-# objelith trusts through OBJELITH_TLS_CA. A bucket sends its records to both: each must get them
-# in order. A wrong Kafka password must keep records queued, not lose them.
+# Kafka over TLS with each SASL login (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512), and NATS requiring
+# TLS, against real brokers in Docker (nats:2-alpine and apache/kafka, host network), both with a
+# certificate from a test CA that objelith trusts through OBJELITH_TLS_CA. A bucket sends its
+# records to both: each must get them in order. A wrong Kafka password must keep records queued,
+# not lose them.
 #   scripts/targets-tls-test.sh
 set -uo pipefail
 BIN=$(realpath "$(dirname "$0")/../target/release/objelith")
@@ -36,8 +37,10 @@ docker run -d --name $KAFKA --network host -v "$WORK/c:/etc/kafka/secrets:ro" \
   -e KAFKA_ADVERTISED_LISTENERS=SASL_SSL://127.0.0.1:$KAFKA_PORT,BROKER://127.0.0.1:$((KAFKA_PORT + 2)) \
   -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,BROKER:PLAINTEXT,SASL_SSL:SASL_SSL -e KAFKA_INTER_BROKER_LISTENER_NAME=BROKER \
   -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:$((KAFKA_PORT + 1)) \
-  -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN \
+  -e KAFKA_SASL_ENABLED_MECHANISMS=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512 \
   -e KAFKA_LISTENER_NAME_SASL__SSL_PLAIN_SASL_JAAS_CONFIG='org.apache.kafka.common.security.plain.PlainLoginModule required user_alice="alice-secret";' \
+  -e KAFKA_LISTENER_NAME_SASL__SSL_SCRAM___SHA___256_SASL_JAAS_CONFIG='org.apache.kafka.common.security.scram.ScramLoginModule required;' \
+  -e KAFKA_LISTENER_NAME_SASL__SSL_SCRAM___SHA___512_SASL_JAAS_CONFIG='org.apache.kafka.common.security.scram.ScramLoginModule required;' \
   -e KAFKA_SSL_KEYSTORE_TYPE=PKCS12 -e KAFKA_SSL_KEYSTORE_FILENAME=keystore.p12 \
   -e KAFKA_SSL_KEYSTORE_CREDENTIALS=storepass -e KAFKA_SSL_KEY_CREDENTIALS=storepass -e KAFKA_OPTS=-Dunused=1 \
   -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
@@ -103,3 +106,17 @@ kafka_records() {
 got=; for _ in $(seq 10); do got=$(kafka_records); [ "$(wc -l <<< "$got")" -ge 3 ] && break; sleep 1; done
 [ "$got" = "$want" ] || fail "Kafka got: $got"
 echo "ok: Kafka over TLS with SASL PLAIN got the 3 queued records in order after a restart with the right password"
+
+for m in SCRAM-SHA-256 SCRAM-SHA-512; do
+  # "=" and "," have a meaning of their own in SCRAM's messages.
+  $KT/kafka-configs.sh --bootstrap-server $PLAIN --alter --add-config "$m=[password=scram-$m]" --entity-type users --entity-name "bob=$m" > /dev/null 2>&1 || fail "cannot add a $m user"
+  kill $SERVER; wait $SERVER 2>/dev/null
+  export OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_K1=$m OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_K1="bob=$m" OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_K1=scram-$m
+  start
+  echo x | s3 -T - "$EP/bkt/$m" > /dev/null || fail "PUT $m"
+  want="$want
+ObjectCreated:Put $m"
+  got=; for _ in $(seq 5); do got=$(kafka_records); [ "$got" = "$want" ] && break; sleep 1; done
+  [ "$got" = "$want" ] || fail "Kafka with $m got: $got; $(grep K1 "$WORK/server.log" | tail -2)"
+  echo "ok: a $m login delivers"
+done

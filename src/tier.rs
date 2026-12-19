@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, StatusCode, header};
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 
 use crate::{
     import::{self, Conn},
@@ -32,7 +32,7 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
     // The local copy goes only once the remote one is known whole: a single-part version's MD5
     // is its ETag, which the remote checks as Content-MD5; a multipart one's is computed as it
     // streams and checked against the ETag the remote answers, where that is an MD5.
-    if let Ok(md5) = hex::decode(&meta.etag) {
+    if let Some(md5) = crate::hex::decode(&meta.etag) {
         headers.insert("content-md5", base64::engine::general_purpose::STANDARD.encode(md5).parse().expect("base64 is a valid header value"));
     }
     let sum = Arc::new(Mutex::new(Md5::new()));
@@ -49,7 +49,7 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
         let res = Conn::new(server).send(Method::PUT, tier_bucket, &remote_key, &[], headers, body).await?;
         let etag = res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|e| e.trim_matches('"').to_ascii_lowercase());
         import::body_text(res).await?;
-        let sent = hex::encode(sum.lock().expect("md5 lock poisoned").clone().finalize());
+        let sent = crate::hex::encode(sum.lock().expect("md5 lock poisoned").clone().finalize());
         match etag {
             Some(e) if e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit()) && e != sent => Err(format!("the tier stored MD5 {e}, not the {sent} sent").into()),
             _ => Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),

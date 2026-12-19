@@ -20,7 +20,7 @@ use hyper::{
     body::Frame,
     header,
 };
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use tokio::{
     sync::mpsc,
@@ -1743,8 +1743,7 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     let token = q.get("continuation-token");
     let marker = match (v2, token) {
         // Continuation tokens are the hex-encoded last key, so they are opaque and URL-safe.
-        (true, Some(t)) => hex::decode(t)
-            .ok()
+        (true, Some(t)) => crate::hex::decode(t)
             .and_then(|b| String::from_utf8(b).ok())
             .ok_or_else(|| S3Error::invalid_argument("The continuation token provided is incorrect"))?,
         (true, None) => q.get("start-after").unwrap_or("").to_owned(),
@@ -1777,7 +1776,7 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
             tag(&mut x, "StartAfter", &enc(sa));
         }
         if let Some(n) = next {
-            tag(&mut x, "NextContinuationToken", &hex::encode(n));
+            tag(&mut x, "NextContinuationToken", &crate::hex::encode(n));
         }
     } else {
         tag(&mut x, "Marker", &enc(&marker));
@@ -1821,7 +1820,7 @@ async fn delete_objects(
 ) -> Result<Response<Body>, S3Error> {
     let bypass = bypass_governance(h);
     let body = payload.read_all(2 << 20).await?;
-    check_md5(content_md5(h)?, Md5::digest(&body).into())?;
+    check_md5(content_md5(h)?, Md5::digest(&body))?;
     let body = String::from_utf8(body).map_err(|_| S3Error::malformed_xml())?;
     let quiet = xml_tags(&body, "Quiet").first().is_some_and(|q| q.trim() == "true");
     let objects = xml_tags(&body, "Object");
@@ -2327,7 +2326,7 @@ async fn receive(store: &Store, payload: &mut Payload, declared: u64, inline_max
             return Ok((Received::Blob(blob), digest, blob.len));
         }
     }
-    let digest = md5.finalize().into();
+    let digest = md5.finalize();
     check_md5(want_md5, digest)?;
     let size = buf.len() as u64;
     Ok((Received::Small(seal(key, buf)), digest, size))
@@ -2465,7 +2464,7 @@ async fn spill(
         }
         flush(&mut pipe, &mut block, true).await?;
         let w = pipe.writer().await?;
-        let digest: [u8; 16] = md5.finalize().into();
+        let digest: [u8; 16] = md5.finalize();
         check_md5(want_md5, digest)?;
         blocking(move || w.finish()).await?;
         let sum = sum.map(|(algo, h)| Checksum { algo, value: h.finalize(), parts: None });
@@ -2537,7 +2536,7 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
     let (data, md5, size) = receive(&st.store, &mut payload, declared, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
     // The ETag header, quoted; the stored ETag is the hex between the quotes.
     let mut quoted = [b'"'; 34];
-    hex::encode_to_slice(md5, &mut quoted[1..33]).expect("16 bytes are 32 hex digits");
+    crate::hex::encode_to_slice(&md5, &mut quoted[1..33]);
     let etag = std::str::from_utf8(&quoted[1..33]).expect("hex digits are ASCII");
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
@@ -3318,7 +3317,7 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
             return Err(e);
         }
     }
-    let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{}\"", hex::encode(md5))), checksum.as_ref());
+    let res = with_checksum(Response::builder().header(header::ETAG, format!("\"{}\"", crate::hex::encode(md5))), checksum.as_ref());
     Ok(with_sse(res, up.sse.as_ref().map(|s| &s.mode), sse_req.as_ref()).body(empty())?)
 }
 
@@ -3506,7 +3505,9 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
         Some(body) => {
             let body = unseal(src_data_key.as_ref(), body)?;
             let slice = &body[start as usize..end as usize];
-            spill(&st.store, Md5::new_with_prefix(slice), slice.to_vec(), Source::Done, None, algo, Encoding::new(data_key.as_ref(), compress)).await?
+            let mut md5 = Md5::new();
+            md5.update(slice);
+            spill(&st.store, md5, slice.to_vec(), Source::Done, None, algo, Encoding::new(data_key.as_ref(), compress)).await?
         }
         None => {
             let chunks = blob_chunks(st.store.clone(), src.blobs().to_vec(), start, end, src_data_key);
@@ -3524,7 +3525,7 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
     }
     let mut x = format!("{XML_DECL}<CopyPartResult{XMLNS}>");
     tag(&mut x, "LastModified", &iso8601(mtime));
-    tag(&mut x, "ETag", &format!("\"{}\"", hex::encode(md5)));
+    tag(&mut x, "ETag", &format!("\"{}\"", crate::hex::encode(md5)));
     if let Some(c) = &checksum {
         tag(&mut x, &c.algo.xml_tag(), &c.encoded());
     }
@@ -3561,7 +3562,7 @@ async fn list_parts(st: &State, bucket: String, key: String, q: &Query, owner: &
         x += "<Part>";
         tag(&mut x, "PartNumber", &n.to_string());
         tag(&mut x, "LastModified", &iso8601(p.mtime));
-        tag(&mut x, "ETag", &format!("\"{}\"", hex::encode(p.md5)));
+        tag(&mut x, "ETag", &format!("\"{}\"", crate::hex::encode(p.md5)));
         tag(&mut x, "Size", &p.blob.len.to_string());
         if let Some(c) = &p.checksum {
             tag(&mut x, &c.algo.xml_tag(), &c.encoded());

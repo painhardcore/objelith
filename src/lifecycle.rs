@@ -508,12 +508,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_delete_marker_goes_once_it_is_alone() {
         use crate::store::{BucketChange, DeleteTarget, Expect, Versioning};
-        use md5::{Digest, Md5};
+        use crate::md5::Md5;
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
         store.create_bucket("b", false, "o", None, None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
-        let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+        let meta = ObjectMeta { etag: crate::hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
         let version = store.put("b", "logs/a", meta, Some(b"x"), Expect::default()).await.unwrap().1.unwrap();
         let marker = DeleteTarget { key: "logs/a".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
         store.delete("b", vec![marker], None).await.unwrap();
@@ -544,13 +544,13 @@ mod tests {
     #[tokio::test]
     async fn scan_finds_due_versions() {
         use crate::store::{BucketChange, Expect, Versioning};
-        use md5::{Digest, Md5};
+        use crate::md5::Md5;
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
         store.create_bucket("scanned", false, "o", None, None).await.unwrap();
         store.update_bucket("scanned", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
-            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+            let meta = ObjectMeta { etag: crate::hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
             store.put("scanned", key, meta, Some(b"x"), Expect::default())
         };
         let mut versions = Vec::new();
@@ -637,13 +637,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn purges_every_version_of_expired_keys() {
         use crate::store::{BucketChange, DeleteTarget, Expect, Versioning};
-        use md5::{Digest, Md5};
+        use crate::md5::Md5;
         let dir = std::env::temp_dir().join(format!("objelith-lc-{}", uuid::Uuid::new_v4().simple()));
         let store = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
         store.create_bucket("purge", false, "o", None, None).await.unwrap();
         store.update_bucket("purge", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let put = |key: &'static str| {
-            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+            let meta = ObjectMeta { etag: crate::hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
             store.put("purge", key, meta, Some(b"x"), Expect::default())
         };
         for key in ["all/a", "all/a", "all/a", "gone/x", "gone/x", "kept/y", "kept/y"] {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, StatusCode, header};
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -355,7 +355,7 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
             _ => ("csv.gz", "application/gzip"),
         };
         let key = format!("{base}/data/{}.{extension}", uuid::Uuid::new_v4());
-        let md5 = hex::encode(Md5::digest(&gz));
+        let md5 = crate::hex::encode(Md5::digest(&gz));
         let size = gz.len();
         put(st, &c.destination, key.clone(), gz, content_type).await?;
         files.push(json!({"key": key, "size": size, "MD5checksum": md5}));
@@ -374,7 +374,7 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
     let manifest = serde_json::to_vec_pretty(&manifest).expect("JSON values serialize");
     let symlinks: String = files.iter().map(|f| format!("s3://{}/{}\n", c.destination, f["key"].as_str().unwrap_or_default())).collect();
     put(st, &c.destination, format!("{base}/hive/dt={}-{}-{}/symlink.txt", &t[..10], &t[11..13], &t[14..16]), symlinks.into_bytes(), "text/plain").await?;
-    let checksum = hex::encode(Md5::digest(&manifest));
+    let checksum = crate::hex::encode(Md5::digest(&manifest));
     let manifest_key = format!("{base}/{stamp}/manifest.json");
     put(st, &c.destination, manifest_key.clone(), manifest, "application/json").await?;
     put(st, &c.destination, format!("{base}/{stamp}/manifest.checksum"), checksum.into_bytes(), "text/plain").await?;

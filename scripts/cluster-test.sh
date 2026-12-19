@@ -151,6 +151,10 @@ echo "ok: node $F caught up through a snapshot after missing 3 MB of writes; $(w
 expect 200 "$(s3 -T "$WORK/big" "$(ep 1)/bkt/src")" "PUT src"
 fd -t f . "$WORK"/n*/d*/blobs -0 | xargs -0 ls -t | head -n 6 > "$WORK/src-shards" # src's, the newest
 expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 2)/bkt/copy1")" "copy src through node 2"
+# Node 3 looks for a node that was away every 10 seconds, and leaves it out of copies until then.
+all_online() { curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep 3)/_admin/v1/cluster" | python3 -I -c 'import json, sys; sys.exit(not all(d["online"] for d in json.load(sys.stdin)["disks"]))'; }
+for _ in $(seq 150); do all_online && break; sleep 0.2; done
+all_online || fail "node 3 does not find every disk"
 rg "/n2/" "$WORK/src-shards" | xargs rm -f
 rg -m1 "/n3/" "$WORK/src-shards" | xargs rm -f
 all_shards() { fd -t f . "$WORK"/n*/d*/blobs | wc -l; }

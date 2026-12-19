@@ -9,12 +9,12 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 
-use aes_gcm::aead::{AeadInOut, Generate};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use hyper::HeaderMap;
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use serde::{Deserialize, Serialize};
 
 use crate::s3::S3Error;
@@ -178,19 +178,19 @@ impl Keys {
         }
     }
 
-    fn local_kek(&self, req: &Request) -> Result<Aes256Gcm, S3Error> {
+    fn local_kek(&self, req: &Request) -> Result<LessSafeKey, S3Error> {
         let label = match req {
-            Request::Customer { key, .. } => return Ok(Aes256Gcm::new(key.into())),
+            Request::Customer { key, .. } => return Ok(aes256(key)),
             Request::S3 => "sse-s3".to_owned(),
             Request::Kms(id) => format!("sse-kms:{id}"),
         };
         let secret = self.secret.ok_or_else(|| S3Error::internal("the data key was wrapped with OBJELITH_KMS_SECRET, which is not set"))?;
-        Ok(Aes256Gcm::new(&crate::auth::hmac(&secret, label.as_bytes()).into()))
+        Ok(aes256(&crate::auth::hmac(&secret, label.as_bytes())))
     }
 
     pub async fn create(&self, req: &Request) -> Result<(Sse, DataKey), S3Error> {
-        let key = Key::<Aes256Gcm>::generate();
-        Ok((self.wrap(&key, req).await?, DataKey(Aes256Gcm::new(&key))))
+        let key = random::<32>();
+        Ok((self.wrap(&key, req).await?, DataKey::new(&key)))
     }
 
     async fn wrap(&self, key: &[u8], req: &Request) -> Result<Sse, S3Error> {
@@ -205,11 +205,10 @@ impl Keys {
                 if !matches!(req, Request::Customer { .. }) {
                     self.require_kms()?;
                 }
-                let nonce = Nonce::generate();
-                let mut wrapped = key.to_vec();
-                self.local_kek(req)?.encrypt_in_place(&nonce, b"", &mut wrapped).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
-                wrapped.splice(0..0, nonce);
-                wrapped
+                let nonce = random::<12>();
+                let mut sealed = key.to_vec();
+                self.local_kek(req)?.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut sealed).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
+                [&nonce[..], &sealed].concat()
             }
         };
         Ok(Sse { mode: req.mode(), wrapped })
@@ -287,9 +286,9 @@ impl Keys {
         }
         let (nonce, sealed) = sse.wrapped.split_at(12);
         let mut key = sealed.to_vec();
-        let nonce = Nonce::try_from(nonce).expect("12 bytes");
-        match self.local_kek(req)?.decrypt_in_place(&nonce, b"", &mut key) {
-            Ok(()) => Ok(key),
+        let nonce = Nonce::try_assume_unique_for_key(nonce).expect("12 bytes");
+        match self.local_kek(req)?.open_in_place(nonce, Aad::empty(), &mut key) {
+            Ok(plain) => Ok(plain.to_vec()),
             Err(_) if matches!(req, Request::Customer { .. }) => Err(S3Error::invalid_argument("The provided encryption key does not match the object's key")),
             Err(_) => Err(S3Error::internal("cannot unwrap a data key: was OBJELITH_KMS_SECRET changed?")),
         }
@@ -305,45 +304,80 @@ impl Keys {
             (Some(Mode::Kms(id)), None) => &Request::Kms(id.clone()),
         };
         let key = self.unwrap(sse.expect("matched above"), req).await?;
-        Ok(Some(DataKey(Aes256Gcm::new_from_slice(&key).expect("32 bytes"))))
+        let key = key.as_slice().try_into().map_err(|_| S3Error::internal("the data key has the wrong length"))?;
+        Ok(Some(DataKey::new(key)))
     }
 }
 
 pub const NONCE_BITS: u128 = u64::MAX as u128;
 
+fn aes256(key: &[u8; 32]) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("an AES-256 key is 32 bytes"))
+}
+
+/// Random bytes from the kernel, for keys and nonces.
+fn random<const N: usize>() -> [u8; N] {
+    const { assert!(N <= 256, "getrandom never returns fewer bytes than asked, up to 256") }
+    let mut out = [0; N];
+    loop {
+        // SAFETY: `out` is writable for `N` bytes.
+        match unsafe { libc::getrandom(out.as_mut_ptr().cast(), N, 0) } {
+            n if n == N as isize => return out,
+            // Only before the kernel's generator is seeded, early in boot.
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            _ => panic!("getrandom: {}", io::Error::last_os_error()),
+        }
+    }
+}
+
 #[derive(Clone)]
-pub struct DataKey(Aes256Gcm);
+pub struct DataKey(Arc<LessSafeKey>);
 
 impl DataKey {
-    fn nonce(blob: u128, chunk: u64) -> Nonce<aes_gcm::aead::consts::U12> {
+    fn new(key: &[u8; 32]) -> DataKey {
+        DataKey(Arc::new(aes256(key)))
+    }
+
+    fn nonce(blob: u128, chunk: u64) -> Nonce {
         let mut n = [0; 12];
         n[..8].copy_from_slice(&((blob & NONCE_BITS) as u64).to_be_bytes());
         // A blob is at most 5 GiB, far below 2^32 chunks.
         n[8..].copy_from_slice(&(chunk as u32).to_be_bytes());
-        n.into()
+        Nonce::assume_unique_for_key(n)
     }
 
     fn seal(&self, blob: u128, chunk: u64, buf: &mut Vec<u8>) {
-        self.0.encrypt_in_place(&Self::nonce(blob, chunk), b"", buf).expect("chunks are far below the GCM length limit");
+        self.0.seal_in_place_append_tag(Self::nonce(blob, chunk), Aad::empty(), buf).expect("chunks are far below the GCM length limit");
     }
 
     pub fn open(&self, blob: u128, chunk: u64, buf: &mut Vec<u8>) -> io::Result<()> {
-        self.0.decrypt_in_place(&Self::nonce(blob, chunk), b"", buf).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("blob {blob:032x} chunk {chunk} failed authentication")))
+        self.open_from(blob, chunk, buf, 0)
+    }
+
+    /// Opens in place the sealed chunk that ends `buf`, from byte `at`.
+    fn open_from(&self, blob: u128, chunk: u64, buf: &mut Vec<u8>, at: usize) -> io::Result<()> {
+        let plain = self.0.open_in_place(Self::nonce(blob, chunk), Aad::empty(), &mut buf[at..]).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("blob {blob:032x} chunk {chunk} failed authentication")))?.len();
+        buf.truncate(at + plain);
+        Ok(())
     }
 
     pub fn seal_all(&self, blob: u128, data: &[u8]) -> Vec<u8> {
-        let mut s = Sealer::new(self, blob);
-        let mut out: Vec<u8> = s.push(data).concat();
-        out.extend(s.finish().unwrap_or_default());
+        let mut out = Vec::with_capacity(stored_len(data.len() as u64) as usize);
+        for (i, c) in data.chunks(CHUNK).enumerate() {
+            let at = out.len();
+            out.extend_from_slice(c);
+            let tag = self.0.seal_in_place_separate_tag(Self::nonce(blob, i as u64), Aad::empty(), &mut out[at..]).expect("chunks are far below the GCM length limit");
+            out.extend_from_slice(tag.as_ref());
+        }
         out
     }
 
     pub fn open_all(&self, blob: u128, stored: &[u8]) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(stored.len());
         for (i, c) in stored.chunks(CHUNK + TAG).enumerate() {
-            let mut buf = c.to_vec();
-            self.open(blob, i as u64, &mut buf)?;
-            out.extend_from_slice(&buf);
+            let at = out.len();
+            out.extend_from_slice(c);
+            self.open_from(blob, i as u64, &mut out, at)?;
         }
         Ok(out)
     }
@@ -432,6 +466,53 @@ mod tests {
         assert_eq!(keys.open(Some(&sse), None).await.err().unwrap().code, "InvalidRequest");
         assert_eq!(keys.open(None, Some(&req(1))).await.err().unwrap().code, "InvalidRequest");
         assert!(keys.create(&Request::S3).await.is_err(), "SSE-S3 needs the server secret");
+    }
+
+    /// Sealed by the aes-gcm crate, which wrote objects up to 1.0.1.
+    #[test]
+    fn opens_what_older_versions_sealed() {
+        let key = DataKey::new(&std::array::from_fn(|i| i as u8));
+        let (blob, plain) = (0xffff << 64 | 0x0102_0304_0506_0708, b"twenty bytes of text");
+        let sealed = crate::hex::decode("fe684bdef96ed509f5bcb12e5491a976d5cb9e2ceb3e2b317c17e235bd62ff6211522407").unwrap();
+        assert_eq!(key.seal_all(blob, plain), sealed);
+        assert_eq!(key.open_all(blob, &sealed).unwrap(), plain);
+    }
+
+    /// Bodies sealed whole or in random pieces are the same and open again; one changed or
+    /// missing byte is noticed.
+    #[test]
+    fn fuzz_sealed() {
+        crate::fuzz::run("fuzz_sealed", 40, |rng| {
+            let (key, blob) = (DataKey::new(&random()), u128::from(rng.next()));
+            // Often around the end of a chunk.
+            let edge = CHUNK * (1 + rng.below(2)) + rng.below(3) - 1;
+            let data = if rng.chance(3) { rng.bytes(edge) } else { rng.data(2 * CHUNK) };
+            let mut sealed = key.seal_all(blob, &data);
+            assert_eq!(sealed.len() as u64, stored_len(data.len() as u64));
+            let (mut s, mut pieces, mut rest) = (Sealer::new(&key, blob), Vec::new(), &data[..]);
+            while !rest.is_empty() {
+                let n = rng.len(rest.len());
+                pieces.extend(s.push(&rest[..n]).concat());
+                rest = &rest[n..];
+            }
+            pieces.extend(s.finish().unwrap_or_default());
+            assert!(pieces == sealed);
+            assert!(key.open_all(blob, &sealed).unwrap() == data);
+            if data.is_empty() {
+                return;
+            }
+            assert!(DataKey::new(&random()).open_all(blob, &sealed).is_err());
+            assert!(key.open_all(blob ^ 1, &sealed).is_err());
+            match rng.below(3) {
+                0 => {
+                    let at = rng.below(sealed.len());
+                    sealed[at] ^= 1 << rng.below(8);
+                }
+                1 => drop(sealed.pop()),
+                _ => sealed.push(0),
+            }
+            assert!(key.open_all(blob, &sealed).is_err());
+        });
     }
 
     #[test]

@@ -611,7 +611,7 @@ fn config(st: &State) -> Result<Response<Body>, S3Error> {
             let id = arn.strip_prefix("arn:objelith:sqs::").and_then(|r| r.rsplit_once(':')).map_or("", |(id, _)| id);
             match t {
                 notify::Target::Webhook(h) => json!({"arn": arn, "id": id, "kind": "webhook", "where": h.uri.to_string(), "from": from("webhook", id)}),
-                notify::Target::Kafka { brokers, topic, .. } => json!({"arn": arn, "id": id, "kind": "kafka", "where": format!("{} topic {topic}", brokers.join(",")), "from": from("kafka", id)}),
+                notify::Target::Kafka(crate::kafka::Config { brokers, topic, .. }) => json!({"arn": arn, "id": id, "kind": "kafka", "where": format!("{} topic {topic}", brokers.join(",")), "from": from("kafka", id)}),
                 notify::Target::Nats { address, subject, .. } => json!({"arn": arn, "id": id, "kind": "nats", "where": format!("{address} subject {subject}"), "from": from("nats", id)}),
                 notify::Target::Broker(b) => json!({"arn": arn, "id": id, "kind": b.kind(), "where": b.place(), "from": from(b.kind(), id)}),
             }

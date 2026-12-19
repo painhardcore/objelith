@@ -8,15 +8,15 @@
 //! is replaced and the record sent again at once.
 
 use std::fmt::Display;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
+use aws_lc_rs::{digest, hmac, pbkdf2};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use md5::{Digest, Md5};
-use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-use crate::auth::hmac;
+use crate::md5::Md5;
 use crate::notify::{Failure, Sink};
 use crate::tls;
 
@@ -483,8 +483,8 @@ async fn pg_connect(c: &Common, database: &str) -> Result<Io, String> {
                     0 => continue,
                     3 => pg_msg(b'p', format!("{}\0", password()?).as_bytes()),
                     5 => {
-                        let inner = hex::encode(Md5::digest(format!("{}{user}", password()?)));
-                        let outer = hex::encode(Md5::digest([inner.as_bytes(), rest].concat()));
+                        let inner = crate::hex::encode(Md5::digest(format!("{}{user}", password()?)));
+                        let outer = crate::hex::encode(Md5::digest([inner.as_bytes(), rest].concat()));
                         pg_msg(b'p', format!("md5{outer}\0").as_bytes())
                     }
                     10 => {
@@ -502,7 +502,7 @@ async fn pg_connect(c: &Common, database: &str) -> Result<Io, String> {
                     11 => {
                         let (nonce, first, signature) = scram.as_mut().ok_or("SASL out of order")?;
                         let server_first = std::str::from_utf8(rest).ctx("SASL")?;
-                        let (final_msg, server_sig) = scram_final(password()?, nonce, first, server_first)?;
+                        let (final_msg, server_sig) = scram_final(&SCRAM_SHA_256, password()?, nonce, first, server_first)?;
                         *signature = Some(server_sig);
                         pg_msg(b'p', final_msg.as_bytes())
                     }
@@ -522,33 +522,41 @@ async fn pg_connect(c: &Common, database: &str) -> Result<Io, String> {
     }
 }
 
-fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
-    let mut u = hmac(password, &[salt, &1u32.to_be_bytes()].concat());
-    let mut out = u;
-    for _ in 1..rounds {
-        u = hmac(password, &u);
-        out.iter_mut().zip(u).for_each(|(o, x)| *o ^= x);
-    }
-    out
+/// The algorithms of a SCRAM mechanism.
+pub struct ScramHash {
+    pbkdf2: pbkdf2::Algorithm,
+    hmac: hmac::Algorithm,
+    digest: &'static digest::Algorithm,
 }
 
-/// SCRAM-SHA-256's client-final message for `server_first`, and the server signature to expect.
-fn scram_final(password: &str, nonce: &str, client_first: &str, server_first: &str) -> Result<(String, String), String> {
+/// More rounds than any server asks for, and than a delivery should wait for.
+const MAX_ROUNDS: u32 = 1_000_000;
+
+pub static SCRAM_SHA_256: ScramHash = ScramHash { pbkdf2: pbkdf2::PBKDF2_HMAC_SHA256, hmac: hmac::HMAC_SHA256, digest: &digest::SHA256 };
+pub static SCRAM_SHA_512: ScramHash = ScramHash { pbkdf2: pbkdf2::PBKDF2_HMAC_SHA512, hmac: hmac::HMAC_SHA512, digest: &digest::SHA512 };
+
+/// SCRAM's client-final message for `server_first`, and the server signature to expect.
+pub fn scram_final(hash: &ScramHash, password: &str, nonce: &str, client_first: &str, server_first: &str) -> Result<(String, String), String> {
     let attr = |k: &str| server_first.split(',').find_map(|a| a.strip_prefix(k)).ok_or(format!("SASL: no {k} in {server_first}"));
     let server_nonce = attr("r=")?;
     if !server_nonce.starts_with(nonce) {
         return Err("SASL: the server's nonce does not extend ours".into());
     }
     let salt = B64.decode(attr("s=")?).ctx("SASL salt")?;
-    let rounds: u32 = attr("i=")?.parse().ctx("SASL iterations")?;
-    let salted = pbkdf2(password.as_bytes(), &salt, rounds);
-    let client_key = hmac(&salted, b"Client Key");
-    let stored: [u8; 32] = Sha256::digest(client_key).into();
+    let rounds: NonZeroU32 = attr("i=")?.parse().ctx("SASL iterations")?;
+    if rounds.get() > MAX_ROUNDS {
+        return Err(format!("SASL: {rounds} iterations are more than {MAX_ROUNDS}"));
+    }
+    let mut salted = vec![0; hash.digest.output_len()];
+    pbkdf2::derive(hash.pbkdf2, rounds, &salt, password.as_bytes(), &mut salted);
+    let mac = |key: &[u8], msg: &[u8]| hmac::sign(&hmac::Key::new(hash.hmac, key), msg);
+    let client_key = mac(&salted, b"Client Key");
+    let stored = digest::digest(hash.digest, client_key.as_ref());
     let without_proof = format!("c=biws,r={server_nonce}");
     let auth = format!("{client_first},{server_first},{without_proof}");
-    let signature = hmac(&stored, auth.as_bytes());
-    let proof: Vec<u8> = client_key.iter().zip(signature).map(|(k, s)| k ^ s).collect();
-    let server_sig = hmac(&hmac(&salted, b"Server Key"), auth.as_bytes());
+    let signature = mac(stored.as_ref(), auth.as_bytes());
+    let proof: Vec<u8> = client_key.as_ref().iter().zip(signature.as_ref()).map(|(k, s)| k ^ s).collect();
+    let server_sig = mac(mac(&salted, b"Server Key").as_ref(), auth.as_bytes());
     Ok((format!("{without_proof},p={}", B64.encode(proof)), B64.encode(server_sig)))
 }
 
@@ -751,10 +759,17 @@ mod tests {
 
     #[test]
     fn scram_matches_rfc_7677() {
-        let (msg, sig) = scram_final("pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
+        let (msg, sig) = scram_final(&SCRAM_SHA_256, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
         assert_eq!(msg, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
         assert_eq!(sig, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
-        assert!(scram_final("pencil", "other", "n=user,r=other", "r=rOpr,s=W22Z,i=1").is_err(), "a nonce that does not extend ours");
+        // From Python's hashlib, for the same exchange.
+        let (msg, sig) = scram_final(&SCRAM_SHA_512, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
+        assert!(msg.ends_with(",p=gMGXRcevScNtxZ6/8lQYpGtnsNAc3mGcmNomv+xnoOMw+3R2xNJdMNnzMlTN8PPC6wdp6dybEmDYXYTxwnYPJQ=="), "{msg}");
+        assert_eq!(sig, "ZQnYEgWQMFmmsM8aQMF0nDDCy/AgCzkwk8CmMZYcMg0vSVlKDanekLtifDSeVGT4+5ZxXnJq199RVG2rR7N7Zw==");
+        for bad in ["r=n,s=W22Z", "r=n,s=W22Z,i=0", "r=n,s=W22Z,i=4000000000", "r=n,s=!,i=1", "s=W22Z,i=1", ""] {
+            assert!(scram_final(&SCRAM_SHA_256, "pencil", "n", "n=user,r=n", bad).is_err(), "{bad}");
+        }
+        assert!(scram_final(&SCRAM_SHA_256, "pencil", "other", "n=user,r=other", "r=rOpr,s=W22Z,i=1").is_err(), "a nonce that does not extend ours");
     }
 
     #[test]

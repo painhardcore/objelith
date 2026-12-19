@@ -44,7 +44,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::oneshot;
@@ -2291,7 +2291,7 @@ fn wait_all(pending: &mut Vec<oneshot::Receiver<Result<Outcome, S3Error>>>) -> R
 /// Detects corruption of segment-stored bodies: their ETag is their MD5. Encrypted bodies are
 /// checked by their GCM tags when decrypted instead.
 fn check_body(bucket: &str, key: &str, meta: &ObjectMeta, body: &[u8]) -> Result<(), S3Error> {
-    if meta.sse.is_none() && hex::encode(Md5::digest(body)) != meta.etag {
+    if meta.sse.is_none() && crate::hex::encode(Md5::digest(body)) != meta.etag {
         return Err(S3Error::internal(format!("{bucket}/{key}: stored body does not match its checksum")));
     }
     Ok(())
@@ -3393,7 +3393,7 @@ fn multipart_etag<'a>(part_md5s: impl ExactSizeIterator<Item = &'a [u8]>) -> Str
     let n = part_md5s.len();
     let mut md5s = Md5::new();
     part_md5s.for_each(|m| md5s.update(m));
-    format!("{}-{n}", hex::encode(md5s.finalize()))
+    format!("{}-{n}", crate::hex::encode(md5s.finalize()))
 }
 
 /// A part named in CompleteMultipartUpload.
@@ -3437,7 +3437,7 @@ fn complete_upload(
         Ok(up) => up,
         Err(e) => {
             // A retried completion (the response was lost) finds the object it created.
-            let md5s: Vec<Vec<u8>> = chosen.iter().filter_map(|p| hex::decode(&p.etag).ok()).collect();
+            let md5s: Vec<Vec<u8>> = chosen.iter().filter_map(|p| crate::hex::decode(&p.etag)).collect();
             let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
             return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
                 Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => {
@@ -3459,7 +3459,7 @@ fn complete_upload(
         prev = c.number;
         let part = parts
             .remove(&c.number)
-            .filter(|p| hex::encode(p.md5).eq_ignore_ascii_case(&c.etag))
+            .filter(|p| crate::hex::encode(p.md5).eq_ignore_ascii_case(&c.etag))
             .filter(|p| c.checksum.as_ref().is_none_or(|want| p.checksum.as_ref().is_some_and(|have| have.encoded() == *want)))
             .ok_or_else(S3Error::invalid_part)?;
         if i + 1 < chosen.len() && part.blob.len < MIN_PART {
@@ -3923,7 +3923,7 @@ mod tests {
 
     async fn put_small(store: &Store, bucket: &'static str, key: String, body: Vec<u8>) -> Result<Option<String>, S3Error> {
         let seq = store.next_seq();
-        let meta = ObjectMeta { size: body.len() as u64, etag: hex::encode(Md5::digest(&body)), ..ObjectMeta::new(seq, vec![]) };
+        let meta = ObjectMeta { size: body.len() as u64, etag: crate::hex::encode(Md5::digest(&body)), ..ObjectMeta::new(seq, vec![]) };
         let (_, version) = store.put(bucket, &key, meta, Some(&body), Expect::default()).await?;
         Ok(version)
     }
@@ -4023,7 +4023,7 @@ mod tests {
         // As if the node that took the put had not yet applied the change.
         store.update_bucket("b", BucketChange::Encryption(Some(crate::sse::Mode::S3))).await.unwrap();
         let put = |key: &'static str, check_sse| {
-            let meta = ObjectMeta { size: 5, etag: hex::encode(Md5::digest(b"plain")), ..ObjectMeta::new(store.next_seq(), vec![]) };
+            let meta = ObjectMeta { size: 5, etag: crate::hex::encode(Md5::digest(b"plain")), ..ObjectMeta::new(store.next_seq(), vec![]) };
             store.put_checking_sse("b", key, meta, Some(b"plain"), Expect::default(), check_sse, None)
         };
         let e = put("k", true).await.unwrap_err();
@@ -4226,7 +4226,7 @@ mod tests {
         store.create_bucket("c", false, "o", None, None).await.unwrap();
         store.update_bucket("b", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
         let first = put_small(&store, "b", "k".into(), b"first".to_vec()).await.unwrap().unwrap();
-        let lagging = ObjectMeta { size: 4, etag: hex::encode(Md5::digest(b"late")), ..ObjectMeta::new(1, vec![]) };
+        let lagging = ObjectMeta { size: 4, etag: crate::hex::encode(Md5::digest(b"late")), ..ObjectMeta::new(1, vec![]) };
         let late = store.put("b", "k", lagging, Some(b"late"), Expect::default()).await.unwrap().1.unwrap();
         assert!(late > first, "{late} after {first}");
         assert_eq!(body(&store, "k", None).unwrap(), b"late");
@@ -4319,7 +4319,7 @@ mod tests {
         store.create_bucket("b", true, "o", None, None).await.unwrap();
         let until = unix_ms() + 3_600_000;
         let put = |mode| {
-            let meta = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, retention: Some(Retention { mode, until }), ..ObjectMeta::new(store.next_seq(), vec![]) };
+            let meta = ObjectMeta { etag: crate::hex::encode(Md5::digest(b"x")), size: 1, retention: Some(Retention { mode, until }), ..ObjectMeta::new(store.next_seq(), vec![]) };
             store.put("b", "k", meta, Some(b"x"), Expect::default())
         };
         let delete = |v: &str, bypass| {

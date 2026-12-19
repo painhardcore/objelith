@@ -17,9 +17,9 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Incoming, client::conn::http1::SendRequest, header};
 use hyper_util::rt::TokioIo;
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -83,8 +83,8 @@ impl Server {
         }
         canonical += &format!("\n{signed}\nUNSIGNED-PAYLOAD");
         let scope = format!("{}/{}/s3/aws4_request", &amz_date[..8], self.region);
-        let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical)));
-        let sig = hex::encode(auth::hmac(&auth::signing_key(&self.creds.secret_key, &amz_date[..8], &self.region), sts.as_bytes()));
+        let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", crate::hex::encode(Sha256::digest(canonical)));
+        let sig = crate::hex::encode(auth::hmac(&auth::signing_key(&self.creds.secret_key, &amz_date[..8], &self.region), sts.as_bytes()));
         let authz = format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}", self.creds.access_key);
         headers.insert(header::AUTHORIZATION, authz.parse()?);
         let uri = if q.is_empty() { path } else { format!("{path}?{q}") };

@@ -6,10 +6,8 @@ use std::ops::RangeInclusive;
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
-use hmac::{Hmac, KeyInit, Mac};
 use hyper::StatusCode;
 use serde_json::Value;
-use sha1::Sha1;
 
 use crate::auth::{self, User, Users};
 use crate::s3::{S3Error, parse_iso8601_ms};
@@ -132,10 +130,8 @@ pub fn authorize<'a>(form: &Form, bucket: &str, users: &'a Users, now: i64) -> R
     } else if let Some(sig) = form.get("signature") {
         user = form.get("awsaccesskeyid").and_then(|k| users.get(k)).ok_or_else(wrong_key)?;
         let creds = &user.creds;
-        let mut mac = Hmac::<Sha1>::new_from_slice(creds.secret_key.as_bytes()).expect("HMAC accepts keys of any length");
-        mac.update(policy.as_bytes());
         let sig = B64.decode(sig).map_err(|_| auth::mismatch())?;
-        mac.verify_slice(&sig).map_err(|_| auth::mismatch())?;
+        auth::check_mac_sha1(&creds.secret_key, policy, &sig)?;
     } else {
         return Err(S3Error::invalid_argument("POST requires a signature with its policy"));
     }
@@ -202,9 +198,8 @@ mod tests {
 
     fn signed(policy: &str, extra: &[(&str, &str)]) -> Form {
         let p = B64.encode(policy);
-        let mut mac = Hmac::<Sha1>::new_from_slice(b"sk").unwrap();
-        mac.update(p.as_bytes());
-        let sig = B64.encode(mac.finalize().into_bytes());
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, b"sk");
+        let sig = B64.encode(aws_lc_rs::hmac::sign(&key, p.as_bytes()));
         let mut fields = vec![("KEY", "up/${filename}"), ("AWSAccessKeyId", "ak"), ("policy", p.as_str()), ("signature", sig.as_str())];
         fields.extend_from_slice(extra);
         parse("multipart/form-data; boundary=XyZ", form(&fields, "hello\r\nworld")).unwrap()

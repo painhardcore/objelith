@@ -89,7 +89,7 @@ pub fn node_secrets<'a>(root: &'a str, node: Option<&'a str>, previous: Option<&
 }
 
 fn node_key(secret: &str, set: &str) -> String {
-    hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()))
+    crate::hex::encode(auth::hmac(secret.as_bytes(), format!("objelith node {set}").as_bytes()))
 }
 
 fn authorized(headers: &HeaderMap, keys: &[String]) -> bool {
@@ -123,7 +123,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
         if let Some(v) = voters.filter(|_| with_voters) {
             id.push_str(&format!("\nvoters {v}"));
         }
-        hex::encode(&auth::hmac(b"objelith disk set", id.as_bytes())[..16])
+        crate::hex::encode(&auth::hmac(b"objelith disk set", id.as_bytes())[..16])
     };
     let all = groups.concat();
     let set = id(&all, true);

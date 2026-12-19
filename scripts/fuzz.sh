@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fuzzes the storage code (the segment log, O_DIRECT shard writes, damaged shard files,
-# compressed frames, crash recovery) and the parsers of client and stored data.
+# compressed frames, crash recovery, encryption), the parsers of client and stored data, and
+# what objelith sends to and reads from SFTP clients and Kafka brokers.
 #   scripts/fuzz.sh [CASES] [SEED]
 #     Seeded random cases under cargo test, from a fresh seed. A failing case prints the seed
 #     that replays it.

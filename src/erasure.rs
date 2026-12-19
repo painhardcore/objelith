@@ -764,7 +764,7 @@ enum Source {
 }
 
 impl Disks {
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub fn open(paths: Vec<PathBuf>, parity: Option<usize>) -> Result<Disks, String> {
         Disks::open_set(vec![(paths.into_iter().map(Endpoint::Local).collect(), None)], parity, true)
     }

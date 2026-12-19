@@ -28,14 +28,6 @@
 
 use std::{collections::BTreeMap, future::Future, net::IpAddr, sync::Arc, time::Duration};
 
-use rskafka::{
-    BackoffConfig,
-    client::{
-        ClientBuilder, Credentials, SaslConfig,
-        partition::{Compression, PartitionClient, UnknownTopicHandling},
-    },
-    record::Record,
-};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
@@ -50,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    kafka,
     s3::{S3Error, XMLNS, iso8601, tag, xml_tags, xml_unescape},
     store::Store,
     tls,
@@ -368,7 +361,7 @@ impl Webhook {
 #[derive(Clone)]
 pub enum Target {
     Webhook(Webhook),
-    Kafka { brokers: Vec<String>, topic: String, tls: bool, sasl: Option<SaslConfig> },
+    Kafka(kafka::Config),
     /// `connect` is the CONNECT message's JSON, credentials included.
     Nats { address: String, subject: String, connect: String, tls: bool, jetstream: bool },
     Broker(crate::targets::Broker),
@@ -402,17 +395,14 @@ impl Targets {
                 let sasl = match get(&format!("OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_{id}")) {
                     None => None,
                     Some(user) => {
-                        let creds = Credentials::new(user, var(format!("OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_{id}"))?);
-                        Some(match get(&format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}")).as_deref().unwrap_or("PLAIN") {
-                            "PLAIN" => SaslConfig::Plain(creds),
-                            "SCRAM-SHA-256" => SaslConfig::ScramSha256(creds),
-                            "SCRAM-SHA-512" => SaslConfig::ScramSha512(creds),
-                            m => return Err(format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, not {m}")),
-                        })
+                        let password = var(format!("OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_{id}"))?;
+                        let name = get(&format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}")).unwrap_or_else(|| "PLAIN".into());
+                        let mechanism = kafka::Mechanism::parse(&name).ok_or_else(|| format!("OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_{id}: PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512, not {name}"))?;
+                        Some(kafka::Sasl { mechanism, user, password })
                     }
                 };
                 let tls = on(format!("OBJELITH_NOTIFY_KAFKA_TLS_{id}"))?;
-                out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka { brokers, topic, tls, sasl });
+                out.insert(format!("arn:objelith:sqs::{id}:kafka"), Target::Kafka(kafka::Config { brokers, topic, tls, sasl }));
             } else if let Some(broker) = crate::targets::Broker::from_vars(&get, name) {
                 let (arn, broker) = broker?;
                 out.insert(arn, Target::Broker(broker));
@@ -454,7 +444,7 @@ pub fn spawn(store: Store, targets: &Targets) -> Vec<tokio::task::JoinHandle<()>
         let (store, arn) = (store.clone(), arn.clone());
         workers.push(match target.clone() {
             Target::Webhook(hook) => tokio::spawn(deliver(store, arn, Hook { hook, conn: None })),
-            Target::Kafka { brokers, topic, tls, sasl } => tokio::spawn(deliver(store, arn, Kafka { brokers, topic, tls, sasl, client: None })),
+            Target::Kafka(config) => tokio::spawn(deliver(store, arn, kafka::Kafka::new(config))),
             Target::Nats { address, subject, connect, tls, jetstream } => {
                 let inbox = jetstream.then(|| format!("_INBOX.objelith.{}", uuid::Uuid::new_v4().simple()));
                 tokio::spawn(deliver(store, arn, Nats { address, subject, connect, tls, inbox, conn: None }))
@@ -554,43 +544,6 @@ impl Sink for Hook {
     }
 }
 
-/// A Kafka topic's partition 0.
-struct Kafka {
-    brokers: Vec<String>,
-    topic: String,
-    tls: bool,
-    sasl: Option<SaslConfig>,
-    client: Option<PartitionClient>,
-}
-
-impl Sink for Kafka {
-    async fn send(&mut self, record: Vec<u8>) -> Result<(), Failure> {
-        let send = async {
-            if self.client.is_none() {
-                // Without a deadline the client retries a broker that is down for ever.
-                let backoff = BackoffConfig { deadline: Some(Duration::from_secs(10)), ..Default::default() };
-                let mut builder = ClientBuilder::new(self.brokers.clone()).client_id("objelith").backoff_config(backoff);
-                if self.tls {
-                    builder = builder.tls_config(tls::client_config()?);
-                }
-                if let Some(sasl) = &self.sasl {
-                    builder = builder.sasl_config(sasl.clone());
-                }
-                let client = builder.build().await.map_err(|e| e.to_string())?;
-                self.client = Some(client.partition_client(self.topic.clone(), 0, UnknownTopicHandling::Retry).await.map_err(|e| e.to_string())?);
-            }
-            let record = Record { key: None, value: Some(record), headers: BTreeMap::new(), timestamp: rskafka::chrono::DateTime::from_timestamp_millis(crate::s3::unix_ms()).unwrap_or_default() };
-            let client = self.client.as_ref().expect("connected above");
-            client.produce(vec![record], Compression::NoCompression).await.map(drop).map_err(|e| e.to_string())
-        };
-        let r = tokio::time::timeout(Duration::from_secs(15), send).await.map_err(|_| "no answer within 15 s".to_owned()).and_then(|r| r);
-        if r.is_err() {
-            self.client = None;
-        }
-        Ok(r?)
-    }
-}
-
 /// A NATS subject, through the core protocol: a record counts as sent once the server answers the
 /// PING after it, as it handles a connection's messages in order. With JetStream, once the stream
 /// answers on `inbox` that it stored the record; the record's hash is its `Nats-Msg-Id`, so a
@@ -635,7 +588,7 @@ impl Sink for Nats {
             let mut msg = match &self.inbox {
                 None => format!("PUB {} {}\r\n", self.subject, record.len()).into_bytes(),
                 Some(inbox) => {
-                    let id = hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&record)[..16]);
+                    let id = crate::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(&record)[..16]);
                     let headers = format!("NATS/1.0\r\nNats-Msg-Id: {id}\r\n\r\n");
                     format!("HPUB {} {inbox} {} {}\r\n{headers}", self.subject, headers.len(), headers.len() + record.len()).into_bytes()
                 }

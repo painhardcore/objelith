@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use http_body_util::BodyExt;
-use md5::{Digest, Md5};
+use crate::md5::Md5;
 use serde_json::{Value, json};
 
 use crate::s3::{S3Error, State};
@@ -69,7 +69,7 @@ pub async fn md5s(st: &State) -> Result<(Md5s, u64), S3Error> {
                     md5.update(&data);
                 }
             }
-            Ok(((bucket, key, meta.version_id()), hex::encode(md5.finalize()), meta.size))
+            Ok(((bucket, key, meta.version_id()), crate::hex::encode(md5.finalize()), meta.size))
         });
     }
     while let Some(r) = hashing.join_next().await {
@@ -190,8 +190,8 @@ mod tests {
         put("two", "d", "small", 10).await.unwrap();
         put("two", "e", "small", 10).await.unwrap();
         put("two", "f", "other", 10).await.unwrap();
-        use md5::{Digest, Md5};
-        let inline = ObjectMeta { etag: hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
+        use crate::md5::Md5;
+        let inline = ObjectMeta { etag: crate::hex::encode(Md5::digest(b"x")), size: 1, ..ObjectMeta::new(store.next_seq(), vec![]) };
         store.put("two", "g", inline, Some(b"x"), Expect::default()).await.unwrap();
         let r = estimate(&store, 1, &Md5s::new()).unwrap();
         assert_eq!((r["versions"].as_u64(), r["bytes"].as_u64()), (Some(6), Some(3030)));

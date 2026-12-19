@@ -1,10 +1,10 @@
 //! Additional checksums (`x-amz-checksum-*`) that clients send with uploads and can ask for on
 //! reads. CRC32C also guards each blob file at rest.
 
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use crc_fast::CrcAlgorithm;
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -60,7 +60,7 @@ impl Algo {
     pub fn hasher(self) -> Hasher {
         match self.crc() {
             Some((crc, width)) => Hasher::Crc(crc_fast::Digest::new(crc), width),
-            None if self == Algo::Sha1 => Hasher::Sha1(Sha1::new()),
+            None if self == Algo::Sha1 => Hasher::Sha1(Context::new(&SHA1_FOR_LEGACY_USE_ONLY)),
             None => Hasher::Sha256(Sha256::new()),
         }
     }
@@ -73,7 +73,7 @@ impl Algo {
 
 pub enum Hasher {
     Crc(crc_fast::Digest, usize),
-    Sha1(Sha1),
+    Sha1(Context),
     Sha256(Sha256),
 }
 
@@ -90,7 +90,7 @@ impl Hasher {
     pub fn finalize(self) -> Vec<u8> {
         match self {
             Hasher::Crc(d, width) => d.finalize().to_be_bytes()[8 - width..].to_vec(),
-            Hasher::Sha1(h) => h.finalize().to_vec(),
+            Hasher::Sha1(h) => h.finish().as_ref().to_vec(),
             Hasher::Sha256(h) => h.finalize().to_vec(),
         }
     }
@@ -162,6 +162,7 @@ mod tests {
         // Values from the Ceph s3-tests suite.
         let a = vec![b'A'; 1024];
         assert_eq!(B64.encode(of(Algo::Sha256, &a)), "arcu6553sHVAiX4MjW0j7I7vD4w6R+Gz9Ok0Q9lTa+0=");
+        assert_eq!(B64.encode(of(Algo::Sha1, b"abc")), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=");
         let parts: Vec<Vec<u8>> = b"ABC".iter().map(|c| vec![*c; 5 << 20]).collect();
         let crcs: Vec<(Vec<u8>, u64)> = parts.iter().map(|p| (of(Algo::Crc32, p), p.len() as u64)).collect();
         assert_eq!(crcs.iter().map(|(v, _)| B64.encode(v)).collect::<Vec<_>>(), ["JRTCyQ==", "QoZTGg==", "YAgjqw=="]);

@@ -1,5 +1,6 @@
 //! Entry points for fuzzing what objelith parses from outside: request bodies and headers from
-//! clients, and records read back from disk or sent by other nodes. `cargo fuzz` runs them
+//! clients, answers from Kafka brokers, ELF files a CPU profile names functions from, and records
+//! read back from disk or sent by other nodes. `cargo fuzz` runs them
 //! (fuzz/), and so does `fuzz_parsers` below, on mutations of the inputs in fuzz/seeds/. None may
 //! panic or hang, whatever the input. Each says whether the input was accepted, so the seeds can
 //! be checked to be valid.
@@ -163,6 +164,43 @@ pub fn parquet(data: &[u8]) -> bool {
     read().is_ok()
 }
 
+/// Hex digits. What decodes encodes back to the same digits, and whatever is an even number of
+/// digits decodes.
+pub fn hex(data: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(data) else { return false };
+    let decoded = crate::hex::decode(s);
+    assert_eq!(decoded.is_some(), s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit()), "{s:?}");
+    decoded.is_some_and(|d| {
+        assert_eq!(crate::hex::encode(d), s.to_ascii_lowercase());
+        true
+    })
+}
+
+/// What a Kafka broker answers: to a question about a topic, to a batch of records, or in a
+/// SCRAM login, as the first byte says.
+pub fn kafka(data: &[u8]) -> bool {
+    data.split_first().is_some_and(|(kind, answer)| crate::kafka::accepts(*kind, answer))
+}
+
+/// An ELF file's function names.
+pub fn elf(data: &[u8]) -> bool {
+    crate::profile::symbols(data).is_some_and(|s| !s.is_empty())
+}
+
+/// The bytes a logged-in client sends over SFTP, against a server whose files stay from one
+/// input to the next.
+#[cfg(fuzzing)]
+pub fn sftp(data: &[u8]) -> bool {
+    use crate::sftp::harness;
+    static SERVER: LazyLock<(tokio::runtime::Runtime, std::sync::Arc<s3::State>)> = LazyLock::new(|| {
+        let dir = std::env::temp_dir().join("objelith-fuzz-sftp");
+        let _ = std::fs::remove_dir_all(&dir);
+        (tokio::runtime::Runtime::new().expect("a runtime"), harness::server(&dir))
+    });
+    let (rt, st) = &*SERVER;
+    !rt.block_on(harness::session(st, data)).is_empty()
+}
+
 struct InMemory(VecDeque<Bytes>);
 
 impl hyper::body::Body for InMemory {
@@ -175,13 +213,14 @@ impl hyper::body::Body for InMemory {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{fs, path::Path};
 
     use super::*;
 
     type Target = fn(&[u8]) -> bool;
-    const TARGETS: [(&str, Target); 9] = [
+    /// All but `sftp`, which needs a server: see `sftp::tests`.
+    const TARGETS: [(&str, Target); 12] = [
         ("xml", |d| xml(d, None)),
         ("policy", policy),
         ("range", range),
@@ -191,10 +230,13 @@ mod tests {
         ("chunked", chunked),
         ("frames", frames),
         ("parquet", parquet),
+        ("hex", hex),
+        ("kafka", kafka),
+        ("elf", elf),
     ];
 
     /// fuzz/seeds/<target>/*: (file stem, bytes).
-    fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn seeds(target: &str) -> Vec<(String, Vec<u8>)> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds").join(target);
         let mut out: Vec<_> = fs::read_dir(&dir).map(|d| d.map(|e| e.unwrap().path()).collect::<Vec<_>>()).unwrap_or_default().into_iter().map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap())).collect();
         out.sort();

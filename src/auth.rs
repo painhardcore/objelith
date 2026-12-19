@@ -257,7 +257,7 @@ impl ChunkSigner {
                 _ => canonical += &format!("{name}:{}\n", value.trim()),
             }
         }
-        let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", self.amz_date, self.scope, self.prev, hex::encode(Sha256::digest(canonical)));
+        let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", self.amz_date, self.scope, self.prev, crate::hex::encode(Sha256::digest(canonical)));
         check_mac(&self.key, &sts, sig.ok_or_else(mismatch)?)
     }
 }
@@ -299,14 +299,22 @@ pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
 /// Constant-time comparison of a hex signature against HMAC(key, msg).
 pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Error> {
     let mut sig = [0; 32];
-    hex::decode_to_slice(sig_hex, &mut sig).map_err(|_| mismatch())?;
+    if !crate::hex::decode_to_slice(sig_hex, &mut sig) {
+        return Err(mismatch());
+    }
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     mac.update(msg.as_bytes());
     mac.verify_slice(&sig).map_err(|_| mismatch())
 }
 
+/// Constant-time comparison of a version 2 signature against HMAC-SHA1(secret, msg).
+pub(crate) fn check_mac_sha1(secret: &str, msg: &str, sig: &[u8]) -> Result<(), S3Error> {
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
+    aws_lc_rs::hmac::verify(&key, msg.as_bytes(), sig).map_err(|_| mismatch())
+}
+
 fn sha256_hex(data: impl AsRef<[u8]>, out: &mut [u8; 64]) -> &str {
-    hex::encode_to_slice(Sha256::digest(data), out).expect("32 bytes are 64 hex digits");
+    crate::hex::encode_to_slice(&Sha256::digest(data), out);
     std::str::from_utf8(out).expect("hex digits are ASCII")
 }
 
@@ -498,8 +506,7 @@ pub fn verify<'a>(
         }),
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Mode::UnsignedTrailer,
         h => Mode::Sha256(
-            hex::decode(h)
-                .ok()
+            crate::hex::decode(h)
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"))?,
         ),
@@ -554,9 +561,7 @@ fn verify_v2<'a>(users: &'a Users, method: &str, path: &str, pairs: &[(String, S
         }
     }
     let want = base64::engine::general_purpose::STANDARD.decode(sig).map_err(|_| mismatch())?;
-    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(user.creds.secret_key.as_bytes()).expect("HMAC accepts keys of any length");
-    mac.update(sts.as_bytes());
-    mac.verify_slice(&want).map_err(|_| mismatch())?;
+    check_mac_sha1(&user.creds.secret_key, &sts, &want)?;
     Ok((Mode::Unsigned, user))
 }
 
@@ -807,6 +812,18 @@ mod tests {
     }
     const T: i64 = 1369353600;
 
+    /// The GET in AWS's documentation of signature version 2.
+    #[test]
+    fn version_2_signature_of_the_documentation() {
+        let sts = "GET\n\n\nTue, 27 Mar 2007 19:36:42 +0000\n/awsexamplebucket1/photos/puppy.jpg";
+        let sig = base64::engine::general_purpose::STANDARD.decode("qgk2+6Sv9/oM7G3qLEjTH1a1l1g=").unwrap();
+        let check = |secret, msg, sig: &[u8]| check_mac_sha1(secret, msg, sig).is_ok();
+        assert!(check("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", sts, &sig));
+        assert!(!check("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEX", sts, &sig));
+        assert!(!check("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", &sts[1..], &sig));
+        assert!(!check("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", sts, &sig[..19]));
+    }
+
     #[test]
     fn disabled_users_and_expired_keys_do_not_sign_in() {
         let key = |access_key: &str, expires| crate::store::AccessKey { access_key: access_key.into(), secret_key: "secret123".into(), name: String::new(), created: 0, expires, policies: None, rate: None, limits: Default::default() };
@@ -989,16 +1006,16 @@ mod tests {
             let mut prev = seed.clone();
             let mut out = Vec::new();
             for chunk in [&data[..], b""] {
-                let sts = format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev}\n{EMPTY_SHA256}\n{}", hex::encode(Sha256::digest(chunk)));
-                prev = hex::encode(hmac(&key, sts.as_bytes()));
+                let sts = format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev}\n{EMPTY_SHA256}\n{}", crate::hex::encode(Sha256::digest(chunk)));
+                prev = crate::hex::encode(hmac(&key, sts.as_bytes()));
                 out.extend(format!("{:x};chunk-signature={prev}\r\n", chunk.len()).bytes());
                 out.extend(chunk);
                 if !chunk.is_empty() {
                     out.extend(b"\r\n");
                 }
             }
-            let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{prev}\n{}", hex::encode(Sha256::digest(signed)));
-            out.extend(format!("{trailers}\r\nx-amz-trailer-signature:{}\r\n\r\n", hex::encode(hmac(&key, sts.as_bytes()))).bytes());
+            let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{prev}\n{}", crate::hex::encode(Sha256::digest(signed)));
+            out.extend(format!("{trailers}\r\nx-amz-trailer-signature:{}\r\n\r\n", crate::hex::encode(hmac(&key, sts.as_bytes()))).bytes());
             out
         };
         let read = |body: Vec<u8>, mode: Mode, trailer: Option<&'static str>| async move {
