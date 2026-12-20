@@ -1,0 +1,805 @@
+<!DOCTYPE html><html lang="en" dir="ltr" data-theme="dark" data-has-toc data-has-sidebar data-astro-cid-g5ptsecz><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><title>Configuration | objelith</title><link rel="canonical" href="https://painhardcore.github.io/objelith/v1.0.2/reference/configuration/"/><link rel="sitemap" href="/objelith/v1.0.2/sitemap-index.xml"/><link rel="shortcut icon" href="/objelith/v1.0.2/favicon.svg" type="image/svg+xml"/><meta name="generator" content="Astro v7.5.1"/><meta name="generator" content="Starlight v0.43.3"/><meta property="og:title" content="Configuration"/><meta property="og:type" content="article"/><meta property="og:url" content="https://painhardcore.github.io/objelith/v1.0.2/reference/configuration/"/><meta property="og:locale" content="en"/><meta property="og:description" content="Every environment variable objelith reads, with its default and what it does."/><meta property="og:site_name" content="objelith"/><meta name="twitter:card" content="summary_large_image"/><meta name="description" content="Every environment variable objelith reads, with its default and what it does."/><script>
+	(() => {
+		const storedTheme =
+			typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme');
+		const theme =
+			storedTheme ||
+			(window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+		document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark';
+	})();
+</script><link rel="stylesheet" href="/objelith/v1.0.2/_astro/print.C9eyqPGL.css" media="print"><link rel="stylesheet" href="/objelith/v1.0.2/_astro/common.B_5S4Sy4.css"><script type="module" src="/objelith/v1.0.2/_astro/page.cNngjUgL.js"></script></head><body data-astro-cid-g5ptsecz><a class="sl-skip-link" href="#_top" data-astro-cid-qb7clj6f>Skip to content</a><div class="page sl-flex" data-astro-cid-yntsjkba><header class="header" data-astro-cid-yntsjkba><div class="header" data-astro-cid-by6fddyj><div class="title-wrapper sl-flex" data-astro-cid-by6fddyj><a href="/objelith/v1.0.2/" class="site-title sl-flex" data-astro-cid-6rvad3va><img alt src="/objelith/v1.0.2/_astro/logo.BrCFxFCd.svg" width="32" height="32" data-astro-cid-6rvad3va><span translate="no" data-astro-cid-6rvad3va>objelith</span></a></div><div class="sl-flex print:hidden" data-astro-cid-by6fddyj><site-search data-translations="{&quot;placeholder&quot;:&quot;Search&quot;}" data-astro-cid-b5kgnn7o="true"><button data-open-modal disabled aria-label="Search" aria-keyshortcuts="Control+K" data-astro-cid-b5kgnn7o><svg data-astro-cid-b5kgnn7o="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21.71 20.29 18 16.61A9 9 0 1 0 16.61 18l3.68 3.68a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.39ZM11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14Z"/></svg><span class="sl-hidden md:sl-block" aria-hidden="true" data-astro-cid-b5kgnn7o>Search</span><kbd class="sl-hidden md:sl-flex" style="display: none" data-astro-cid-b5kgnn7o><kbd data-astro-cid-b5kgnn7o>Ctrl</kbd><kbd data-astro-cid-b5kgnn7o>K</kbd></kbd></button><dialog style="padding: 0" aria-label="Search" data-astro-cid-b5kgnn7o><div class="dialog-frame sl-flex" data-astro-cid-b5kgnn7o><button data-close-modal class="sl-flex md:sl-hidden" data-astro-cid-b5kgnn7o>Cancel</button><div class="search-container" data-astro-cid-b5kgnn7o><div id="starlight__search" data-astro-cid-b5kgnn7o></div></div></div></dialog></site-search><script>
+	(() => {
+		const openBtn = document.querySelector('button[data-open-modal]');
+		const shortcut = openBtn?.querySelector('kbd');
+		if (!openBtn || !(shortcut instanceof HTMLElement)) return;
+		const platformKey = shortcut.querySelector('kbd');
+		if (platformKey && /(Mac|iPhone|iPod|iPad)/i.test(navigator.platform)) {
+			platformKey.textContent = '⌘';
+			openBtn.setAttribute('aria-keyshortcuts', 'Meta+K');
+		}
+		shortcut.style.display = '';
+	})();
+</script><script type="module" src="/objelith/v1.0.2/_astro/Search.astro_astro_type_script_index_0_lang.U2nOBeCE.js"></script></div><div class="sl-hidden md:sl-flex print:hidden right-group" data-astro-cid-by6fddyj><div class="sl-flex social-icons" data-astro-cid-by6fddyj><label class="version" data-astro-cid-o2gh7vpa><span class="sr-only" data-astro-cid-o2gh7vpa>Documentation version</span><select data-root="/objelith/" data-current="v1.0.2" data-astro-cid-o2gh7vpa><option value="v1.0.2" selected data-astro-cid-o2gh7vpa>v1.0.2</option></select></label><a href="https://github.com/painhardcore/objelith" rel="me" class="sl-flex" data-astro-cid-n2mnl6yq><span class="sr-only" data-astro-cid-n2mnl6yq>GitHub</span><svg data-astro-cid-n2mnl6yq="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M12 .3a12 12 0 0 0-3.8 23.38c.6.12.83-.26.83-.57L9 21.07c-3.34.72-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.08-.74.09-.73.09-.73 1.2.09 1.83 1.24 1.83 1.24 1.08 1.83 2.81 1.3 3.5 1 .1-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.14-.3-.54-1.52.1-3.18 0 0 1-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.28-1.55 3.29-1.23 3.29-1.23.64 1.66.24 2.88.12 3.18a4.65 4.65 0 0 1 1.23 3.22c0 4.61-2.8 5.63-5.48 5.92.42.36.81 1.1.81 2.22l-.01 3.29c0 .31.2.69.82.57A12 12 0 0 0 12 .3Z"/></svg></a><script type="module">for(let e of document.querySelectorAll(`label.version select`)){let{root:t,current:n}=e.dataset;fetch(`${t}versions.json`).then(e=>e.ok?e.json():null).then(t=>{t&&e.replaceChildren(...[`next`,...t.versions].map(e=>new Option(e===`next`?`next (master)`:e,e,!1,e===n)))}),e.addEventListener(`change`,()=>{let r=location.pathname.slice(`${t}${n}/`.length);location.href=`${t}${e.value}/${r}`})}</script></div><starlight-theme-select data-astro-cid-smhvfpqh="true"><label style="--sl-select-width: 6.25em" data-astro-cid-2z5xp7gb><span class="sr-only" data-astro-cid-2z5xp7gb>Select theme</span><span class="icon label-icon" data-astro-cid-2z5xp7gb><svg class="sl-theme-icon-dark" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21.64 13a1 1 0 0 0-1.05-.14 8.049 8.049 0 0 1-3.37.73 8.15 8.15 0 0 1-8.14-8.1 8.59 8.59 0 0 1 .25-2A1 1 0 0 0 8 2.36a10.14 10.14 0 1 0 14 11.69 1 1 0 0 0-.36-1.05Zm-9.5 6.69A8.14 8.14 0 0 1 7.08 5.22v.27a10.15 10.15 0 0 0 10.14 10.14 9.784 9.784 0 0 0 2.1-.22 8.11 8.11 0 0 1-7.18 4.32v-.04Z"/></svg><svg class="sl-theme-icon-light" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M5 12a1 1 0 0 0-1-1H3a1 1 0 0 0 0 2h1a1 1 0 0 0 1-1Zm.64 5-.71.71a1 1 0 0 0 0 1.41 1 1 0 0 0 1.41 0l.71-.71A1 1 0 0 0 5.64 17ZM12 5a1 1 0 0 0 1-1V3a1 1 0 0 0-2 0v1a1 1 0 0 0 1 1Zm5.66 2.34a1 1 0 0 0 .7-.29l.71-.71a1 1 0 1 0-1.41-1.41l-.66.71a1 1 0 0 0 0 1.41 1 1 0 0 0 .66.29Zm-12-.29a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.71-.71a1.004 1.004 0 1 0-1.43 1.41l.73.71ZM21 11h-1a1 1 0 0 0 0 2h1a1 1 0 0 0 0-2Zm-2.64 6A1 1 0 0 0 17 18.36l.71.71a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.76-.66ZM12 6.5a5.5 5.5 0 1 0 5.5 5.5A5.51 5.51 0 0 0 12 6.5Zm0 9a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0 3.5a1 1 0 0 0-1 1v1a1 1 0 0 0 2 0v-1a1 1 0 0 0-1-1Z"/></svg><svg class="sl-theme-icon-auto" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg></span><select autocomplete="off" data-astro-cid-2z5xp7gb><option value="dark" data-astro-cid-2z5xp7gb>Dark</option><option value="light" data-astro-cid-2z5xp7gb>Light</option><option value="auto" selected data-astro-cid-2z5xp7gb>Auto</option></select><svg class="icon caret" data-astro-cid-2z5xp7gb="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M17 9.17a1 1 0 0 0-1.41 0L12 12.71 8.46 9.17a1 1 0 1 0-1.41 1.42l4.24 4.24a1.002 1.002 0 0 0 1.42 0L17 10.59a1.002 1.002 0 0 0 0-1.42Z"/></svg></label></starlight-theme-select><script>(() => {
+		const theme = (typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme'));
+		if (theme) document.querySelectorAll('starlight-theme-select select').forEach((s) => { s.value = theme; });
+	})();</script><script type="module">var e=`starlight-theme`,t=e=>e===`auto`||e===`dark`||e===`light`?e:`auto`,n=()=>t(typeof localStorage<`u`&&localStorage.getItem(e));function r(t){typeof localStorage<`u`&&localStorage.setItem(e,t===`light`||t===`dark`?t:``)}var i=()=>matchMedia(`(prefers-color-scheme: light)`).matches?`light`:`dark`;function a(e){document.querySelectorAll(`starlight-theme-select select`).forEach(t=>{t.value=e}),document.documentElement.dataset.theme=e===`auto`?i():e,r(e)}matchMedia(`(prefers-color-scheme: light)`).addEventListener(`change`,()=>{n()===`auto`&&a(`auto`)});var o=class extends HTMLElement{constructor(){super(),a(n()),this.querySelector(`select`)?.addEventListener(`change`,e=>{e.currentTarget instanceof HTMLSelectElement&&a(t(e.currentTarget.value))})}};customElements.define(`starlight-theme-select`,o);</script><script type="module">var e=class extends HTMLElement{constructor(){super();let e=this.querySelector(`select`);e&&(e.addEventListener(`change`,e=>{e.currentTarget instanceof HTMLSelectElement&&(window.location.pathname=e.currentTarget.value)}),window.addEventListener(`pageshow`,t=>{if(!t.persisted)return;let n=e.querySelector(`option[selected]`)?.index;n!==e.selectedIndex&&(e.selectedIndex=n??0)}))}};customElements.define(`starlight-lang-select`,e);</script></div></div></header><nav class="sidebar print:hidden" aria-label="Main" data-astro-cid-yntsjkba><button popovertarget="starlight__sidebar" class="sl-menu-button sl-flex md:sl-hidden print:hidden" data-astro-cid-r2osgdlg><svg class="open-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M3 8h18a1 1 0 1 0 0-2H3a1 1 0 0 0 0 2Zm18 8H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Zm0-5H3a1 1 0 0 0 0 2h18a1 1 0 0 0 0-2Z"/></svg><svg class="close-menu" data-astro-cid-r2osgdlg="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="m13.41 12 6.3-6.29a1.004 1.004 0 1 0-1.42-1.42L12 10.59l-6.29-6.3a1.004 1.004 0 0 0-1.42 1.42l6.3 6.29-6.3 6.29a1 1 0 0 0 0 1.42.998.998 0 0 0 1.42 0l6.29-6.3 6.29 6.3a.999.999 0 0 0 1.42 0 1 1 0 0 0 0-1.42L13.41 12Z"/></svg><span class="sr-only" data-astro-cid-r2osgdlg>Menu</span></button><script type="module">var e=class extends HTMLElement{constructor(){super();let e=matchMedia(`(min-width: 50em)`),t=()=>{this.popover=e.matches?null:`auto`};t(),e.addEventListener(`change`,()=>t()),this.addEventListener(`toggle`,({newState:e})=>this.trapFocus(e===`open`))}trapFocus(e){document.querySelectorAll(`.main-frame, .sl-skip-link`).forEach(t=>{t.toggleAttribute(`inert`,e)})}};customElements.define(`sl-sidebar-pane`,e);</script><sl-sidebar-pane popover id="starlight__sidebar" class="sidebar-pane" data-astro-cid-yntsjkba="true"><div class="sidebar-content sl-flex" data-astro-cid-yntsjkba><sl-sidebar-state-persist data-hash="04ng3ht" data-astro-cid-ipdry5cl="true"><script aria-hidden="true">
+		(() => {
+			try {
+				if (!matchMedia('(min-width: 50em)').matches) return;
+				/** @type {HTMLElement | null} */
+				const target = document.querySelector('sl-sidebar-state-persist');
+				const state = JSON.parse(sessionStorage.getItem('sl-sidebar-state') || '0');
+				if (!target || !state || target.dataset.hash !== state.hash) return;
+				window._starlightScrollRestore = state.scroll;
+				customElements.define(
+					'sl-sidebar-restore',
+					class SidebarRestore extends HTMLElement {
+						connectedCallback() {
+							try {
+								const idx = parseInt(this.dataset.index || '');
+								const details = this.closest('details');
+								if (details && typeof state.open[idx] === 'boolean') details.open = state.open[idx];
+							} catch {}
+						}
+					}
+				);
+			} catch {}
+		})();
+	</script><ul class="top-level" data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Start here</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="0"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/start/introduction/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>What objelith is</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/start/quick-start/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Quick start</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/start/disk-failure/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Watch a disk fail</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/start/connect/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Connect an application</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/start/install/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Install</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Store data</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="1"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/objects/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Buckets and objects</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/versioning/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Versioning</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/object-lock/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Object Lock</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/sharing/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Sharing and browser uploads</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/websites/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Static websites</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/select/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>S3 Select</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/data/quotas/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Quotas and usage</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Manage data</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="2"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/lifecycle/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Lifecycle rules</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/tiering/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Tiering</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/replication/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Bucket replication</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/site-replication/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Site replication</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/events/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Event notifications</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/inventory/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Inventory reports</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/manage/batch-jobs/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Batch jobs</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Secure</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="3"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/iam/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Users and policies</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/bucket-access/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Bucket policies and ACLs</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/encryption/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Encryption</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/tls/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>TLS</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/guides/sso/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Single sign-on (OpenID Connect)</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/rate-limits/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Rate limits</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/security/sftp/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>SFTP</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Run</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="4"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/cluster/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Disks and clusters</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/upgrade/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Upgrade</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/healing/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Self-healing</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/monitoring/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Monitoring</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/logs/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Logs and auditing</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/troubleshooting/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Troubleshooting</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/run/console/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Console</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Guides</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="5"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/guides/migrate/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Migrate from MinIO</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/guides/mc/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Using the mc client</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/guides/iceberg/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Iceberg REST catalog</span></a></li></ul></details></li><li data-astro-cid-rmhv4bp6><details open data-astro-cid-rmhv4bp6><summary data-astro-cid-rmhv4bp6><span class="group-label" data-astro-cid-rmhv4bp6><span class="large" data-astro-cid-rmhv4bp6>Reference</span></span><svg class="caret" data-astro-cid-rmhv4bp6="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.25rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></summary><sl-sidebar-restore data-index="6"></sl-sidebar-restore><ul data-astro-cid-rmhv4bp6><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/reference/configuration/" aria-current="page" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Configuration</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/reference/admin-cli/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Admin CLI</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/reference/storage-format/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Storage format</span></a></li><li data-astro-cid-rmhv4bp6><a href="/objelith/v1.0.2/reference/benchmarks/" data-astro-cid-rmhv4bp6><span data-astro-cid-rmhv4bp6>Benchmarks</span></a></li></ul></details></li></ul><script aria-hidden="true">
+		(() => {
+			const scroller = document.getElementById('starlight__sidebar');
+			if (!window._starlightScrollRestore || !scroller) return;
+			scroller.scrollTop = window._starlightScrollRestore;
+			delete window._starlightScrollRestore;
+		})();
+	</script></sl-sidebar-state-persist><div class="md:sl-hidden"><div class="mobile-preferences sl-flex" data-astro-cid-p4azlveh><div class="social-icons" data-astro-cid-p4azlveh><label class="version" data-astro-cid-o2gh7vpa><span class="sr-only" data-astro-cid-o2gh7vpa>Documentation version</span><select data-root="/objelith/" data-current="v1.0.2" data-astro-cid-o2gh7vpa><option value="v1.0.2" selected data-astro-cid-o2gh7vpa>v1.0.2</option></select></label><a href="https://github.com/painhardcore/objelith" rel="me" class="sl-flex" data-astro-cid-n2mnl6yq><span class="sr-only" data-astro-cid-n2mnl6yq>GitHub</span><svg data-astro-cid-n2mnl6yq="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M12 .3a12 12 0 0 0-3.8 23.38c.6.12.83-.26.83-.57L9 21.07c-3.34.72-4.04-1.61-4.04-1.61-.55-1.39-1.34-1.76-1.34-1.76-1.08-.74.09-.73.09-.73 1.2.09 1.83 1.24 1.83 1.24 1.08 1.83 2.81 1.3 3.5 1 .1-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.14-.3-.54-1.52.1-3.18 0 0 1-.32 3.3 1.23a11.5 11.5 0 0 1 6 0c2.28-1.55 3.29-1.23 3.29-1.23.64 1.66.24 2.88.12 3.18a4.65 4.65 0 0 1 1.23 3.22c0 4.61-2.8 5.63-5.48 5.92.42.36.81 1.1.81 2.22l-.01 3.29c0 .31.2.69.82.57A12 12 0 0 0 12 .3Z"/></svg></a></div><starlight-theme-select data-astro-cid-smhvfpqh="true"><label style="--sl-select-width: 6.25em" data-astro-cid-2z5xp7gb><span class="sr-only" data-astro-cid-2z5xp7gb>Select theme</span><span class="icon label-icon" data-astro-cid-2z5xp7gb><svg class="sl-theme-icon-dark" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21.64 13a1 1 0 0 0-1.05-.14 8.049 8.049 0 0 1-3.37.73 8.15 8.15 0 0 1-8.14-8.1 8.59 8.59 0 0 1 .25-2A1 1 0 0 0 8 2.36a10.14 10.14 0 1 0 14 11.69 1 1 0 0 0-.36-1.05Zm-9.5 6.69A8.14 8.14 0 0 1 7.08 5.22v.27a10.15 10.15 0 0 0 10.14 10.14 9.784 9.784 0 0 0 2.1-.22 8.11 8.11 0 0 1-7.18 4.32v-.04Z"/></svg><svg class="sl-theme-icon-light" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M5 12a1 1 0 0 0-1-1H3a1 1 0 0 0 0 2h1a1 1 0 0 0 1-1Zm.64 5-.71.71a1 1 0 0 0 0 1.41 1 1 0 0 0 1.41 0l.71-.71A1 1 0 0 0 5.64 17ZM12 5a1 1 0 0 0 1-1V3a1 1 0 0 0-2 0v1a1 1 0 0 0 1 1Zm5.66 2.34a1 1 0 0 0 .7-.29l.71-.71a1 1 0 1 0-1.41-1.41l-.66.71a1 1 0 0 0 0 1.41 1 1 0 0 0 .66.29Zm-12-.29a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.71-.71a1.004 1.004 0 1 0-1.43 1.41l.73.71ZM21 11h-1a1 1 0 0 0 0 2h1a1 1 0 0 0 0-2Zm-2.64 6A1 1 0 0 0 17 18.36l.71.71a1 1 0 0 0 1.41 0 1 1 0 0 0 0-1.41l-.76-.66ZM12 6.5a5.5 5.5 0 1 0 5.5 5.5A5.51 5.51 0 0 0 12 6.5Zm0 9a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Zm0 3.5a1 1 0 0 0-1 1v1a1 1 0 0 0 2 0v-1a1 1 0 0 0-1-1Z"/></svg><svg class="sl-theme-icon-auto" data-astro-cid-smhvfpqh="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M21 14h-1V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v7H3a1 1 0 0 0-1 1v2a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3v-2a1 1 0 0 0-1-1ZM6 7a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7H6V7Zm14 10a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-1h16v1Z"/></svg></span><select autocomplete="off" data-astro-cid-2z5xp7gb><option value="dark" data-astro-cid-2z5xp7gb>Dark</option><option value="light" data-astro-cid-2z5xp7gb>Light</option><option value="auto" selected data-astro-cid-2z5xp7gb>Auto</option></select><svg class="icon caret" data-astro-cid-2z5xp7gb="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1em;" data-astro-cid-hkc32dio><path d="M17 9.17a1 1 0 0 0-1.41 0L12 12.71 8.46 9.17a1 1 0 1 0-1.41 1.42l4.24 4.24a1.002 1.002 0 0 0 1.42 0L17 10.59a1.002 1.002 0 0 0 0-1.42Z"/></svg></label></starlight-theme-select><script>(() => {
+		const theme = (typeof localStorage !== 'undefined' && localStorage.getItem('starlight-theme'));
+		if (theme) document.querySelectorAll('starlight-theme-select select').forEach((s) => { s.value = theme; });
+	})();</script></div></div></div></sl-sidebar-pane></nav><div class="main-frame" data-astro-cid-yntsjkba><script type="module">var e=document.getElementById(`starlight__sidebar`),t=e?.querySelector(`sl-sidebar-state-persist`),n=`sl-sidebar-state`,r=()=>{let r=[],i=t?.dataset.hash||``;try{let e=sessionStorage.getItem(n),t=JSON.parse(e||`{}`);Array.isArray(t.open)&&t.hash===i&&(r=t.open)}catch{}return{hash:i,open:r,scroll:e?.scrollTop||0}},i=e=>{try{sessionStorage.setItem(n,JSON.stringify(e))}catch{}},a=()=>i(r()),o=(e,t)=>{let n=r();n.open[t]=e,i(n)};t?.addEventListener(`click`,e=>{if(!(e.target instanceof Element))return;let t=e.target.closest(`summary`)?.closest(`details`);if(!t)return;let n=t.querySelector(`sl-sidebar-restore`),r=parseInt(n?.dataset.index||``);isNaN(r)||o(!t.open,r)}),addEventListener(`visibilitychange`,()=>{document.visibilityState===`hidden`&&a()});</script><div class="lg:sl-flex" data-astro-cid-lrzkfocr><aside class="right-sidebar-container print:hidden" data-astro-cid-lrzkfocr><div class="right-sidebar" data-astro-cid-lrzkfocr><div class="lg:sl-hidden" data-astro-cid-qok35upx><mobile-starlight-toc data-min-h="2" data-max-h="3" data-astro-cid-66cqc7ze="true"><nav aria-labelledby="starlight__on-this-page--mobile" data-astro-cid-66cqc7ze><details id="starlight__mobile-toc" data-astro-cid-66cqc7ze><summary id="starlight__on-this-page--mobile" class="sl-flex" data-astro-cid-66cqc7ze><span class="toggle sl-flex" data-astro-cid-66cqc7ze>On this page<svg class="caret" data-astro-cid-66cqc7ze="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1rem;" data-astro-cid-hkc32dio><path d="m14.83 11.29-4.24-4.24a1 1 0 1 0-1.42 1.41L12.71 12l-3.54 3.54a1 1 0 0 0 0 1.41 1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.24-4.24a1.002 1.002 0 0 0 0-1.42Z"/></svg></span><span class="display-current" data-astro-cid-66cqc7ze></span></summary><div class="dropdown" data-astro-cid-66cqc7ze><ul class="isMobile" style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#server" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Server</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#cluster" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Cluster</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#tls" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>TLS</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#console-and-sftp" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Console and SFTP</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#encryption" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Encryption</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#single-sign-on" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Single sign-on</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#event-targets" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Event targets</span></a><ul class="isMobile" style="--depth: 1;" data-astro-cid-jugkfwgx><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#webhook" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Webhook</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#kafka" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Kafka</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#nats" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>NATS</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#mqtt" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>MQTT</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#redis" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Redis</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#postgresql" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>PostgreSQL</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#amqp" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>AMQP</span></a></li></ul></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#replication-and-tiering" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Replication and tiering</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#logs-and-metrics" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Logs and metrics</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#limits" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Limits</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#command-line-tools" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Command-line tools</span></a></li></ul></div></details></nav></mobile-starlight-toc><script type="module" src="/objelith/v1.0.2/_astro/MobileTableOfContents.astro_astro_type_script_index_0_lang.C3fM4Kra.js"></script></div><div class="right-sidebar-panel sl-hidden lg:sl-block" data-astro-cid-qok35upx><div class="sl-container" data-astro-cid-qok35upx><starlight-toc data-min-h="2" data-max-h="3"><nav aria-labelledby="starlight__on-this-page"><h2 id="starlight__on-this-page">On this page</h2><ul style="--depth: 0;" data-astro-cid-jugkfwgx><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#_top" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Overview</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#server" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Server</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#cluster" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Cluster</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#tls" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>TLS</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#console-and-sftp" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Console and SFTP</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#encryption" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Encryption</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#single-sign-on" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Single sign-on</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#event-targets" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Event targets</span></a><ul style="--depth: 1;" data-astro-cid-jugkfwgx><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#webhook" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Webhook</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#kafka" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Kafka</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#nats" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>NATS</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#mqtt" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>MQTT</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#redis" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>Redis</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#postgresql" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>PostgreSQL</span></a></li><li style="--depth: 1;" data-astro-cid-jugkfwgx><a href="#amqp" style="--depth: 1;" data-astro-cid-jugkfwgx><span style="--depth: 1;" data-astro-cid-jugkfwgx>AMQP</span></a></li></ul></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#replication-and-tiering" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Replication and tiering</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#logs-and-metrics" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Logs and metrics</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#limits" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Limits</span></a></li><li style="--depth: 0;" data-astro-cid-jugkfwgx><a href="#command-line-tools" style="--depth: 0;" data-astro-cid-jugkfwgx><span style="--depth: 0;" data-astro-cid-jugkfwgx>Command-line tools</span></a></li></ul></nav></starlight-toc><script type="module" src="/objelith/v1.0.2/_astro/TableOfContents.astro_astro_type_script_index_0_lang.BpJaGz7G.js"></script></div></div></div></aside><div class="main-pane" data-astro-cid-lrzkfocr><main data-pagefind-body lang="en" dir="ltr" data-astro-cid-g5ptsecz><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><h1 id="_top" data-astro-cid-bebwqqxs>Configuration</h1></div></div><div class="content-panel" data-astro-cid-a7po4psb><div class="sl-container" data-astro-cid-a7po4psb><div class="sl-markdown-content"><p>objelith has no configuration file. The server reads environment variables when it starts, and
+takes its disks as arguments:</p>
+<div class="expressive-code"><link rel="stylesheet" href="/objelith/v1.0.2/_astro/ec.w36nc.css"><script type="module" src="/objelith/v1.0.2/_astro/ec.0vx5m.js"></script><figure class="frame is-terminal not-content"><figcaption class="header"><span class="title"></span><span class="sr-only">Terminal window</span></figcaption><pre data-language="sh"><code><div class="ec-line"><div class="code"><span style="--0:#82AAFF;--1:#3B61B0">objelith</span><span style="--0:#D6DEEB;--1:#403F53"> </span><span style="--0:#ECC48D;--1:#3B61B0">&lt;disk&gt;...</span></div></div></code></pre><div class="copy"><div aria-live="polite"></div><button title="Copy to clipboard" data-copied="Copied!" data-code="objelith <disk>..."><div></div></button></div></figure></div>
+<p>Some settings can also change while the server runs:</p>
+<ul>
+<li><code dir="auto">objelith admin set NAME value</code> changes the settings marked <strong>set</strong> below on every node, with
+no restart. <code dir="auto">objelith admin unset NAME</code> returns one to its default.</li>
+<li><code dir="auto">objelith admin connection-add</code> adds or changes remote servers, tiers and event targets on
+every node, with no restart.</li>
+<li>A variable set in the environment always wins. <code dir="auto">admin set</code> refuses a name the environment
+sets.</li>
+</ul>
+<p>In the Docker image, any variable can come from a file: <code dir="auto">OBJELITH_SECRET_KEY_FILE=/run/secrets/key</code>
+sets <code dir="auto">OBJELITH_SECRET_KEY</code> to the file’s contents. Don’t use this for variables whose value is a
+path, such as <code dir="auto">OBJELITH_TLS_CERT</code>.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="server">Server</h2><a class="sl-anchor-link" href="#server"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Server”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_ACCESS_KEY</code></td>
+<td>required</td>
+<td>Access key of the root user.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SECRET_KEY</code></td>
+<td>required</td>
+<td>Secret key of the root user, at least 8 characters. Changing it ends every SSO session.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_LISTEN</code></td>
+<td><code dir="auto">0.0.0.0:9000</code></td>
+<td>Address of the S3 API, as <code dir="auto">ip:port</code>. Cluster nodes also talk to each other here.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_PARITY</code></td>
+<td>by disk count</td>
+<td>Parity shards for a new pool: 1 disk gets 0, 2-3 get 1, 4-5 get 2, 6-7 get 3, 8 or more get 4. At most half the pool’s disks. Fixed once the pool exists.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_CREATE_POOLS</code></td>
+<td><code dir="auto">on</code></td>
+<td><code dir="auto">off</code> refuses to start when none of the server’s disks in a pool holds one yet, as when no drive got mounted. Set it once the pools exist.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_CACHE_MIB</code></td>
+<td><code dir="auto">64</code></td>
+<td>Metadata cache per disk, in MiB.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_USERS_FILE</code></td>
+<td>none</td>
+<td>Path to a JSON file of extra users, loaded at startup: an array of <code dir="auto">{"id", "access_key", "secret_key", "policies"}</code>.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_REGION</code></td>
+<td><code dir="auto">us-east-1</code></td>
+<td>Region that bucket locations report. When set, creating a bucket in another region is refused. <strong>set</strong></td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_WEBSITE_DOMAIN</code></td>
+<td>off</td>
+<td>Serves bucket websites at <code dir="auto">&lt;bucket&gt;.&lt;domain&gt;</code>. <strong>set</strong></td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_REMOVE_GRACE_SECS</code></td>
+<td><code dir="auto">300</code></td>
+<td>How long the shards of a deleted object stay on disk, so reads in progress can finish.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SCRUB_HOURS</code></td>
+<td><code dir="auto">168</code></td>
+<td>How often a scrub reads every shard and repairs damaged ones. <code dir="auto">0</code> turns it off.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SCRUB_MIBPS</code></td>
+<td><code dir="auto">64</code></td>
+<td>Read budget of a scrub, in MiB/s, shared by all disks. <strong>set</strong></td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="cluster">Cluster</h2><a class="sl-anchor-link" href="#cluster"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Cluster”</span></a></div>
+<p>See <a href="../../run/cluster/">Disks and clusters</a> for how nodes find each other.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NODE_SECRET</code></td>
+<td>derived from the root secret</td>
+<td>Secret the nodes authenticate to each other with, at least 16 characters. Same on every node.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NODE_SECRET_PREVIOUS</code></td>
+<td>none</td>
+<td>An old node secret still accepted, to change the node secret one node at a time.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_VOTERS</code></td>
+<td>nodes of the first pool</td>
+<td>How many nodes vote in Raft, counted from the start of the endpoint list. Cannot change after the first start.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_RAFT_KEEP_MIB</code></td>
+<td><code dir="auto">64</code></td>
+<td>Raft log kept for nodes that fall behind, in MiB.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="tls">TLS</h2><a class="sl-anchor-link" href="#tls"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “TLS”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_CERT</code></td>
+<td>none</td>
+<td>PEM certificate chain. Turns on HTTPS for S3, the console and node traffic. Reloaded when the file changes.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_KEY</code></td>
+<td>none</td>
+<td>PEM private key for <code dir="auto">OBJELITH_TLS_CERT</code>.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_ACME_DOMAINS</code></td>
+<td>none</td>
+<td>Comma-separated domains. Gets certificates from Let’s Encrypt automatically and renews them. The CA must reach the server’s TLS port. Use instead of <code dir="auto">OBJELITH_TLS_CERT</code>.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_ACME_EMAIL</code></td>
+<td>none</td>
+<td>Contact address for the ACME CA.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_ACME_DIRECTORY</code></td>
+<td>Let’s Encrypt</td>
+<td>Directory URL of another ACME CA, such as a staging or private one.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TLS_CA</code></td>
+<td>none</td>
+<td>Extra CA certificates to trust for outgoing connections: other nodes, remotes, event targets, Vault, the OIDC issuer.</td>
+</tr>
+<tr>
+<td><code dir="auto">SSL_CERT_FILE</code></td>
+<td>system bundle</td>
+<td>Replaces the system CA bundle for outgoing connections.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="console-and-sftp">Console and SFTP</h2><a class="sl-anchor-link" href="#console-and-sftp"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Console and SFTP”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_CONSOLE_LISTEN</code></td>
+<td>off (<code dir="auto">0.0.0.0:9001</code> in Docker)</td>
+<td>Address of the web console. An empty value turns it off.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SFTP_LISTEN</code></td>
+<td>off</td>
+<td>Address of the SFTP server, such as <code dir="auto">0.0.0.0:8022</code>. Users log in with an access key as user name and its secret key as password.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SFTP_HOST_KEY</code></td>
+<td>required with SFTP</td>
+<td>Path to the server’s OpenSSH private key, made with <code dir="auto">ssh-keygen -t ed25519 -N '' -f FILE</code>.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="encryption">Encryption</h2><a class="sl-anchor-link" href="#encryption"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Encryption”</span></a></div>
+<p>SSE-C needs no setup. SSE-S3 and SSE-KMS need either a local secret or HashiCorp Vault.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_SECRET</code></td>
+<td>none</td>
+<td>Base64 of 32 random bytes. The keys that protect each object’s data key derive from it. Never change it: objects encrypted under it would become unreadable.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_ENDPOINT</code></td>
+<td>none</td>
+<td>Vault address, such as <code dir="auto">https://vault:8200</code>. Vault’s Transit engine then protects data keys.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_TOKEN</code></td>
+<td>none</td>
+<td>Vault token. Use this or AppRole.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_APPROLE_ID</code></td>
+<td>none</td>
+<td>AppRole role id.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_APPROLE_SECRET</code></td>
+<td>none</td>
+<td>AppRole secret id.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_KEY</code></td>
+<td><code dir="auto">objelith-sse-s3</code></td>
+<td>Transit key for SSE-S3, created when first needed.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_MOUNT</code></td>
+<td><code dir="auto">transit</code></td>
+<td>Path of the Transit engine.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_KMS_VAULT_NAMESPACE</code></td>
+<td>none</td>
+<td>Vault Enterprise namespace.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="single-sign-on">Single sign-on</h2><a class="sl-anchor-link" href="#single-sign-on"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Single sign-on”</span></a></div>
+<p>All of these can change with <code dir="auto">objelith admin set</code>. See <a href="../../guides/sso/">Single sign-on</a>.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_ISSUER</code></td>
+<td>off</td>
+<td>OpenID Connect issuer URL. Turns on STS <code dir="auto">AssumeRoleWithWebIdentity</code> and “Sign in with SSO” in the console.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_CLIENT_ID</code></td>
+<td>required with SSO</td>
+<td>This server’s client id at the issuer.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_CLIENT_SECRET</code></td>
+<td>none</td>
+<td>Client secret, for issuers that need one.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_CLAIM</code></td>
+<td><code dir="auto">policy</code></td>
+<td>Token claim that names the session’s IAM policies.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_POLICY</code></td>
+<td>none</td>
+<td>Policies for tokens whose claim names none. Without it, such tokens get no keys.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_SCOPES</code></td>
+<td><code dir="auto">openid profile email</code></td>
+<td>Scopes the console asks for.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_OIDC_REDIRECT_URI</code></td>
+<td>from the request</td>
+<td>Console callback URL as the browser sees it. Set it behind a reverse proxy.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="event-targets">Event targets</h2><a class="sl-anchor-link" href="#event-targets"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Event targets”</span></a></div>
+<p>A bucket’s notification configuration names a target by its ARN,
+<code dir="auto">arn:objelith:sqs::&lt;ID&gt;:&lt;kind&gt;</code>. <code dir="auto">&lt;ID&gt;</code> is any name made of letters, digits and <code dir="auto">_</code>. Each
+target can also be added at runtime: <code dir="auto">objelith admin connection-add kafka orders brokers=... topic=...</code>
+uses the field names in the last column.</p>
+<p>Delivery is at least once and in order. Records wait in the metadata through restarts and
+target outages.</p>
+<div class="sl-heading-wrapper level-h3"><h3 id="webhook">Webhook</h3><a class="sl-anchor-link" href="#webhook"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Webhook”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_&lt;ID&gt;</code></td>
+<td><code dir="auto">endpoint</code></td>
+<td>URL that records are POSTed to. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_WEBHOOK_AUTH_TOKEN_&lt;ID&gt;</code></td>
+<td><code dir="auto">auth_token</code></td>
+<td>Sent as a bearer token.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="kafka">Kafka</h3><a class="sl-anchor-link" href="#kafka"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Kafka”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_BROKERS_&lt;ID&gt;</code></td>
+<td><code dir="auto">brokers</code></td>
+<td>Comma-separated <code dir="auto">host:port</code> list. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_TOPIC_&lt;ID&gt;</code></td>
+<td><code dir="auto">topic</code></td>
+<td>Topic. Records go to partition 0, which keeps them in order. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> connects over TLS.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_SASL_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">sasl_username</code></td>
+<td>Turns on SASL login.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_SASL_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">sasl_password</code></td>
+<td>SASL password.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_KAFKA_SASL_MECHANISM_&lt;ID&gt;</code></td>
+<td><code dir="auto">sasl_mechanism</code></td>
+<td><code dir="auto">PLAIN</code> (default), <code dir="auto">SCRAM-SHA-256</code> or <code dir="auto">SCRAM-SHA-512</code>.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="nats">NATS</h3><a class="sl-anchor-link" href="#nats"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “NATS”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_ADDRESS_&lt;ID&gt;</code></td>
+<td><code dir="auto">address</code></td>
+<td><code dir="auto">host:port</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_SUBJECT_&lt;ID&gt;</code></td>
+<td><code dir="auto">subject</code></td>
+<td>Subject. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_TOKEN_&lt;ID&gt;</code></td>
+<td><code dir="auto">token</code></td>
+<td>Token login.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">username</code></td>
+<td>User login, with the password.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">password</code></td>
+<td>Password.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> forces TLS. TLS is also used when the server requires it.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_NATS_JETSTREAM_&lt;ID&gt;</code></td>
+<td><code dir="auto">jetstream</code></td>
+<td><code dir="auto">on</code> publishes to JetStream: a record counts as sent once a stream stores it, and a record sent twice is stored once.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="mqtt">MQTT</h3><a class="sl-anchor-link" href="#mqtt"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “MQTT”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_ADDRESS_&lt;ID&gt;</code></td>
+<td><code dir="auto">address</code></td>
+<td><code dir="auto">host:port</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_TOPIC_&lt;ID&gt;</code></td>
+<td><code dir="auto">topic</code></td>
+<td>Topic, without <code dir="auto">+</code> or <code dir="auto">#</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_QOS_&lt;ID&gt;</code></td>
+<td><code dir="auto">qos</code></td>
+<td><code dir="auto">0</code> or <code dir="auto">1</code> (default).</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> connects over TLS.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">username</code></td>
+<td>Login.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_MQTT_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">password</code></td>
+<td>Login.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="redis">Redis</h3><a class="sl-anchor-link" href="#redis"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Redis”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_ADDRESS_&lt;ID&gt;</code></td>
+<td><code dir="auto">address</code></td>
+<td><code dir="auto">host:port</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_KEY_&lt;ID&gt;</code></td>
+<td><code dir="auto">key</code></td>
+<td>Key the records go to. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_FORMAT_&lt;ID&gt;</code></td>
+<td><code dir="auto">format</code></td>
+<td><code dir="auto">access</code> (default) appends every record to a list. <code dir="auto">namespace</code> keeps a hash of the latest record per object.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> connects over TLS.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">username</code></td>
+<td>AUTH user.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_REDIS_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">password</code></td>
+<td>AUTH password.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="postgresql">PostgreSQL</h3><a class="sl-anchor-link" href="#postgresql"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “PostgreSQL”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_ADDRESS_&lt;ID&gt;</code></td>
+<td><code dir="auto">address</code></td>
+<td><code dir="auto">host:port</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_DATABASE_&lt;ID&gt;</code></td>
+<td><code dir="auto">database</code></td>
+<td>Database. Defaults to the user name.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_TABLE_&lt;ID&gt;</code></td>
+<td><code dir="auto">table</code></td>
+<td><code dir="auto">table</code> or <code dir="auto">schema.table</code>, created if missing. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_FORMAT_&lt;ID&gt;</code></td>
+<td><code dir="auto">format</code></td>
+<td><code dir="auto">access</code> (default) adds a row per event. <code dir="auto">namespace</code> keeps one row per object.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> connects over TLS.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">username</code></td>
+<td>Login.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_POSTGRES_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">password</code></td>
+<td>Login.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h3"><h3 id="amqp">AMQP</h3><a class="sl-anchor-link" href="#amqp"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “AMQP”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_ADDRESS_&lt;ID&gt;</code></td>
+<td><code dir="auto">address</code></td>
+<td><code dir="auto">host:port</code>. Required.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_VHOST_&lt;ID&gt;</code></td>
+<td><code dir="auto">vhost</code></td>
+<td>Virtual host, <code dir="auto">/</code> by default.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_EXCHANGE_&lt;ID&gt;</code></td>
+<td><code dir="auto">exchange</code></td>
+<td>Exchange. Empty uses the default exchange, and the routing key then names a queue that objelith declares.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_EXCHANGE_TYPE_&lt;ID&gt;</code></td>
+<td><code dir="auto">exchange_type</code></td>
+<td>When set, declares the exchange with this type, such as <code dir="auto">direct</code> or <code dir="auto">topic</code>.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_ROUTING_KEY_&lt;ID&gt;</code></td>
+<td><code dir="auto">routing_key</code></td>
+<td>Routing key. A record no queue takes counts as failed.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_TLS_&lt;ID&gt;</code></td>
+<td><code dir="auto">tls</code></td>
+<td><code dir="auto">on</code> connects over TLS.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_USERNAME_&lt;ID&gt;</code></td>
+<td><code dir="auto">username</code></td>
+<td>Login.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_NOTIFY_AMQP_PASSWORD_&lt;ID&gt;</code></td>
+<td><code dir="auto">password</code></td>
+<td>Login.</td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="replication-and-tiering">Replication and tiering</h2><a class="sl-anchor-link" href="#replication-and-tiering"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Replication and tiering”</span></a></div>
+<p>A remote is another S3 server: objelith, MinIO, AWS or any other. Replication rules and tiers
+name a remote’s bucket as <code dir="auto">arn:objelith:s3::&lt;ID&gt;:&lt;bucket&gt;</code>. Remotes and tiers can also be added
+with <code dir="auto">objelith admin connection-add remote</code> and <code dir="auto">connection-add tier</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Field</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_REMOTE_ENDPOINT_&lt;ID&gt;</code></td>
+<td><code dir="auto">endpoint</code></td>
+<td>URL of the remote server.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_REMOTE_ACCESS_KEY_&lt;ID&gt;</code></td>
+<td><code dir="auto">access_key</code></td>
+<td>Access key at the remote.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_REMOTE_SECRET_KEY_&lt;ID&gt;</code></td>
+<td><code dir="auto">secret_key</code></td>
+<td>Secret key at the remote.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_TIER_&lt;CLASS&gt;</code></td>
+<td><code dir="auto">arn</code></td>
+<td>Makes storage class <code dir="auto">&lt;CLASS&gt;</code> a bucket on a remote, which lifecycle rules can move versions to. Reads of moved versions go through objelith.</td>
+</tr>
+</tbody>
+</table>
+<p>Site replication, which mirrors everything to another objelith, has no variable. Turn it on with
+<code dir="auto">objelith admin site-set &lt;remote&gt;</code>.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="logs-and-metrics">Logs and metrics</h2><a class="sl-anchor-link" href="#logs-and-metrics"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Logs and metrics”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_AUDIT_WEBHOOK_ENDPOINT</code></td>
+<td>off</td>
+<td>URL that gets a JSON record of every S3 request, in batches of up to 100. Records beyond 10,000 waiting are dropped.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_AUDIT_WEBHOOK_AUTH_TOKEN</code></td>
+<td>none</td>
+<td>Bearer token for the audit webhook.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_AUDIT_BUCKET</code></td>
+<td>off</td>
+<td>Existing bucket that also gets the audit records, as JSON lines. The console’s audit page reads them. <strong>set</strong>, applies after restart</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_AUDIT_BUCKET_SECS</code></td>
+<td><code dir="auto">60</code></td>
+<td>How often each node writes audit records to the bucket. <strong>set</strong>, applies after restart</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_ACCESS_LOG_SECS</code></td>
+<td><code dir="auto">300</code></td>
+<td>How often server access logs reach their target buckets. <strong>set</strong>, applies after restart</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_METRICS_TOKEN</code></td>
+<td>none</td>
+<td>Bearer token that <code dir="auto">/_metrics</code> then requires. With it, metrics also name buckets and disks. <strong>set</strong></td>
+</tr>
+</tbody>
+</table>
+<div class="sl-heading-wrapper level-h2"><h2 id="limits">Limits</h2><a class="sl-anchor-link" href="#limits"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Limits”</span></a></div>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_MAX_REQUESTS</code></td>
+<td>no limit</td>
+<td>S3 requests served at once. Others wait, then get <code dir="auto">503 SlowDown</code>.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_MAX_REQUESTS_WAIT_MS</code></td>
+<td><code dir="auto">10000</code></td>
+<td>How long a request waits for its turn.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_RATE_BUCKET</code></td>
+<td>no limit</td>
+<td>Requests per second for each bucket without its own limit, across the cluster. <strong>set</strong></td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_RATE_KEY</code></td>
+<td>no limit</td>
+<td>Requests per second for each access key without its own limit. <strong>set</strong></td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_RATE_ANONYMOUS</code></td>
+<td>no limit</td>
+<td>Requests per second for each client IP that does not sign. <strong>set</strong></td>
+</tr>
+</tbody>
+</table>
+<p>Per-bucket and per-user limits are set with <code dir="auto">objelith admin rate</code>.</p>
+<div class="sl-heading-wrapper level-h2"><h2 id="command-line-tools">Command-line tools</h2><a class="sl-anchor-link" href="#command-line-tools"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Command-line tools”</span></a></div>
+<p><code dir="auto">objelith admin</code> and <code dir="auto">objelith import</code> read these, along with <code dir="auto">OBJELITH_ACCESS_KEY</code>,
+<code dir="auto">OBJELITH_SECRET_KEY</code>, <code dir="auto">OBJELITH_REGION</code> and <code dir="auto">OBJELITH_TLS_CA</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>What it does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code dir="auto">OBJELITH_ENDPOINT</code></td>
+<td><code dir="auto">http://127.0.0.1:9000</code></td>
+<td>Server that <code dir="auto">objelith admin</code> talks to. Follows <code dir="auto">OBJELITH_LISTEN</code> and TLS settings when unset.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SOURCE_ACCESS_KEY</code></td>
+<td>required for import</td>
+<td>Access key of the server to import from.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_SOURCE_SECRET_KEY</code></td>
+<td>required for import</td>
+<td>Secret key of the server to import from.</td>
+</tr>
+<tr>
+<td><code dir="auto">OBJELITH_IMPORT_JOBS</code></td>
+<td><code dir="auto">16</code></td>
+<td>Objects <code dir="auto">objelith import</code> copies at once per bucket.</td>
+</tr>
+</tbody>
+</table>
+</div><footer class="sl-flex" data-astro-cid-ddtxxk7k><div class="meta sl-flex" data-astro-cid-ddtxxk7k><a href="https://github.com/painhardcore/objelith/edit/master/docs/src/content/docs/reference/configuration.md" class="sl-flex print:hidden" data-astro-cid-qlekgd3o><svg data-astro-cid-qlekgd3o="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.2em;" data-astro-cid-hkc32dio><path d="M22 7.24a1 1 0 0 0-.29-.71l-4.24-4.24a1 1 0 0 0-1.1-.22 1 1 0 0 0-.32.22l-2.83 2.83L2.29 16.05a1 1 0 0 0-.29.71V21a1 1 0 0 0 1 1h4.24a1 1 0 0 0 .76-.29l10.87-10.93L21.71 8c.1-.1.17-.2.22-.33a1 1 0 0 0 0-.24v-.14l.07-.05ZM6.83 20H4v-2.83l9.93-9.93 2.83 2.83L6.83 20ZM18.17 8.66l-2.83-2.83 1.42-1.41 2.82 2.82-1.41 1.42Z"/></svg>Edit page</a></div><div class="pagination-links print:hidden" dir="ltr" data-astro-cid-b5raizh3><a href="/objelith/v1.0.2/guides/iceberg/" rel="prev" data-astro-cid-b5raizh3><svg data-astro-cid-b5raizh3="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;" data-astro-cid-hkc32dio><path d="M17 11H9.41l3.3-3.29a1.004 1.004 0 1 0-1.42-1.42l-5 5a1 1 0 0 0-.21.33 1 1 0 0 0 0 .76 1 1 0 0 0 .21.33l5 5a1.002 1.002 0 0 0 1.639-.325 1 1 0 0 0-.219-1.095L9.41 13H17a1 1 0 0 0 0-2Z"/></svg><span data-astro-cid-b5raizh3>Previous<br data-astro-cid-b5raizh3><span class="link-title" data-astro-cid-b5raizh3>Iceberg REST catalog</span></span></a><a href="/objelith/v1.0.2/reference/admin-cli/" rel="next" data-astro-cid-b5raizh3><svg data-astro-cid-b5raizh3="true" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style="--sl-icon-size: 1.5rem;" data-astro-cid-hkc32dio><path d="M17.92 11.62a1.001 1.001 0 0 0-.21-.33l-5-5a1.003 1.003 0 1 0-1.42 1.42l3.3 3.29H7a1 1 0 0 0 0 2h7.59l-3.3 3.29a1.002 1.002 0 0 0 .325 1.639 1 1 0 0 0 1.095-.219l5-5a1 1 0 0 0 .21-.33 1 1 0 0 0 0-.76Z"/></svg><span data-astro-cid-b5raizh3>Next<br data-astro-cid-b5raizh3><span class="link-title" data-astro-cid-b5raizh3>Admin CLI</span></span></a></div></footer></div></div></main></div></div></div></div></body></html>
