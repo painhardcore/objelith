@@ -24,7 +24,7 @@ jobs:
     env:
       DOCS_VERSION: ${{ inputs.version || (github.ref_type == 'tag' && github.ref_name) || 'next' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - name: Build
         working-directory: docs
