@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "objelith"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
