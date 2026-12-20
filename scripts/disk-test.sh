@@ -79,6 +79,7 @@ grep -q "only 2 of 4 disks are online" "$WORK/server.log" || fail "no quorum err
 echo "ok: refuses to start without a write quorum"
 
 rm -f "${DISKS[2]}" "${DISKS[3]}"
+: > "$WORK/server.log" # it has a "checked" line already, from healing disk 1
 start
 wait_for "checked .* blobs, rebuilt"
 check "disks 2 and 3 replaced"

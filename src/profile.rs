@@ -396,8 +396,10 @@ mod tests {
     fn a_profile_samples_a_busy_thread() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static STOP: AtomicBool = AtomicBool::new(false);
-        // Arithmetic only: samples in the clock's vdso code are dropped.
-        let busy = std::thread::spawn(|| {
+        // Arithmetic only: samples in the clock's vdso code are dropped. Optimized builds would
+        // inline it and lose its name.
+        #[inline(never)]
+        fn busy() -> u64 {
             let mut x = 0u64;
             while !STOP.load(Ordering::Relaxed) {
                 for _ in 0..10_000 {
@@ -405,7 +407,8 @@ mod tests {
                 }
             }
             x
-        });
+        }
+        let thread = std::thread::spawn(busy);
         let second = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(500));
             record(0)
@@ -413,13 +416,12 @@ mod tests {
         let p = record(1).unwrap();
         assert!(matches!(second.join().unwrap(), Err(e) if e.code == "ProfileRunning"));
         STOP.store(true, Ordering::Relaxed);
-        busy.join().unwrap();
+        thread.join().unwrap();
         assert!(p["samples"].as_i64().unwrap() > 20, "{}", p["samples"]);
         assert!(p["flamegraph"].as_str().unwrap().contains("<svg"));
-        // The busy closure is named, and so are its callers, without their hashes.
-        let name = "objelith::profile::tests::a_profile_samples_a_busy_thread::{closure#0}";
-        let legacy = "objelith::profile::tests::a_profile_samples_a_busy_thread::{{closure}}";
-        let f = p["top"].as_array().unwrap().iter().find(|f| f["function"] == name || f["function"] == legacy).unwrap_or_else(|| panic!("{}", p["top"]));
+        // The busy function is named, without its hash.
+        let name = "objelith::profile::tests::a_profile_samples_a_busy_thread::busy";
+        let f = p["top"].as_array().unwrap().iter().find(|f| f["function"] == name).unwrap_or_else(|| panic!("{}", p["top"]));
         assert!(f["total"].as_u64().unwrap() > 20, "{f}");
     }
 
