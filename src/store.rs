@@ -1064,6 +1064,27 @@ impl Store {
     /// Opens the store, as one node of `cluster` if given: its metadata log then goes through
     /// Raft, and writes on any node reach every node.
     pub fn open_in(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>, grace: Duration) -> Result<Store, Box<dyn Error>> {
+        let (store, check_all) = Store::open_without_upkeep(disks, cache_bytes, cluster, grace)?;
+        let compactor = store.clone();
+        std::thread::Builder::new().name("compactor".into()).spawn(move || {
+            // Fixed polling interval; trigger from the live-bytes accounting if churn outpaces it.
+            loop {
+                std::thread::sleep(COMPACT_EVERY);
+                if let Err(e) = compactor.compact() {
+                    warn!("compaction: {e}");
+                }
+            }
+        })?;
+        let (heal, damaged) = mpsc::channel();
+        store.disks.set_healer(heal);
+        let healer = store.clone();
+        std::thread::Builder::new().name("healer".into()).spawn(move || healer.heal(check_all, damaged))?;
+        Ok(store)
+    }
+
+    /// The store without its compactor and healer, and whether the healer should check every
+    /// blob first. Those two hold the store for good; the other threads end when it is dropped.
+    fn open_without_upkeep(disks: Arc<Disks>, cache_bytes: usize, cluster: Option<Arc<crate::cluster::Node>>, grace: Duration) -> Result<(Store, bool), Box<dyn Error>> {
         if cluster.is_some() {
             crate::consensus::install_snapshot(&disks)?;
         }
@@ -1186,22 +1207,7 @@ impl Store {
         })?;
         let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
         store.remove_blobs(&garbage);
-        let compactor = store.clone();
-        std::thread::Builder::new().name("compactor".into()).spawn(move || {
-            // Fixed polling interval; trigger from the live-bytes accounting if churn outpaces it.
-            loop {
-                std::thread::sleep(COMPACT_EVERY);
-                if let Err(e) = compactor.compact() {
-                    warn!("compaction: {e}");
-                }
-            }
-        })?;
-        let (heal, damaged) = mpsc::channel();
-        store.disks.set_healer(heal);
-        let healer = store.clone();
-        let check_all = !behind.is_empty();
-        std::thread::Builder::new().name("healer".into()).spawn(move || healer.heal(check_all, damaged))?;
-        Ok(store)
+        Ok((store, !behind.is_empty()))
     }
 
     /// The first metadata that is current, which reads use.
@@ -4568,10 +4574,13 @@ mod tests {
     /// again from a crash right after that replay.
     #[test]
     fn fuzz_crash_recovery() {
+        // Without upkeep, so that thousands of cases do not run out of threads.
+        let open = |dir: &Path| Store::open_without_upkeep(Arc::new(Disks::open(vec![dir.to_path_buf()], None).unwrap()), 1 << 20, None, Duration::ZERO).unwrap().0;
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::fuzz::run("fuzz_crash_recovery", 20, |rng| {
             rt.block_on(async {
-                let (dir, store) = temp_store();
+                let dir = std::env::temp_dir().join(format!("objelith-test-{}", uuid::Uuid::new_v4().simple()));
+                let store = open(&dir);
                 store.create_bucket("b", false, "o", None, None).await.unwrap();
                 let mut want: BTreeMap<String, Option<Vec<u8>>> = BTreeMap::new();
                 for _ in 0..rng.below(60) + 1 {
@@ -4614,7 +4623,6 @@ mod tests {
                     let listed = store.list("b", "", None, "", 1000).unwrap().objects.len();
                     assert_eq!(listed, want.values().flatten().count(), "objects listed {when}");
                 };
-                let open = |dir: &Path| Store::open(Arc::new(Disks::open(vec![dir.to_path_buf()], None).unwrap()), 1 << 20).unwrap();
                 let recovered = open(&copy);
                 check(&recovered, "after the crash");
                 let again = crash_copy(&copy);
