@@ -502,9 +502,9 @@ async fn pg_connect(c: &Common, database: &str) -> Result<Io, String> {
                     11 => {
                         let (nonce, first, signature) = scram.as_mut().ok_or("SASL out of order")?;
                         let server_first = std::str::from_utf8(rest).ctx("SASL")?;
-                        let (final_msg, server_sig) = scram_final(&SCRAM_SHA_256, password()?, nonce, first, server_first)?;
-                        *signature = Some(server_sig);
-                        pg_msg(b'p', final_msg.as_bytes())
+                        let last = scram_final(&SCRAM_SHA_256, password()?, nonce, first, server_first)?;
+                        *signature = Some(last.server_signature);
+                        pg_msg(b'p', last.message.as_bytes())
                     }
                     12 => {
                         let expected = scram.as_ref().and_then(|s| s.2.as_ref()).ok_or("SASL out of order")?;
@@ -534,8 +534,14 @@ const MAX_ROUNDS: u32 = 1_000_000;
 pub static SCRAM_SHA_256: ScramHash = ScramHash { pbkdf2: pbkdf2::PBKDF2_HMAC_SHA256, hmac: hmac::HMAC_SHA256, digest: &digest::SHA256 };
 pub static SCRAM_SHA_512: ScramHash = ScramHash { pbkdf2: pbkdf2::PBKDF2_HMAC_SHA512, hmac: hmac::HMAC_SHA512, digest: &digest::SHA512 };
 
-/// SCRAM's client-final message for `server_first`, and the server signature to expect.
-pub fn scram_final(hash: &ScramHash, password: &str, nonce: &str, client_first: &str, server_first: &str) -> Result<(String, String), String> {
+pub struct ScramFinal {
+    pub message: String,
+    /// The server's answer must carry this one.
+    pub server_signature: String,
+}
+
+/// The client's last step of a SCRAM login.
+pub fn scram_final(hash: &ScramHash, password: &str, nonce: &str, client_first: &str, server_first: &str) -> Result<ScramFinal, String> {
     let attr = |k: &str| server_first.split(',').find_map(|a| a.strip_prefix(k)).ok_or(format!("SASL: no {k} in {server_first}"));
     let server_nonce = attr("r=")?;
     if !server_nonce.starts_with(nonce) {
@@ -556,7 +562,7 @@ pub fn scram_final(hash: &ScramHash, password: &str, nonce: &str, client_first: 
     let signature = mac(stored.as_ref(), auth.as_bytes());
     let proof: Vec<u8> = client_key.as_ref().iter().zip(signature.as_ref()).map(|(k, s)| k ^ s).collect();
     let server_sig = mac(mac(&salted, b"Server Key").as_ref(), auth.as_bytes());
-    Ok((format!("{without_proof},p={}", B64.encode(proof)), B64.encode(server_sig)))
+    Ok(ScramFinal { message: format!("{without_proof},p={}", B64.encode(proof)), server_signature: B64.encode(server_sig) })
 }
 
 /// Runs `sql` with text `params` through the extended protocol, and waits for it to finish.
@@ -758,13 +764,13 @@ mod tests {
 
     #[test]
     fn scram_matches_rfc_7677() {
-        let (msg, sig) = scram_final(&SCRAM_SHA_256, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
-        assert_eq!(msg, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
-        assert_eq!(sig, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
+        let last = scram_final(&SCRAM_SHA_256, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
+        assert_eq!(last.message, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        assert_eq!(last.server_signature, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=");
         // From Python's hashlib, for the same exchange.
-        let (msg, sig) = scram_final(&SCRAM_SHA_512, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
-        assert!(msg.ends_with(",p=gMGXRcevScNtxZ6/8lQYpGtnsNAc3mGcmNomv+xnoOMw+3R2xNJdMNnzMlTN8PPC6wdp6dybEmDYXYTxwnYPJQ=="), "{msg}");
-        assert_eq!(sig, "ZQnYEgWQMFmmsM8aQMF0nDDCy/AgCzkwk8CmMZYcMg0vSVlKDanekLtifDSeVGT4+5ZxXnJq199RVG2rR7N7Zw==");
+        let last = scram_final(&SCRAM_SHA_512, "pencil", "rOprNGfwEbeRWgbNEkqO", "n=user,r=rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096").unwrap();
+        assert!(last.message.ends_with(",p=gMGXRcevScNtxZ6/8lQYpGtnsNAc3mGcmNomv+xnoOMw+3R2xNJdMNnzMlTN8PPC6wdp6dybEmDYXYTxwnYPJQ=="), "{}", last.message);
+        assert_eq!(last.server_signature, "ZQnYEgWQMFmmsM8aQMF0nDDCy/AgCzkwk8CmMZYcMg0vSVlKDanekLtifDSeVGT4+5ZxXnJq199RVG2rR7N7Zw==");
         for bad in ["r=n,s=W22Z", "r=n,s=W22Z,i=0", "r=n,s=W22Z,i=4000000000", "r=n,s=!,i=1", "s=W22Z,i=1", ""] {
             assert!(scram_final(&SCRAM_SHA_256, "pencil", "n", "n=user,r=n", bad).is_err(), "{bad}");
         }

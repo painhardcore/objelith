@@ -159,11 +159,13 @@ enum StatusCode {
     OpUnsupported = 8,
 }
 
-// How a file is opened.
-const READ: u32 = 1;
-const WRITE: u32 = 2;
-const APPEND: u32 = 4;
-const EXCLUDE: u32 = 0x20;
+/// How a file is opened.
+mod flag {
+    pub const READ: u32 = 1;
+    pub const WRITE: u32 = 2;
+    pub const APPEND: u32 = 4;
+    pub const EXCLUDE: u32 = 0x20;
+}
 
 /// The longest packet taken from a client, as OpenSSH's server has it, and the most data a READ
 /// or READDIR is answered with, which fits such a packet.
@@ -484,8 +486,7 @@ impl hyper::body::Body for Upload {
 }
 
 enum Open {
-    /// `files` are those of the last page still to be sent.
-    Dir { bucket: String, prefix: String, token: Option<String>, done: bool, files: VecDeque<File> },
+    Dir { bucket: String, prefix: String, token: Option<String>, done: bool, unsent: VecDeque<File> },
     Read(Reading),
     Write { written: u64, data: Option<mpsc::Sender<Bytes>>, put: JoinHandle<Result<(), Refused>> },
 }
@@ -568,22 +569,22 @@ impl Sftp {
             return Err(fail(StatusCode::Failure, "not a directory"));
         }
         let prefix = if key.is_empty() { key } else { format!("{key}/") };
-        Ok(self.add(id, Open::Dir { bucket, prefix, token: None, done: false, files: VecDeque::new() }))
+        Ok(self.add(id, Open::Dir { bucket, prefix, token: None, done: false, unsent: VecDeque::new() }))
     }
 
     async fn readdir(&mut self, id: u32, handle: &str) -> Result<Vec<u8>, Refused> {
         let client = self.client.clone();
-        let Open::Dir { bucket, prefix, token, done, files } = self.get(handle)? else {
+        let Open::Dir { bucket, prefix, token, done, unsent } = self.get(handle)? else {
             return Err(fail(StatusCode::Failure, "not a directory"));
         };
         // A page can hold only the directory's own marker.
-        while files.is_empty() && !*done {
+        while unsent.is_empty() && !*done {
             let page = client.list(bucket, prefix, token.as_deref(), 1000).await?;
             *done = page.next.is_none();
             *token = page.next;
-            *files = page.files.into();
+            *unsent = page.files.into();
         }
-        if files.is_empty() { Err(eof()) } else { Ok(names(id, files)) }
+        if unsent.is_empty() { Err(eof()) } else { Ok(names(id, unsent)) }
     }
 
     async fn open(&mut self, id: u32, path: &str, flags: u32) -> Result<Vec<u8>, Refused> {
@@ -591,16 +592,16 @@ impl Sftp {
         if key.is_empty() {
             return Err(fail(StatusCode::Failure, "buckets are directories"));
         }
-        if flags & WRITE == 0 {
+        if flags & flag::WRITE == 0 {
             let res = self.client.call(Method::HEAD, &bucket, &key, &[], HeaderMap::new(), none()).await?;
             let version = res.headers().get("x-amz-version-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
             let reading = Reading { bucket, key, version, size: length(&res), mtime: mtime(&res), body: None, at: 0, buf: Bytes::new() };
             return Ok(self.add(id, Open::Read(reading)));
         }
-        if flags & (READ | APPEND) != 0 {
+        if flags & (flag::READ | flag::APPEND) != 0 {
             return Err(fail(StatusCode::OpUnsupported, "objects are written whole: open them to write only"));
         }
-        if flags & EXCLUDE != 0 && self.client.call(Method::HEAD, &bucket, &key, &[], HeaderMap::new(), none()).await.is_ok() {
+        if flags & flag::EXCLUDE != 0 && self.client.call(Method::HEAD, &bucket, &key, &[], HeaderMap::new(), none()).await.is_ok() {
             return Err(fail(StatusCode::Failure, "the file exists"));
         }
         let (tx, rx) = mpsc::channel(4);
@@ -826,17 +827,26 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Requests(Vec<u8>, u32);
+    struct Requests {
+        bytes: Vec<u8>,
+        count: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Got {
+        Status(u8),
+        Packet(u8),
+    }
 
     impl Requests {
         fn add(&mut self, kind: u8, name: &str, rest: &[&[u8]]) -> &mut Self {
-            self.1 += 1;
-            let mut p = answer(kind, self.1);
+            self.count += 1;
+            let mut p = answer(kind, self.count);
             put_str(&mut p, name);
             rest.iter().for_each(|r| p.extend_from_slice(r));
             let len = (p.len() - 4) as u32;
             p[..4].copy_from_slice(&len.to_be_bytes());
-            self.0.extend(p);
+            self.bytes.extend(p);
             self
         }
 
@@ -852,46 +862,45 @@ mod tests {
             self.add(kind::READ, handle, &[&at.to_be_bytes(), &len.to_be_bytes()])
         }
 
-        /// Each answer's status as Err, or else its kind as Ok, and the answers.
-        async fn run(&mut self, st: &Arc<State>) -> (Vec<Result<u8, u8>>, Vec<Bytes>) {
-            let answers = session(st, &std::mem::take(self).0).await;
-            (answers.iter().map(|(k, rest)| if *k == kind::STATUS { Err(rest[3]) } else { Ok(*k) }).collect(), answers.into_iter().map(|a| a.1).collect())
+        async fn run(&mut self, st: &Arc<State>) -> (Vec<Got>, Vec<Bytes>) {
+            let answers = session(st, &std::mem::take(self).bytes).await;
+            (answers.iter().map(|(k, rest)| if *k == kind::STATUS { Got::Status(rest[3]) } else { Got::Packet(*k) }).collect(), answers.into_iter().map(|a| a.1).collect())
         }
     }
 
-    const OK: Result<u8, u8> = Err(StatusCode::Ok as u8);
-    const EOF: Result<u8, u8> = Err(StatusCode::Eof as u8);
-    const MISSING: Result<u8, u8> = Err(StatusCode::NoSuchFile as u8);
-    const FAILED: Result<u8, u8> = Err(StatusCode::Failure as u8);
-    const UNSUPPORTED: Result<u8, u8> = Err(StatusCode::OpUnsupported as u8);
+    const OK: Got = Got::Status(StatusCode::Ok as u8);
+    const EOF: Got = Got::Status(StatusCode::Eof as u8);
+    const MISSING: Got = Got::Status(StatusCode::NoSuchFile as u8);
+    const FAILED: Got = Got::Status(StatusCode::Failure as u8);
+    const UNSUPPORTED: Got = Got::Status(StatusCode::OpUnsupported as u8);
 
     #[tokio::test]
     async fn files_and_directories() {
         let dir = Dir::new();
         let st = server(&dir.0);
         let mut r = Requests::default();
-        r.add(kind::MKDIR, "/bkt", &[&[0; 4]]).open("/bkt/d/a", WRITE).write("1", 0, b"hello ").write("1", 6, b"world").add(kind::FSTAT, "1", &[]).add(kind::CLOSE, "1", &[]);
+        r.add(kind::MKDIR, "/bkt", &[&[0; 4]]).open("/bkt/d/a", flag::WRITE).write("1", 0, b"hello ").write("1", 6, b"world").add(kind::FSTAT, "1", &[]).add(kind::CLOSE, "1", &[]);
         r.add(kind::STAT, "/bkt/d/a", &[]).add(kind::STAT, "/bkt/d", &[]).add(kind::STAT, "/bkt/none", &[]);
         let (got, a) = r.run(&st).await;
-        assert_eq!(got, [OK, Ok(kind::HANDLE), OK, OK, Ok(kind::ATTRS), OK, Ok(kind::ATTRS), Ok(kind::ATTRS), MISSING]);
+        assert_eq!(got, [OK, Got::Packet(kind::HANDLE), OK, OK, Got::Packet(kind::ATTRS), OK, Got::Packet(kind::ATTRS), Got::Packet(kind::ATTRS), MISSING]);
         assert_eq!((a[4][4..12].to_vec(), a[6][4..12].to_vec()), (11u64.to_be_bytes().to_vec(), 11u64.to_be_bytes().to_vec()));
 
-        r.open("/bkt/d/a", READ).read("1", 0, 5).read("1", 5, 100).read("1", 2, 3).read("1", 11, 1).read("1", u64::MAX, u32::MAX).write("1", 0, b"x");
+        r.open("/bkt/d/a", flag::READ).read("1", 0, 5).read("1", 5, 100).read("1", 2, 3).read("1", 11, 1).read("1", u64::MAX, u32::MAX).write("1", 0, b"x");
         let (got, a) = r.run(&st).await;
-        assert_eq!(got, [Ok(kind::HANDLE), Ok(kind::DATA), Ok(kind::DATA), Ok(kind::DATA), EOF, EOF, FAILED]);
+        assert_eq!(got, [Got::Packet(kind::HANDLE), Got::Packet(kind::DATA), Got::Packet(kind::DATA), Got::Packet(kind::DATA), EOF, EOF, FAILED]);
         assert_eq!((&a[1][4..], &a[2][4..], &a[3][4..]), (&b"hello"[..], &b" world"[..], &b"llo"[..]));
 
-        r.open("/bkt/b", WRITE | APPEND).open("/bkt/d/a", WRITE | EXCLUDE).open("/bkt", WRITE).open("/bkt/b", WRITE).write("1", 5, b"x").read("1", 0, 1).read("9", 0, 1).add(kind::CLOSE, "9", &[]);
-        assert_eq!(r.run(&st).await.0, [UNSUPPORTED, FAILED, FAILED, Ok(kind::HANDLE), FAILED, FAILED, FAILED, FAILED]);
+        r.open("/bkt/b", flag::WRITE | flag::APPEND).open("/bkt/d/a", flag::WRITE | flag::EXCLUDE).open("/bkt", flag::WRITE).open("/bkt/b", flag::WRITE).write("1", 5, b"x").read("1", 0, 1).read("9", 0, 1).add(kind::CLOSE, "9", &[]);
+        assert_eq!(r.run(&st).await.0, [UNSUPPORTED, FAILED, FAILED, Got::Packet(kind::HANDLE), FAILED, FAILED, FAILED, FAILED]);
 
         r.add(kind::RMDIR, "/bkt/d", &[]).add(kind::OPENDIR, "/bkt/d/a", &[]).add(kind::OPENDIR, "/bkt", &[]).add(kind::READDIR, "1", &[]).add(kind::READDIR, "1", &[]).add(kind::REMOVE, "/bkt/d/a", &[]).add(kind::REMOVE, "/bkt/d/a", &[]).add(kind::RMDIR, "/bkt/d", &[]);
         let (got, a) = r.run(&st).await;
-        assert_eq!(got, [FAILED, FAILED, Ok(kind::HANDLE), Ok(kind::NAME), EOF, OK, MISSING, MISSING]);
+        assert_eq!(got, [FAILED, FAILED, Got::Packet(kind::HANDLE), Got::Packet(kind::NAME), EOF, OK, MISSING, MISSING]);
         assert!(a[3].windows(2).any(|w| w == b"\x01d"), "the directory is listed");
 
         r.add(kind::REALPATH, "/bkt/../x/./y", &[]).add(18, "/bkt/a", &[]).add(200, "statvfs@openssh.com", &[]).add(kind::SETSTAT, "/bkt/a", &[]).add(kind::STAT, "/../..", &[]);
         let (got, a) = r.run(&st).await;
-        assert_eq!(got, [Ok(kind::NAME), UNSUPPORTED, UNSUPPORTED, OK, Ok(kind::ATTRS)]);
+        assert_eq!(got, [Got::Packet(kind::NAME), UNSUPPORTED, UNSUPPORTED, OK, Got::Packet(kind::ATTRS)]);
         assert_eq!(a[0][4..12], *b"\0\0\0\x04/x/y");
     }
 
@@ -936,15 +945,15 @@ mod tests {
             }
             let data = rng.data(600_000);
             let mut r = Requests::default();
-            r.open("/fuzz/f", WRITE);
+            r.open("/fuzz/f", flag::WRITE);
             let mut at = 0;
             while at < data.len() {
                 let n = (1 + rng.len(100_000)).min(data.len() - at);
                 r.write("1", at as u64, &data[at..at + n]);
                 at += n;
             }
-            r.add(kind::CLOSE, "1", &[]).open("/fuzz/f", READ);
-            let before = r.1 as usize;
+            r.add(kind::CLOSE, "1", &[]).open("/fuzz/f", flag::READ);
+            let before = r.count as usize;
             let reads: Vec<(usize, usize)> = (0..20).map(|_| (rng.below(data.len() + 10), 1 + rng.len(300_000))).collect();
             for &(at, n) in &reads {
                 r.read("2", at as u64, n as u32);
@@ -955,7 +964,7 @@ mod tests {
                 let want = data.get(at..data.len().min(at + n.min(MAX_READ))).filter(|w| !w.is_empty());
                 match want {
                     None => assert_eq!(*kind, EOF),
-                    Some(w) => assert!(*kind == Ok(kind::DATA) && a[4..] == *w, "{n} bytes at {at} of {}", data.len()),
+                    Some(w) => assert!(*kind == Got::Packet(kind::DATA) && a[4..] == *w, "{n} bytes at {at} of {}", data.len()),
                 }
             }
         });

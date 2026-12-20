@@ -34,9 +34,9 @@ pub fn record(seconds: u64) -> Result<Value, S3Error> {
         Err(TryLockError::Poisoned(g)) => g.into_inner(),
         Err(TryLockError::WouldBlock) => return Err(S3Error::new(StatusCode::CONFLICT, "ProfileRunning", "Another CPU profile is running on this node: wait for it to end")),
     };
-    let objects = objects();
-    let samples = sample(seconds, &objects).map_err(|e| S3Error::internal(format!("starting the CPU profile: {e}")))?;
-    Ok(report(seconds, &stacks(&samples, &objects)))
+    let modules = modules();
+    let samples = sample(seconds, &modules).map_err(|e| S3Error::internal(format!("starting the CPU profile: {e}")))?;
+    Ok(report(seconds, &stacks(&samples, &modules)))
 }
 
 /// A stack's frames, innermost last and the thread's name first, with how often it was seen.
@@ -72,17 +72,17 @@ struct Samples {
 }
 
 static ACTIVE: AtomicPtr<Samples> = AtomicPtr::new(std::ptr::null_mut());
-/// Handlers running, which may be using `ACTIVE`.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// How many may be using `ACTIVE`.
+static HANDLERS: AtomicUsize = AtomicUsize::new(0);
 
-fn sample(seconds: u64, objects: &[Object]) -> std::io::Result<Samples> {
+fn sample(seconds: u64, modules: &[Module]) -> std::io::Result<Samples> {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     let words = (seconds * HZ) as usize * cpus * (HEAD + MAX_DEPTH);
     let samples = Samples {
         // SAFETY: zero is a valid AtomicU64. Zeroed, so that memory no sample reaches is never touched.
         words: unsafe { Box::new_zeroed_slice(words).assume_init() },
         used: AtomicUsize::new(0),
-        skip: objects.iter().filter(|o| ["libc", "libgcc", "pthread", "vdso"].iter().any(|l| o.name.contains(l))).flat_map(|o| o.code.clone()).collect(),
+        skip: modules.iter().filter(|m| ["libc", "libgcc", "pthread", "vdso"].iter().any(|l| m.name.contains(l))).flat_map(|m| m.code.clone()).collect(),
     };
     // The first unwind loads what it needs, which the handler must not.
     let mut stack = Stack { pc: 0, frames: [0; MAX_DEPTH], len: 0 };
@@ -107,7 +107,7 @@ fn sample(seconds: u64, objects: &[Object]) -> std::io::Result<Samples> {
     let stopped = timer(0);
     // Handlers that start from here on find no profile; those that found one finish with it.
     ACTIVE.store(std::ptr::null_mut(), SeqCst);
-    while RUNNING.load(SeqCst) > 0 {
+    while HANDLERS.load(SeqCst) > 0 {
         std::thread::yield_now();
     }
     started.and(stopped).map(|()| samples)
@@ -130,13 +130,13 @@ fn timer(micros: u64) -> std::io::Result<()> {
 extern "C" fn on_signal(_: c_int, _: *mut libc::siginfo_t, context: *mut c_void) {
     // SAFETY: errno is the thread's own; the interrupted code must find it as it was.
     let errno = unsafe { *libc::__errno_location() };
-    RUNNING.fetch_add(1, SeqCst);
-    // SAFETY: `sample` keeps what ACTIVE points to alive until RUNNING is back to 0.
+    HANDLERS.fetch_add(1, SeqCst);
+    // SAFETY: `sample` keeps what ACTIVE points to alive until HANDLERS is back to 0.
     if let Some(samples) = unsafe { ACTIVE.load(SeqCst).as_ref() } {
         // SAFETY: the kernel passes a ucontext_t to a handler set with SA_SIGINFO.
         samples.take(unsafe { interrupted_at(&*context.cast::<libc::ucontext_t>()) });
     }
-    RUNNING.fetch_sub(1, SeqCst);
+    HANDLERS.fetch_sub(1, SeqCst);
     // SAFETY: as above.
     unsafe { *libc::__errno_location() = errno };
 }
@@ -215,24 +215,24 @@ impl Stack {
 }
 
 /// The program, or a library it has loaded.
-struct Object {
+struct Module {
     name: String,
     /// What to add to an address in its file for the one in memory.
     base: usize,
     code: Vec<(usize, usize)>,
 }
 
-fn objects() -> Vec<Object> {
+fn modules() -> Vec<Module> {
     unsafe extern "C" fn each(info: *mut libc::dl_phdr_info, _: libc::size_t, out: *mut c_void) -> c_int {
         // SAFETY: the loader passes a valid entry, and `out` is the vector below.
-        let (info, out) = unsafe { (&*info, &mut *out.cast::<Vec<Object>>()) };
+        let (info, out) = unsafe { (&*info, &mut *out.cast::<Vec<Module>>()) };
         // SAFETY: the loader's names end in a zero, and the headers are as many as it says.
         let (name, headers) = unsafe { (if info.dlpi_name.is_null() { c"" } else { CStr::from_ptr(info.dlpi_name) }, if info.dlpi_phnum == 0 { &[] } else { std::slice::from_raw_parts(info.dlpi_phdr, info.dlpi_phnum as usize) }) };
         let base = info.dlpi_addr as usize;
         // The program itself comes first, without a name.
         let name = if out.is_empty() { "/proc/self/exe".into() } else { name.to_string_lossy().into_owned() };
         let code = headers.iter().filter(|h| h.p_type == libc::PT_LOAD && h.p_flags & libc::PF_X != 0).map(|h| (base.wrapping_add(h.p_vaddr as usize), base.wrapping_add((h.p_vaddr + h.p_memsz) as usize))).collect();
-        out.push(Object { name, base, code });
+        out.push(Module { name, base, code });
         0
     }
     let mut out = Vec::new();
@@ -241,7 +241,7 @@ fn objects() -> Vec<Object> {
     out
 }
 
-fn stacks(samples: &Samples, objects: &[Object]) -> Stacks {
+fn stacks(samples: &Samples, modules: &[Module]) -> Stacks {
     let words: Vec<u64> = samples.words[..samples.used.load(SeqCst).min(samples.words.len())].iter().map(|w| w.load(SeqCst)).collect();
     let mut raw = HashMap::<&[u64], u64>::new();
     let mut rest = &words[..];
@@ -250,24 +250,24 @@ fn stacks(samples: &Samples, objects: &[Object]) -> Stacks {
         *raw.entry(&sample[1..]).or_default() += 1;
         rest = &rest[sample.len()..];
     }
-    let symbols: Vec<_> = objects.iter().map(|o| if raw.is_empty() { Vec::new() } else { std::fs::read(&o.name).ok().and_then(|f| symbols(&f)).unwrap_or_default() }).collect();
+    let symbols: Vec<_> = modules.iter().map(|m| if raw.is_empty() { Vec::new() } else { std::fs::read(&m.name).ok().and_then(|f| symbols(&f)).unwrap_or_default() }).collect();
     let mut names = HashMap::<u64, String>::new();
     let mut out = Stacks::new();
     for (sample, n) in raw {
         let thread: Vec<u8> = sample[..HEAD - 1].iter().flat_map(|w| w.to_ne_bytes()).take_while(|b| *b != 0).collect();
-        let frames = sample[HEAD - 1..].iter().rev().map(|ip| names.entry(*ip).or_insert_with(|| name_of(*ip as usize, objects, &symbols)).clone());
+        let frames = sample[HEAD - 1..].iter().rev().map(|ip| names.entry(*ip).or_insert_with(|| name_of(*ip as usize, modules, &symbols)).clone());
         *out.entry(std::iter::once(String::from_utf8_lossy(&thread).into_owned()).chain(frames).collect()).or_default() += n;
     }
     out
 }
 
-fn name_of(ip: usize, objects: &[Object], symbols: &[Vec<Symbol>]) -> String {
-    let Some((o, symbols)) = objects.iter().zip(symbols).find(|(o, _)| o.code.iter().any(|&(from, to)| (from..to).contains(&ip))) else { return "[unknown]".into() };
-    let at = ip.wrapping_sub(o.base) as u64;
+fn name_of(ip: usize, modules: &[Module], symbols: &[Vec<Symbol>]) -> String {
+    let Some((module, symbols)) = modules.iter().zip(symbols).find(|(m, _)| m.code.iter().any(|&(from, to)| (from..to).contains(&ip))) else { return "[unknown]".into() };
+    let at = ip.wrapping_sub(module.base) as u64;
     match symbols[..symbols.partition_point(|s| s.start <= at)].last() {
         // Hand-written assembly may not say how long it is.
         Some(s) if s.len == 0 || at - s.start < s.len => format!("{:#}", rustc_demangle::demangle(&s.name)),
-        _ => format!("[{}]", o.name.rsplit('/').next().unwrap_or_default()),
+        _ => format!("[{}]", module.name.rsplit('/').next().unwrap_or_default()),
     }
 }
 
@@ -435,9 +435,9 @@ mod tests {
     #[test]
     fn addresses_are_named_by_the_function_around_them() {
         let symbol = |start, len, name: &str| Symbol { start, len, name: name.into() };
-        let objects = [Object { name: "/proc/self/exe".into(), base: 0x1000, code: vec![(0x1000, 0x2000)] }, Object { name: "/usr/lib/libx.so.1".into(), base: 0x8000, code: vec![(0x8000, 0x9000)] }];
+        let modules = [Module { name: "/proc/self/exe".into(), base: 0x1000, code: vec![(0x1000, 0x2000)] }, Module { name: "/usr/lib/libx.so.1".into(), base: 0x8000, code: vec![(0x8000, 0x9000)] }];
         let symbols = [vec![symbol(0x10, 0x10, "_ZN3abc3defE"), symbol(0x40, 0, "asm"), symbol(0x80, u64::MAX, "broken")], vec![]];
-        let name = |ip| name_of(ip, &objects, &symbols);
+        let name = |ip| name_of(ip, &modules, &symbols);
         assert_eq!((name(0x1010), name(0x101f), name(0x1020), name(0x1005)), ("abc::def".into(), "abc::def".into(), "[exe]".into(), "[exe]".into()));
         assert_eq!((name(0x1050), name(0x1fff)), ("asm".into(), "broken".into()));
         assert_eq!((name(0x8005), name(0x7000)), ("[libx.so.1]".into(), "[unknown]".into()));

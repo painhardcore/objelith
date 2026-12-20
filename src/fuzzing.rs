@@ -14,7 +14,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, body::Frame};
 
-use crate::{compress, s3};
+use crate::{compress, s3, targets};
 
 /// Configuration documents, each parsed by every XML parser; `parser` names the one that
 /// accepted it, or any.
@@ -172,10 +172,15 @@ pub fn hex(data: &[u8]) -> bool {
     })
 }
 
-/// What a Kafka broker answers: to a question about a topic, to a batch of records, or in a
-/// SCRAM login, as the first byte says.
+/// What a Kafka broker answers. The first byte says to what.
 pub fn kafka(data: &[u8]) -> bool {
-    data.split_first().is_some_and(|(kind, answer)| crate::kafka::accepts(*kind, answer))
+    let Some((kind, answer)) = data.split_first() else { return false };
+    let bytes = Bytes::copy_from_slice(answer);
+    match kind {
+        0 => crate::kafka::names_leader(bytes),
+        1 => crate::kafka::says_stored(bytes),
+        _ => std::str::from_utf8(answer).is_ok_and(|s| targets::scram_final(&targets::SCRAM_SHA_256, "password", "nonce", "n=user,r=nonce", s).is_ok()),
+    }
 }
 
 pub fn elf(data: &[u8]) -> bool {

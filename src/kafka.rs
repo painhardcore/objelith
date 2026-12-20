@@ -15,11 +15,16 @@ use crate::notify::{Failure, Sink};
 use crate::targets::{SCRAM_SHA_256, SCRAM_SHA_512, ScramHash, scram_final};
 use crate::tls;
 
-// API keys and the versions spoken.
-const PRODUCE: (i16, i16) = (0, 3);
-const METADATA: (i16, i16) = (3, 4);
-const SASL_HANDSHAKE: (i16, i16) = (17, 1);
-const SASL_AUTHENTICATE: (i16, i16) = (36, 0);
+#[derive(Debug, PartialEq, Eq)]
+struct Api {
+    key: i16,
+    version: i16,
+}
+
+const PRODUCE: Api = Api { key: 0, version: 3 };
+const METADATA: Api = Api { key: 3, version: 4 };
+const SASL_HANDSHAKE: Api = Api { key: 17, version: 1 };
+const SASL_AUTHENTICATE: Api = Api { key: 36, version: 0 };
 
 const MESSAGE_TOO_LARGE: i16 = 10;
 /// Larger answers than a topic's metadata can be are not Kafka's.
@@ -74,9 +79,19 @@ pub struct Kafka {
     leader: Option<Conn>,
 }
 
+#[derive(Debug, PartialEq)]
 enum Error {
     Broken(String),
     Refused(i16),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::Broken(e) => f.write_str(e),
+            Error::Refused(code) => f.write_str(&describe(*code)),
+        }
+    }
 }
 
 impl From<String> for Error {
@@ -125,8 +140,7 @@ impl Sink for Kafka {
             match tokio::time::timeout(Duration::from_secs(15), self.produce(next)).await {
                 Ok(Ok(())) => sent += next.len(),
                 Ok(Err(Error::Refused(MESSAGE_TOO_LARGE))) if next.len() > 1 => size = next.len() / 2,
-                Ok(Err(Error::Refused(code))) => return (sent, Some(Failure::Down(describe(code)))),
-                Ok(Err(Error::Broken(e))) => return (sent, Some(Failure::Down(e))),
+                Ok(Err(e)) => return (sent, Some(Failure::Down(e.to_string()))),
                 Err(_) => {
                     self.leader = None;
                     return (sent, Some(Failure::Down("no answer within 15 s".into())));
@@ -186,13 +200,13 @@ impl Conn {
         Ok(conn)
     }
 
-    async fn call(&mut self, (api, version): (i16, i16), body: &[u8]) -> Result<Answer, String> {
+    async fn call(&mut self, api: Api, body: &[u8]) -> Result<Answer, String> {
         let id = self.next_id;
         self.next_id = id.wrapping_add(1);
         let mut msg = Vec::with_capacity(body.len() + 32);
         msg.extend_from_slice(&[0; 4]);
-        msg.extend_from_slice(&api.to_be_bytes());
-        msg.extend_from_slice(&version.to_be_bytes());
+        msg.extend_from_slice(&api.key.to_be_bytes());
+        msg.extend_from_slice(&api.version.to_be_bytes());
         msg.extend_from_slice(&id.to_be_bytes());
         put_str(&mut msg, "objelith");
         msg.extend_from_slice(body);
@@ -229,8 +243,8 @@ impl Conn {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let first = format!("n={},r={nonce}", sasl.user.replace('=', "=3D").replace(',', "=2C"));
         let server_first = self.authenticate(format!("n,,{first}").as_bytes()).await?;
-        let (last, signature) = scram_final(hash, &sasl.password, &nonce, &first, &server_first)?;
-        if self.authenticate(last.as_bytes()).await? != format!("v={signature}") {
+        let last = scram_final(hash, &sasl.password, &nonce, &first, &server_first)?;
+        if self.authenticate(last.message.as_bytes()).await? != format!("v={}", last.server_signature) {
             return Err("the broker did not prove it knows the password".into());
         }
         Ok(())
@@ -252,7 +266,7 @@ impl Conn {
         put_str(&mut body, topic);
         body.push(1); // Create the topic, if the broker does that.
         let a = self.call(METADATA, &body).await?;
-        leader_of(a)?.map_err(describe)
+        leader_of(a).map_err(|e| e.to_string())
     }
 
     async fn produce(&mut self, topic: &str, batch: &[u8]) -> Result<(), Error> {
@@ -284,17 +298,17 @@ fn stored(mut a: Answer) -> Result<(), Error> {
 }
 
 #[cfg(any(test, fuzzing))]
-pub fn accepts(kind: u8, answer: &[u8]) -> bool {
-    let a = Answer(bytes::Bytes::copy_from_slice(answer));
-    match kind {
-        0 => leader_of(a).is_ok_and(|l| l.is_ok()),
-        1 => stored(a).is_ok(),
-        _ => std::str::from_utf8(answer).is_ok_and(|s| scram_final(&SCRAM_SHA_256, "password", "nonce", "n=user,r=nonce", s).is_ok()),
-    }
+pub fn names_leader(answer: bytes::Bytes) -> bool {
+    leader_of(Answer(answer)).is_ok()
 }
 
-/// Partition 0's leader in an answer about one topic, or the broker's error code.
-fn leader_of(mut a: Answer) -> Result<Result<String, i16>, String> {
+#[cfg(any(test, fuzzing))]
+pub fn says_stored(answer: bytes::Bytes) -> bool {
+    stored(Answer(answer)).is_ok()
+}
+
+/// Partition 0's leader in an answer about one topic.
+fn leader_of(mut a: Answer) -> Result<String, Error> {
     a.i32()?; // throttled for
     let mut brokers = Vec::new();
     for _ in 0..a.i32()? {
@@ -304,13 +318,13 @@ fn leader_of(mut a: Answer) -> Result<Result<String, i16>, String> {
     a.str()?; // cluster id
     a.i32()?; // controller
     if a.i32()? != 1 {
-        return Err("the broker's answer is not about the topic".into());
+        return Err(Error::Broken("the broker's answer is not about the topic".into()));
     }
     let code = a.i16()?;
     a.str()?;
     a.take(1)?; // whether it is internal
     if code != 0 {
-        return Ok(Err(code));
+        return Err(Error::Refused(code));
     }
     for _ in 0..a.i32()? {
         let (code, index, leader) = (a.i16()?, a.i32()?, a.i32()?);
@@ -319,13 +333,13 @@ fn leader_of(mut a: Answer) -> Result<Result<String, i16>, String> {
             a.take(n.saturating_mul(4))?;
         }
         if index == 0 {
-            return Ok(match brokers.iter().find(|b| b.0 == leader) {
+            return match brokers.iter().find(|b| b.0 == leader) {
                 Some((_, host, port)) => Ok(format!("{host}:{port}")),
-                None => Err(if code == 0 { 5 } else { code }),
-            });
+                None => Err(Error::Refused(if code == 0 { 5 } else { code })),
+            };
         }
     }
-    Ok(Err(3))
+    Err(Error::Refused(3))
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -495,7 +509,7 @@ mod tests {
             let mut msg = vec![0; len as usize];
             io.read_exact(&mut msg).await.unwrap();
             let mut q = Answer(msg.into());
-            let (api, id) = ((q.i16().unwrap(), q.i16().unwrap()), q.i32().unwrap());
+            let (api, id) = (Api { key: q.i16().unwrap(), version: q.i16().unwrap() }, q.i32().unwrap());
             assert_eq!(q.str().unwrap(), "objelith");
             let mut a = id.to_be_bytes().to_vec();
             match api {
@@ -653,12 +667,12 @@ mod tests {
             a
         };
         let read = |a: &[u8]| leader_of(Answer(bytes::Bytes::copy_from_slice(a)));
-        assert_eq!(read(&answer(0, 2)), Ok(Ok("b.example:9092".into())));
-        assert_eq!(read(&answer(0, -1)), Ok(Err(5)));
-        assert_eq!(read(&answer(3, 2)), Ok(Err(3)));
+        assert_eq!(read(&answer(0, 2)), Ok("b.example:9092".into()));
+        assert_eq!(read(&answer(0, -1)), Err(Error::Refused(5)));
+        assert_eq!(read(&answer(3, 2)), Err(Error::Refused(3)));
         let whole = answer(0, 2);
         for n in 0..whole.len() {
-            assert!(read(&whole[..n]).is_err(), "{n} bytes");
+            assert!(matches!(read(&whole[..n]), Err(Error::Broken(_))), "{n} bytes");
         }
     }
 }
