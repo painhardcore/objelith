@@ -522,7 +522,6 @@ async fn pg_connect(c: &Common, database: &str) -> Result<Io, String> {
     }
 }
 
-/// The algorithms of a SCRAM mechanism.
 pub struct ScramHash {
     pbkdf2: pbkdf2::Algorithm,
     hmac: hmac::Algorithm,

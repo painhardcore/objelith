@@ -42,8 +42,7 @@ impl Md5 {
 mod tests {
     use super::*;
 
-    /// The MD5 of the MD5s of 0 to 299 bytes, which covers every length of padding; from
-    /// Python's hashlib.
+    /// The expected value is from Python's hashlib.
     #[test]
     fn every_length_of_padding() {
         let data: Vec<u8> = (0..300).map(|i| i as u8).collect();
@@ -51,7 +50,6 @@ mod tests {
         assert_eq!(crate::hex::encode(Md5::digest(sums)), "25fecb951fbcca8a0793500af76dfab4");
     }
 
-    /// However data is cut, its MD5 is the same, and a clone goes its own way.
     #[test]
     fn fuzz_md5_pieces() {
         crate::fuzz::run("fuzz_md5_pieces", 200, |rng| {

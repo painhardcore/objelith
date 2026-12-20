@@ -1,6 +1,4 @@
-//! A Kafka producer for one partition: what event notifications need of the protocol. It finds
-//! the leader of the topic's partition 0, logs in, and sends records in batches that every
-//! in-sync replica has before the broker answers.
+//! A Kafka producer for one partition: what event notifications need of the protocol.
 //!
 //! Request versions are fixed: each is understood by every broker from Kafka 1.0 to 4.x, and by
 //! Redpanda. Errors are not retried here, except on a connection the broker closed while it was
@@ -76,12 +74,9 @@ pub struct Kafka {
     leader: Option<Conn>,
 }
 
-/// Why a batch was not stored.
 enum Error {
-    /// The connection failed: it may have been closed while idle.
     Broken(String),
-    /// The broker's error code.
-    Answered(i16),
+    Refused(i16),
 }
 
 impl From<String> for Error {
@@ -107,7 +102,7 @@ impl Kafka {
                 Err(Error::Broken(_)) if reused => {}
                 r => {
                     // After an error the partition may have another leader.
-                    if matches!(r, Ok(()) | Err(Error::Answered(MESSAGE_TOO_LARGE))) {
+                    if matches!(r, Ok(()) | Err(Error::Refused(MESSAGE_TOO_LARGE))) {
                         self.leader = Some(conn);
                     }
                     return r;
@@ -122,16 +117,15 @@ impl Sink for Kafka {
         self.send_many(vec![record]).await.1.map_or(Ok(()), Err)
     }
 
-    /// Sends the records as one batch, which the broker stores whole or not at all; as smaller
-    /// ones where the broker's limit on a batch asks for it.
+    /// The broker stores a batch whole or not at all.
     async fn send_many(&mut self, records: Vec<Vec<u8>>) -> (usize, Option<Failure>) {
         let (mut sent, mut size) = (0, records.len());
         while sent < records.len() {
             let next = &records[sent..records.len().min(sent + size)];
             match tokio::time::timeout(Duration::from_secs(15), self.produce(next)).await {
                 Ok(Ok(())) => sent += next.len(),
-                Ok(Err(Error::Answered(MESSAGE_TOO_LARGE))) if next.len() > 1 => size = next.len() / 2,
-                Ok(Err(Error::Answered(code))) => return (sent, Some(Failure::Down(describe(code)))),
+                Ok(Err(Error::Refused(MESSAGE_TOO_LARGE))) if next.len() > 1 => size = next.len() / 2,
+                Ok(Err(Error::Refused(code))) => return (sent, Some(Failure::Down(describe(code)))),
                 Ok(Err(Error::Broken(e))) => return (sent, Some(Failure::Down(e))),
                 Err(_) => {
                     self.leader = None;
@@ -143,7 +137,6 @@ impl Sink for Kafka {
     }
 }
 
-/// Connects to the leader of partition 0, as the first broker to answer names it.
 async fn find_leader(config: &Config) -> Result<Conn, String> {
     let mut errors = Vec::new();
     for broker in &config.brokers {
@@ -179,15 +172,14 @@ fn describe(code: i16) -> String {
 
 struct Conn {
     io: Box<dyn tls::Io>,
-    /// The number the next request carries, and its answer repeats.
-    next: i32,
+    next_id: i32,
 }
 
 impl Conn {
     async fn open(config: &Config, broker: &str) -> Result<Conn, String> {
         let (host, port) = broker.rsplit_once(':').and_then(|(h, p)| Some((h.trim_matches(['[', ']']), p.parse().ok()?))).ok_or("expected host:port")?;
         let io = tls::connect(host, port, config.tls).await.map_err(|e| e.to_string())?;
-        let mut conn = Conn { io, next: 0 };
+        let mut conn = Conn { io, next_id: 0 };
         if let Some(sasl) = &config.sasl {
             conn.login(sasl).await?;
         }
@@ -195,8 +187,8 @@ impl Conn {
     }
 
     async fn call(&mut self, (api, version): (i16, i16), body: &[u8]) -> Result<Answer, String> {
-        let id = self.next;
-        self.next = id.wrapping_add(1);
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
         let mut msg = Vec::with_capacity(body.len() + 32);
         msg.extend_from_slice(&[0; 4]);
         msg.extend_from_slice(&api.to_be_bytes());
@@ -244,7 +236,6 @@ impl Conn {
         Ok(())
     }
 
-    /// One step of the login; the broker's answer to it.
     async fn authenticate(&mut self, data: &[u8]) -> Result<String, String> {
         let mut body = Vec::new();
         put_bytes(&mut body, data);
@@ -256,7 +247,6 @@ impl Conn {
         }
     }
 
-    /// The `host:port` of the leader of the topic's partition 0.
     async fn leader(&mut self, topic: &str) -> Result<String, String> {
         let mut body = 1i32.to_be_bytes().to_vec();
         put_str(&mut body, topic);
@@ -279,7 +269,6 @@ impl Conn {
     }
 }
 
-/// Whether the answer to a batch is that partition 0 stored it.
 fn stored(mut a: Answer) -> Result<(), Error> {
     if a.i32()? != 1 {
         return Err(Error::Broken("the broker's answer is not about the topic".into()));
@@ -290,11 +279,10 @@ fn stored(mut a: Answer) -> Result<(), Error> {
     }
     match a.i16()? {
         0 => Ok(()),
-        code => Err(Error::Answered(code)),
+        code => Err(Error::Refused(code)),
     }
 }
 
-/// For fuzzing: whether a broker's answer of this kind is a good one.
 #[cfg(any(test, fuzzing))]
 pub fn accepts(kind: u8, answer: &[u8]) -> bool {
     let a = Answer(bytes::Bytes::copy_from_slice(answer));
@@ -360,7 +348,7 @@ fn put_varint(out: &mut Vec<u8>, n: i64) {
     out.push(n as u8);
 }
 
-/// A record batch (format 2) of values without keys or headers, all stamped `now`.
+/// A record batch of format 2.
 fn batch(records: &[Vec<u8>], now: i64) -> Vec<u8> {
     let count = records.len() as i32;
     let mut out = Vec::with_capacity(64 + records.iter().map(|r| r.len() + 24).sum::<usize>());
@@ -394,7 +382,6 @@ fn batch(records: &[Vec<u8>], now: i64) -> Vec<u8> {
     out
 }
 
-/// What is left to read of a broker's answer.
 struct Answer(bytes::Bytes);
 
 impl Answer {
@@ -413,7 +400,7 @@ impl Answer {
         Ok(self.take(4)?.get_i32())
     }
 
-    /// A length; null counts as 0.
+    /// Null counts as 0.
     fn len(&mut self) -> Result<usize, String> {
         Ok(self.i32()?.max(0) as usize)
     }
@@ -438,7 +425,6 @@ mod tests {
 
     use super::*;
 
-    /// A batch's records, read as a broker reads them, all checks included.
     fn unbatch(b: &[u8]) -> Vec<Vec<u8>> {
         fn varint(b: &mut &[u8]) -> i64 {
             let (mut n, mut shift) = (0u64, 0);
@@ -484,15 +470,13 @@ mod tests {
         });
     }
 
-    /// A broker that leads partition 0 of any topic. `code` answers a batch of so many records;
-    /// None closes the connection instead.
     struct Broker {
         address: String,
-        /// The batches it stored, and the users who logged in.
         stored: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
         logins: Arc<Mutex<Vec<String>>>,
     }
 
+    /// `code` answers a batch of so many records; None closes the connection instead.
     async fn broker(code: impl Fn(usize) -> Option<i16> + Send + Sync + 'static) -> Broker {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

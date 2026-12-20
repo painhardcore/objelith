@@ -307,7 +307,7 @@ pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Er
     mac.verify_slice(&sig).map_err(|_| mismatch())
 }
 
-/// Constant-time comparison of a version 2 signature against HMAC-SHA1(secret, msg).
+/// For signature version 2. Compares in constant time.
 pub(crate) fn check_mac_sha1(secret: &str, msg: &str, sig: &[u8]) -> Result<(), S3Error> {
     let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
     aws_lc_rs::hmac::verify(&key, msg.as_bytes(), sig).map_err(|_| mismatch())
@@ -812,7 +812,6 @@ mod tests {
     }
     const T: i64 = 1369353600;
 
-    /// The GET in AWS's documentation of signature version 2.
     #[test]
     fn version_2_signature_of_the_documentation() {
         let sts = "GET\n\n\nTue, 27 Mar 2007 19:36:42 +0000\n/awsexamplebucket1/photos/puppy.jpg";

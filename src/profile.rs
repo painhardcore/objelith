@@ -71,7 +71,6 @@ struct Samples {
     skip: Vec<(usize, usize)>,
 }
 
-/// Where the handler writes; null when no profile is running.
 static ACTIVE: AtomicPtr<Samples> = AtomicPtr::new(std::ptr::null_mut());
 /// Handlers running, which may be using `ACTIVE`.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -262,7 +261,6 @@ fn stacks(samples: &Samples, objects: &[Object]) -> Stacks {
     out
 }
 
-/// The function at `ip`, or else the file it is in.
 fn name_of(ip: usize, objects: &[Object], symbols: &[Vec<Symbol>]) -> String {
     let Some((o, symbols)) = objects.iter().zip(symbols).find(|(o, _)| o.code.iter().any(|&(from, to)| (from..to).contains(&ip))) else { return "[unknown]".into() };
     let at = ip.wrapping_sub(o.base) as u64;
@@ -279,8 +277,7 @@ pub(crate) struct Symbol {
     name: String,
 }
 
-/// The functions an ELF file names, in order of address: of the full symbol table, or, in a
-/// stripped library, of the one for the loader.
+/// In order of address. A stripped library has only the symbol table for the loader.
 pub(crate) fn symbols(file: &[u8]) -> Option<Vec<Symbol>> {
     fn int(b: &[u8], at: usize, len: usize) -> Option<u64> {
         Some(b.get(at..at.checked_add(len)?)?.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b)))
@@ -319,8 +316,6 @@ struct Node<'a> {
 const WIDTH: f64 = 1200.0;
 const ROW: usize = 17;
 
-/// An SVG of the stacks: a box for each function, as wide as its share of the samples, above its
-/// caller. Clicking a box zooms to it, clicking the lowest one zooms out, and Ctrl-F searches.
 fn flamegraph(stacks: &Stacks) -> String {
     let mut root = Node::default();
     for (stack, n) in stacks {
@@ -419,7 +414,6 @@ mod tests {
         thread.join().unwrap();
         assert!(p["samples"].as_i64().unwrap() > 20, "{}", p["samples"]);
         assert!(p["flamegraph"].as_str().unwrap().contains("<svg"));
-        // The busy function is named, without its hash.
         let name = "objelith::profile::tests::a_profile_samples_a_busy_thread::busy";
         let f = p["top"].as_array().unwrap().iter().find(|f| f["function"] == name).unwrap_or_else(|| panic!("{}", p["top"]));
         assert!(f["total"].as_u64().unwrap() > 20, "{f}");
@@ -449,7 +443,6 @@ mod tests {
         assert_eq!((name(0x8005), name(0x7000)), ("[libx.so.1]".into(), "[unknown]".into()));
     }
 
-    /// A graph of any stacks is well-formed, and its boxes lie within it.
     #[test]
     fn fuzz_flame_graphs() {
         crate::fuzz::run("fuzz_flame_graphs", 100, |rng| {

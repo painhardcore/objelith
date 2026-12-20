@@ -315,7 +315,6 @@ fn aes256(key: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("an AES-256 key is 32 bytes"))
 }
 
-/// Random bytes from the kernel, for keys and nonces.
 fn random<const N: usize>() -> [u8; N] {
     const { assert!(N <= 256, "getrandom never returns fewer bytes than asked, up to 256") }
     let mut out = [0; N];
@@ -478,13 +477,10 @@ mod tests {
         assert_eq!(key.open_all(blob, &sealed).unwrap(), plain);
     }
 
-    /// Bodies sealed whole or in random pieces are the same and open again; one changed or
-    /// missing byte is noticed.
     #[test]
     fn fuzz_sealed() {
         crate::fuzz::run("fuzz_sealed", 40, |rng| {
             let (key, blob) = (DataKey::new(&random()), u128::from(rng.next()));
-            // Often around the end of a chunk.
             let edge = CHUNK * (1 + rng.below(2)) + rng.below(3) - 1;
             let data = if rng.chance(3) { rng.bytes(edge) } else { rng.data(2 * CHUNK) };
             let mut sealed = key.seal_all(blob, &data);

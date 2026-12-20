@@ -1,9 +1,7 @@
-//! Entry points for fuzzing what objelith parses from outside: request bodies and headers from
-//! clients, answers from Kafka brokers, ELF files a CPU profile names functions from, and records
-//! read back from disk or sent by other nodes. `cargo fuzz` runs them
-//! (fuzz/), and so does `fuzz_parsers` below, on mutations of the inputs in fuzz/seeds/. None may
-//! panic or hang, whatever the input. Each says whether the input was accepted, so the seeds can
-//! be checked to be valid.
+//! Entry points for fuzzing what objelith parses from outside. `cargo fuzz` runs them (fuzz/),
+//! and so does `fuzz_parsers` below, on mutations of the inputs in fuzz/seeds/. None may panic or
+//! hang, whatever the input. Each says whether the input was accepted, so the seeds can be
+//! checked to be valid.
 
 use std::{
     collections::VecDeque,
@@ -164,8 +162,6 @@ pub fn parquet(data: &[u8]) -> bool {
     read().is_ok()
 }
 
-/// Hex digits. What decodes encodes back to the same digits, and whatever is an even number of
-/// digits decodes.
 pub fn hex(data: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(data) else { return false };
     let decoded = crate::hex::decode(s);
@@ -182,13 +178,11 @@ pub fn kafka(data: &[u8]) -> bool {
     data.split_first().is_some_and(|(kind, answer)| crate::kafka::accepts(*kind, answer))
 }
 
-/// An ELF file's function names.
 pub fn elf(data: &[u8]) -> bool {
     crate::profile::symbols(data).is_some_and(|s| !s.is_empty())
 }
 
-/// The bytes a logged-in client sends over SFTP, against a server whose files stay from one
-/// input to the next.
+/// The server keeps its files from one input to the next.
 #[cfg(fuzzing)]
 pub fn sftp(data: &[u8]) -> bool {
     use crate::sftp::harness;

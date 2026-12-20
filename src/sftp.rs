@@ -123,7 +123,6 @@ impl russh::server::Handler for Ssh {
 
 // Version 3 of the protocol, draft-ietf-secsh-filexfer-02, which OpenSSH and most clients speak.
 
-/// What clients ask for, and a server answers with.
 mod kind {
     pub const INIT: u8 = 1;
     pub const VERSION: u8 = 2;
@@ -185,7 +184,7 @@ fn eof() -> Refused {
     fail(StatusCode::Eof, "end of file")
 }
 
-/// An answer to request `id`, to add fields to: `run` sets its length.
+/// `run` sets the length, its first four bytes.
 fn answer(kind: u8, id: u32) -> Vec<u8> {
     let mut out = vec![0, 0, 0, 0, kind];
     out.extend_from_slice(&id.to_be_bytes());
@@ -209,7 +208,6 @@ fn ok(id: u32) -> Vec<u8> {
     status(id, StatusCode::Ok, "Ok")
 }
 
-/// A request's fields, read in order.
 struct Fields(Bytes);
 
 impl Fields {
@@ -229,7 +227,6 @@ impl Fields {
         Ok(self.0.split_to(n))
     }
 
-    /// A path or a handle.
     fn str(&mut self) -> Result<String, Refused> {
         String::from_utf8(self.bytes()?.into()).map_err(|_| fail(StatusCode::Failure, "names are UTF-8"))
     }
@@ -239,7 +236,6 @@ fn cut() -> Refused {
     fail(StatusCode::BadMessage, "the request is cut short")
 }
 
-/// Answers the requests of one session, in order, until the client closes it.
 async fn run(mut io: impl AsyncRead + AsyncWrite + Unpin, mut sftp: Sftp) {
     loop {
         // An error is the client going away.
@@ -269,7 +265,6 @@ async fn run(mut io: impl AsyncRead + AsyncWrite + Unpin, mut sftp: Sftp) {
     }
 }
 
-/// A file's or a directory's attributes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Attrs {
     Dir,
@@ -298,7 +293,7 @@ impl Attrs {
     }
 
     /// The line `ls -l` shows for a file of these attributes.
-    fn line(self, name: &str) -> String {
+    fn ls_line(self, name: &str) -> String {
         let (mode, size, mtime) = match self {
             Attrs::Dir => ("drwxr-xr-x", 0, 0),
             Attrs::File { size, mtime } => ("-rw-r--r--", size, u64::from(mtime.unwrap_or(0))),
@@ -319,14 +314,14 @@ struct File {
     attrs: Attrs,
 }
 
-/// The first of `files`, taken off it: as many as fit in a packet that clients accept.
+/// Takes as many of `files` as fit in a packet that clients accept.
 fn names(id: u32, files: &mut VecDeque<File>) -> Vec<u8> {
     let (mut out, mut count) = (answer(kind::NAME, id), 0u32);
     out.extend_from_slice(&[0; 4]);
     while let Some(f) = files.front() {
         let before = out.len();
         put_str(&mut out, &f.name);
-        put_str(&mut out, &f.attrs.line(&f.name));
+        put_str(&mut out, &f.attrs.ls_line(&f.name));
         f.attrs.put(&mut out);
         if out.len() > MAX_READ && count > 0 {
             out.truncate(before);
@@ -532,7 +527,7 @@ impl Sftp {
         out
     }
 
-    /// Answers a request. Attributes it sets are left unread, as objects have none of them.
+    /// Attributes that a request sets are left unread, as objects have none of them.
     async fn handle(&mut self, kind: u8, id: u32, mut f: Fields) -> Result<Vec<u8>, Refused> {
         match kind {
             kind::INIT => Ok(answer(kind::VERSION, 3)),
@@ -740,7 +735,7 @@ fn realpath(id: u32, path: &str) -> Result<Vec<u8>, Refused> {
     Ok(names(id, &mut [File { name: path, attrs: Attrs::Dir }].into()))
 }
 
-/// Whole sessions without SSH, for tests and fuzzing.
+/// Whole sessions without SSH.
 #[cfg(any(test, fuzzing))]
 pub(crate) mod harness {
     use std::{path::Path, sync::RwLock};
@@ -751,7 +746,6 @@ pub(crate) mod harness {
         Credentials { access_key: "root".into(), secret_key: "rootsecret".into() }
     }
 
-    /// A server of one disk at `dir`.
     pub fn server(dir: &Path) -> Arc<State> {
         let disks = crate::erasure::Disks::open(vec![dir.to_owned()], None).expect("a disk");
         let st = State {
@@ -765,8 +759,7 @@ pub(crate) mod harness {
         Arc::new(st)
     }
 
-    /// What the server answers root's `input`: each answer's kind and what follows its request's
-    /// id. Every request gets one answer, in order, that a client accepts the size of.
+    /// Each answer's kind, and what follows its request's id.
     pub async fn session(st: &Arc<State>, input: &[u8]) -> Vec<(u8, Bytes)> {
         let (client, server) = tokio::io::duplex(64 << 10);
         let (mut from, mut to) = tokio::io::split(client);
@@ -797,7 +790,6 @@ pub(crate) mod harness {
         answers
     }
 
-    /// The whole packets at the start of `stream`: kind, id and the rest.
     fn packets(stream: &[u8]) -> impl Iterator<Item = (u8, u32, Bytes)> {
         let mut rest = Bytes::copy_from_slice(stream);
         std::iter::from_fn(move || {
@@ -819,7 +811,6 @@ mod tests {
         *,
     };
 
-    /// A temporary disk, removed at the end.
     struct Dir(std::path::PathBuf);
 
     impl Dir {
@@ -834,7 +825,6 @@ mod tests {
         }
     }
 
-    /// Requests of a client, numbered from 1.
     #[derive(Default)]
     struct Requests(Vec<u8>, u32);
 
@@ -862,7 +852,7 @@ mod tests {
             self.add(kind::READ, handle, &[&at.to_be_bytes(), &len.to_be_bytes()])
         }
 
-        /// Runs them as one session: the status, or else the kind, of each answer, and the answers.
+        /// Each answer's status as Err, or else its kind as Ok, and the answers.
         async fn run(&mut self, st: &Arc<State>) -> (Vec<Result<u8, u8>>, Vec<Bytes>) {
             let answers = session(st, &std::mem::take(self).0).await;
             (answers.iter().map(|(k, rest)| if *k == kind::STATUS { Err(rest[3]) } else { Ok(*k) }).collect(), answers.into_iter().map(|a| a.1).collect())
@@ -926,8 +916,6 @@ mod tests {
         assert_eq!(next, 1000);
     }
 
-    /// The seed sessions, changed at random, never break the server or its answers; what a
-    /// random session writes reads back in random pieces.
     #[test]
     fn fuzz_sessions() {
         let dir = Dir::new();
@@ -985,8 +973,8 @@ mod tests {
 
     #[test]
     fn listings_look_like_ls() {
-        let f = |mtime| Attrs::File { size: 12, mtime }.line("a b");
-        assert_eq!(Attrs::Dir.line("d"), "drwxr-xr-x 0 0 0 0 Jan  1  1970 d");
+        let f = |mtime| Attrs::File { size: 12, mtime }.ls_line("a b");
+        assert_eq!(Attrs::Dir.ls_line("d"), "drwxr-xr-x 0 0 0 0 Jan  1  1970 d");
         assert_eq!(f(Some(784_111_777)), "-rw-r--r-- 0 0 0 12 Nov  6  1994 a b");
         let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as u32;
         assert!(f(Some(now)).contains(':'), "{}", f(Some(now)));
