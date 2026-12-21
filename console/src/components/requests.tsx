@@ -1,10 +1,11 @@
-import { bytes } from '@/lib/format'
+import { bytes, host } from '@/lib/format'
 import type { RequestRecord } from '@/lib/requests'
 import { cn } from '@/lib/utils'
 
 const tone = (s: number) => (s >= 500 ? 'text-destructive' : s >= 400 ? 'text-warn' : 'text-ok')
 
 export function RequestTable({ records, time }: { records: RequestRecord[]; time: (iso: string) => string }) {
+  const nodes = records.some((r) => r.node)
   return (
     <div className="overflow-x-auto rounded-lg border bg-card">
       <table className="w-full text-sm" aria-label="Requests">
@@ -19,6 +20,7 @@ export function RequestTable({ records, time }: { records: RequestRecord[]; time
             <th className="text-right">Out</th>
             <th>User</th>
             <th>From</th>
+            {nodes && <th>Node</th>}
           </tr>
         </thead>
         <tbody className="font-mono text-xs">
@@ -42,6 +44,7 @@ export function RequestTable({ records, time }: { records: RequestRecord[]; time
                 {r.accessKey ?? 'anonymous'}
               </td>
               <td className="text-muted-foreground">{r.remoteIP}</td>
+              {nodes && <td className="text-muted-foreground">{r.node ? host(r.node) : 'This node'}</td>}
             </tr>
           ))}
         </tbody>

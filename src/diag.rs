@@ -43,7 +43,7 @@ pub fn node(dirs: &[PathBuf]) -> Value {
         "disks": dirs.iter().map(|d| disk(d)).collect::<Vec<_>>(),
         "environment": environment,
         "logs": crate::log::recent(),
-        "history": crate::metrics::history(),
+        "history": crate::metrics::graph_lines(&crate::metrics::history()),
     })
 }
 

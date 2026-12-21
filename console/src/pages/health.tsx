@@ -9,11 +9,14 @@ import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { NativeSelect, Section } from '@/components/kit'
+import { NodePicker } from '@/components/node-picker'
 import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { Status } from '@/components/status'
+import { adminPath, THIS_NODE } from '@/lib/cluster'
 import { useAction } from '@/lib/feedback'
 import { useChecks, type Check } from '@/lib/health'
+import { host } from '@/lib/format'
 import { useSession } from '@/lib/session'
 import { cn } from '@/lib/utils'
 
@@ -42,9 +45,10 @@ const svgUrl = (svg: string) => URL.createObjectURL(new Blob([svg], { type: 'ima
 function CpuProfile() {
   const { client } = useSession()
   const [seconds, setSeconds] = useState(10)
+  const [node, setNode] = useState(THIS_NODE)
   const [p, setP] = useState<Profile | null>(null)
   const [elapsed, setElapsed] = useState(0)
-  const record = useAction(() => client.admin<Profile>('POST', `profile/${seconds}`), { done: () => 'CPU profile recorded.' })
+  const record = useAction(() => client.admin<Profile>('POST', adminPath(node, `profile/${seconds}`)), { done: () => 'CPU profile recorded.' })
   useEffect(() => {
     if (!record.isPending) return
     const start = Date.now()
@@ -55,14 +59,14 @@ function CpuProfile() {
   const download = (svg: string) => {
     const a = document.createElement('a')
     a.href = svgUrl(svg)
-    a.download = `objelith-profile-${location.hostname}-${new Date().toISOString().slice(0, 19).replaceAll(':', '')}.svg`
+    a.download = `objelith-profile-${node ? host(node).replace(':', '-') : location.hostname}-${new Date().toISOString().slice(0, 19).replaceAll(':', '')}.svg`
     a.click()
     setTimeout(URL.revokeObjectURL, 60_000, a.href)
   }
   return (
     <Section
       title="CPU profile"
-      description={`Samples what each thread of this node is running, ${p?.hz ?? 99} times a second, to find what keeps the CPU busy. Record while the slow work is happening.`}
+      description={`Samples what each thread of a node is running, ${p?.hz ?? 99} times a second, to find what keeps the CPU busy. Record while the slow work is happening.`}
       actions={
         <form
           className="flex items-center gap-2"
@@ -71,6 +75,14 @@ function CpuProfile() {
             record.mutate(undefined, { onSuccess: setP })
           }}
         >
+          <NodePicker
+            value={node}
+            disabled={record.isPending}
+            onChange={(n) => {
+              setNode(n)
+              setP(null)
+            }}
+          />
           <NativeSelect aria-label="Record for" value={seconds} disabled={record.isPending} onChange={(e) => setSeconds(Number(e.target.value))}>
             <option value={5}>5 seconds</option>
             <option value={10}>10 seconds</option>

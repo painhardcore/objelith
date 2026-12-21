@@ -56,19 +56,19 @@ pub fn here() -> crate::s3::Body {
     crate::audit::follow(past, live, |_| true)
 }
 
-/// This node's messages and those of `peers`, each of theirs marked with its `node`. A node that
-/// cannot be followed says so in a line of its own.
-pub fn cluster(peers: Vec<Arc<Peer>>) -> crate::s3::Body {
+/// The lines of `here` and those each of `peers` streams from `uri`, marked with its `node`. A node
+/// that cannot be followed says so in a line of its own.
+pub fn follow_nodes(here: crate::s3::Body, uri: &'static str, peers: Vec<Arc<Peer>>) -> crate::s3::Body {
     if peers.is_empty() {
-        return here();
+        return here;
     }
     let (tx, rx) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(forward(here(), None, tx.clone()));
+    tokio::spawn(forward(here, None, tx.clone()));
     for peer in peers {
         let tx = tx.clone();
         tokio::spawn(async move {
             let base = peer.base.clone();
-            match peer.request(Method::GET, "/_node/v1/logs", HeaderMap::new(), crate::s3::empty()).await {
+            match peer.request(Method::GET, uri, HeaderMap::new(), crate::s3::empty()).await {
                 Ok(res) if res.status().is_success() => forward(res.into_body(), Some(base), tx).await,
                 Ok(res) => unreachable_node(&tx, &base, &format!("it answered {}", res.status())).await,
                 Err(e) => unreachable_node(&tx, &base, &e.to_string()).await,
@@ -79,7 +79,7 @@ pub fn cluster(peers: Vec<Arc<Peer>>) -> crate::s3::Body {
 }
 
 async fn unreachable_node(tx: &mpsc::Sender<Bytes>, node: &str, why: &str) {
-    let v = json!({"time": crate::s3::iso8601(crate::s3::unix_ms()), "level": "warning", "node": node, "text": format!("cannot follow this node's messages: {why}")});
+    let v = json!({"time": crate::s3::iso8601(crate::s3::unix_ms()), "level": "warning", "node": node, "text": format!("cannot follow this node: {why}")});
     drop(tx.send(Bytes::from(format!("{v}\n"))).await);
 }
 
@@ -121,7 +121,7 @@ mod tests {
     #[tokio::test]
     async fn followers_get_kept_lines_then_new_ones() {
         warn!("kept {}", 1);
-        let mut body = super::cluster(Vec::new());
+        let mut body = super::follow_nodes(super::here(), "", Vec::new());
         info!("new");
         let mut seen = Vec::new();
         // Other tests log too: read until both lines came, in order.

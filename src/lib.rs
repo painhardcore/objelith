@@ -320,7 +320,7 @@ async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, pee
                 }
             } else if req.uri().path().starts_with("/_node/") {
                 // The nodes' own endpoint; `_node` is not a valid bucket name, so it shadows none.
-                return Ok(cluster::handle(&node, req).await);
+                return Ok(cluster::handle(&node, &state, req).await);
             }
             // For aws:SourceIp in bucket policies.
             req.extensions_mut().insert(peer);

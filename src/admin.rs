@@ -131,10 +131,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             json(crate::acme::status())
         }
         (Method::GET, ["site"]) => json(site::status(st)?),
-        (Method::POST, ["profile", seconds]) => {
-            let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
-            json(tokio::task::spawn_blocking(move || crate::profile::record(seconds)).await.map_err(|e| S3Error::internal(e.to_string()))??)
-        }
+        (Method::POST, ["profile", seconds]) => json(profile(seconds).await?),
         (Method::PUT, ["site"]) => put_site(st, Some(&body(&mut payload).await?)).await,
         (Method::DELETE, ["site"]) => put_site(st, None).await,
         (Method::POST, ["site", "resync"]) => {
@@ -156,13 +153,12 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             json(json!({"restarting": true}))
         }
         (Method::POST, ["nodes", node, "restart"]) => {
-            let peer = peers(st).into_iter().find(|p| p.host_port() == *node).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchNode", format!("{node} is not another node of this cluster")))?;
-            peer.restart().await.map_err(|e| S3Error::new(StatusCode::BAD_GATEWAY, "NodeRestart", e.to_string()))?;
+            peer(st, node)?.restart().await.map_err(node_error)?;
             json(json!({"restarting": true}))
         }
         (Method::GET, ["watch", bucket @ ..]) if bucket.len() <= 1 => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(notify::watch(bucket.first().map(|b| b.to_string()))).expect("a valid response")),
-        (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::cluster(peers(st))).expect("a valid response")),
-        (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::audit::trace()).expect("a valid response")),
+        (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::follow_nodes(crate::log::here(), "/_node/v1/logs", peers(st))).expect("a valid response")),
+        (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::follow_nodes(crate::audit::trace_here(), "/_node/v1/trace", peers(st))).expect("a valid response")),
         (Method::GET, ["diagnostics"]) => diagnostics(st, 0).await,
         (Method::GET, ["duplicates", exact @ ..]) if exact.is_empty() || exact == ["exact"] => {
             let (md5s, read) = if exact.is_empty() { Default::default() } else { crate::dupes::md5s(st).await? };
@@ -180,7 +176,30 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
         (Method::GET, ["metrics"]) => {
             crate::s3::metrics_response(st, true).await
         }
-        (Method::GET, ["metrics", "history"]) => json(crate::metrics::history()),
+        (Method::GET, ["metrics", "history"]) => json(crate::metrics::graph_lines(&crate::metrics::history())),
+        (Method::GET, ["metrics", "history", "all"]) => {
+            let peers = peers(st);
+            let asks: Vec<_> = peers.iter().cloned().map(|p| tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(2), p.samples()).await })).collect();
+            let (mut nodes, mut missing) = (vec![crate::metrics::history()], Vec::new());
+            for (p, ask) in peers.iter().zip(asks) {
+                match ask.await {
+                    Ok(Ok(Ok(samples))) => nodes.push(samples),
+                    _ => missing.push(&p.base),
+                }
+            }
+            let mut lines = crate::metrics::graph_lines(&crate::metrics::sum_from_newest(nodes));
+            lines["missing"] = json!(missing);
+            json(lines)
+        }
+        (Method::GET, ["nodes", node, "metrics"]) => {
+            let text = peer(st, node)?.metrics().await.map_err(node_error)?;
+            Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4").body(full(text)).expect("a valid response"))
+        }
+        (Method::GET, ["nodes", node, "metrics", "history"]) => json(crate::metrics::graph_lines(&peer(st, node)?.samples().await.map_err(node_error)?)),
+        (Method::POST, ["nodes", node, "profile", seconds]) => {
+            let profile = peer(st, node)?.profile_json(seconds).await.map_err(node_error)?;
+            Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(profile)).expect("a valid response"))
+        }
         (Method::PUT | Method::DELETE, ["pools", tag, "decommission"]) => decommission(st, tag, *method == Method::PUT).await,
         (Method::GET, ["queue"]) => queue(st).await,
         (Method::GET, ["config"]) => config(st),
@@ -393,6 +412,19 @@ async fn pools(st: &State) -> Result<Response<Body>, S3Error> {
             })
             .collect(),
     )
+}
+
+pub async fn profile(seconds: &str) -> Result<Value, S3Error> {
+    let seconds = seconds.parse::<u64>().ok().filter(|s| (1..=MAX_PROFILE_SECS).contains(s)).ok_or_else(|| bad(&format!("Profile for 1 to {MAX_PROFILE_SECS} seconds")))?;
+    tokio::task::spawn_blocking(move || crate::profile::record(seconds)).await.map_err(|e| S3Error::internal(e.to_string()))?
+}
+
+fn peer(st: &State, host_port: &str) -> Result<Arc<Peer>, S3Error> {
+    peers(st).into_iter().find(|p| p.host_port() == host_port).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchNode", format!("{host_port} is not another node of this cluster")))
+}
+
+fn node_error(e: std::io::Error) -> S3Error {
+    S3Error::new(StatusCode::BAD_GATEWAY, "NodeError", e.to_string())
 }
 
 /// The other nodes with disks in the set.
@@ -1072,7 +1104,7 @@ const USAGE: &str = "usage: objelith admin <command>
   queue-retry [target [number]]               put jobs set aside back in their queue: all,
                                               a target's, or one
   queue-drop [target [number]]                delete jobs set aside: all, a target's, or one
-  trace                                       every request as it is answered, as JSON lines,
+  trace                                       every request as a node answers it, as JSON lines,
                                               until interrupted
   watch [bucket]                              versions created and removed, in the cluster or
                                               one bucket, as JSON lines, until interrupted

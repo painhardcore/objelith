@@ -84,11 +84,14 @@ every node runs with the new secret.
 
 Set `OBJELITH_CONSOLE_LISTEN` on every node, or only on those you want to open the
 [console](../console/) on. Each serves the whole cluster's buckets and settings, and its
-**Overview** page lists every node with its version and progress. **Pools**, **Watch** and **Logs**
-cover the whole cluster too.
+**Overview** page lists every node with its version and progress.
 
-The charts, **Metrics**, **Trace** and the CPU profile show the node you opened. Behind a load
-balancer, send each browser to the same node every time, or its charts mix the nodes.
+The charts add up all nodes. On **Metrics** and **Trace**, pick one node to find the slow one, then
+record its CPU profile on the **Health** page. Nodes on 1.0.2 or older are left out, and the page
+says so.
+
+Behind a load balancer, send each browser to the same node every time. Otherwise "this node"
+changes from one request to the next.
 
 ### Replace a node's first disk
 

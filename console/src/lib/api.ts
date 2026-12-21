@@ -144,8 +144,8 @@ export class Client {
     return body ? JSON.parse(body) : (null as T)
   }
 
-  async metrics() {
-    return (await this.request('GET', '/_admin/v1/metrics')).text()
+  async metrics(path = 'metrics') {
+    return (await this.request('GET', `/_admin/v1/${path}`)).text()
   }
 
   async buckets(): Promise<Bucket[]> {

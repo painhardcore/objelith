@@ -113,6 +113,8 @@ view() { curl -sS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootse
 seen() { local via=$1 node=$2 field=$3; view "$via" | jq -r --arg n "$(ep "$node")" ".nodes[] | select(.node == \$n) | .status.$field"; }
 A=${REST[0]}; B=${REST[1]}
 [ "$(seen "$A" "$L" version)" = null ] || fail "node $A tells the version of node $L, which is down"
+json() { curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep "$A")/_admin/v1/$1"; }
+[ "$(json metrics/history/all | jq -r ".missing[]")" = "$(ep "$L")" ] || fail "node $A does not say node $L is missing from the graphs"
 [ "$(seen "$A" "$B" version)" = "$(view "$A" | jq -r .status.version)" ] || fail "node $A does not tell node $B's version"
 for _ in $(seq 50); do [ "$(seen "$A" "$B" applied)" = "$(view "$A" | jq -r .status.applied)" ] && break; sleep 0.1; done
 [ "$(view "$A" | jq -r .status.applied)" -gt 0 ] && [ "$(seen "$A" "$B" applied)" = "$(view "$A" | jq -r .status.applied)" ] || fail "nodes $A and $B differ: $(view "$A")"
@@ -131,6 +133,18 @@ for _ in $(seq 300); do [ -e "$ORPHAN" ] || break; sleep 0.2; done
 for _ in $(seq 100); do [ "$(shards "$L")" = 6 ] && break; sleep 0.2; done
 [ "$(shards "$L")" = 6 ] || fail "node $L holds $(shards "$L") shards after healing, want 6 (3 large objects)"
 echo "ok: node $L caught up, its missed shards were rebuilt and an orphaned one removed"
+
+other=127.0.0.1:$((BASE + B));
+OBJELITH_ENDPOINT=$(ep "$A") timeout 5 "$BIN" admin trace > "$WORK/trace" 2>&1 & T=$!
+sleep 1; for n in "$A" "$B"; do same "$n" small "$WORK/small"; done; wait "$T"
+got=$(jq -r 'select(.api == "GetObject") | .node // "here"' "$WORK/trace" | sort | paste -sd' ')
+[ "$got" = "here $(ep "$B")" ] || fail "node $A traces GETs of: $got"
+for _ in $(seq 50); do got=$(json metrics/history/all | jq '[.requests[-5:][] | select(. > 0)] | length'); [ "$got" -gt 0 ] && break; sleep 0.1; done
+[ "$got" -gt 0 ] && [ "$(json metrics/history/all | jq -c .missing)" = "[]" ] || fail "the nodes' graphs: $(json metrics/history/all)"
+[ "$(json "nodes/${other/:/%3A}/metrics/history" | jq '.requests | length')" -gt 0 ] || fail "node $A does not show node $B's graphs"
+[ "$(json "nodes/${other/:/%3A}/metrics" | rg -c '^objelith_uptime_seconds ')" = 1 ] || fail "node $A does not show node $B's metrics"
+[ "$(curl -sS -X POST --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep "$A")/_admin/v1/nodes/${other/:/%3A}/profile/1" | jq .seconds)" = 1 ] || fail "node $A does not profile node $B"
+echo "ok: node $A traces, charts and profiles node $B"
 
 was=$(seen "$A" "$B" started); pid=${PIDS[$B]}
 expect 404 "$(s3 -X POST "$(ep "$A")/_admin/v1/nodes/127.0.0.1%3A1/restart")" "restart of a node not in the cluster"

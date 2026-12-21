@@ -3,6 +3,8 @@ import { PauseIcon, PlayIcon, Trash2Icon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { NativeSelect } from '@/components/kit'
+import { MissingNodes, NodePicker } from '@/components/node-picker'
+import { ALL_NODES, useClusterState } from '@/lib/cluster'
 import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { RequestTable } from '@/components/requests'
@@ -14,14 +16,19 @@ import { useStream } from '@/lib/stream'
 const KEEP = 2000
 const SHOWN = 400
 
-const notAdmin = (r: RequestRecord) => r.api !== 'Admin'
+type NodeWarning = { node: string; text: string }
+const isS3Request = (l: RequestRecord | NodeWarning): l is RequestRecord => 'api' in l && l.api !== 'Admin'
 
 export default function Trace() {
   const [paused, setPaused] = useState(false)
   const [filter, setFilter] = useState('')
   const [only, setOnly] = useState<Only>('all')
-  const { records, skipped, error, clear } = useStream<RequestRecord>('/_admin/v1/trace', paused, KEEP, notAdmin)
+  const [node, setNode] = useState(ALL_NODES)
+  const stream = useStream<RequestRecord | NodeWarning>('/_admin/v1/trace', paused, KEEP, isS3Request)
+  const { skipped, error, clear } = stream
+  const records = useMemo(() => stream.records.filter(isS3Request).filter((r) => node === ALL_NODES || (r.node ?? '') === node), [stream.records, node])
 
+  const silent = useClusterState(10000).data?.cluster.nodes.filter((n) => !n.status).map((n) => n.node) ?? []
   const shown = useMemo(() => matching(records, filter, only), [records, filter, only])
 
   const errors = records.filter((r) => r.status >= 400).length
@@ -32,7 +39,7 @@ export default function Trace() {
     <Page wide>
       <PageHeader
         title="Trace"
-        lead="Every S3 request this node answers, as it happens. Admin calls are left out."
+        lead="Every S3 request the nodes answer, as it happens. Admin calls are left out."
         actions={
           <>
             <Button variant="outline" onClick={() => setPaused((p) => !p)}>
@@ -56,6 +63,8 @@ export default function Trace() {
           <option value="errors">Errors only</option>
           <option value="slow">Slower than 100 ms</option>
         </NativeSelect>
+        <NodePicker allowAll value={node} onChange={setNode} />
+        {node === ALL_NODES && <MissingNodes nodes={silent} />}
         <p className="text-sm text-muted-foreground" aria-live="polite">
           {count(records.length)} kept, {count(errors)} failed, 99% answered within {p99.toFixed(1)} ms
           {skipped > 0 && `, ${count(skipped)} missed while the console fell behind`}

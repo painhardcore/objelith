@@ -94,7 +94,8 @@ record's format, until you stop it:
 objelith admin trace | jq -c 'select(.status >= 400) | {api, bucket, object, status, accessKey}'
 ```
 
-It records nothing when no one is watching, and costs nothing then. The console's **Trace** page
+Requests another node answered carry its address in `node`. It records nothing when no one is
+watching, and costs nothing then. The console's **Trace** page
 shows the same stream.
 
 ## Watch object changes

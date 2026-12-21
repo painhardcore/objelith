@@ -12,6 +12,7 @@ export type RequestRecord = {
   responseBytes: number
   timeToResponseMs: number
   requestID: string
+  node?: string
   userAgent: string | null
 }
 
