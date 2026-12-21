@@ -627,7 +627,7 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/rate" => charged(req).await,
-        "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
+        "/_node/v1/logs" => Ok(Response::new(heartbeats(crate::log::here(), STALL / 3))),
         "/_node/v1/status" => Ok(reply(StatusCode::OK, serde_json::to_vec(&status()).expect("JSON values serialize"))),
         "/_node/v1/restart" if req.method() == Method::POST => {
             info!("restarting, as another node was asked to do");
@@ -657,6 +657,28 @@ pub fn status() -> NodeStatus {
         started: crate::s3::iso8601(*crate::STARTED_UNIX_MS),
         applied: crate::consensus::LAST_APPLIED_INDEX.load(std::sync::atomic::Ordering::Relaxed),
     }
+}
+
+/// `body`, a stream of lines, with a blank one each time it is quiet for `every`: the node reading
+/// it takes [`STALL`] of silence for a hang.
+fn heartbeats(mut body: Body, every: Duration) -> Body {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let line = tokio::select! {
+                frame = body.frame() => match frame.and_then(|f| f.ok()?.into_data().ok()) {
+                    Some(line) => line,
+                    None => return,
+                },
+                () = tokio::time::sleep(every) => Bytes::from_static(b"\n"),
+                () = tx.closed() => return,
+            };
+            if tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    crate::audit::lines(rx)
 }
 
 async fn reading(req: Request<Incoming>) -> io::Result<Response<Body>> {
@@ -816,6 +838,19 @@ async fn sync_dir(path: &std::path::Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn quiet_streams_get_blank_lines_between_their_own() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut body = heartbeats(crate::audit::lines(rx), Duration::from_millis(20));
+        let mut next = async || body.frame().await.map(|f| f.unwrap().into_data().unwrap());
+        assert_eq!(next().await.unwrap(), "\n");
+        tx.send(Bytes::from_static(b"line\n")).await.unwrap();
+        while next().await.unwrap() != "line\n" {}
+        assert_eq!(next().await.unwrap(), "\n");
+        drop(tx);
+        while next().await.is_some() {}
+    }
+
     #[tokio::test]
     async fn a_connection_without_progress_fails_and_one_with_progress_lives() {
         use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
