@@ -97,6 +97,9 @@ async fn forward<B: hyper::body::Body<Data = Bytes>>(body: B, node: Option<Strin
         rest.extend_from_slice(&data);
         while let Some(end) = rest.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = rest.drain(..=end).collect();
+            if line == b"\n" {
+                continue;
+            }
             let line = match (&node, serde_json::from_slice::<Value>(&line)) {
                 (Some(n), Ok(mut v)) if v.is_object() => {
                     v["node"] = n.as_str().into();
