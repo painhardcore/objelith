@@ -146,6 +146,8 @@ for _ in $(seq 50); do got=$(json metrics/history/all | jq '[.requests[-5:][] | 
 [ "$(curl -sS -X POST --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep "$A")/_admin/v1/nodes/${other/:/%3A}/profile/1" | jq .seconds)" = 1 ] || fail "node $A does not profile node $B"
 echo "ok: node $A traces, charts and profiles node $B"
 
+OBJELITH_ENDPOINT=$(ep "$A") "$BIN" admin logs > "$WORK/logs" 2>&1 & PIDS[4]=$!
+OBJELITH_ENDPOINT=$(ep "$A") "$BIN" admin trace > "$WORK/trace" 2>&1 & PIDS[5]=$!
 was=$(seen "$A" "$B" started); pid=${PIDS[$B]}
 expect 404 "$(s3 -X POST "$(ep "$A")/_admin/v1/nodes/127.0.0.1%3A1/restart")" "restart of a node not in the cluster"
 expect 403 "$(as alicekey:alicesecret1 -X POST "$(ep "$A")/_admin/v1/nodes/127.0.0.1%3A$((BASE + B))/restart")" "alice restarts node $B"
@@ -155,6 +157,13 @@ for _ in $(seq 100); do now=$(seen "$A" "$B" started); [ "$now" != null ] && [ "
 for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$(ep "$B")/_health")" = 200 ] && break; sleep 0.1; done
 same "$B" later-small "$WORK/small" || fail "node $B reads back wrong after its restart"
 echo "ok: node $A restarted node $B"
+for _ in $(seq 50); do same "$B" small "$WORK/small"; rg -q GetObject "$WORK/trace" && break; sleep 0.1; done
+rg -q GetObject "$WORK/trace" || fail "node $A no longer traces node $B: $(cat "$WORK/trace")"
+of_b() { jq -c --arg n "$(ep "$B")" 'select(.node == $n)' "$WORK/logs"; }
+for _ in $(seq 50); do [ "$(of_b | rg -c 'serving 6 disks')" -ge 2 ] && break; sleep 0.1; done
+of_b | rg -A99 'cannot follow this node' | rg -q 'serving 6 disks' || fail "node $A no longer follows node $B's log: $(of_b)"
+kill "${PIDS[4]}" "${PIDS[5]}"; wait "${PIDS[4]}" "${PIDS[5]}" 2>/dev/null
+echo "ok: node $A traces node $B and follows its log again after the restart"
 
 N=$(leader 1 2 3); F=$(printf '%s\n' 1 2 3 | rg -v "^$N$" | head -n 1)
 kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null

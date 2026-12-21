@@ -157,7 +157,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             json(json!({"restarting": true}))
         }
         (Method::GET, ["watch", bucket @ ..]) if bucket.len() <= 1 => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(notify::watch(bucket.first().map(|b| b.to_string()))).expect("a valid response")),
-        (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::follow_nodes(crate::log::here(), "/_node/v1/logs", peers(st))).expect("a valid response")),
+        (Method::GET, ["logs"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::follow_nodes(crate::log::here(None), "/_node/v1/logs", peers(st))).expect("a valid response")),
         (Method::GET, ["trace"]) => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(crate::log::follow_nodes(crate::audit::trace_here(), "/_node/v1/trace", peers(st))).expect("a valid response")),
         (Method::GET, ["diagnostics"]) => diagnostics(st, 0).await,
         (Method::GET, ["duplicates", exact @ ..]) if exact.is_empty() || exact == ["exact"] => {

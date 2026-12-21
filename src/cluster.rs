@@ -642,7 +642,10 @@ pub async fn handle(node: &Node, st: &crate::s3::State, req: Request<Incoming>) 
         "/_node/v1/raft" | "/_node/v1/propose" | "/_node/v1/read-index" | "/_node/v1/snapshot" => crate::consensus::handle(node, req).await,
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/rate" => charged(req).await,
-        "/_node/v1/logs" => Ok(Response::new(heartbeats(crate::log::here(), STALL / 3))),
+        "/_node/v1/logs" => {
+            let after = req.uri().query().and_then(|q| q.strip_prefix("after="));
+            Ok(Response::new(heartbeats(crate::log::here(after), STALL / 3)))
+        },
         "/_node/v1/status" => Ok(json(&status())),
         "/_node/v1/restart" if req.method() == Method::POST => {
             info!("restarting, as another node was asked to do");
