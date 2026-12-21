@@ -55,7 +55,7 @@ mod tier;
 mod tls;
 mod website;
 
-use std::{error::Error, net::SocketAddr, sync::Arc};
+use std::{error::Error, net::SocketAddr, sync::{Arc, LazyLock}};
 
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -72,7 +72,8 @@ const USAGE: &str = "usage: objelith <disk>... | objelith import <source-url> <t
 
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static STOPPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+pub(crate) static STARTED_UNIX_MS: LazyLock<i64> = LazyLock::new(s3::unix_ms);
+static STOPPING: LazyLock<tokio::sync::watch::Sender<bool>> = LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
 /// Turns true once the server is stopping: tasks holding gathered records write them then.
 pub fn stopping() -> tokio::sync::watch::Receiver<bool> {
@@ -85,9 +86,13 @@ extern "C" fn on_stop(_: libc::c_int) {
 
 /// Stops as on SIGTERM, then starts this node again with the same arguments and environment,
 /// from the binary now at its path: replacing the binary first upgrades the node.
-pub fn restart() {
-    RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
-    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+pub fn restart_soon() {
+    const REPLY_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+    tokio::spawn(async {
+        tokio::time::sleep(REPLY_GRACE).await;
+        RESTART.store(true, std::sync::atomic::Ordering::Relaxed);
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
 }
 
 fn exec_self() -> std::io::Error {
@@ -205,7 +210,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     let users = auth::Users::load(root, std::env::var("OBJELITH_USERS_FILE").ok().as_deref())?;
     let cache_mib: usize = std::env::var("OBJELITH_CACHE_MIB").as_deref().unwrap_or("64").parse().map_err(|e| format!("OBJELITH_CACHE_MIB: {e}"))?;
     let grace = std::env::var("OBJELITH_REMOVE_GRACE_SECS").map_or(Ok(store::REMOVE_GRACE), |v| v.parse()).map_err(|e| format!("OBJELITH_REMOVE_GRACE_SECS: {e}"))?;
-    let started = (s3::unix_ms() / 1000) as u64;
+    LazyLock::force(&STARTED_UNIX_MS);
     let keys = sse::Keys::from_env()?;
     // Checked alone first: the environment's settings must work without the stored ones.
     let env_only = settings::Connections::parse(settings::Vars::new())?;
@@ -215,7 +220,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(erasure::watch_nodes(disks.clone()));
     }
     let pools_whose_removal_changes_voters = node.pools_whose_removal_changes_voters(&disks, voters);
-    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, started, connections: std::sync::RwLock::new((u64::MAX, Arc::new(env_only))), pools_whose_removal_changes_voters });
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, connections: std::sync::RwLock::new((u64::MAX, Arc::new(env_only))), pools_whose_removal_changes_voters });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));

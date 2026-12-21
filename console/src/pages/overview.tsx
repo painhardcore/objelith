@@ -6,15 +6,21 @@ import { LineChart } from '@/components/line-chart'
 import { Page } from '@/components/page'
 import { PoolCard } from '@/components/pool-card'
 import { Problem } from '@/components/problem'
+import { RestartButton } from '@/components/restart-button'
 import { Status } from '@/components/status'
 import { health, poolDisks, useClusterState } from '@/lib/cluster'
-import { byteRate, bytes, count, duration, host, perSecond, plural, seconds } from '@/lib/format'
+import { byteRate, bytes, count, date, duration, host, perSecond, plural, seconds } from '@/lib/format'
 import { useChecks } from '@/lib/health'
 import { EVERY, useLive } from '@/lib/metrics'
 import { sum } from '@/lib/prom'
 import { cn } from '@/lib/utils'
 
 const TONE = { ok: 'text-ok', warn: 'text-warn', fault: 'text-destructive' }
+
+function Behind({ applied, leader }: { applied?: number; leader?: number }) {
+  if (applied == null || leader == null) return 'Unknown'
+  return applied >= leader ? 'Up to date' : <Status level="warn">{plural(leader - applied, 'entry', 'entries')} behind</Status>
+}
 
 function Hero() {
   const { data, error, refetch } = useClusterState(10000)
@@ -37,6 +43,7 @@ function Hero() {
       : cluster.leader
         ? `${host(cluster.leader)} leads the cluster; this one follows.`
         : 'No node leads the cluster at the moment; an election is under way.'
+  const leader = cluster.leads ? cluster.status.applied : cluster.nodes.find((n) => n.leader)?.status?.applied
   const local = cluster.disks.filter((d) => d.node == null)
 
   return (
@@ -70,18 +77,30 @@ function Hero() {
               <TableRow>
                 <TableHead>Node</TableHead>
                 <TableHead>Role</TableHead>
+                <TableHead>Version</TableHead>
+                <TableHead>Started</TableHead>
                 <TableHead className="text-right">Disks online</TableHead>
+                <TableHead>Metadata</TableHead>
                 <TableHead>Raft link</TableHead>
+                <TableHead className="sr-only">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               <TableRow>
                 <TableCell className="font-medium">{location.host} (this node)</TableCell>
                 <TableCell>{cluster.leads ? <Status level="lead">Leader</Status> : 'Follower'}</TableCell>
+                <TableCell>{cluster.status.version}</TableCell>
+                <TableCell>{date(cluster.status.started)}</TableCell>
                 <TableCell className="text-right">
                   {local.filter((d) => d.online).length} of {local.length}
                 </TableCell>
+                <TableCell>
+                  <Behind applied={cluster.status.applied} leader={leader} />
+                </TableCell>
                 <TableCell className="text-muted-foreground">Not applicable</TableCell>
+                <TableCell className="text-right">
+                  <RestartButton />
+                </TableCell>
               </TableRow>
               {cluster.nodes.map((n) => {
                 const disks = cluster.disks.filter((d) => d.node === n.node)
@@ -89,10 +108,16 @@ function Hero() {
                   <TableRow key={n.node}>
                     <TableCell className="font-medium">{host(n.node)}</TableCell>
                     <TableCell>{n.leader ? <Status level="lead">Leader</Status> : 'Follower'}</TableCell>
+                    <TableCell>{n.status?.version ?? 'Unknown'}</TableCell>
+                    <TableCell>{n.status ? date(n.status.started) : 'Unknown'}</TableCell>
                     <TableCell className="text-right">
                       {disks.filter((d) => d.online).length} of {disks.length}
                     </TableCell>
+                    <TableCell>
+                      <Behind applied={n.status?.applied} leader={leader} />
+                    </TableCell>
                     <TableCell>{n.reachable ? <Status level="ok">Answered</Status> : <Status level="fault">No answer</Status>}</TableCell>
+                    <TableCell className="text-right">{n.status && <RestartButton node={n.node} />}</TableCell>
                   </TableRow>
                 )
               })}

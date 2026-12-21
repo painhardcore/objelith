@@ -41,3 +41,13 @@ OBJELITH_ENDPOINT=http://node2:9000 objelith admin health
 ```
 
 The command exits with an error while the node is not ready.
+
+With the new binary in place on every node, you can restart them all from one: click **Restart**
+in the **Nodes** table of the console's **Overview** page, or name the node:
+
+```bash
+OBJELITH_ENDPOINT=http://node1:9000 objelith admin restart node2:9000
+```
+
+The table shows the version each node runs. Nodes on 1.0.2 or older show as `Unknown`, and you
+restart those on the node itself.

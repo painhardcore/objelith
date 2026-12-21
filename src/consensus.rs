@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -61,6 +61,8 @@ const IDLE: Duration = Duration::from_secs(1);
 /// A follower that got it votes for no one else for ELECTION of its ticks, which come at least
 /// TICK apart, though the first may come at once: (ELECTION - 1) × TICK, with a margin.
 const LEASE: Duration = TICK.saturating_mul(raft::ELECTION - 1).saturating_mul(2).checked_div(3).expect("nonzero");
+
+pub static LAST_APPLIED_INDEX: AtomicU64 = AtomicU64::new(0);
 
 pub enum Input {
     Job(Pending),
@@ -138,6 +140,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
             std::thread::sleep(TICK);
         }
     })?;
+    LAST_APPLIED_INDEX.store(applied, Ordering::Relaxed);
     let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
@@ -799,6 +802,7 @@ impl Driver {
             self.kept.push_back((e.index, e.data.len()));
         }
         self.applied = last.index;
+        LAST_APPLIED_INDEX.store(last.index, Ordering::Relaxed);
         self.compact()
     }
 
