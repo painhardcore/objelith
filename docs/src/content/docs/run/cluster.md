@@ -87,8 +87,8 @@ Set `OBJELITH_CONSOLE_LISTEN` on every node, or only on those you want to open t
 **Overview** page lists every node with its version and progress.
 
 The charts add up all nodes. On **Metrics** and **Trace**, pick one node to find the slow one, then
-record its CPU profile on the **Health** page. Nodes on 1.0.2 or older are left out, and the page
-says so.
+record its CPU profile on the **Health** page. The charts leave out nodes on 1.0.2 or older, and
+the page names them.
 
 Behind a load balancer, send each browser to the same node every time. Otherwise "this node"
 changes from one request to the next.

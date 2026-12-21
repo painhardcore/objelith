@@ -22,7 +22,7 @@ export default function Logs() {
   const [filter, setFilter] = useState('')
   const [only, setOnly] = useState<'all' | 'problems'>('all')
   const [node, setNode] = useState<string | null>(null)
-  const { records, skipped, error } = useStream<Line>('/_admin/v1/logs', paused, KEEP)
+  const { records, skipped, error } = useStream<Line>('/_admin/v1/logs', paused, KEEP, { clearOnReopen: true })
 
   const nodes = useMemo(() => [...new Set(records.map((r) => r.node ?? ''))].sort(), [records])
   // Nodes send their kept lines at once, so lines arrive out of order: newest first by time.

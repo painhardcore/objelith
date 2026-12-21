@@ -24,7 +24,7 @@ export default function Trace() {
   const [filter, setFilter] = useState('')
   const [only, setOnly] = useState<Only>('all')
   const [node, setNode] = useState(ALL_NODES)
-  const stream = useStream<RequestRecord | NodeWarning>('/_admin/v1/trace', paused, KEEP, isS3Request)
+  const stream = useStream<RequestRecord | NodeWarning>('/_admin/v1/trace', paused, KEEP, { accept: isS3Request })
   const { skipped, error, clear } = stream
   const records = useMemo(() => stream.records.filter(isS3Request).filter((r) => node === ALL_NODES || (r.node ?? '') === node), [stream.records, node])
 
