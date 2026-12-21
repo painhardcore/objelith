@@ -152,11 +152,12 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             speedtest(st, bytes.ok_or_else(|| bad(&format!("Test with 1 to {} MiB", erasure::SPEED_TEST_MAX_BYTES >> 20)))?).await
         }
         (Method::POST, ["restart"]) => {
-            // After the reply has gone out.
-            tokio::spawn(async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                crate::restart();
-            });
+            crate::restart_soon();
+            json(json!({"restarting": true}))
+        }
+        (Method::POST, ["nodes", node, "restart"]) => {
+            let peer = peers(st).into_iter().find(|p| p.host_port() == *node).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchNode", format!("{node} is not another node of this cluster")))?;
+            peer.restart().await.map_err(|e| S3Error::new(StatusCode::BAD_GATEWAY, "NodeRestart", e.to_string()))?;
             json(json!({"restarting": true}))
         }
         (Method::GET, ["watch", bucket @ ..]) if bucket.len() <= 1 => Ok(Response::builder().header(header::CONTENT_TYPE, "application/x-ndjson").body(notify::watch(bucket.first().map(|b| b.to_string()))).expect("a valid response")),
@@ -491,8 +492,6 @@ async fn diagnostics(st: &State, profile_secs: u64) -> Result<Response<Body>, S3
         .expect("a valid response"))
 }
 
-/// This node's view of the set: whether it leads, which node does, the other nodes, and each
-/// disk's state, free bytes and size, asked of all their nodes at once now.
 async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
     let disks = &st.store.disks;
     let asks: Vec<_> = (0..disks.endpoints.len())
@@ -505,7 +504,8 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
             })
         })
         .collect();
-    let mut peers: Vec<&Arc<Peer>> = Vec::new();
+    let peers = peers(st);
+    let statuses: Vec<_> = peers.iter().cloned().map(|p| tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(2), p.status()).await })).collect();
     let mut out = Vec::new();
     for ((d, e), ask) in disks.endpoints.iter().enumerate().zip(asks) {
         let space = match ask {
@@ -514,12 +514,7 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
         };
         let node = match e {
             Endpoint::Local(_) => None,
-            Endpoint::Remote { node, .. } => {
-                if !peers.iter().any(|p| Arc::ptr_eq(p, node)) {
-                    peers.push(node);
-                }
-                Some(node.base.clone())
-            }
+            Endpoint::Remote { node, .. } => Some(node.base.clone()),
         };
         let pool = disks.pools.iter().find(|p| p.disks().contains(&d)).map(|p| format!("{:04x}", p.tag));
         out.push(json!({
@@ -533,10 +528,14 @@ async fn cluster(st: &State) -> Result<Response<Body>, S3Error> {
             "error": space.as_ref().and_then(|s| s.as_ref().err()).map(ToString::to_string),
         }));
     }
-    let nodes: Vec<_> = peers.iter().map(|p| json!({"node": p.base, "reachable": p.reachable.load(Ordering::Relaxed), "leader": p.leads.load(Ordering::Relaxed)})).collect();
+    let mut nodes = Vec::new();
+    for (p, status) in peers.iter().zip(statuses) {
+        let status = status.await.ok().and_then(|s| s.ok()?.ok());
+        nodes.push(json!({"node": p.base, "reachable": p.reachable.load(Ordering::Relaxed), "leader": p.leads.load(Ordering::Relaxed), "status": status}));
+    }
     // `null` when this node leads (see `leads`), or while no leader is known.
     let leader = peers.iter().find(|p| p.leads.load(Ordering::Relaxed)).map(|p| &p.base);
-    json(json!({"leads": st.store.leads(), "leader": leader, "nodes": nodes, "disks": out}))
+    json(json!({"leads": st.store.leads(), "leader": leader, "status": crate::cluster::status(), "nodes": nodes, "disks": out}))
 }
 
 /// Each online disk's write and read speed over a file of `bytes`, in bytes a second, testing
@@ -621,7 +620,7 @@ fn config(st: &State) -> Result<Response<Body>, S3Error> {
     let tiers: Vec<Value> = c.remotes.tiers.iter().map(|(class, (remote, bucket))| json!({"class": class, "remote": remote, "bucket": bucket, "from": from("tier", class)})).collect();
     json(json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "started": iso8601(i64::try_from(st.started).unwrap_or(i64::MAX).saturating_mul(1000)),
+        "started": iso8601(*crate::STARTED_UNIX_MS),
         "settings": listed,
         "targets": targets,
         "remotes": remotes,
@@ -1077,8 +1076,9 @@ const USAGE: &str = "usage: objelith admin <command>
                                               until interrupted
   watch [bucket]                              versions created and removed, in the cluster or
                                               one bucket, as JSON lines, until interrupted
-  restart                                     restart the node, as on SIGTERM, from the binary
-                                              now at its path (also after replacing it)
+  restart [node]                              restart the node, as on SIGTERM, from the binary
+                                              now at its path (also after replacing it), or
+                                              another node of the cluster, as in node2:9000
   speedtest [MiB]                             each disk's write and read speed, one disk at a
                                               time, 256 MiB each or the MiB given, up to 1024;
                                               for S3 throughput use warp
@@ -1261,6 +1261,7 @@ pub async fn run(args: &[String]) -> Res<()> {
         ["speedtest"] => (Method::POST, "speedtest".to_owned(), None),
         ["speedtest", mib] => (Method::POST, format!("speedtest/{mib}"), None),
         ["restart"] => (Method::POST, "restart".to_owned(), None),
+        ["restart", node] => (Method::POST, format!("nodes/{node}/restart"), None),
         ["decommission", pool] => (Method::PUT, format!("pools/{pool}/decommission"), None),
         ["decommission-cancel", pool] => (Method::DELETE, format!("pools/{pool}/decommission"), None),
         ["queue"] => (Method::GET, "queue".to_owned(), None),

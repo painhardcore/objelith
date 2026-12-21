@@ -54,7 +54,6 @@ pub struct State {
     /// With the IAM generation they were loaded at.
     pub users: std::sync::RwLock<(u64, Arc<auth::Users>)>,
     pub keys: sse::Keys,
-    pub started: u64,
     /// Remotes, tiers, event targets and general settings, swapped whole when the admin API changes them.
     /// With the IAM generation they were loaded at.
     pub connections: std::sync::RwLock<(u64, Arc<settings::Connections>)>,
@@ -842,7 +841,7 @@ pub(crate) async fn metrics_response(st: &State, detailed: bool) -> Result<Respo
         gauges.push(("bucket_usage_bytes", "Bytes in a bucket's object versions, noncurrent ones included.", labels.clone(), bytes as f64));
         gauges.push(("bucket_objects", "Object versions in a bucket, delete markers included.", labels, versions as f64));
     }
-    gauges.push(("uptime_seconds", "Seconds since the server started.", String::new(), (unix_ms() / 1000) as f64 - st.started as f64));
+    gauges.push(("uptime_seconds", "Seconds since the server started.", String::new(), ((unix_ms() - *crate::STARTED_UNIX_MS) / 1000) as f64));
     // The second field of /proc/self/statm is the resident set, in pages (4 KiB on the platforms objelith targets).
     if let Some(pages) = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok()) {
         gauges.push(("resident_memory_bytes", "Resident memory of the process.", String::new(), pages * 4096.0));

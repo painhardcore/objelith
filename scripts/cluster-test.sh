@@ -109,6 +109,15 @@ expect 200 "$(s3 -T "$WORK/small" "$(ep "${REST[1]}")/bkt/later-small")" "PUT th
 same "${REST[1]}" later "$WORK/big" || fail "later reads back wrong"
 echo "ok: node $N leads after node $L died; reads and writes go on"
 
+view() { curl -sS -m 10 --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep "$1")/_admin/v1/cluster"; }
+seen() { local via=$1 node=$2 field=$3; view "$via" | jq -r --arg n "$(ep "$node")" ".nodes[] | select(.node == \$n) | .status.$field"; }
+A=${REST[0]}; B=${REST[1]}
+[ "$(seen "$A" "$L" version)" = null ] || fail "node $A tells the version of node $L, which is down"
+[ "$(seen "$A" "$B" version)" = "$(view "$A" | jq -r .status.version)" ] || fail "node $A does not tell node $B's version"
+for _ in $(seq 50); do [ "$(seen "$A" "$B" applied)" = "$(view "$A" | jq -r .status.applied)" ] && break; sleep 0.1; done
+[ "$(view "$A" | jq -r .status.applied)" -gt 0 ] && [ "$(seen "$A" "$B" applied)" = "$(view "$A" | jq -r .status.applied)" ] || fail "nodes $A and $B differ: $(view "$A")"
+echo "ok: node $A tells the other nodes' version and how far they got"
+
 # An old shard no object references, which only the leader, on another node, can sweep.
 ORPHAN="$WORK/n$L/d1/blobs/ab/0000000000000000000000000000abab"
 mkdir -p "${ORPHAN%/*}" && echo junk > "$ORPHAN" && touch -d '2 hours ago' "$ORPHAN"
@@ -122,6 +131,16 @@ for _ in $(seq 300); do [ -e "$ORPHAN" ] || break; sleep 0.2; done
 for _ in $(seq 100); do [ "$(shards "$L")" = 6 ] && break; sleep 0.2; done
 [ "$(shards "$L")" = 6 ] || fail "node $L holds $(shards "$L") shards after healing, want 6 (3 large objects)"
 echo "ok: node $L caught up, its missed shards were rebuilt and an orphaned one removed"
+
+was=$(seen "$A" "$B" started); pid=${PIDS[$B]}
+expect 404 "$(s3 -X POST "$(ep "$A")/_admin/v1/nodes/127.0.0.1%3A1/restart")" "restart of a node not in the cluster"
+expect 403 "$(as alicekey:alicesecret1 -X POST "$(ep "$A")/_admin/v1/nodes/127.0.0.1%3A$((BASE + B))/restart")" "alice restarts node $B"
+OBJELITH_ENDPOINT=$(ep "$A") "$BIN" admin restart "127.0.0.1:$((BASE + B))" > /dev/null || fail "restart of node $B through node $A"
+for _ in $(seq 100); do now=$(seen "$A" "$B" started); [ "$now" != null ] && [ "$now" != "$was" ] && break; sleep 0.1; done
+[ "$now" != null ] && [ "$now" != "$was" ] && kill -0 "$pid" || fail "node $B did not restart: started $was, then $now"
+for _ in $(seq 100); do [ "$(curl -s -o /dev/null -w '%{http_code}' "$(ep "$B")/_health")" = 200 ] && break; sleep 0.1; done
+same "$B" later-small "$WORK/small" || fail "node $B reads back wrong after its restart"
+echo "ok: node $A restarted node $B"
 
 N=$(leader 1 2 3); F=$(printf '%s\n' 1 2 3 | rg -v "^$N$" | head -n 1)
 kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null

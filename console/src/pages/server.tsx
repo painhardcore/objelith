@@ -1,5 +1,4 @@
 import { useRef, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
 import { CopyIcon, DownloadIcon, PencilIcon, PlusIcon, RotateCwIcon, Trash2Icon, UploadIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -10,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Facts, NativeSelect, Section } from '@/components/kit'
 import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
+import { RestartButton } from '@/components/restart-button'
 import { Status } from '@/components/status'
 import type { Config, From, General } from '@/lib/api'
 import { useEncryption, useRemoteBuckets, useServerConfig, useSite, useTls, useVaultKeys } from '@/lib/bucket'
@@ -285,36 +285,6 @@ function RemoveCell({ kind, id, from, onEdit }: { kind: Kind; id: string; from: 
         <span className="text-xs whitespace-nowrap text-muted-foreground">Set at startup</span>
       )}
     </TableCell>
-  )
-}
-
-// Restarts the node this console talks to and waits until it answers with a new start time.
-function RestartButton({ started }: { started: string }) {
-  const { client } = useSession()
-  const confirm = useConfirm()
-  const qc = useQueryClient()
-  const restart = useAction(async () => {
-    await client.admin('POST', 'restart')
-    for (let i = 0; i < 120; i++) {
-      await new Promise((r) => setTimeout(r, 500))
-      const now = await client.admin<Config>('GET', 'config').catch(() => null)
-      if (now && now.started !== started) return
-    }
-    throw new Error('The node did not come back within a minute. Check its logs.')
-  }, { done: () => 'Restarted.' })
-  return (
-    <Button
-      variant="outline"
-      size="sm"
-      disabled={restart.isPending}
-      onClick={async () => {
-        const detail = 'Requests in progress are cut off, and it takes a few seconds. In a cluster, only this node restarts; the others go on serving.'
-        if (await confirm({ title: 'Restart this node?', detail, action: 'Restart' })) restart.mutate(undefined, { onSettled: () => qc.invalidateQueries() })
-      }}
-    >
-      <RotateCwIcon data-icon="inline-start" className={restart.isPending ? 'animate-spin' : undefined} />
-      {restart.isPending ? 'Restarting…' : 'Restart'}
-    </Button>
   )
 }
 
@@ -786,7 +756,7 @@ export default function Server() {
       />
       {adding && <AddConnection {...adding} remotes={c.remotes.map((r) => r.id)} settings={c.settings} onClose={() => setAdding(null)} />}
       <div className="grid gap-4 md:grid-cols-2">
-        <Section title="Server" actions={<RestartButton started={c.started} />}>
+        <Section title="Server" actions={<RestartButton />}>
           <Facts items={[['Version', c.version], ['Started', date(c.started)], ['Region', c.settings.find((s) => s.name === 'OBJELITH_REGION')?.value ?? 'us-east-1']]} />
         </Section>
         <Section title="Features">

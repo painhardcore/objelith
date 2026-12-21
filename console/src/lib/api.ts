@@ -32,7 +32,8 @@ export type Pool = {
   blob_bytes: number
 }
 export type Disk = { disk: string; node: string | null; pool: string | null; online: boolean; free_bytes: number | null; total_bytes: number | null; error: string | null }
-export type Cluster = { leads: boolean; leader: string | null; nodes: { node: string; reachable: boolean; leader: boolean }[]; disks: Disk[] }
+type NodeStatus = { version: string; started: string; applied: number }
+export type Cluster = { status: NodeStatus; leads: boolean; leader: string | null; nodes: { node: string; reachable: boolean; leader: boolean; status: NodeStatus | null }[]; disks: Disk[] }
 export type Usage = {
   bucket: string
   bytes: number

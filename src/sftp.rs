@@ -753,7 +753,6 @@ pub(crate) mod harness {
             store: crate::store::Store::open_in(Arc::new(disks), 1 << 20, None, Duration::ZERO).expect("a store"),
             users: RwLock::new((u64::MAX, Arc::new(auth::Users::load(root(), None).expect("a user")))),
             keys: crate::sse::Keys::from_env().expect("no keys"),
-            started: 0,
             connections: RwLock::new((u64::MAX, Arc::new(crate::settings::Connections::parse(Default::default()).expect("no connections")))),
             pools_whose_removal_changes_voters: Vec::new(),
         };

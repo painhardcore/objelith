@@ -416,7 +416,7 @@ impl Peer {
         let mut req = Request::builder().method(method).uri(uri).body(body).map_err(io::Error::other)?;
         *req.headers_mut() = headers;
         let h = req.headers_mut();
-        h.insert(header::HOST, self.base.split("://").nth(1).unwrap_or_default().parse().map_err(io::Error::other)?);
+        h.insert(header::HOST, self.host_port().parse().map_err(io::Error::other)?);
         h.insert(header::AUTHORIZATION, format!("Node {}", self.key).parse().map_err(io::Error::other)?);
         h.insert("x-objelith-set", self.set.parse().map_err(io::Error::other)?);
         // An idle connection the node has closed fails before the request goes out; the request
@@ -506,6 +506,18 @@ impl Peer {
     /// The node's part of a diagnostics bundle, as JSON.
     pub async fn diag(&self) -> io::Result<Bytes> {
         self.get("/_node/v1/diag").await
+    }
+
+    pub fn host_port(&self) -> &str {
+        self.base.split("://").nth(1).unwrap_or_default()
+    }
+
+    pub async fn status(&self) -> io::Result<NodeStatus> {
+        serde_json::from_slice(&self.get("/_node/v1/status").await?).map_err(io::Error::other)
+    }
+
+    pub async fn restart(&self) -> io::Result<()> {
+        self.post("/_node/v1/restart", HeaderMap::new(), Vec::new()).await.map(drop)
     }
 
     /// Bytes free on disk `path`, and its size; a node of an older version tells only the first.
@@ -601,7 +613,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// for its shard files last written over `s` seconds ago, one `<id> <bytes>` line each (it
 /// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]),
 /// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), `POST /_node/v1/rate`
-/// for what another node charged rate limits (see [`crate::rate`]), and its Raft driver, through
+/// for what another node charged rate limits (see [`crate::rate`]), `GET /_node/v1/status` for its
+/// [`NodeStatus`], `POST /_node/v1/restart` to restart it, and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
     let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
@@ -615,6 +628,12 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/rate" => charged(req).await,
         "/_node/v1/logs" => Ok(Response::new(crate::log::here())),
+        "/_node/v1/status" => Ok(reply(StatusCode::OK, serde_json::to_vec(&status()).expect("JSON values serialize"))),
+        "/_node/v1/restart" if req.method() == Method::POST => {
+            info!("restarting, as another node was asked to do");
+            crate::restart_soon();
+            Ok(reply(StatusCode::OK, ""))
+        }
         "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
         _ => serve(req, &node.local).await,
     };
@@ -622,6 +641,21 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         Ok(res) => res,
         Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
         Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct NodeStatus {
+    version: String,
+    started: String,
+    applied: u64,
+}
+
+pub fn status() -> NodeStatus {
+    NodeStatus {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        started: crate::s3::iso8601(*crate::STARTED_UNIX_MS),
+        applied: crate::consensus::LAST_APPLIED_INDEX.load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 

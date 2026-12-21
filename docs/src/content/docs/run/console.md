@@ -62,7 +62,7 @@ requests an SDK would.
 
 | Page | |
 |---|---|
-| Overview | cluster health, pools, nodes, and charts of requests, throughput, errors and latency |
+| Overview | cluster health, pools, charts of requests, throughput, errors and latency, and each node's version, start time and progress, with a restart button |
 | Pools | capacity per pool, decommissioning, disk speed tests, duplicate data |
 | Batch jobs | start, pause, resume and cancel [batch jobs](../../manage/batch-jobs/) |
 | Access | users, their keys and rate limits, groups and policies |
