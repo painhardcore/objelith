@@ -80,6 +80,16 @@ To change the node secret without downtime, restart each node with the new
 `OBJELITH_NODE_SECRET` and the old one in `OBJELITH_NODE_SECRET_PREVIOUS`. Remove the old one once
 every node runs with the new secret.
 
+### Console
+
+Set `OBJELITH_CONSOLE_LISTEN` on every node, or only on those you want to open the
+[console](../console/) on. Each serves the whole cluster's buckets and settings, and its
+**Overview** page lists every node with its version and progress. **Pools**, **Watch** and **Logs**
+cover the whole cluster too.
+
+The charts, **Metrics**, **Trace** and the CPU profile show the node you opened. Behind a load
+balancer, send each browser to the same node every time, or its charts mix the nodes.
+
 ### Replace a node's first disk
 
 Any other disk of a node can be replaced while the node runs: see
