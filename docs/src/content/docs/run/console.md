@@ -66,9 +66,9 @@ requests an SDK would.
 | Pools | capacity per pool, decommissioning, disk speed tests, duplicate data |
 | Batch jobs | start, pause, resume and cancel [batch jobs](../../manage/batch-jobs/) |
 | Access | users, their keys and rate limits, groups and policies |
-| Health | checks, worst first, and a CPU profile recorder |
-| Metrics | the server's metrics, charted |
-| Trace, Watch | live requests and live object changes |
+| Health | checks, worst first, and a CPU profile recorder for any node |
+| Metrics | the metrics of all nodes or one, charted |
+| Trace, Watch | live requests, of all nodes or one, and live object changes |
 | Audit | search the [audit log](../logs/#audit-log) bucket |
 | Logs | each node's recent messages |
 | Queue | event records and replication jobs waiting or set aside, with retry and drop |

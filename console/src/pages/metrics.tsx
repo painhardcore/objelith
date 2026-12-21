@@ -1,4 +1,7 @@
+import { useState } from 'react'
 import { LineChart } from '@/components/line-chart'
+import { MissingNodes, NodePicker } from '@/components/node-picker'
+import { ALL_NODES } from '@/lib/cluster'
 import { Facts, Section } from '@/components/kit'
 import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
@@ -24,23 +27,25 @@ function byApi(m: Sample[]) {
 }
 
 export default function Metrics() {
-  const live = useLive()
+  const [node, setNode] = useState(ALL_NODES)
+  const live = useLive(node)
   const m = live.last
   const v = (name: string) => (m ? sum(m, name) : 0)
   const beyond = v('objelith_blobs_beyond_repair_total')
   const dropped = v('objelith_audit_dropped_total') + v('objelith_access_log_dropped_total')
   return (
     <Page wide>
-      <PageHeader title="Metrics" lead={`What this node is doing, sampled every ${EVERY / 1000} seconds. Prometheus scrapes the same numbers from /_metrics.`} />
+      <PageHeader title="Metrics" lead={`What the nodes are doing, sampled every ${EVERY / 1000} seconds. Prometheus scrapes the same numbers from /_metrics on each.`} actions={<NodePicker allowAll value={node} onChange={setNode} />} />
       {live.error != null && <Problem error={live.error} />}
+      <MissingNodes nodes={live.missing} />
       <div className="grid gap-4 md:grid-cols-2">
         <LineChart title="S3 requests" heading="h2" fmt={perSecond} names={['Requests']} series={live.requests} every={EVERY} />
         <LineChart title="Throughput" heading="h2" fmt={byteRate} names={['In', 'Out']} series={live.bytes} every={EVERY} />
         <LineChart title="Errors" heading="h2" fmt={perSecond} names={['4xx', '5xx']} series={live.errors} every={EVERY} />
         <LineChart title="Time to first byte" heading="h2" fmt={seconds} names={['Median', '99th percentile']} series={live.latency} every={EVERY} />
       </div>
-      <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
-        <Section title="By API" description="Totals since the node started.">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-[2fr_1fr]">
+        <Section title="By API" description="Totals since each node started.">
           <Table>
             <TableHeader>
               <TableRow>
@@ -63,11 +68,11 @@ export default function Metrics() {
             </TableBody>
           </Table>
         </Section>
-        <Section title="Health" description="Counters since the node started.">
+        <Section title="Health" description="Counters since each node started.">
           {m && (
             <Facts
               items={[
-                ['Up for', duration(v('objelith_uptime_seconds'))],
+                [node === ALL_NODES ? 'This node up for' : 'Up for', duration(v('objelith_uptime_seconds'))],
                 ['Memory', bytes(v('objelith_resident_memory_bytes'))],
                 ['Received', bytes(v('objelith_received_bytes_total'))],
                 ['Sent', bytes(v('objelith_sent_bytes_total'))],

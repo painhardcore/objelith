@@ -516,6 +516,19 @@ impl Peer {
         serde_json::from_slice(&self.get("/_node/v1/status").await?).map_err(io::Error::other)
     }
 
+    pub async fn samples(&self) -> io::Result<Vec<crate::metrics::Point>> {
+        serde_json::from_slice(&self.get("/_node/v1/samples").await?).map_err(io::Error::other)
+    }
+
+    pub async fn metrics(&self) -> io::Result<Bytes> {
+        self.get("/_node/v1/metrics").await
+    }
+
+    pub async fn profile_json(&self, seconds: &str) -> io::Result<Bytes> {
+        let res = self.post(&format!("/_node/v1/profile/{}", utf8_percent_encode(seconds, NON_ALPHANUMERIC)), HeaderMap::new(), Vec::new()).await?;
+        Ok(res.into_body().collect().await.map_err(io::Error::other)?.to_bytes())
+    }
+
     pub async fn restart(&self) -> io::Result<()> {
         self.post("/_node/v1/restart", HeaderMap::new(), Vec::new()).await.map(drop)
     }
@@ -614,9 +627,11 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// removes its temporary files that old), `GET /_node/v1/logs` for its messages (see [`crate::log`]),
 /// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), `POST /_node/v1/rate`
 /// for what another node charged rate limits (see [`crate::rate`]), `GET /_node/v1/status` for its
-/// [`NodeStatus`], `POST /_node/v1/restart` to restart it, and its Raft driver, through
+/// [`NodeStatus`], `POST /_node/v1/restart` to restart it, `GET /_node/v1/trace`, `/_node/v1/metrics`
+/// and `/_node/v1/samples` for its live requests, metrics and graph data, `POST
+/// /_node/v1/profile/<seconds>` for a CPU profile, and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
-pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
+pub async fn handle(node: &Node, st: &crate::s3::State, req: Request<Incoming>) -> Response<Body> {
     let Some(set) = node.set.as_ref().filter(|_| authorized(req.headers(), &node.keys)) else {
         return reply(StatusCode::FORBIDDEN, "not a node of this set: the node key differs; every node needs the same OBJELITH_NODE_SECRET (or, without it, OBJELITH_SECRET_KEY)");
     };
@@ -628,12 +643,16 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         "/_node/v1/reading" => reading(req).await,
         "/_node/v1/rate" => charged(req).await,
         "/_node/v1/logs" => Ok(Response::new(heartbeats(crate::log::here(), STALL / 3))),
-        "/_node/v1/status" => Ok(reply(StatusCode::OK, serde_json::to_vec(&status()).expect("JSON values serialize"))),
+        "/_node/v1/status" => Ok(json(&status())),
         "/_node/v1/restart" if req.method() == Method::POST => {
             info!("restarting, as another node was asked to do");
             crate::restart_soon();
             Ok(reply(StatusCode::OK, ""))
         }
+        "/_node/v1/trace" => Ok(Response::new(heartbeats(crate::audit::trace_here(), STALL / 3))),
+        "/_node/v1/samples" => Ok(json(&crate::metrics::history())),
+        "/_node/v1/metrics" => crate::s3::metrics_response(st, true).await.or_else(refused),
+        p if p.starts_with("/_node/v1/profile/") && req.method() == Method::POST => crate::admin::profile(&p["/_node/v1/profile/".len()..]).await.map(|p| json(&p)).or_else(refused),
         "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
         _ => serve(req, &node.local).await,
     };
@@ -642,6 +661,14 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> Response<Body> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
         Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+fn json(v: &impl serde::Serialize) -> Response<Body> {
+    reply(StatusCode::OK, serde_json::to_vec(v).expect("JSON values serialize"))
+}
+
+fn refused(e: crate::s3::S3Error) -> io::Result<Response<Body>> {
+    Ok(reply(e.status, e.message))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

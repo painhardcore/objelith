@@ -93,8 +93,7 @@ pub fn record(r: serde_json::Value) {
     }
 }
 
-/// The live trace as JSON lines, until the client goes away.
-pub fn trace() -> Body {
+pub fn trace_here() -> Body {
     follow(Vec::new(), TRACE.subscribe(), |_| true)
 }
 

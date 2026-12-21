@@ -1,9 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
 import type { Cluster, Disk, Pool } from './api'
-import { plural } from './format'
+import { host, plural } from './format'
 import { useSession } from './session'
 
 export const writeQuorum = (p: Pool) => p.data_shards + (p.data_shards === p.parity_shards ? 1 : 0)
+
+export const ALL_NODES = 'all'
+export const THIS_NODE = ''
+
+export const adminPath = (node: string, path: string) => (node === THIS_NODE ? path : `nodes/${host(node)}/${path}`)
 
 export type Level = 'ok' | 'warn' | 'fault'
 

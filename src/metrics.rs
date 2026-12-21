@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Upper bounds of the request latency histogram, in seconds.
@@ -24,15 +25,16 @@ pub static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
 const EVERY: Duration = Duration::from_secs(3);
 const KEEP: usize = 60;
 
-/// One sample: rates over the 3 seconds before it, and latency quantiles of the requests in them.
-struct Point {
+/// One sample: rates over the 3 seconds before it, and the latency histogram of the requests in them.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Point {
     requests: f64,
     received: f64,
     sent: f64,
     client_errors: f64,
     server_errors: f64,
-    p50: Option<f64>,
-    p99: Option<f64>,
+    count: u64,
+    buckets: [u64; BOUNDS.len()],
 }
 
 static HISTORY: Mutex<VecDeque<Point>> = Mutex::new(VecDeque::new());
@@ -167,16 +169,14 @@ pub async fn sample() {
         let (now, now_at) = (METRICS.totals(), Instant::now());
         let secs = (now_at - at).as_secs_f64();
         let rate = |f: fn(&Totals) -> u64| (f(&now) - f(&before)) as f64 / secs;
-        let buckets: Vec<u64> = now.buckets.iter().zip(before.buckets).map(|(a, b)| a - b).collect();
-        let count = now.requests - before.requests;
         let point = Point {
             requests: rate(|t| t.requests),
             received: rate(|t| t.received),
             sent: rate(|t| t.sent),
             client_errors: rate(|t| t.client_errors),
             server_errors: rate(|t| t.server_errors),
-            p50: quantile(0.5, &buckets, count),
-            p99: quantile(0.99, &buckets, count),
+            count: now.requests - before.requests,
+            buckets: std::array::from_fn(|i| now.buckets[i] - before.buckets[i]),
         };
         let mut history = HISTORY.lock().expect("history lock");
         if history.len() == KEEP {
@@ -188,18 +188,39 @@ pub async fn sample() {
     }
 }
 
-/// The samples kept, oldest first, one array per series.
-pub fn history() -> Value {
-    let history = HISTORY.lock().expect("history lock");
-    let series = |f: fn(&Point) -> Option<f64>| history.iter().map(f).collect::<Vec<_>>();
+/// The samples kept, oldest first.
+pub fn history() -> Vec<Point> {
+    HISTORY.lock().expect("history lock").iter().cloned().collect()
+}
+
+pub fn sum_from_newest(nodes: Vec<Vec<Point>>) -> Vec<Point> {
+    let mut all = vec![Point::default(); nodes.iter().map(Vec::len).max().unwrap_or(0)];
+    for node in nodes {
+        for (a, p) in all.iter_mut().rev().zip(node.into_iter().rev()) {
+            a.requests += p.requests;
+            a.received += p.received;
+            a.sent += p.sent;
+            a.client_errors += p.client_errors;
+            a.server_errors += p.server_errors;
+            a.count += p.count;
+            for (sum, n) in a.buckets.iter_mut().zip(p.buckets) {
+                *sum += n;
+            }
+        }
+    }
+    all
+}
+
+pub fn graph_lines(points: &[Point]) -> Value {
+    let series = |f: fn(&Point) -> Option<f64>| points.iter().map(f).collect::<Vec<_>>();
     json!({
         "requests": series(|p| Some(p.requests)),
         "received": series(|p| Some(p.received)),
         "sent": series(|p| Some(p.sent)),
         "client_errors": series(|p| Some(p.client_errors)),
         "server_errors": series(|p| Some(p.server_errors)),
-        "p50": series(|p| p.p50),
-        "p99": series(|p| p.p99),
+        "p50": series(|p| quantile(0.5, &p.buckets, p.count)),
+        "p99": series(|p| quantile(0.99, &p.buckets, p.count)),
     })
 }
 
@@ -247,6 +268,18 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
+    }
+
+    #[test]
+    fn sums_nodes_from_their_newest_sample() {
+        let point = |requests: f64, count, bucket: usize| Point { requests, count, buckets: std::array::from_fn(|i| if i >= bucket { count } else { 0 }), ..Point::default() };
+        let (idle, nine_under_1_ms, one_over_1_s) = (point(5.0, 0, 0), point(3.0, 9, 0), point(1.0, 1, 10));
+        let all = sum_from_newest(vec![vec![idle, nine_under_1_ms], vec![one_over_1_s]]);
+        let s = graph_lines(&all);
+        assert_eq!(s["requests"], json!([5.0, 4.0]));
+        assert_eq!(s["p50"][0], Value::Null);
+        assert!(s["p50"][1].as_f64().unwrap() < 0.001 && s["p99"][1].as_f64().unwrap() > 1.0, "{s}");
+        assert!(sum_from_newest(Vec::new()).is_empty());
     }
 
     #[test]

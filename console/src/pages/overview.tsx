@@ -3,12 +3,13 @@ import { ChevronRightIcon, TriangleAlertIcon } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { LineChart } from '@/components/line-chart'
+import { MissingNodes } from '@/components/node-picker'
 import { Page } from '@/components/page'
 import { PoolCard } from '@/components/pool-card'
 import { Problem } from '@/components/problem'
 import { RestartButton } from '@/components/restart-button'
 import { Status } from '@/components/status'
-import { health, poolDisks, useClusterState } from '@/lib/cluster'
+import { ALL_NODES, health, poolDisks, useClusterState } from '@/lib/cluster'
 import { byteRate, bytes, count, date, duration, host, perSecond, plural, seconds } from '@/lib/format'
 import { useChecks } from '@/lib/health'
 import { EVERY, useLive } from '@/lib/metrics'
@@ -130,7 +131,7 @@ function Hero() {
 }
 
 function Live() {
-  const live = useLive()
+  const live = useLive(ALL_NODES)
   const m = live.last
   const g = (name: string) => (m ? sum(m, name) : 0)
   const batches = g('objelith_commit_batches_total')
@@ -138,7 +139,7 @@ function Live() {
   const parked = g('objelith_events_parked')
   const facts: [string, string, string?, string?][] = m
     ? [
-        ['Up for', duration(g('objelith_uptime_seconds'))],
+        ['This node up for', duration(g('objelith_uptime_seconds'))],
         ['Memory', bytes(g('objelith_resident_memory_bytes'))],
         ['Buckets', count(g('objelith_buckets'))],
         ['Object versions', count(g('objelith_bucket_objects'))],
@@ -158,9 +159,10 @@ function Live() {
         <h2 id="live-title" className="text-xl font-semibold">
           Live
         </h2>
-        <p className="text-sm text-muted-foreground">This node's traffic every {EVERY / 1000} s, without the console's own admin requests.</p>
+        <p className="text-sm text-muted-foreground">Traffic through every node, sampled every {EVERY / 1000} s, without the console's own admin requests.</p>
       </div>
       {live.error != null && <Problem error={live.error} />}
+      <MissingNodes nodes={live.missing} />
       <div className="grid gap-4 lg:grid-cols-2">
         <LineChart title="S3 requests" fmt={perSecond} names={['Requests']} series={live.requests} every={EVERY} />
         <LineChart title="Throughput" fmt={byteRate} names={['In', 'Out']} series={live.bytes} every={EVERY} />
