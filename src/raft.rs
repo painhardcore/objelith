@@ -88,9 +88,9 @@ enum Role {
     Follower,
     Candidate { votes: Vec<bool> },
     /// Per node: the next index to send, the highest index that matches once it has installed the
-    /// snapshot sent to it, if any, the highest index it confirmed, and the latest append (by
-    /// `seq`) it answered.
-    Leader { next: Vec<u64>, matched: Vec<u64>, confirmed: Vec<u64>, acked: Vec<u64> },
+    /// snapshot sent to it, if any, the highest index it confirmed, the latest append (by `seq`) it
+    /// answered, and the one that last sent it entries again after it rejected one.
+    Leader { next: Vec<u64>, matched: Vec<u64>, confirmed: Vec<u64>, acked: Vec<u64>, resent: Vec<u64> },
 }
 
 pub struct Raft {
@@ -290,7 +290,7 @@ impl Raft {
 
     fn become_leader(&mut self) {
         let last = self.last_index();
-        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n], confirmed: vec![0; self.n], acked: vec![0; self.n] };
+        self.role = Role::Leader { next: vec![last + 1; self.n], matched: vec![0; self.n], confirmed: vec![0; self.n], acked: vec![0; self.n], resent: vec![0; self.n] };
         self.leader = Some(self.id);
         self.loyal = true;
         self.elapsed = 0;
@@ -419,7 +419,7 @@ impl Raft {
                 if term != self.hard.term {
                     return;
                 }
-                let Role::Leader { next, matched, confirmed, acked } = &mut self.role else { return };
+                let Role::Leader { next, matched, confirmed, acked, resent } = &mut self.role else { return };
                 // Either answer means the follower took this node for its leader.
                 let newest = seq > acked[from];
                 acked[from] = acked[from].max(seq);
@@ -436,10 +436,18 @@ impl Raft {
                     if newest && index < confirmed[from] {
                         (matched[from], confirmed[from]) = (index, index);
                     }
+                    // A follower that is back rejects every message sent before it had what it
+                    // missed. Sending that again for each of them could fill the network.
+                    if seq < resent[from] {
+                        return;
+                    }
                     // Never forward: the hint may be from an older probe.
                     next[from] = next[from].min((index + 1).max(matched[from] + 1));
                 }
                 self.send_append(from, false);
+                if !ok && let Role::Leader { resent, .. } = &mut self.role {
+                    resent[from] = self.seq;
+                }
             }
         }
     }
@@ -839,6 +847,49 @@ mod tests {
         run(&mut nodes, ELECTION);
         assert!(nodes[l].is_leader());
         assert_eq!((nodes[f].last_index(), nodes[f].commit), (last, last));
+    }
+
+    #[test]
+    fn rejections_of_messages_on_their_way_resend_the_missing_entries_once() {
+        let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
+        nodes[0].campaign();
+        nodes[0].step(1, Msg::VoteReply { term: 1, granted: true });
+        pump(&mut nodes, &[true; 3]);
+        assert!(nodes[0].is_leader());
+        let entries = |net: &[(Id, Msg)]| net.iter().map(|(_, m)| if let Msg::Append { entries, .. } = m { entries.len() } else { 0 }).sum::<usize>();
+        let write = |nodes: &mut Vec<Raft>, n: usize| {
+            let mut to_2 = Vec::new();
+            for _ in 0..n {
+                nodes[0].propose(Bytes::from_static(b"x")).unwrap();
+                let rd = nodes[0].ready();
+                nodes[0].persisted(rd.entries.last().unwrap().index);
+                to_2.extend(rd.messages.into_iter().filter(|(to, _)| *to == 2));
+            }
+            to_2
+        };
+        write(&mut nodes, 100); // lost: node 2 is down
+        let on_their_way = write(&mut nodes, 30);
+        let answer = |nodes: &mut Vec<Raft>, net: Vec<(Id, Msg)>| {
+            net.into_iter().for_each(|(_, m)| nodes[2].step(0, m));
+            let rd = nodes[2].ready();
+            if let Some(e) = rd.entries.last() {
+                nodes[2].persisted(e.index);
+            }
+            rd.messages.into_iter().for_each(|(_, m)| nodes[0].step(2, m));
+            nodes[0].ready().messages.into_iter().filter(|(to, _)| *to == 2).collect::<Vec<_>>()
+        };
+        let resent = answer(&mut nodes, on_their_way);
+        assert_eq!(entries(&resent), 130);
+
+        // The resent entries are lost too: the answer to the next heartbeat brings them again.
+        for _ in 0..HEARTBEAT {
+            nodes[0].tick();
+        }
+        let heartbeat = nodes[0].ready().messages.into_iter().filter(|(to, _)| *to == 2).collect();
+        let again = answer(&mut nodes, heartbeat);
+        assert_eq!(entries(&again), 130);
+        answer(&mut nodes, again);
+        assert_eq!(nodes[2].last_index(), nodes[0].last_index());
     }
 
     #[test]
