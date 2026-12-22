@@ -19,7 +19,7 @@ environment gives can't be changed there.
 
 | Variable | Meaning |
 |---|---|
-| `OBJELITH_OIDC_ISSUER` | The provider's issuer URL, exactly as its tokens' `iss` names it. Setting it turns SSO on. objelith reads `<issuer>/.well-known/openid-configuration` when SSO is first used. |
+| `OBJELITH_OIDC_ISSUER` | The provider's issuer URL, exactly as its tokens' `iss` names it. Setting it turns SSO on. objelith reads `<issuer>/.well-known/openid-configuration` when SSO is first used, and again after an hour, so a change at the provider needs no restart. If that fails, it goes on with what it read last. |
 | `OBJELITH_OIDC_CLIENT_ID` | Required. Tokens must name it in `aud`. |
 | `OBJELITH_OIDC_CLIENT_SECRET` | The client secret, for providers that require one in the code exchange. Leave it unset for a public client. In the Docker image, `OBJELITH_OIDC_CLIENT_SECRET_FILE` reads it from a file. |
 | `OBJELITH_OIDC_CLAIM` | The claim that names IAM policies. Default `policy`. A string (comma-separated) or an array, such as a `groups` claim. |
@@ -28,6 +28,9 @@ environment gives can't be changed there.
 | `OBJELITH_OIDC_REDIRECT_URI` | The console's callback URL as the browser sees it. Default: `<scheme>://<Host header>/_console/oidc/callback`. Set it behind a reverse proxy. |
 
 Register `https://<console address>/_console/oidc/callback` as a redirect URI at the provider.
+
+Start the sign-in with the button on the console's login page. The console refuses a session from
+any other link, because such a link could sign you in to someone else's account.
 
 ## Policies
 
