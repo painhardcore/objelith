@@ -134,6 +134,9 @@ trust the system's CAs and `OBJELITH_TLS_CA`.
 | is down, times out, or answers `5xx`, `401`, `403`, `408` or `429` | The record waits at the head of the queue and is retried forever, with backoff up to 30 seconds. Records behind it wait too. |
 | is a webhook that refuses a record with another `4xx`, five times | The record is set aside, so the records behind it can go on. |
 
+Waiting records take disk space, and nothing limits how many wait: watch the queue's length
+with `objelith_events_queued`.
+
 Brokers never set records aside: their errors usually mean a setup problem, which retrying
 outlasts once fixed. `objelith admin queue` shows the waiting and set-aside records with the last
 error. `queue-retry` sends set-aside records again and `queue-drop` deletes them. See

@@ -14,15 +14,13 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Empty, combinators::BoxBody};
-use hyper::{HeaderMap, Method, Response, body::Frame, header};
+use hyper::{HeaderMap, Method, Response, header};
 use russh::{
     Channel, ChannelId, MethodKind,
     server::{Auth, ChannelOpenHandle, Msg, Session},
@@ -36,11 +34,12 @@ use tokio::{
 
 use crate::{
     auth::{self, Credentials},
+    cluster::{ChannelBody, Chunk},
     import,
     s3::{self, Body, State, parse_iso8601_ms, xml_tags, xml_unescape},
 };
 
-type In = BoxBody<Bytes, hyper::Error>;
+type In = BoxBody<Bytes, std::io::Error>;
 
 pub async fn serve(listener: TcpListener, host_key: russh::keys::PrivateKey, st: Arc<State>) {
     let config = Arc::new(russh::server::Config {
@@ -473,22 +472,10 @@ struct Listing {
     any: bool,
 }
 
-/// What a request body for an upload is: the data of each write, in order.
-struct Upload(mpsc::Receiver<Bytes>);
-
-impl hyper::body::Body for Upload {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        self.0.poll_recv(cx).map(|b| b.map(|b| Ok(Frame::data(b))))
-    }
-}
-
 enum Open {
     Dir { bucket: String, prefix: String, token: Option<String>, done: bool, unsent: VecDeque<File> },
     Read(Reading),
-    Write { written: u64, data: Option<mpsc::Sender<Bytes>>, put: JoinHandle<Result<(), Refused>> },
+    Write { written: u64, data: Option<mpsc::Sender<Chunk>>, put: JoinHandle<Result<(), Refused>> },
 }
 
 struct Reading {
@@ -606,19 +593,26 @@ impl Sftp {
         }
         let (tx, rx) = mpsc::channel(4);
         let client = self.client.clone();
-        let put = tokio::spawn(async move { client.call(Method::PUT, &bucket, &key, &[], HeaderMap::new(), Upload(rx).boxed()).await.map(drop) });
+        let put = tokio::spawn(async move { client.call(Method::PUT, &bucket, &key, &[], HeaderMap::new(), ChannelBody(rx).boxed()).await.map(drop) });
         Ok(self.add(id, Open::Write { written: 0, data: Some(tx), put }))
     }
 
     async fn write(&mut self, id: u32, handle: &str, offset: u64, data: Bytes) -> Result<Vec<u8>, Refused> {
-        let Open::Write { written, data: Some(tx), .. } = self.get(handle)? else {
+        let Open::Write { written, data: upload, .. } = self.get(handle)? else {
             return Err(fail(StatusCode::Failure, "not open to write"));
         };
+        let Some(tx) = upload else {
+            return Err(fail(StatusCode::Failure, "an earlier write failed"));
+        };
+        if data.is_empty() {
+            return Ok(ok(id));
+        }
         if offset != *written {
+            *upload = None;
             return Err(fail(StatusCode::Failure, "files are written in one pass, from the start"));
         }
         *written += data.len() as u64;
-        if tx.send(data).await.is_err() {
+        if tx.send(Chunk::Data(data)).await.is_err() {
             // The upload ended early; closing the handle says why.
             return Err(fail(StatusCode::Failure, "the upload failed"));
         }
@@ -673,7 +667,9 @@ impl Sftp {
         match self.open.remove(handle) {
             None => Err(fail(StatusCode::Failure, "no such handle")),
             Some(Open::Write { data, put, .. }) => {
-                drop(data);
+                if let Some(tx) = data {
+                    let _ = tx.send(Chunk::End).await;
+                }
                 put.await.map_err(|e| fail(StatusCode::Failure, e.to_string()))??;
                 Ok(ok(id))
             }
@@ -891,6 +887,11 @@ mod tests {
 
         r.open("/bkt/b", flag::WRITE | flag::APPEND).open("/bkt/d/a", flag::WRITE | flag::EXCLUDE).open("/bkt", flag::WRITE).open("/bkt/b", flag::WRITE).write("1", 5, b"x").read("1", 0, 1).read("9", 0, 1).add(kind::CLOSE, "9", &[]);
         assert_eq!(r.run(&st).await.0, [UNSUPPORTED, FAILED, FAILED, Got::Packet(kind::HANDLE), FAILED, FAILED, FAILED, FAILED]);
+
+        r.open("/bkt/d/a", flag::WRITE).write("1", 0, b"cut").open("/bkt/d/a", flag::WRITE).write("2", 0, b"bad").write("2", 9, b"gap").add(kind::CLOSE, "2", &[]);
+        assert_eq!(r.run(&st).await.0, [Got::Packet(kind::HANDLE), OK, Got::Packet(kind::HANDLE), OK, FAILED, FAILED]);
+        r.open("/bkt/d/a", flag::READ).read("1", 0, 100);
+        assert_eq!(r.run(&st).await.1[1][4..], b"hello world"[..], "an unfinished upload replaced the object");
 
         r.add(kind::RMDIR, "/bkt/d", &[]).add(kind::OPENDIR, "/bkt/d/a", &[]).add(kind::OPENDIR, "/bkt", &[]).add(kind::READDIR, "1", &[]).add(kind::READDIR, "1", &[]).add(kind::REMOVE, "/bkt/d/a", &[]).add(kind::REMOVE, "/bkt/d/a", &[]).add(kind::RMDIR, "/bkt/d", &[]);
         let (got, a) = r.run(&st).await;

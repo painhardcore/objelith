@@ -66,7 +66,14 @@ fn split(content_type: &str, body: &[u8]) -> Result<Option<(Fields, usize, Strin
         let head = std::str::from_utf8(&body[start..start + head_len]).map_err(|_| malformed())?;
         let content = start + head_len + 4;
         let disposition = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case("content-disposition")).map(|(_, v)| v)).ok_or_else(malformed)?;
-        let param = |p: &str| disposition.split(';').find_map(|kv| kv.trim().strip_prefix(p)?.strip_prefix('=').map(|v| v.trim_matches('"').to_owned()));
+        let param = |p: &str| {
+            let mut quoted = false;
+            let mut params = disposition.split(|c| {
+                quoted ^= c == '"';
+                c == ';' && !quoted
+            });
+            params.find_map(|kv| kv.trim().strip_prefix(p)?.strip_prefix('=').map(|v| v.trim_matches('"').to_owned()))
+        };
         let name = param("name").ok_or_else(malformed)?.to_ascii_lowercase();
         if name == "file" {
             if let (Some(file), Some((_, key))) = (param("filename"), fields.iter_mut().find(|(n, _)| n == "key")) {
@@ -203,6 +210,12 @@ mod tests {
         let mut fields = vec![("KEY", "up/${filename}"), ("AWSAccessKeyId", "ak"), ("policy", p.as_str()), ("signature", sig.as_str())];
         fields.extend_from_slice(extra);
         parse("multipart/form-data; boundary=XyZ", form(&fields, "hello\r\nworld")).unwrap()
+    }
+
+    #[test]
+    fn a_file_name_may_hold_semicolons() {
+        let body = "--XyZ\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\n${filename}\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a;b; c.txt\"\r\n\r\nx\r\n--XyZ--\r\n";
+        assert_eq!(parse("multipart/form-data; boundary=XyZ", Bytes::from(body)).unwrap().get("key"), Some("a;b; c.txt"));
     }
 
     #[test]

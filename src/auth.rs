@@ -26,6 +26,7 @@ pub const PATH: &AsciiSet = &STRICT.remove(b'/');
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_SKEW_SECS: i64 = 15 * 60;
 const MAX_PRESIGN_SECS: i64 = 7 * 24 * 3600;
+/// A signed chunk is held whole until its signature is checked.
 const MAX_CHUNK: usize = 16 << 20;
 /// The most bytes of trailers after the final chunk: a checksum and a signature need ~200.
 const MAX_TRAILERS: usize = 16 << 10;
@@ -64,7 +65,7 @@ pub struct User {
     /// For a key limited to some of its user's policies, those policies.
     #[serde(skip)]
     pub limit: Option<Vec<String>>,
-    /// Requests per second this key may make to each node.
+    /// Requests per second this key may make to the cluster.
     #[serde(default)]
     pub rate: Option<u32>,
     #[serde(default)]
@@ -516,10 +517,10 @@ pub fn verify<'a>(
 
 /// Query parameters that signature version 2 signs as part of the resource.
 const V2_SUBRESOURCES: &[&str] = &[
-    "acl", "cors", "delete", "encryption", "legal-hold", "lifecycle", "location", "logging", "notification", "object-lock", "partNumber", "policy",
-    "publicAccessBlock", "requestPayment", "response-cache-control", "response-content-disposition", "response-content-encoding",
-    "response-content-language", "response-content-type", "response-expires", "restore", "retention", "tagging", "torrent", "uploadId",
-    "uploads", "versionId", "versioning", "versions", "website",
+    "accelerate", "acl", "analytics", "cors", "delete", "encryption", "inventory", "legal-hold", "lifecycle", "location", "logging", "metrics",
+    "notification", "object-lock", "partNumber", "policy", "publicAccessBlock", "replication", "requestPayment", "response-cache-control",
+    "response-content-disposition", "response-content-encoding", "response-content-language", "response-content-type", "response-expires", "restore",
+    "retention", "select", "select-type", "tagging", "torrent", "uploadId", "uploads", "versionId", "versioning", "versions", "website",
 ];
 
 /// Checks a signature version 2 (HMAC-SHA1) signature, from the Authorization header or a
@@ -565,11 +566,14 @@ fn verify_v2<'a>(users: &'a Users, method: &str, path: &str, pairs: &[(String, S
     Ok((Mode::Unsigned, user))
 }
 
+pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
+
 pub struct Payload {
-    body: UnsyncBoxBody<Bytes, hyper::Error>,
+    body: UnsyncBoxBody<Bytes, BodyError>,
     mode: Mode,
     sha: Option<Sha256>,
     buf: BytesMut,
+    chunk_left: Option<usize>,
     decoded: u64,
     decoded_len: Option<u64>,
     done: bool,
@@ -601,7 +605,7 @@ fn bad_chunk() -> S3Error {
 }
 
 impl Payload {
-    pub fn new(body: UnsyncBoxBody<Bytes, hyper::Error>, mode: Mode, headers: &HeaderMap) -> Result<Self, S3Error> {
+    pub fn new(body: UnsyncBoxBody<Bytes, BodyError>, mode: Mode, headers: &HeaderMap) -> Result<Self, S3Error> {
         let decoded_len = headers
             .get("x-amz-decoded-content-length")
             .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(bad_chunk))
@@ -624,6 +628,7 @@ impl Payload {
             sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
             mode,
             buf: BytesMut::new(),
+            chunk_left: None,
             decoded: 0,
             decoded_len,
             done: false,
@@ -677,7 +682,7 @@ impl Payload {
 
     /// The body's next frame; S3's RequestTimeout once the client has sent nothing for
     /// `BODY_IDLE`, so a stalled upload does not hold its request slot.
-    async fn frame(&mut self) -> Result<Option<Result<hyper::body::Frame<Bytes>, hyper::Error>>, S3Error> {
+    async fn frame(&mut self) -> Result<Option<Result<hyper::body::Frame<Bytes>, BodyError>>, S3Error> {
         tokio::time::timeout(BODY_IDLE, self.body.frame()).await.map_err(|_| {
             S3Error::new(StatusCode::BAD_REQUEST, "RequestTimeout", "Your socket connection to the server was not read from or written to within the timeout period.")
         })
@@ -756,8 +761,25 @@ impl Payload {
         }
     }
 
-    /// Takes the next complete chunk out of `buf` (empty = final chunk), or `None` if more bytes are needed.
+    /// Takes the next complete chunk, or what came of an unsigned one, out of `buf` (empty =
+    /// final chunk), or `None` if more bytes are needed.
     fn decode_chunk(&mut self) -> Result<Option<Bytes>, S3Error> {
+        if let Some(left) = self.chunk_left {
+            if left > 0 {
+                let data = self.buf.split_to(left.min(self.buf.len())).freeze();
+                self.chunk_left = Some(left - data.len());
+                self.decoded += data.len() as u64;
+                return Ok((!data.is_empty()).then_some(data));
+            }
+            if self.buf.len() < 2 {
+                return Ok(None);
+            }
+            if &self.buf[..2] != b"\r\n" {
+                return Err(bad_chunk());
+            }
+            self.buf.advance(2);
+            self.chunk_left = None;
+        }
         let Some(eol) = self.buf.windows(2).position(|w| w == b"\r\n") else {
             return if self.buf.len() > 1024 { Err(bad_chunk()) } else { Ok(None) };
         };
@@ -767,6 +789,12 @@ impl Payload {
             None => (line, None),
         };
         let size = usize::from_str_radix(size, 16).map_err(|_| bad_chunk())?;
+        // SDKs send a whole upload as one unsigned chunk, so it is passed on as it comes.
+        if size > 0 && matches!(self.mode, Mode::UnsignedTrailer) {
+            self.buf.advance(eol + 2);
+            self.chunk_left = Some(size);
+            return self.decode_chunk();
+        }
         if size > MAX_CHUNK {
             return Err(bad_chunk());
         }
@@ -951,6 +979,12 @@ mod tests {
         let q = "AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1175139620&Signature=NpgCjnDzrM%2BWFzoENXmpNDUsSn8%3D";
         assert!(matches!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", q, &HeaderMap::new(), T), Ok(Some(_))));
         assert!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", q, &HeaderMap::new(), 1175139621).is_err(), "expired");
+
+        // As botocore signs it.
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, creds().all()[0].creds.secret_key.as_bytes());
+        let sig = base64::engine::general_purpose::STANDARD.encode(aws_lc_rs::hmac::sign(&key, b"GET\n\n\n1175139620\n/johnsmith/?replication"));
+        let q = format!("replication&AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1175139620&Signature={}", percent_encode(sig.as_bytes(), STRICT));
+        assert!(matches!(verify(&creds(), "GET", "/johnsmith", &q, &HeaderMap::new(), T), Ok(Some(_))));
     }
 
     #[tokio::test]
@@ -989,6 +1023,27 @@ mod tests {
         tampered[200] = b'b';
         let mode = verify(&creds(), "PUT", "/examplebucket/chunkObject.txt", "", h, T).unwrap().unwrap().0;
         assert!(read(tampered, mode).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_unsigned_chunk_may_be_as_large_as_the_upload() {
+        let data = vec![b'a'; MAX_CHUNK + 1];
+        let body = [format!("{:x}\r\n", data.len()).as_bytes(), &data, b"\r\n0\r\n\r\n"].concat();
+        let len = data.len().to_string();
+        let read = async |body: &[u8], frame: usize| {
+            let (tx, rx) = tokio::sync::mpsc::channel(body.len().div_ceil(frame));
+            body.chunks(frame).for_each(|c| tx.try_send(Bytes::copy_from_slice(c)).unwrap());
+            drop(tx);
+            let body = crate::audit::lines(rx).map_err(BodyError::from).boxed_unsync();
+            Payload::new(body, Mode::UnsignedTrailer, &headers(&[("x-amz-decoded-content-length", &len)])).unwrap().read_all(data.len()).await
+        };
+        for frame in [body.len(), 65_537] {
+            assert!(read(&body, frame).await.unwrap() == data, "frames of {frame} bytes");
+        }
+        assert_eq!(read(&body[..body.len() - 100], 65_537).await.unwrap_err().code, "IncompleteBody");
+        let mut long = body.clone();
+        long.insert(body.len() - 7, b'a');
+        assert_eq!(read(&long, 65_537).await.unwrap_err().code, "InvalidRequest", "a chunk longer than it says");
     }
 
     /// Bodies laid out as minio-go's StreamingReader writes them, with signed trailers.
