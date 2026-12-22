@@ -130,6 +130,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
     let pool_ids: Vec<String> = groups.iter().map(|g| id(g, false)).collect();
     let key = node_key(secret, &set);
     let mut nodes: Vec<Arc<Peer>> = Vec::new();
+    let mut unknown = std::collections::BTreeMap::new();
     let mut out = Vec::new();
     for e in all {
         let (tls, rest) = match (e.strip_prefix("https://"), e.strip_prefix("http://")) {
@@ -146,9 +147,16 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| format!("{e}: bad port"))?),
             None => (authority, if tls { 443 } else { 80 }),
         };
-        if port == listen.port() && is_local(host)? {
-            out.push(Endpoint::Local(PathBuf::from(path)));
-            continue;
+        if port == listen.port() {
+            // A name that does not resolve is another node's, which may be down and out of DNS.
+            let local = is_local(host).unwrap_or_else(|e| {
+                unknown.insert(host.to_owned(), e.to_string());
+                false
+            });
+            if local {
+                out.push(Endpoint::Local(PathBuf::from(path)));
+                continue;
+            }
         }
         let base = format!("{}://{authority}", if tls { "https" } else { "http" });
         let node = match nodes.iter().find(|n| n.base == base) {
@@ -162,7 +170,11 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
         out.push(Endpoint::Remote { node, path: path.to_owned() });
     }
     if !nodes.is_empty() && !out.iter().any(|e| matches!(e, Endpoint::Local(_))) {
-        return Err(format!("no endpoint is on this node (port {}); check the URLs and OBJELITH_LISTEN", listen.port()));
+        let unknown: String = unknown.iter().map(|(host, e)| format!("; {host}: {e}")).collect();
+        return Err(format!("no endpoint is on this node (port {}); check the URLs and OBJELITH_LISTEN{unknown}", listen.port()));
+    }
+    for (host, e) in unknown {
+        warn!("cannot resolve {host}, taking it for another node: {e}");
     }
     let remote = !nodes.is_empty();
     let mut out = out.into_iter();
@@ -257,8 +269,8 @@ fn removals_changing_voters(pools: &[(u16, Vec<usize>)], voters_setting: Option<
 }
 
 /// Whether `host` resolves to an address of this machine: binding to it succeeds only then.
-fn is_local(host: &str) -> Result<bool, String> {
-    let addrs = (host, 0).to_socket_addrs().map_err(|e| format!("{host}: {e}"))?;
+fn is_local(host: &str) -> io::Result<bool> {
+    let addrs = (host, 0).to_socket_addrs()?;
     Ok(addrs.into_iter().any(|a| TcpListener::bind(a).is_ok()))
 }
 
@@ -421,7 +433,12 @@ impl Peer {
         h.insert("x-objelith-set", self.set.parse().map_err(io::Error::other)?);
         // An idle connection the node has closed fails before the request goes out; the request
         // comes back and goes on a new connection.
-        let mut idle = self.pool.lock().expect("pool lock").pop().filter(|s| !s.is_closed());
+        // One whose last answer is still arriving, such as a trace, would hold the request up.
+        let mut idle = {
+            let mut pool = self.pool.lock().expect("pool lock");
+            pool.retain(|s| !s.is_closed());
+            pool.iter().rposition(|s| s.is_ready()).map(|i| pool.swap_remove(i))
+        };
         let (res, sender) = loop {
             let reused = idle.is_some();
             let mut sender = match idle.take() {
@@ -913,6 +930,15 @@ async fn sync_dir(path: &std::path::Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_node_starts_while_the_name_of_another_does_not_resolve() {
+        let listen = "127.0.0.1:9001".parse().unwrap();
+        let pools = endpoints(&["http://127.0.0.1:9001/a".into(), "http://gone.invalid:9001/b".into()], listen, "s", None).unwrap();
+        assert!(matches!(&pools[0].0[..], [Endpoint::Local(_), Endpoint::Remote { .. }]));
+        let e = endpoints(&["http://gone.invalid:9001/b".into()], listen, "s", None).err().unwrap();
+        assert!(e.contains("gone.invalid"), "{e}");
+    }
+
     #[tokio::test]
     async fn quiet_streams_get_blank_lines_between_their_own() {
         let (tx, rx) = mpsc::channel(1);

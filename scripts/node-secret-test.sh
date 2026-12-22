@@ -57,6 +57,9 @@ start 3 OBJELITH_NODE_SECRET=another-node-secret-0000
 for _ in $(seq 100); do grep -q "not a node of this set" "$WORK/n3.log" && break; sleep 0.1; done
 grep -q "403 Forbidden not a node of this set: the node key differs" "$WORK/n3.log" || fail "node 3, with another node secret, did not log why it is refused"
 expect 503 "$(curl -s -o /dev/null -w '%{http_code}' "$(ep 3)/_health")" "node 3's health with another node secret"
+# Node 3 may have led: the others then elect a new leader first.
+for _ in $(seq 100); do { curl -s "$(ep 1)/_metrics"; curl -s "$(ep 2)/_metrics"; } | grep -q '^objelith_leader 1' && break; sleep 0.1; done
+ready 1
 expect 200 "$(as $OLD -T "$WORK/body" "$(ep 1)/bkt/b")" "PUT through node 1 while node 3 is refused"
 same 2 $OLD b "$WORK/body" || fail "node 2 reads b wrong"
 echo "ok: a node with another node secret is refused and logs why; the others go on"

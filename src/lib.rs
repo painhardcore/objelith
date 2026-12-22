@@ -73,6 +73,41 @@ const USAGE: &str = "usage: objelith <disk>... | objelith import <source-url> <t
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static STARTED_UNIX_MS: LazyLock<i64> = LazyLock::new(s3::unix_ms);
+static CONNECTIONS: LazyLock<Connections> = LazyLock::new(|| Connections(tokio::sync::watch::channel(false).0));
+
+/// The S3 connections open. Its channel says whether the server is stopping.
+struct Connections(tokio::sync::watch::Sender<bool>);
+
+/// Counts as open until dropped.
+struct Connection(tokio::sync::watch::Receiver<bool>);
+
+impl Connections {
+    fn open(&self) -> Connection {
+        Connection(self.0.subscribe())
+    }
+
+    /// Tells every connection to end, and waits up to `limit` for them; returns how many did not.
+    async fn drain(&self, limit: std::time::Duration) -> usize {
+        self.0.send_replace(true);
+        match tokio::time::timeout(limit, self.0.closed()).await {
+            Ok(()) => 0,
+            Err(_) => self.0.receiver_count(),
+        }
+    }
+}
+
+impl Connection {
+    fn draining(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    async fn drained(&mut self) {
+        // Fails only without the sender, which is static.
+        drop(self.0.wait_for(|d| *d).await);
+    }
+}
+
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 static STOPPING: LazyLock<tokio::sync::watch::Sender<bool>> = LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
 /// Turns true once the server is stopping: tasks holding gathered records write them then.
@@ -105,9 +140,10 @@ fn exec_self() -> std::io::Error {
     std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec()
 }
 
-/// On SIGTERM or SIGINT, from `catch_stop` on: tells the tasks `stopping`, gives them up to 5 s
-/// to write the audit records and access logs they gathered, and exits, or on `restart` starts
-/// again. Files and sockets close on exec, which frees the disks' locks and the ports.
+/// On SIGTERM or SIGINT, from `catch_stop` on: takes no new S3 requests and gives those in flight
+/// [`DRAIN`] to end; then tells the tasks `stopping`, gives them up to 5 s to write the audit
+/// records and access logs they gathered, and exits, or on `restart` starts again. Files and
+/// sockets close on exec, which frees the disks' locks and the ports.
 fn catch_stop(writers: Vec<tokio::task::JoinHandle<()>>) {
     for sig in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
@@ -116,6 +152,11 @@ fn catch_stop(writers: Vec<tokio::task::JoinHandle<()>>) {
     tokio::spawn(async move {
         while !STOP.load(std::sync::atomic::Ordering::Relaxed) {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        info!("stopping: finishing the requests in flight");
+        let busy = CONNECTIONS.drain(DRAIN).await;
+        if busy > 0 {
+            warn!("stopping with {busy} connections still busy");
         }
         info!("stopping: writing the audit records and access logs gathered");
         STOPPING.send_replace(true);
@@ -303,9 +344,22 @@ const LINGER: std::time::Duration = std::time::Duration::from_secs(30);
 /// keys, and the S3 API it calls, on an origin of its own: whatever else it answers is
 /// sandboxed, so an object's HTML that opens there runs in an origin of its own instead.
 async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, peer: SocketAddr, state: Arc<s3::State>, node: Arc<cluster::Node>, console: bool) {
+    let open = CONNECTIONS.open();
+    let late = open.draining();
+    // Requests in flight here may need the Raft messages other nodes send.
+    let outlives_draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let node_seen = outlives_draining.clone();
     let svc = service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let (state, node) = (state.clone(), node.clone());
+        let for_node = !console && req.uri().path().starts_with("/_node/");
+        if for_node {
+            node_seen.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         async move {
+            if late && !for_node {
+                let e = s3::S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "The server is stopping");
+                return Ok(e.with_header("connection", "close").into_response(req.method() == hyper::Method::HEAD, req.uri().path(), "", false));
+            }
             if console && req.uri().path().starts_with("/_console/oidc") {
                 let users = state.users();
                 if let Some(res) = oidc::console(req.uri().path(), req.uri().query().unwrap_or(""), req.headers(), &users).await {
@@ -318,7 +372,7 @@ async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, pee
                 if let Some(res) = console::serve(if entry { "/_console" } else { req.uri().path() }, req.headers()) {
                     return Ok(res);
                 }
-            } else if req.uri().path().starts_with("/_node/") {
+            } else if for_node {
                 // The nodes' own endpoint; `_node` is not a valid bucket name, so it shadows none.
                 return Ok(cluster::handle(&node, &state, req).await);
             }
@@ -333,8 +387,22 @@ async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, pee
             Ok::<_, std::convert::Infallible>(res)
         }
     });
-    let conn = http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(&mut io), svc);
-    match conn.await {
+    let mut conn = Box::pin(http1::Builder::new().timer(TokioTimer::new()).serve_connection(TokioIo::new(&mut io), svc));
+    let ended = async {
+        let mut open = open;
+        tokio::select! {
+            r = conn.as_mut() => return r,
+            () = open.drained() => {}
+        }
+        if late || outlives_draining.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(open);
+        } else {
+            conn.as_mut().graceful_shutdown();
+        }
+        conn.await
+    }
+    .await;
+    match ended {
         // An upload refused early is still on its way. Closing with some of it unread resets the
         // connection, and the client may lose the answer: read on until it closes its side.
         Ok(()) => drop(tokio::time::timeout(LINGER, tokio::io::copy(&mut io, &mut tokio::io::sink())).await),

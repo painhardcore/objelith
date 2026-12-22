@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The request limit: with OBJELITH_MAX_REQUESTS=2, two slow downloads hold both turns until their
 # bodies end, so a third request waits OBJELITH_MAX_REQUESTS_WAIT_MS and gets 503 SlowDown,
-# while admin requests still get through. Once the downloads end, requests pass again.
+# while admin requests still get through. Once the downloads end, requests pass again. A download
+# under way when the server is told to stop finishes.
 # Then rate limits: a bucket's and an access key's, each in requests per second, with a
 # Retry-After on the requests they slow. Reads, writes and listings are limited apart, as are
 # bytes uploaded and downloaded, which leave a debt to wait out. Default limits apply to buckets
@@ -38,7 +39,10 @@ cmp -s "$WORK/obj" "$WORK/got1" && cmp -s "$WORK/obj" "$WORK/got2" || fail "down
 grep -q "^objelith_requests_throttled_total 1$" <<< "$(curl -s "$EP/_metrics")" || fail "throttled count: $(curl -s "$EP/_metrics" | grep throttled)"
 echo "ok: turns come back when bodies end; objelith_requests_throttled_total 1"
 
-kill $SERVER; wait $SERVER 2>/dev/null
+s3 -o "$WORK/last" --limit-rate 16M "$EP/bkt/obj" & GET=$!
+sleep 0.5; kill $SERVER; wait $SERVER 2>/dev/null
+wait $GET && cmp -s "$WORK/obj" "$WORK/last" || fail "a stop cut a download off"
+echo "ok: a server told to stop finishes a download first"
 unset OBJELITH_MAX_REQUESTS
 "$BIN" "$WORK/data" >> "$WORK/server.log" 2>&1 & SERVER=$!
 for _ in $(seq 50); do curl -s -o /dev/null "$EP" && break; sleep 0.1; done

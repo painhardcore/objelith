@@ -7,6 +7,9 @@ Every release reads disks written by any earlier 1.x release: the
 [storage format](../../reference/storage-format/) is frozen. An upgrade swaps the binary and
 restarts the server. There is no migration step.
 
+On SIGTERM, objelith takes no new requests and gives those in flight up to 5 seconds to finish.
+A transfer that takes longer is cut off, and the client must send it again.
+
 ## Release binary
 
 Replace the binary, then tell the server to restart from the new one:
