@@ -53,7 +53,7 @@ impl Server {
             _ => return Err("endpoints must be http:// or https:// URLs".into()),
         };
         let host = host.trim_end_matches('/');
-        let host = if host.contains(':') { host.to_owned() } else { format!("{host}:{}", if tls { 443 } else { 80 }) };
+        let host = if host.rsplit(']').next().is_some_and(|port| port.contains(':')) { host.to_owned() } else { format!("{host}:{}", if tls { 443 } else { 80 }) };
         Ok(Server { host, tls, creds, region: region.to_owned() })
     }
 
@@ -78,7 +78,7 @@ impl Server {
         let signed = names.join(";");
         let mut canonical = format!("{method}\n{path}\n{q}\n");
         for n in &names {
-            let v = headers.get(*n).map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned()).unwrap_or_default();
+            let v = headers.get(*n).map(|v| String::from_utf8_lossy(v.as_bytes()).split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
             canonical += &format!("{n}:{v}\n");
         }
         canonical += &format!("\n{signed}\nUNSIGNED-PAYLOAD");

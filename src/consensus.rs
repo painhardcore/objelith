@@ -35,7 +35,7 @@ use tokio::sync::oneshot;
 use crate::{
     codec,
     checksum::Crc32c,
-    cluster::{Node, reply},
+    cluster::{Chunk, Node, reply},
     erasure::Disks,
     raft::{self, Entry, HardState, Id, Msg, Raft},
     s3::{Body, S3Error},
@@ -323,8 +323,8 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
 }
 
 /// Sends a snapshot directory's files as records of name length (u16), name, data length (u64)
-/// and data, little-endian, then an empty chunk to end the stream.
-async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Bytes>) -> io::Result<()> {
+/// and data, little-endian, then ends the stream.
+async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Chunk>) -> io::Result<()> {
     use tokio::io::AsyncReadExt;
     let gone = || io::Error::other("the snapshot upload ended early");
     let mut names = vec!["meta.redb".to_owned()];
@@ -338,16 +338,16 @@ async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Bytes>) -> io::Re
         head.extend_from_slice(&(name.len() as u16).to_le_bytes());
         head.extend_from_slice(name.as_bytes());
         head.extend_from_slice(&len.to_le_bytes());
-        out.send(Bytes::from(head)).await.map_err(|_| gone())?;
+        out.send(Chunk::Data(Bytes::from(head))).await.map_err(|_| gone())?;
         let mut left = len;
         while left > 0 {
             let mut buf = vec![0; left.min(1 << 20) as usize];
             f.read_exact(&mut buf).await?;
             left -= buf.len() as u64;
-            out.send(Bytes::from(buf)).await.map_err(|_| gone())?;
+            out.send(Chunk::Data(Bytes::from(buf))).await.map_err(|_| gone())?;
         }
     }
-    out.send(Bytes::new()).await.map_err(|_| gone())
+    out.send(Chunk::End).await.map_err(|_| gone())
 }
 
 async fn clear(dir: &Path) -> io::Result<()> {

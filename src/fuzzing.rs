@@ -106,7 +106,7 @@ pub fn chunked(data: &[u8]) -> bool {
     let frames: VecDeque<Bytes> = body.chunks(usize::from(size).max(1)).map(Bytes::copy_from_slice).collect();
     let mut headers = HeaderMap::new();
     headers.insert("x-amz-trailer", "x-amz-checksum-crc32".parse().expect("a header value"));
-    let Ok(mut payload) = crate::auth::Payload::new(InMemory(frames).boxed_unsync(), crate::auth::Mode::UnsignedTrailer, &headers) else { return false };
+    let Ok(mut payload) = crate::auth::Payload::new(InMemory(frames).map_err(|never| match never {}).boxed_unsync(), crate::auth::Mode::UnsignedTrailer, &headers) else { return false };
     static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime"));
     RT.block_on(async {
         let mut got = 0;
@@ -204,9 +204,9 @@ struct InMemory(VecDeque<Bytes>);
 
 impl hyper::body::Body for InMemory {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = std::convert::Infallible;
 
-    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, std::convert::Infallible>>> {
         Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
     }
 }

@@ -53,6 +53,9 @@ objelith admin quota team-a none
 - The quota is in bytes and counts what `usage` counts, old versions included.
 - objelith checks the size a request declares before it reads the body, and checks again when it
   commits the write, so parallel uploads cannot overshoot.
+- Parts of an unfinished multipart upload take disk space, but count toward neither usage nor the
+  quota until the upload completes. A [lifecycle rule](../../manage/lifecycle/) with
+  `AbortIncompleteMultipartUpload` removes abandoned ones.
 - Overwriting an object in an unversioned bucket frees the old copy, so an overwrite that fits
   succeeds even when the bucket is full.
 - A refused write gets `400 QuotaExceeded`. This error code is not part of Amazon S3.

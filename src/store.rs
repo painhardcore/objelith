@@ -3662,7 +3662,8 @@ fn complete_upload(
             let etag = multipart_etag(md5s.iter().map(Vec::as_slice));
             return match latest_in(&tx.open_table(OBJECTS)?, bucket, key)? {
                 Some(cur) if md5s.len() == chosen.len() && cur.etag == etag && !cur.delete_marker => {
-                    Ok(Completed { etag, size: cur.size, new_version_seq: None, garbage: Vec::new(), version_id: None, checksum: cur.checksum, sse: cur.sse.map(|s| s.mode) })
+                    let version_id = (require_bucket(tx, bucket)?.versioning_of(key) == Versioning::Enabled).then(|| cur.version_id());
+                    Ok(Completed { etag, size: cur.size, new_version_seq: None, garbage: Vec::new(), version_id, checksum: cur.checksum, sse: cur.sse.map(|s| s.mode) })
                 }
                 _ => Err(e),
             };

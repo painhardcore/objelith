@@ -38,7 +38,7 @@ pub async fn request(method: Method, url: &str, headers: &[(&str, &str)], body: 
             _ => return Err("not an http(s) URL".to_owned()),
         };
         let authority = uri.authority().ok_or("no host")?.clone();
-        let stream = tls::connect(authority.host().trim_matches(['[', ']']), authority.port_u16().unwrap_or(if tls { 443 } else { 80 }), tls).await.map_err(|e| e.to_string())?;
+        let stream = tls::connect(authority.host(), authority.port_u16().unwrap_or(if tls { 443 } else { 80 }), tls).await.map_err(|e| e.to_string())?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move { drop(conn.await) });
         let mut req = Request::builder().method(method).uri(uri.path_and_query().map_or("/", |p| p.as_str())).header(header::HOST, authority.as_str()).header(header::USER_AGENT, concat!("objelith/", env!("CARGO_PKG_VERSION")));

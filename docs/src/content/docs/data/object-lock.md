@@ -74,7 +74,9 @@ Setting a lock needs its own permission on top of `s3:PutObject`, as in S3:
 
 ## Limits
 
-- Default retention is a whole number of days or years. A year counts as 365 days.
+- Default retention is a whole number of days, up to 36500, or of years, up to 100. A year counts
+  as 365 days.
+- A retention date must be in the future.
 - Retention headers and legal holds are refused on a bucket without Object Lock:
   `400 InvalidRequest`.
 - A bucket with Object Lock cannot have [versioning exclusions](../versioning/#leave-scratch-paths-out).

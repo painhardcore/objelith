@@ -115,6 +115,7 @@ pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
 pub async fn connect(host: &str, port: u16, tls: bool) -> io::Result<Box<dyn Io>> {
+    let host = host.trim_matches(['[', ']']); // an IPv6 address, as in a URL
     let tcp = TcpStream::connect((host, port)).await?;
     tcp.set_nodelay(true)?;
     if !tls {

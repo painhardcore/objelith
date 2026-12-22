@@ -27,6 +27,9 @@ the SDKs sign links themselves, such as boto3's `generate_presigned_url`.
   link is used. Removing the permission, disabling the user or deleting the key stops every link
   that key signed.
 - objelith accepts Signature Version 4 links and the older Version 2 links.
+- `x-amz-*` headers that an SDK puts in the link, such as `x-amz-acl` or `x-amz-meta-*`, apply to the
+  request. A checksum in the link is ignored, as the AWS SDK for JavaScript signs one of an empty
+  body.
 
 ## Upload forms for browsers
 

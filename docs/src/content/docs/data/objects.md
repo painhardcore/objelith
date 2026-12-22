@@ -71,6 +71,8 @@ s3 -I -H 'x-amz-checksum-mode: ENABLED' http://localhost:9000/photos/summed.txt
 s3 -T hello.txt -H 'x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' http://localhost:9000/photos/bad.txt   # fails: 400 BadDigest
 ```
 
+A copy keeps the source's checksum. To get another kind, name it in `x-amz-checksum-algorithm`.
+
 A GET or HEAD returns the stored checksum when it asks for it with `x-amz-checksum-mode:
 ENABLED` and has no `Range` header. Separately, every block on disk carries a CRC32C that
 objelith checks on each read. See [Self-healing](../../run/healing/).

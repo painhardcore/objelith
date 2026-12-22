@@ -371,9 +371,15 @@ pub struct Peer {
     pub leads: std::sync::atomic::AtomicBool,
 }
 
-/// A request body fed by a channel, for streaming a shard as it is written. An empty chunk ends
-/// it; a channel closed without one fails the request, so the node keeps no partial shard.
-struct ChannelBody(mpsc::Receiver<Bytes>);
+pub enum Chunk {
+    Data(Bytes),
+    /// The body is whole. A channel closed without this fails the request, so no partial shard or
+    /// object is kept.
+    End,
+}
+
+/// A request body fed by a channel.
+pub(crate) struct ChannelBody(pub(crate) mpsc::Receiver<Chunk>);
 
 impl hyper::body::Body for ChannelBody {
     type Data = Bytes;
@@ -381,9 +387,9 @@ impl hyper::body::Body for ChannelBody {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         self.0.poll_recv(cx).map(|c| match c {
-            Some(b) if b.is_empty() => None,
-            Some(b) => Some(Ok(Frame::data(b))),
-            None => Some(Err(io::Error::other("the shard upload was abandoned"))),
+            Some(Chunk::End) => None,
+            Some(Chunk::Data(b)) => Some(Ok(Frame::data(b))),
+            None => Some(Err(io::Error::other("the upload was abandoned"))),
         })
     }
 }
@@ -457,7 +463,7 @@ impl Peer {
         Ok(res)
     }
 
-    pub async fn post_stream(&self, uri: &str, rx: mpsc::Receiver<Bytes>) -> io::Result<()> {
+    pub async fn post_stream(&self, uri: &str, rx: mpsc::Receiver<Chunk>) -> io::Result<()> {
         let res = self.request(Method::POST, uri, HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await?;
         if !res.status().is_success() {
             return Err(status_error(&self.base, res).await);
@@ -481,7 +487,7 @@ impl Peer {
     }
 
     /// Writes a whole shard file from the chunks `rx` delivers, replacing any old one, durably.
-    pub async fn put(&self, path: &str, id: u128, rx: mpsc::Receiver<Bytes>) -> io::Result<()> {
+    pub async fn put(&self, path: &str, id: u128, rx: mpsc::Receiver<Chunk>) -> io::Result<()> {
         self.send(Method::PUT, path, id, "", HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await.map(drop)
     }
 

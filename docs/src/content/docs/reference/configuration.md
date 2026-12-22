@@ -195,7 +195,7 @@ with `objelith admin connection-add remote` and `connection-add tier`.
 
 | Variable | Field | What it does |
 |---|---|---|
-| `OBJELITH_REMOTE_ENDPOINT_<ID>` | `endpoint` | URL of the remote server. |
+| `OBJELITH_REMOTE_ENDPOINT_<ID>` | `endpoint` | URL of the remote server, such as `https://backup:9000`. An IPv6 address goes in brackets: `http://[fd00::1]:9000`. |
 | `OBJELITH_REMOTE_ACCESS_KEY_<ID>` | `access_key` | Access key at the remote. |
 | `OBJELITH_REMOTE_SECRET_KEY_<ID>` | `secret_key` | Secret key at the remote. |
 | `OBJELITH_TIER_<CLASS>` | `arn` | Makes storage class `<CLASS>` a bucket on a remote, which lifecycle rules can move versions to. Reads of moved versions go through objelith. |

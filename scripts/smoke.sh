@@ -16,6 +16,8 @@ s3 -T "$TMP/small" -H "Content-Type: text/plain" -H "x-amz-meta-color: blue" "$E
 [ "$(s3 "$EP/$B/dir/small.txt")" = "hello world" ] && ok "small put/get" || fail "small put/get"
 grep -qi "x-amz-meta-color: blue" <<< "$(s3 -I "$EP/$B/dir/small.txt")" && ok "user metadata" || fail "user metadata"
 grep -q "<CopyObjectResult" <<< "$(s3 -X PUT -H "x-amz-copy-source: /$B/dir/small.txt" "$EP/$B/copy.txt")" && [ "$(s3 "$EP/$B/copy.txt")" = "hello world" ] && ok "copy object" || fail "copy object"
+SUM=$(python3 -I -c 'import base64,hashlib; print(base64.b64encode(hashlib.sha256(b"hello world").digest()).decode())')
+grep -qF "<ChecksumSHA256>$SUM</ChecksumSHA256>" <<< "$(s3 -X PUT -H "x-amz-copy-source: /$B/dir/small.txt" -H "x-amz-checksum-algorithm: SHA256" "$EP/$B/copy.txt")" && ok "copy with a checksum" || fail "copy with a checksum"
 echo x | curl -s -o /dev/null -w "%{http_code}" --aws-sigv4 "aws:amz:us-east-1:s3" --user "$OBJELITH_ACCESS_KEY:$OBJELITH_SECRET_KEY" -H "If-None-Match: *" -T - "$EP/$B/copy.txt" | grep -q 412 && ok "conditional put" || fail "conditional put"
 s3 -X DELETE "$EP/$B/copy.txt"
 [ "$(s3 -H "Range: bytes=6-" "$EP/$B/dir/small.txt")" = "world" ] && ok "range on inline object" || fail "range on inline object"

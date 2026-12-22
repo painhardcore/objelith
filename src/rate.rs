@@ -83,7 +83,7 @@ type Charges = [Option<(f64, f64)>; 7];
 
 #[derive(Default)]
 struct Allowances {
-    left: HashMap<String, [Option<Allowance>; 7]>,
+    left: HashMap<String, Slots>,
     /// Charges the other nodes have yet to hear of; `None` on a single node.
     untold: Option<HashMap<String, Charges>>,
 }
@@ -93,6 +93,18 @@ static LEFT: LazyLock<Mutex<Allowances>> = LazyLock::new(Default::default);
 const TELL_EVERY: Duration = Duration::from_millis(100);
 
 const EVICT_FULL_PAST: usize = 100_000;
+
+type Slots = [Option<Allowance>; 7];
+
+fn slots<'a>(left: &'a mut HashMap<String, Slots>, subject: &str, now: Instant) -> &'a mut Slots {
+    if !left.contains_key(subject) {
+        if left.len() > EVICT_FULL_PAST {
+            left.retain(|_, slots| slots.iter().flatten().any(|a| !a.full(now)));
+        }
+        left.insert(subject.to_owned(), [None; 7]);
+    }
+    left.get_mut(subject).expect("inserted above")
+}
 
 /// A default request rate, from the general setting `name`.
 pub fn default(name: &str) -> Option<u32> {
@@ -117,14 +129,8 @@ pub fn admit(subject: &str, requests: Option<u32>, l: &Limits, op: &Op) -> Resul
     }
     let now = Instant::now();
     let mut all = LEFT.lock().expect("rate limit lock");
-    let Allowances { left: subjects, untold } = &mut *all;
-    if !subjects.contains_key(subject) {
-        if subjects.len() > EVICT_FULL_PAST {
-            subjects.retain(|_, slots| slots.iter().flatten().any(|a| !a.full(now)));
-        }
-        subjects.insert(subject.to_owned(), [None; 7]);
-    }
-    let slots = subjects.get_mut(subject).expect("inserted above");
+    let Allowances { left, untold } = &mut *all;
+    let slots = slots(left, subject, now);
     let mut wait = 0f64;
     for (slot, c) in slots.iter_mut().zip(counted) {
         let Some(c) = c else { continue };
@@ -177,8 +183,7 @@ pub fn charged_elsewhere(charges: HashMap<String, Charges>) {
     let now = Instant::now();
     let mut all = LEFT.lock().expect("rate limit lock");
     for (subject, charges) in charges {
-        let slots = all.left.entry(subject).or_insert([None; 7]);
-        for (slot, (rate, cost)) in slots.iter_mut().zip(charges).filter_map(|(s, c)| Some((s, c?))) {
+        for (slot, (rate, cost)) in slots(&mut all.left, &subject, now).iter_mut().zip(charges).filter_map(|(s, c)| Some((s, c?))) {
             Allowance::refill(slot, rate, now).left -= cost;
         }
     }
@@ -239,6 +244,13 @@ mod tests {
         assert_eq!(admit("t1", None, &l, &op(true, 0)).unwrap_err().code, "SlowDown");
         assert!(admit("t1", None, &l, &op(false, 0)).is_ok());
         assert!(admit("t1", None, &l, &op(false, 0)).is_err());
+    }
+
+    #[test]
+    fn what_other_nodes_charge_does_not_pile_up() {
+        let paid: Charges = [Some((1.0, 0.0)), None, None, None, None, None, None];
+        charged_elsewhere((0..2 * EVICT_FULL_PAST).map(|i| (format!("ip/{i}"), paid)).collect());
+        assert!(LEFT.lock().unwrap().left.len() <= EVICT_FULL_PAST + 1);
     }
 
     #[test]

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     checksum::Crc32c,
-    cluster::{Endpoint, Peer},
+    cluster::{Chunk, Endpoint, Peer},
     threads,
 };
 
@@ -763,7 +763,7 @@ fn set_direct(f: &File, on: bool) -> io::Result<()> {
 
 pub enum Sink {
     Local(LocalSink),
-    Remote { tx: tokio::sync::mpsc::Sender<Bytes>, task: tokio::task::JoinHandle<io::Result<()>> },
+    Remote { tx: tokio::sync::mpsc::Sender<Chunk>, task: tokio::task::JoinHandle<io::Result<()>> },
 }
 
 /// A local shard file written as `tmp`, renamed to `path` when finished; removed if dropped
@@ -1186,7 +1186,7 @@ impl Disks {
             Sink::Local(l) => {
                 l.dio.write(&data)
             }
-            Sink::Remote { tx, task } => match self.block_on(tx.send_timeout(data, REMOTE_SEND)) {
+            Sink::Remote { tx, task } => match self.block_on(tx.send_timeout(Chunk::Data(data), REMOTE_SEND)) {
                 Ok(()) => Ok(()),
                 Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => Err(io::Error::new(ErrorKind::TimedOut, format!("the node took no shard data in {REMOTE_SEND:?}"))),
                 Err(_) => Err(self.block_on(task).map_err(io::Error::other)?.err().unwrap_or_else(|| io::Error::other("the shard upload ended early"))),
@@ -1210,9 +1210,8 @@ impl Disks {
         let mut stuck = Vec::new();
         for (d, sink) in &sinks {
             if let Sink::Remote { tx, task } = sink {
-                // The empty chunk ends the upload; without it the node discards the shard. If the
-                // upload already ended, the task's result says why.
-                if let Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) = self.block_on(tx.send_timeout(Bytes::new(), REMOTE_SEND)) {
+                // If the upload already ended, the task's result says why.
+                if let Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) = self.block_on(tx.send_timeout(Chunk::End, REMOTE_SEND)) {
                     task.abort();
                     stuck.push(*d);
                 }

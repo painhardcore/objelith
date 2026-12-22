@@ -67,7 +67,8 @@ objelith admin unset OBJELITH_RATE_BUCKET
 | `OBJELITH_RATE_ANONYMOUS` | requests a second for each client IP that does not sign |
 
 A request must fit every limit that applies to it: its bucket's, its key's and the defaults.
-The admin API, `/_health` and `/_metrics` are never limited. [SFTP](../sftp/) requests are.
+The admin API, the Iceberg catalog, SSO sign-ins, `/_health` and `/_metrics` are never limited.
+[SFTP](../sftp/) requests and browser form uploads are.
 
 ## In a cluster
 

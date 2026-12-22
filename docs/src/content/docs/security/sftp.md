@@ -48,7 +48,7 @@ admin@host` and enter the secret key when asked.
 | the top directory | the buckets the user can see |
 | `mkdir` at the top | create a bucket |
 | a directory | a prefix. `mkdir` inside a bucket writes an empty `name/` object. |
-| `put` | upload, replacing any object with that key |
+| `put` | upload, replacing any object with that key once it is complete. An interrupted upload stores nothing. |
 | `get`, `reget` | download from any offset, so `reget` resumes |
 | `rm` | delete. In a versioned bucket this adds a delete marker. |
 | `rmdir` | remove an empty directory or an empty bucket |

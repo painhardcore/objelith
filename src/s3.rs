@@ -496,14 +496,30 @@ fn version_ref_id(v: VersionRef) -> String {
     }
 }
 
+fn is_amz(name: &str) -> bool {
+    name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("x-amz-"))
+}
+
+/// Adds to `h` the x-amz-* headers a presigned URL has in its query, where SDKs move them. Not
+/// checksums: an SDK signs that of an empty body, as it has no other yet.
+fn query_headers(h: &mut HeaderMap, raw_query: &str) -> Result<(), S3Error> {
+    for (k, v) in auth::decode_query(raw_query).into_iter().filter(|(k, _)| is_amz(k)) {
+        let bad = || S3Error::invalid_argument(&format!("Invalid query parameter {k}"));
+        let name = header::HeaderName::from_bytes(k.as_bytes()).map_err(|_| bad())?;
+        if !Algo::ALL.iter().any(|a| name == a.header()) {
+            h.entry(name).or_insert(header::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| bad())?);
+        }
+    }
+    Ok(())
+}
+
 struct Query(Vec<(String, String)>);
 
 impl Query {
     fn parse(raw: &str) -> Self {
         // x-id is a hint some SDKs append (`?x-id=PutObject`); it carries no meaning for the server.
-        // Presigned URLs carry their signature in the query; it is checked, not routed.
-        const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires", "x-amz-security-token"];
-        Query(auth::decode_query(raw).into_iter().filter(|(k, _)| !IGNORED.contains(&k.as_str()) && !k.starts_with("X-Amz-")).collect())
+        const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires"];
+        Query(auth::decode_query(raw).into_iter().filter(|(k, _)| !IGNORED.contains(&k.as_str()) && !is_amz(k)).collect())
     }
     fn get(&self, k: &str) -> Option<&str> {
         self.0.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
@@ -529,6 +545,15 @@ struct Limit {
 
 static LIMIT: std::sync::OnceLock<Option<Limit>> = std::sync::OnceLock::new();
 
+/// A request's place among those waiting, given up when dropped: also if its client hangs up.
+struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub static THROTTLED: AtomicU64 = AtomicU64::new(0);
 
 pub fn limit_from_env() -> Result<(), String> {
@@ -542,7 +567,7 @@ pub fn limit_from_env() -> Result<(), String> {
 }
 
 /// A request body: boxed, so requests can also be made up inside, as for websites.
-type InBody = UnsyncBoxBody<Bytes, hyper::Error>;
+type InBody = UnsyncBoxBody<Bytes, auth::BodyError>;
 
 fn website_domain() -> Option<String> {
     settings::var("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty())
@@ -551,7 +576,7 @@ fn website_domain() -> Option<String> {
 /// Serves one S3 request: from a connection, or made in-process, as SFTP makes them.
 pub async fn handle<B>(st: Arc<State>, mut req: Request<B>) -> Result<Response<Body>, Infallible>
 where
-    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + 'static,
+    B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
 {
     // Settings changed through the admin API, here or on another node, apply from the next request.
     st.connections();
@@ -606,14 +631,10 @@ where
         Some(l) if api != "Admin" => {
             let got = match l.slots.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
-                Err(_) if l.waiting.fetch_add(1, Ordering::Relaxed) >= l.max => {
-                    l.waiting.fetch_sub(1, Ordering::Relaxed);
-                    None
-                }
                 Err(_) => {
-                    let got = tokio::time::timeout(l.wait, l.slots.clone().acquire_owned()).await.ok().and_then(Result::ok);
-                    l.waiting.fetch_sub(1, Ordering::Relaxed);
-                    got
+                    let before = l.waiting.fetch_add(1, Ordering::Relaxed);
+                    let _waiting = Waiting(&l.waiting);
+                    if before >= l.max { None } else { tokio::time::timeout(l.wait, l.slots.clone().acquire_owned()).await.ok().and_then(Result::ok) }
                 }
             };
             got.map(Some).ok_or_else(|| S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", "Please reduce your request rate."))
@@ -631,13 +652,13 @@ where
         } else if !skip_barrier && let Err(e) = st.store.barrier().await {
             Err(e)
         } else if site.is_some() {
-            website(&st, req.map(BodyExt::boxed_unsync), request_id).await
+            website(&st, req.map(|b| b.map_err(Into::into).boxed_unsync()), request_id).await
         } else if req.method() == Method::OPTIONS {
             preflight(&st, bucket.map(|b| b.into_owned()), origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
         } else {
             // A cross-origin request gets the headers of the rule allowing its method, errors included.
             let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
-            let mut res = route(&st, req.map(BodyExt::boxed_unsync), request_id).await;
+            let mut res = route(&st, req.map(|b| b.map_err(Into::into).boxed_unsync()), request_id).await;
             if let Some(origin) = origin
                 && let Some(bucket) = bucket.map(|b| b.into_owned())
                 && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
@@ -787,8 +808,9 @@ fn skips_barrier(method: &Method, path: &str, query: &str, h: &HeaderMap) -> boo
     if bucket.is_empty() || bucket == admin::PREFIX {
         return false;
     }
+    let copies = h.contains_key("x-amz-copy-source") || query.to_ascii_lowercase().contains("x-amz-copy-source");
     match *method {
-        Method::PUT => has_key && !h.contains_key("x-amz-copy-source") && (q.0.is_empty() || q.has("uploadId") && q.has("partNumber") && q.only(&["uploadId", "partNumber"])),
+        Method::PUT => has_key && !copies && (q.0.is_empty() || q.has("uploadId") && q.has("partNumber") && q.only(&["uploadId", "partNumber"])),
         Method::POST if has_key => q.has("uploadId") && q.only(&["uploadId"]),
         Method::POST => q.has("delete") && q.only(&["delete"]),
         Method::DELETE => has_key && q.only(&["versionId"]),
@@ -934,11 +956,39 @@ async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Res
     Ok(res)
 }
 
+fn limit(subject: String, requests: Option<u32>, limits: rate::Limits, op: &rate::Op, reads: &mut Vec<(String, rate::Limits)>) -> Result<(), S3Error> {
+    rate::admit(&subject, requests, &limits, op)?;
+    if op.read && limits.read_bytes.is_some() {
+        reads.push((subject, limits));
+    }
+    Ok(())
+}
+
+fn limit_caller(user: Option<&auth::User>, ip: Option<std::net::IpAddr>, op: &rate::Op, reads: &mut Vec<(String, rate::Limits)>) -> Result<(), S3Error> {
+    if let Some(u) = user {
+        let r = u.rate.or_else(|| rate::default("OBJELITH_RATE_KEY"));
+        if r.is_some() || u.limits != rate::Limits::default() {
+            limit(format!("key/{}", u.creds.access_key), r, u.limits, op, reads)?;
+        }
+    } else if let (Some(ip), Some(r)) = (ip, rate::default("OBJELITH_RATE_ANONYMOUS")) {
+        limit(format!("ip/{ip}"), Some(r), rate::Limits::default(), op, reads)?;
+    }
+    Ok(())
+}
+
+fn limit_bucket(bucket: &str, requests: Option<u32>, limits: rate::Limits, op: &rate::Op, reads: &mut Vec<(String, rate::Limits)>) -> Result<(), S3Error> {
+    let r = requests.or_else(|| rate::default("OBJELITH_RATE_BUCKET"));
+    if r.is_some() || limits != rate::Limits::default() {
+        limit(format!("bucket/{bucket}"), r, limits, op, reads)?;
+    }
+    Ok(())
+}
+
 async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
     let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), replica: false };
-    let (method, uri, h) = (parts.method, parts.uri, parts.headers);
+    let (method, uri, mut h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
     let is_form = h.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"));
@@ -971,6 +1021,9 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
     proved(who);
     let mut origin = origin(who);
+    if !h.contains_key(header::AUTHORIZATION) {
+        query_headers(&mut h, raw_query)?;
+    }
     let mut payload = Payload::new(body, mode, &h)?;
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
@@ -988,21 +1041,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         delete: method == Method::DELETE || (method == Method::POST && q.has("delete")),
         bytes_in: h.get("x-amz-decoded-content-length").or(h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0),
     };
-    let mut limit = |subject: String, requests: Option<u32>, limits: rate::Limits| {
-        rate::admit(&subject, requests, &limits, &op)?;
-        if op.read && limits.read_bytes.is_some() {
-            reads.push((subject, limits));
-        }
-        Ok::<_, S3Error>(())
-    };
-    if let Some(u) = user {
-        let r = u.rate.or_else(|| rate::default("OBJELITH_RATE_KEY"));
-        if r.is_some() || u.limits != rate::Limits::default() {
-            limit(format!("key/{}", u.creds.access_key), r, u.limits)?;
-        }
-    } else if let (Some(ip), Some(r)) = (ip, rate::default("OBJELITH_RATE_ANONYMOUS")) {
-        limit(format!("ip/{ip}"), Some(r), rate::Limits::default())?;
-    }
+    limit_caller(user, ip, &op, reads)?;
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
     const VERSION_LIST_PARAMS: &[&str] = &["versions", "prefix", "delimiter", "max-keys", "key-marker", "version-id-marker", "encoding-type"];
     const UNSERVED: &[&str] = &[
@@ -1052,10 +1091,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         None => None,
     };
     if let Some((r, l)) = limits {
-        let r = r.or_else(|| rate::default("OBJELITH_RATE_BUCKET"));
-        if r.is_some() || l != rate::Limits::default() {
-            limit(format!("bucket/{bucket}"), r, l)?;
-        }
+        limit_bucket(&bucket, r, l, &op, reads)?;
     }
     if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
         && want.as_bytes() != m.owner.as_bytes()
@@ -1340,7 +1376,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             let field = |name| xml_tags(&body, name).first().map(|v| v.trim().to_owned());
             let change = if q.has("retention") {
                 let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
-                let until = field("RetainUntilDate").and_then(|d| parse_iso8601_ms(&d)).ok_or_else(S3Error::malformed_xml)?;
+                let until = field("RetainUntilDate").and_then(|d| parse_iso8601_ms(&d)).ok_or_else(S3Error::malformed_xml).and_then(in_future)?;
                 VersionChange::Retention { retention: Retention { mode, until }, bypass: bypass_governance(&h), now: unix_ms() }
             } else {
                 match field("Status").as_deref() {
@@ -2020,13 +2056,17 @@ fn lock_enabled(s: &Store, bucket: &str) -> Result<(), S3Error> {
     }
 }
 
+fn in_future(until: i64) -> Result<i64, S3Error> {
+    if until > unix_ms() { Ok(until) } else { Err(S3Error::invalid_argument("The retain until date must be in the future!")) }
+}
+
 fn lock_headers(h: &HeaderMap) -> Result<(Option<Retention>, bool), S3Error> {
     let get = |name| h.get(name).map(|v| v.to_str().map_err(|_| S3Error::invalid_argument("Invalid object lock header")));
     let retention = match (get("x-amz-object-lock-mode").transpose()?, get("x-amz-object-lock-retain-until-date").transpose()?) {
         (None, None) => None,
         (Some(mode), Some(until)) => Some(Retention {
             mode: parse_lock_mode(mode).ok_or_else(|| S3Error::invalid_argument("Unknown wormMode directive."))?,
-            until: parse_iso8601_ms(until).ok_or_else(|| S3Error::invalid_argument("Invalid retain-until date"))?,
+            until: parse_iso8601_ms(until).ok_or_else(|| S3Error::invalid_argument("Invalid retain-until date")).and_then(in_future)?,
         }),
         _ => return Err(S3Error::invalid_argument("x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied")),
     };
@@ -2080,11 +2120,11 @@ async fn put_object_lock(st: &State, bucket: String, mut payload: Payload) -> Re
         None => None,
         Some(_) => {
             let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
-            let invalid = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRetentionPeriod", "The retention period must be a positive integer");
-            let number = |s: String| s.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(invalid);
+            let invalid = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRetentionPeriod", "The retention period must be 1 to 36500 days, or 1 to 100 years");
+            let number = |s: String, max: u32| s.parse::<u32>().ok().filter(|n| (1..=max).contains(n)).ok_or_else(invalid);
             let period = match (field("Days"), field("Years")) {
-                (Some(d), None) => Period::Days(number(d)?),
-                (None, Some(y)) => Period::Years(number(y)?),
+                (Some(d), None) => Period::Days(number(d, 36_500)?),
+                (None, Some(y)) => Period::Years(number(y, 100)?),
                 _ => return Err(S3Error::malformed_xml()),
             };
             Some(DefaultRetention { mode, period })
@@ -2683,6 +2723,8 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     }
     origin.principal = user.map(|u| u.id.clone()).unwrap_or_default();
     proved(user.map(|u| u.id.as_str()));
+    let op = rate::Op { read: false, list: false, delete: false, bytes_in: declared_len(h) };
+    limit_caller(user, ip, &op, &mut Vec::new())?;
     let key = form.get("key").filter(|k| !k.is_empty()).ok_or_else(|| S3Error::invalid_argument("Bucket POST must contain a field named 'key'."))?.to_owned();
     if key.len() > 1024 {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
@@ -2700,6 +2742,9 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
     let meta = authorize(st, &users, &r, &bucket, &key, &Query(Vec::new())).await?;
     authorize_side_actions(meta.as_ref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
+    if let Some(m) = &meta {
+        limit_bucket(&bucket, m.rate, m.limits, &op, &mut Vec::new())?;
+    }
     if meta.and_then(|m| m.public_block).is_some_and(|b| b.block_public_acls) && access::from_headers(&fields, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
     }
@@ -2865,6 +2910,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let want_sse = sse::for_write(h)?;
     let (retention, legal_hold) = lock_headers(h)?;
     let src_req = sse::customer(h, sse::COPY_SOURCE_CUSTOMER)?;
+    let algo = checksum_algorithm(h)?;
     if (&src_bucket, &src_key) == (&bucket, &key) && src_version.is_none() && !replace && want_sse.is_none() {
         return Err(S3Error::new(
             StatusCode::BAD_REQUEST,
@@ -2890,11 +2936,22 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
         Some(_) => return Err(S3Error::invalid_argument("Unknown tagging directive.")),
     };
     let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
+    let (checksum, part_checksums) = match algo {
+        Some(a) if src.checksum.as_ref().is_none_or(|c| c.algo != a) => {
+            let mut sum = a.hasher();
+            let mut data = object_body(st, &src, body.clone(), 0, src.size, src_data_key.clone()).await?;
+            while let Some(frame) = data.frame().await {
+                sum.update(frame.map_err(|e| S3Error::internal(e.to_string()))?.data_ref().map_or(&[][..], |d| d));
+            }
+            (Some(Checksum { algo: a, value: sum.finalize(), parts: None }), Vec::new())
+        }
+        _ => (src.checksum.clone(), src.part_checksums.clone()),
+    };
     let meta = ObjectMeta {
         size: src.size,
         etag: src.etag.clone(),
-        checksum: src.checksum.clone(),
-        part_checksums: src.part_checksums.clone(),
+        checksum: checksum.clone(),
+        part_checksums,
         tags,
         retention,
         legal_hold,
@@ -2922,6 +2979,10 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let mut x = format!("{XML_DECL}<CopyObjectResult{XMLNS}>");
     tag(&mut x, "LastModified", &iso8601(mtime));
     tag(&mut x, "ETag", &format!("\"{}\"", src.etag));
+    if let Some(c) = &checksum {
+        tag(&mut x, &c.algo.xml_tag(), &c.encoded());
+        tag(&mut x, "ChecksumType", c.kind());
+    }
     x += "</CopyObjectResult>";
     let mut res = with_sse(Response::builder().header(header::CONTENT_TYPE, "application/xml"), sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
@@ -3260,10 +3321,15 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
     Ok(())
 }
 
+fn checksum_algorithm(h: &HeaderMap) -> Result<Option<Algo>, S3Error> {
+    let unsupported = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Unsupported checksum algorithm");
+    h.get("x-amz-checksum-algorithm").map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(unsupported)).transpose()
+}
+
 async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let headers = stored_headers(h);
     let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
-    let algo = h.get("x-amz-checksum-algorithm").map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?;
+    let algo = checksum_algorithm(h)?;
     let full_object = match h.get("x-amz-checksum-type").map(|v| v.as_bytes()) {
         // CRC64NVME only comes as a whole-object checksum.
         None => algo == Some(Algo::Crc64Nvme),
@@ -3710,6 +3776,35 @@ mod tests {
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn form_uploads_obey_the_buckets_rate_limits() {
+        let dir = std::env::temp_dir().join(format!("objelith-form-{}", uuid::Uuid::new_v4().simple()));
+        let st = crate::sftp::harness::server(&dir);
+        let bucket = format!("form-{}", uuid::Uuid::new_v4().simple());
+        let open = access::from_headers(&HeaderMap::from_iter([(header::HeaderName::from_static("x-amz-acl"), header::HeaderValue::from_static("public-read-write"))]), "root").unwrap();
+        st.store.create_bucket(&bucket, false, "root", open, None).await.unwrap();
+        st.store.update_bucket(&bucket, BucketChange::Limits { rate: None, limits: rate::Limits { writes: Some(1), ..Default::default() } }).await.unwrap();
+        let post = async || {
+            let form = "--x\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nk\r\n--x\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nhi\r\n--x--\r\n";
+            let req = Request::post(format!("/{bucket}")).header(header::CONTENT_TYPE, "multipart/form-data; boundary=x").body(Full::new(Bytes::from(form))).unwrap();
+            handle(st.clone(), req).await.unwrap().status()
+        };
+        assert_eq!(post().await, StatusCode::NO_CONTENT);
+        assert_eq!(post().await, StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn presigned_urls_carry_headers_in_their_query() {
+        let raw = "X-Amz-Signature=s&x-id=PutObject&x-amz-acl=public-read&X-Amz-Meta-A=1&x-amz-checksum-crc32=AAAAAA%3D%3D&x-amz-sdk-checksum-algorithm=CRC32&versionId=v";
+        let mut h = HeaderMap::from_iter([(header::HeaderName::from_static("x-amz-meta-a"), header::HeaderValue::from_static("sent"))]);
+        query_headers(&mut h, raw).unwrap();
+        assert_eq!((&h["x-amz-acl"], &h["x-amz-sdk-checksum-algorithm"], &h["x-amz-meta-a"]), (&"public-read".parse().unwrap(), &"CRC32".parse().unwrap(), &"sent".parse().unwrap()));
+        assert!(!h.contains_key("x-amz-checksum-crc32"));
+        assert_eq!(Query::parse(raw).0, [("versionId".to_owned(), "v".to_owned())]);
+        assert!(query_headers(&mut h, "x-amz-meta-b=a%0Ab").is_err());
+    }
+
     #[test]
     fn object_writes_skip_the_barrier() {
         let (none, mut copy) = (HeaderMap::new(), HeaderMap::new());
@@ -3730,6 +3825,7 @@ mod tests {
             (Method::GET, "/", "", &none),
             (Method::PUT, "/b/k", "", &copy),
             (Method::PUT, "/b/k", "partNumber=1&uploadId=u", &copy),
+            (Method::PUT, "/b/k", "X-Amz-Copy-Source=%2Fb%2Fsrc", &none),
             (Method::POST, "/b/k", "uploads", &none),
             (Method::DELETE, "/b/k", "uploadId=u", &none),
             (Method::POST, "/b/k", "select&select-type=2", &none),
