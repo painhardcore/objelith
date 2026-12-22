@@ -107,7 +107,7 @@ export function lock(body: string | null | undefined): Lock {
   }
 }
 export function lockXml(l: Lock) {
-  const period = l.years ? `<Years>${l.years}</Years>` : `<Days>${l.days ?? 1}</Days>`
+  const period = l.years != null ? `<Years>${l.years}</Years>` : `<Days>${l.days ?? 1}</Days>`
   const rule = l.mode ? `<Rule><DefaultRetention><Mode>${l.mode}</Mode>${period}</DefaultRetention></Rule>` : ''
   return `<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled>${rule}</ObjectLockConfiguration>`
 }
@@ -174,7 +174,7 @@ export function lifecycle(body: string | null | undefined): LifecycleRule[] {
       Array.from(r.children).some((c) => !known.has(c.tagName)) ||
       (filter && Array.from(filter.children).some((c) => c.tagName !== 'Prefix')) ||
       (exp && child(exp, 'Date') != null) ||
-      children(r, 'Transition').length > 1
+      children(r, 'Transition').some((t, i) => i > 0 || child(t, 'Date') != null)
     const t = child(r, 'Transition')
     return {
       id: childText(r, 'ID'),
@@ -271,6 +271,12 @@ export const replicationXml = (rules: ReplicationRule[]) =>
 
 export type Statement = { Sid?: string; Effect: string; Principal?: unknown; Action: string | string[]; Resource: string | string[]; Condition?: unknown }
 export type PolicyDoc = { Version: string; Statement: Statement[] }
+
+/** Whether an Allow statement of `p` names `bucket`, or objects in it. */
+export function reaches(p: PolicyDoc, bucket: string) {
+  const names = (resource: string) => new RegExp(`^${resource.split('/')[0]!.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.')}$`).test(`arn:aws:s3:::${bucket}`)
+  return [p.Statement].flat().some((s) => s.Effect === 'Allow' && [s.Resource ?? []].flat().some(names))
+}
 export type Anonymous = { prefix: string; access: 'read' | 'write' | 'readwrite' }
 
 const ANON = 'ConsoleAnonymous'

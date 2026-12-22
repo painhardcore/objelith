@@ -23,7 +23,7 @@ import type { ObjectEntry } from '@/lib/api'
 import { notify, useConfirm } from '@/lib/feedback'
 import { bytes, date, plural } from '@/lib/format'
 import { zip } from '@/lib/zip'
-import { bucketHref } from '@/lib/paths'
+import { bucketHref, folderName } from '@/lib/paths'
 import { useBucketConfig, versioning } from '@/lib/bucket'
 import { useSession } from '@/lib/session'
 import { enqueue, filesFromDrop, filesFromPicker } from '@/lib/uploads'
@@ -149,7 +149,7 @@ export default function Browse({ bucket, prefix }: { bucket: string; prefix: str
     const pages = list.data?.pages ?? []
     const needle = filter.trim().toLowerCase()
     const all: Row[] = [
-      ...pages.flatMap((p) => p.folders.map((f) => ({ kind: 'folder' as const, name: f.slice(prefix.length, -1), prefix: f }))),
+      ...pages.flatMap((p) => p.folders.map((f) => ({ kind: 'folder' as const, name: folderName(f), prefix: f }))),
       ...pages.flatMap((p) => p.objects.filter((o) => o.key !== prefix).map((o) => ({ kind: 'object' as const, name: o.key.slice(prefix.length), o }))),
     ]
     return needle ? all.filter((r) => r.name.toLowerCase().includes(needle)) : all
@@ -223,7 +223,7 @@ export default function Browse({ bucket, prefix }: { bucket: string; prefix: str
         files.push(...(await Promise.all(all.slice(i, i + 4).map(async (o) => ({ name: o.key.slice(prefix.length), data: await client.readAll(bucket, o.key), modified: new Date(o.modified) })))))
       const a = document.createElement('a')
       a.href = URL.createObjectURL(zip(files))
-      a.download = `${prefix ? prefix.slice(0, -1).split('/').at(-1) : bucket}.zip`
+      a.download = `${prefix.split('/').at(-2) || bucket}.zip`
       a.click()
       setTimeout(URL.revokeObjectURL, 60_000, a.href)
     } finally {
@@ -331,7 +331,7 @@ export default function Browse({ bucket, prefix }: { bucket: string; prefix: str
         }}
       >
         <header className="flex flex-wrap items-center gap-2">
-          <h2 className="mr-auto min-w-0 truncate text-lg font-semibold">{prefix ? prefix.slice(0, -1).split('/').at(-1) : 'All objects'}</h2>
+          <h2 className="mr-auto min-w-0 truncate text-lg font-semibold">{prefix ? folderName(prefix) : 'All objects'}</h2>
           {selected.size > 0 ? (
             <>
               <span className="text-sm text-muted-foreground">{plural(selected.size, 'item')} selected</span>
@@ -448,7 +448,7 @@ export default function Browse({ bucket, prefix }: { bucket: string; prefix: str
                       <td colSpan={4} className="px-2">
                         <Link href={bucketHref(bucket, parent)} className="inline-flex items-center gap-2 text-muted-foreground hover:text-foreground">
                           <ArrowUpIcon className="size-4" />
-                          Up to {parent ? parent.slice(0, -1).split('/').at(-1) : bucket}
+                          Up to {parent ? folderName(parent) : bucket}
                         </Link>
                       </td>
                     </tr>

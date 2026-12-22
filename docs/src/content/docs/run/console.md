@@ -42,7 +42,8 @@ Create a bucket here, with versioning or Object Lock.
 
 Opening a bucket shows its objects by folder. You can:
 
-- upload files and folders by dragging them in, four at a time;
+- upload files and folders by dragging them in, four at a time, with no limit on
+  a file's size: large ones go up in parts;
 - download one object, or several objects and folders as a ZIP built in the browser, up to
   2 GiB;
 - open an object to preview it, see its metadata, versions, tags and retention, and create a
@@ -53,7 +54,11 @@ Opening a bucket shows its objects by folder. You can:
 A bucket's management tabs cover its settings: versioning, Object Lock, default encryption,
 quota, rate limit, tags, CORS, website hosting, access logging, public access, bucket policy,
 lifecycle rules, event rules, replication rules and inventory reports. **Access** lists the users
-who can reach the bucket. Root also gets **Activity**, a live feed of object changes.
+who can reach the bucket through their own policies or those of their groups. Root also gets
+**Activity**, a live feed of object changes.
+
+Rules can also be edited as XML or JSON. The console sends that document as you wrote it, and the
+server checks it.
 
 What a user can do in the console is what their policies allow. The console runs the same S3
 requests an SDK would.

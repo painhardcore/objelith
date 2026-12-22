@@ -225,7 +225,7 @@ export default function Buckets() {
                 })}
                 {!rows.length && (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                    <TableCell colSpan={root ? 7 : 3} className="py-8 text-center text-muted-foreground">
                       No bucket matches "{filter}".
                     </TableCell>
                   </TableRow>

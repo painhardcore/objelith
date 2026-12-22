@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { Problem } from '@/components/problem'
-import { xml, type Tags } from '@/lib/api'
+import { prettyXml, xml, type Tags } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 export function Section({ title, description, status, actions, children, className }: { title: string; description?: ReactNode; status?: ReactNode; actions?: ReactNode; children?: ReactNode; className?: string }) {
@@ -129,7 +129,7 @@ export function RawEditor({
   const [open, setOpen] = useState(false)
   const [body, setBody] = useState('')
   const error = problem(kind, body)
-  const pretty = (s: string) => (kind === 'json' ? JSON.stringify(JSON.parse(s), null, 2) : s.replace(/></g, '>\n<'))
+  const pretty = (s: string) => (kind === 'json' ? JSON.stringify(JSON.parse(s), null, 2) : prettyXml(s))
   return (
     <>
       <Button

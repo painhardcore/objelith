@@ -9,13 +9,21 @@ export const INSECURE = window.isSecureContext
 export type Signed = { client: Client; root: boolean }
 export type Outcome = { signed: Signed | null; message: string | null }
 
+const EXPECTED = 'objelith-sso-expected'
+
+export const expectSso = () => sessionStorage.setItem(EXPECTED, '1')
+
 function fromFragment(): { keys: Credentials | null; error: string | null } {
   const sso = new URLSearchParams(location.hash.slice(1))
   const error = sso.get('sso-error')
   const token = sso.get('sso')
   if (!token && !error) return { keys: saved(), error: null }
   history.replaceState(null, '', location.pathname)
+  const expected = sessionStorage.getItem(EXPECTED)
+  sessionStorage.removeItem(EXPECTED)
   if (!token) return { keys: null, error: `Single sign-on failed: ${error}` }
+  // A link someone else made could sign the user in to that person's account.
+  if (!expected) return { keys: saved(), error: 'Start single sign-on from this page.' }
   const keys = { ...JSON.parse(atob(token.replace(/-/g, '+').replace(/_/g, '/'))), region: 'us-east-1' }
   new Client(keys).remember()
   return { keys, error: null }

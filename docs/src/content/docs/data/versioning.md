@@ -68,6 +68,7 @@ s3 'http://localhost:9000/docs?versioning'
 - Up to 10 prefixes. A `*` in a prefix matches any characters.
 - `ExcludeFolders` leaves out keys that end in `/`, which tools write as folder markers.
 - Each request replaces the list, so a request without `ExcludedPrefixes` clears it.
+- Suspending versioning clears the list too: send it again when you turn versioning back on.
 - Exclusions need versioning enabled, and a bucket with Object Lock cannot have them.
 
 This is a MinIO extension that the AWS SDKs do not model, so send it with curl, `mc` or the

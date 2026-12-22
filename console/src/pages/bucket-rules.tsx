@@ -47,10 +47,11 @@ function useRules<R extends { id: string }>(bucket: string, sub: BucketSub, pars
     done: () => 'Rules saved.',
     invalidate: [configKey(bucket, sub)],
   })
+  const raw = useAction((body: string) => client.putConfig(bucket, sub, body), { done: () => 'Rules saved.', invalidate: [configKey(bucket, sub)] })
   const rules = parse(q.data)
   const put = (r: R, was?: string) => save.mutateAsync(was == null ? [...rules, r] : rules.map((x) => (x.id === was ? r : x)))
   const drop = (id: string) => save.mutateAsync(rules.filter((x) => x.id !== id))
-  return { q, save, rules, put, drop }
+  return { q, save, raw, rules, put, drop }
 }
 
 // A new rule can go to other buckets too; one there with the same name is left alone and reported.
@@ -187,7 +188,7 @@ function describeLifecycle(r: LifecycleRule) {
 }
 
 function Lifecycle({ bucket }: { bucket: string }) {
-  const { q, save, rules, put, drop } = useRules(bucket, 'lifecycle', lifecycle, lifecycleXml)
+  const { q, save, raw, rules, put, drop } = useRules(bucket, 'lifecycle', lifecycle, lifecycleXml)
   const also = useAlsoAddTo(bucket, 'lifecycle', lifecycle, lifecycleXml)
   const cfg = useServerConfig()
   const confirm = useConfirm()
@@ -202,7 +203,7 @@ function Lifecycle({ bucket }: { bucket: string }) {
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'rule') : 'None'}</Status>}
       actions={
         <>
-          <RawEditor title={`Lifecycle of ${bucket}`} description="A LifecycleConfiguration document, as S3 takes it." kind="xml" value={q.data ?? null} template={lifecycleXml([blankLifecycle()])} busy={save.isPending} onSave={(b) => save.mutateAsync(lifecycle(b))} />
+          <RawEditor title={`Lifecycle of ${bucket}`} description="A LifecycleConfiguration document, as S3 takes it." kind="xml" value={q.data ?? null} template={lifecycleXml([blankLifecycle()])} busy={raw.isPending} onSave={raw.mutateAsync} />
           <Button
             onClick={() => {
               also.reset()
@@ -334,7 +335,7 @@ function Lifecycle({ bucket }: { bucket: string }) {
 const blankEvent = (arn = ''): EventRule => ({ id: newId(), arn, events: ['s3:ObjectCreated:*', 's3:ObjectRemoved:*'], prefix: '', suffix: '' })
 
 function Events({ bucket }: { bucket: string }) {
-  const { q, save, rules, put, drop } = useRules(bucket, 'notification', events, eventsXml)
+  const { q, save, raw, rules, put, drop } = useRules(bucket, 'notification', events, eventsXml)
   const cfg = useServerConfig()
   const confirm = useConfirm()
   const targets = cfg.data?.targets ?? []
@@ -355,7 +356,7 @@ function Events({ bucket }: { bucket: string }) {
           <Button variant="outline" render={<Link href="/queue" />}>
             Queue
           </Button>
-          <RawEditor title={`Notifications of ${bucket}`} description="A NotificationConfiguration document with QueueConfiguration entries." kind="xml" value={q.data ?? null} template={eventsXml([blankEvent(targets[0]?.arn)])} busy={save.isPending} onSave={(b) => save.mutateAsync(events(b))} />
+          <RawEditor title={`Notifications of ${bucket}`} description="A NotificationConfiguration document with QueueConfiguration entries." kind="xml" value={q.data ?? null} template={eventsXml([blankEvent(targets[0]?.arn)])} busy={raw.isPending} onSave={raw.mutateAsync} />
           <Button onClick={() => setEdit({ rule: blankEvent(targets[0]?.arn) })}>
             <PlusIcon data-icon="inline-start" />
             Add rule
@@ -433,7 +434,7 @@ function Events({ bucket }: { bucket: string }) {
 }
 
 function Replication({ bucket }: { bucket: string }) {
-  const { q, save, rules, put, drop } = useRules(bucket, 'replication', replication, replicationXml)
+  const { q, save, raw, rules, put, drop } = useRules(bucket, 'replication', replication, replicationXml)
   const also = useAlsoAddTo(bucket, 'replication', replication, replicationXml)
   const v = useBucketConfig(bucket, 'versioning')
   const cfg = useServerConfig()
@@ -456,7 +457,7 @@ function Replication({ bucket }: { bucket: string }) {
           <Button variant="outline" render={<Link href="/queue" />}>
             Queue
           </Button>
-          <RawEditor title={`Replication of ${bucket}`} description="A ReplicationConfiguration document. Destinations are arn:objelith:s3::<remote>:<bucket>." kind="xml" value={q.data ?? null} template={replicationXml([blank()])} busy={save.isPending} onSave={(b) => save.mutateAsync(replication(b))} />
+          <RawEditor title={`Replication of ${bucket}`} description="A ReplicationConfiguration document. Destinations are arn:objelith:s3::<remote>:<bucket>." kind="xml" value={q.data ?? null} template={replicationXml([blank()])} busy={raw.isPending} onSave={raw.mutateAsync} />
           <Button
             disabled={!versioned}
             onClick={() => {

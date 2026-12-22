@@ -10,6 +10,14 @@ export function parseBucketPath(path: string) {
   return { bucket, prefix }
 }
 
+/** The last folder of a prefix. A folder may have an empty name, as in `a//b`. */
+export const folderName = (prefix: string) => prefix.split('/').at(-2) || '/'
+
+export function folders(prefix: string) {
+  const names = prefix.split('/').slice(0, -1)
+  return names.map((_, i) => names.slice(0, i + 1).join('/') + '/').map((p) => ({ label: folderName(p), prefix: p }))
+}
+
 export const BUCKET_TABS = [
   ['objects', 'Objects'],
   ['settings', 'Settings'],

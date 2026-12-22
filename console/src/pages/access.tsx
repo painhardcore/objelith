@@ -536,7 +536,7 @@ function Users({ users, names, groups }: { users: User[]; names: string[]; group
   const [editing, setEditing] = useState<User | null>(null)
   const [keys, setKeys] = useState<string | null>(null)
   const [filter, setFilter] = useState('')
-  const remove = useAction((id: string) => client.admin('DELETE', `users/${encodeURIComponent(id)}`), { done: (id) => `Removed user ${id}.`, invalidate: [['users']] })
+  const remove = useAction((id: string) => client.admin('DELETE', `users/${encodeURIComponent(id)}`), { done: (id) => `Removed user ${id}.`, invalidate: [['users'], ['groups']] })
   const turn = useAction((u: User) => client.admin('POST', `users/${encodeURIComponent(u.id)}/${u.disabled ? 'enable' : 'disable'}`), {
     done: (u) => `${u.disabled ? 'Enabled' : 'Disabled'} user ${u.id}.`,
     invalidate: [['users']],
@@ -703,7 +703,7 @@ function Users({ users, names, groups }: { users: User[]; names: string[]; group
             })}
             {!rows.length && (
               <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
+                <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
                   {users.length ? `No user matches "${filter}".` : 'No users besides root yet.'}
                 </TableCell>
               </TableRow>

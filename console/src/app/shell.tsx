@@ -38,7 +38,7 @@ import { Mark } from '@/components/mark'
 import { Palette, type Command } from '@/components/palette'
 import { UploadsPanel } from '@/components/uploads-panel'
 import { CreateBucket } from '@/components/create-bucket'
-import { BUCKET_TABS, bucketHref, bucketTabs, manageHref, parseBucketPath, parseManagePath } from '@/lib/paths'
+import { BUCKET_TABS, bucketHref, bucketTabs, folders, manageHref, parseBucketPath, parseManagePath } from '@/lib/paths'
 import { useSession } from '@/lib/session'
 import { saved } from '@/lib/api'
 import { notify, useAction } from '@/lib/feedback'
@@ -121,7 +121,6 @@ function Crumbs() {
   const page = NAV.find((n) => path === n.href || path.startsWith(n.href + '/'))
   const { bucket, prefix } = path.startsWith('/buckets/') ? parseBucketPath(path) : { bucket: '', prefix: '' }
   const managed = path.startsWith('/manage/') ? parseManagePath(path) : null
-  const parts = prefix.split('/').filter(Boolean)
   const trail = managed
     ? [
         { label: 'Buckets', href: '/buckets' },
@@ -132,7 +131,7 @@ function Crumbs() {
     ? [
         { label: 'Buckets', href: '/buckets' },
         { label: bucket, href: bucketHref(bucket) },
-        ...parts.map((p, i) => ({ label: p, href: bucketHref(bucket, parts.slice(0, i + 1).join('/') + '/') })),
+        ...folders(prefix).map((f) => ({ label: f.label, href: bucketHref(bucket, f.prefix) })),
       ]
     : page
       ? [{ label: page.label, href: page.href }]

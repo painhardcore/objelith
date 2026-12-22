@@ -40,7 +40,7 @@ export function RestartButton({ node }: { node?: string }) {
       onClick={async () => {
         const others = data!.cluster.nodes.length ? ' The other nodes go on serving.' : ''
         const risk = health(data!.pools, data!.cluster).level === 'ok' ? '' : ' The cluster is already short of a disk or a leader, so this may stop writes until the node is back.'
-        const detail = `It stops, then starts from the binary now at its path. Its requests in progress are cut off, and it takes a few seconds.${others}${risk}`
+        const detail = `It stops, then starts from the binary now at its path. Requests in progress get 5 seconds to finish, and it is back a few seconds later.${others}${risk}`
         if (await confirm({ title: `Restart ${name}?`, detail, action: 'Restart' })) restart.mutate(undefined, { onSettled: () => qc.invalidateQueries() })
       }}
     >

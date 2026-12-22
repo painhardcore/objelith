@@ -17,8 +17,9 @@ const UNITS = [
 
 export function QuotaDialog({ usage, onClose }: { usage: Usage; onClose: () => void }) {
   const { client } = useSession()
-  const [unit, setUnit] = useState<string>('GiB')
-  const [amount, setAmount] = useState(usage.quota != null ? String(+(usage.quota / 2 ** 30).toFixed(3)) : '')
+  const start = usage.quota == null ? UNITS[1] : (UNITS.findLast(([, size]) => usage.quota! % size === 0) ?? UNITS[0])
+  const [unit, setUnit] = useState<string>(start[0])
+  const [amount, setAmount] = useState(usage.quota != null ? String(usage.quota / start[1]) : '')
   const save = useAction((quota: number | null) => client.admin('PUT', `buckets/${encodeURIComponent(usage.bucket)}/quota`, { quota }), {
     done: (q) => (q == null ? `Quota of ${usage.bucket} cleared.` : `Quota of ${usage.bucket} set to ${bytes(q)}.`),
     invalidate: [['usage']],
