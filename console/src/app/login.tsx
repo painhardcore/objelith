@@ -6,6 +6,7 @@ import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
 import { Spinner } from '@/components/ui/spinner'
+import { expectSso } from '@/app/boot'
 import { Mark } from '@/components/mark'
 import { Client } from '@/lib/api'
 
@@ -78,7 +79,7 @@ export function Login({ message, insecure, sso, onSignIn }: { message: string | 
                 or
                 <Separator className="flex-1" />
               </div>
-              <Button variant="outline" size="lg" render={<a href="/_console/oidc/login" />} nativeButton={false}>
+              <Button variant="outline" size="lg" render={<a href="/_console/oidc/login" onClick={expectSso} />} nativeButton={false}>
                 Sign in with single sign-on
               </Button>
             </>

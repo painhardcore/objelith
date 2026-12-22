@@ -98,9 +98,14 @@ function url(path: string, query: Query = {}) {
   return location.origin + path + (q.length ? '?' + q.join('&') : '')
 }
 
+/** One element a line. Never breaks inside an empty element: `<Prefix></Prefix>` would become a newline. */
+export const prettyXml = (s: string) => s.replace(/>(?=<[^/])/g, '>\n')
+
 export const xml = (text: string) => new DOMParser().parseFromString(text, 'application/xml')
 export const all = (node: Document | Element, tag: string) => Array.from(node.getElementsByTagName(tag))
 export const text = (node: Document | Element, tag: string) => node.getElementsByTagName(tag)[0]?.textContent ?? ''
+
+const name = (node: Document | Element, tag: string) => decodeURIComponent(text(node, tag))
 
 function failure(status: number, statusText: string, body: string) {
   const doc = body ? xml(body) : null
@@ -161,12 +166,19 @@ export class Client {
     return this.request('DELETE', bucketPath(name))
   }
 
+  /** A page of keys, which come URL-encoded: XML cannot carry every character of a key. */
+  private async listing(bucket: string, query: Query) {
+    const doc = xml(await (await this.request('GET', bucketPath(bucket), { query: { ...query, 'encoding-type': 'url' } })).text())
+    if (doc.getElementsByTagName('parsererror').length) throw new Error(`The server's list of ${bucket} is not well-formed XML.`)
+    return doc
+  }
+
   async list(bucket: string, prefix: string, token: string | null): Promise<Listing> {
     const query = { 'list-type': 2, delimiter: '/', prefix, 'max-keys': 1000, 'continuation-token': token }
-    const doc = xml(await (await this.request('GET', bucketPath(bucket), { query })).text())
+    const doc = await this.listing(bucket, query)
     return {
-      folders: all(doc, 'CommonPrefixes').map((p) => text(p, 'Prefix')),
-      objects: all(doc, 'Contents').map((c) => ({ key: text(c, 'Key'), size: Number(text(c, 'Size')), modified: text(c, 'LastModified'), etag: text(c, 'ETag') })),
+      folders: all(doc, 'CommonPrefixes').map((p) => name(p, 'Prefix')),
+      objects: all(doc, 'Contents').map((c) => ({ key: name(c, 'Key'), size: Number(text(c, 'Size')), modified: text(c, 'LastModified'), etag: text(c, 'ETag') })),
       next: text(doc, 'NextContinuationToken') || null,
     }
   }
@@ -177,8 +189,8 @@ export class Client {
     let token: string | null = null
     do {
       const query = { 'list-type': 2, prefix, 'max-keys': 1000, 'continuation-token': token }
-      const doc = xml(await (await this.request('GET', bucketPath(bucket), { query })).text())
-      for (const c of all(doc, 'Contents')) found.push({ key: text(c, 'Key'), size: Number(text(c, 'Size')), modified: text(c, 'LastModified') })
+      const doc = await this.listing(bucket, query)
+      for (const c of all(doc, 'Contents')) found.push({ key: name(c, 'Key'), size: Number(text(c, 'Size')), modified: text(c, 'LastModified') })
       token = text(doc, 'NextContinuationToken') || null
     } while (token)
     return found
@@ -187,6 +199,12 @@ export class Client {
   async sizeUnder(bucket: string, prefix: string) {
     const found = await this.objectsUnder(bucket, prefix)
     return { bytes: found.reduce((t, o) => t + o.size, 0), objects: found.length }
+  }
+
+  /** A page of one key's versions. Other keys may share it as a prefix, and are listed after it. */
+  async versionsOf(bucket: string, key: string, after: VersionListing['next']): Promise<VersionListing> {
+    const page = await this.versions(bucket, key, after, '')
+    return { ...page, versions: page.versions.filter((v) => v.key === key), next: page.next?.key === key ? page.next : null }
   }
 
   async readAll(bucket: string, key: string) {
@@ -217,8 +235,8 @@ export class Client {
     let token: string | null = null
     do {
       const query = { 'list-type': 2, prefix, 'max-keys': 1000, 'continuation-token': token }
-      const doc = xml(await (await this.request('GET', bucketPath(bucket), { query })).text())
-      yield all(doc, 'Contents').map((c) => text(c, 'Key'))
+      const doc = await this.listing(bucket, query)
+      yield all(doc, 'Contents').map((c) => name(c, 'Key'))
       token = text(doc, 'NextContinuationToken') || null
     } while (token)
   }
@@ -269,9 +287,9 @@ export class Client {
 
   async versions(bucket: string, prefix: string, after: { key: string; id: string } | null, delimiter = '/'): Promise<VersionListing> {
     const query = { versions: '', prefix, delimiter: delimiter || null, 'max-keys': 1000, 'key-marker': after?.key, 'version-id-marker': after?.id }
-    const doc = xml(await (await this.request('GET', bucketPath(bucket), { query })).text())
+    const doc = await this.listing(bucket, query)
     const entry = (e: Element, marker: boolean): Version => ({
-      key: text(e, 'Key'),
+      key: name(e, 'Key'),
       id: text(e, 'VersionId'),
       latest: text(e, 'IsLatest') === 'true',
       marker,
@@ -281,9 +299,9 @@ export class Client {
     })
     const versions = Array.from(doc.documentElement.children).flatMap((e) => (e.tagName === 'Version' ? [entry(e, false)] : e.tagName === 'DeleteMarker' ? [entry(e, true)] : []))
     return {
-      folders: all(doc, 'CommonPrefixes').map((p) => text(p, 'Prefix')),
+      folders: all(doc, 'CommonPrefixes').map((p) => name(p, 'Prefix')),
       versions,
-      next: text(doc, 'IsTruncated') === 'true' ? { key: text(doc, 'NextKeyMarker'), id: text(doc, 'NextVersionIdMarker') } : null,
+      next: text(doc, 'IsTruncated') === 'true' ? { key: name(doc, 'NextKeyMarker'), id: text(doc, 'NextVersionIdMarker') } : null,
     }
   }
 
@@ -356,9 +374,10 @@ export class Client {
     const id = text(xml(await (await this.request('POST', path, { query: { uploads: '' }, headers })).text()), 'UploadId')
     try {
       const parts = []
-      for (let n = 1, start = 0; start < file.size; n++, start += PART) {
+      const part = Math.max(PART, Math.ceil(file.size / 10_000)) // S3 takes 10,000 parts
+      for (let n = 1, start = 0; start < file.size; n++, start += part) {
         const from = start
-        const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(from, from + PART), null, (sent) => onProgress(from + sent, file.size))
+        const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(from, from + part), null, (sent) => onProgress(from + sent, file.size))
         parts.push(`<Part><PartNumber>${n}</PartNumber><ETag>${etag}</ETag></Part>`)
       }
       await this.request('POST', path, { query: { uploadId: id }, headers: condition, body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>` })

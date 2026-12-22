@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CopyIcon, DownloadIcon, HardDriveIcon, ExternalLinkIcon, LinkIcon, RotateCcwIcon, Trash2Icon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -14,7 +14,7 @@ import { Facts, Loading, NativeSelect, TagEditor } from '@/components/kit'
 import { Problem } from '@/components/problem'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Status } from '@/components/status'
-import type { Client, ObjectEntry, Retention } from '@/lib/api'
+import type { Client, ObjectEntry, Retention, VersionListing } from '@/lib/api'
 import { lock, useBucketConfig, versioning } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date } from '@/lib/format'
@@ -124,9 +124,11 @@ function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locke
   const { client } = useSession()
   const qc = useQueryClient()
   const confirm = useConfirm()
-  const q = useQuery({
+  const q = useInfiniteQuery({
     queryKey: ['versions', bucket, o.key],
-    queryFn: async () => (await client.versions(bucket, o.key, null, '')).versions.filter((v) => v.key === o.key),
+    queryFn: ({ pageParam }) => client.versionsOf(bucket, o.key, pageParam),
+    initialPageParam: null as VersionListing['next'],
+    getNextPageParam: (last) => last.next,
   })
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['versions', bucket, o.key] })
@@ -146,40 +148,47 @@ function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locke
   }
   return (
     <Loading query={q}>
-      {(versions) =>
-        versions.length === 0 ? (
+      {({ pages }) =>
+        pages[0]!.versions.length === 0 ? (
           <p className="text-sm text-muted-foreground">No versions: the bucket keeps none.</p>
         ) : (
-          <ol className="flex flex-col divide-y rounded-md border">
-            {versions.map((v) => (
-              <li key={v.id} className="flex flex-col gap-1 px-3 py-2 text-sm">
-                <div className="flex items-center gap-2">
-                  <span className="font-mono text-xs" title={v.id}>
-                    {v.id === 'null' ? 'unversioned' : v.id.slice(0, 12)}
-                  </span>
-                  {v.latest && <Status level="ok">Current</Status>}
-                  {v.marker && <Status level="warn">Deleted</Status>}
-                  <span className="ml-auto text-muted-foreground">{v.marker ? '' : bytes(v.size)}</span>
-                </div>
-                <div className="flex items-center gap-1 text-muted-foreground">
-                  <span className="mr-auto text-xs">{date(v.modified)}</span>
-                  {!v.marker && (
-                    <Button variant="ghost" size="icon-sm" aria-label="Download this version" onClick={() => download(client, bucket, [o.key], v.id).catch(notify.error)}>
-                      <DownloadIcon />
+          <div className="flex flex-col gap-3">
+            <ol className="flex flex-col divide-y rounded-md border">
+              {pages.flatMap((p) => p.versions).map((v) => (
+                <li key={v.id} className="flex flex-col gap-1 px-3 py-2 text-sm">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs" title={v.id}>
+                      {v.id === 'null' ? 'unversioned' : v.id.slice(0, 12)}
+                    </span>
+                    {v.latest && <Status level="ok">Current</Status>}
+                    {v.marker && <Status level="warn">Deleted</Status>}
+                    <span className="ml-auto text-muted-foreground">{v.marker ? '' : bytes(v.size)}</span>
+                  </div>
+                  <div className="flex items-center gap-1 text-muted-foreground">
+                    <span className="mr-auto text-xs">{date(v.modified)}</span>
+                    {!v.marker && (
+                      <Button variant="ghost" size="icon-sm" aria-label="Download this version" onClick={() => download(client, bucket, [o.key], v.id).catch(notify.error)}>
+                        <DownloadIcon />
+                      </Button>
+                    )}
+                    {!v.marker && !v.latest && (
+                      <Button variant="ghost" size="icon-sm" aria-label="Make this version current" disabled={restore.isPending} onClick={() => restore.mutate(v.id)}>
+                        <RotateCcwIcon />
+                      </Button>
+                    )}
+                    <Button variant="ghost" size="icon-sm" aria-label={v.marker ? 'Remove delete marker' : 'Delete this version'} onClick={() => remove(v.id, v.marker)}>
+                      <Trash2Icon />
                     </Button>
-                  )}
-                  {!v.marker && !v.latest && (
-                    <Button variant="ghost" size="icon-sm" aria-label="Make this version current" disabled={restore.isPending} onClick={() => restore.mutate(v.id)}>
-                      <RotateCcwIcon />
-                    </Button>
-                  )}
-                  <Button variant="ghost" size="icon-sm" aria-label={v.marker ? 'Remove delete marker' : 'Delete this version'} onClick={() => remove(v.id, v.marker)}>
-                    <Trash2Icon />
-                  </Button>
-                </div>
-              </li>
-            ))}
-          </ol>
+                  </div>
+                </li>
+              ))}
+            </ol>
+            {q.hasNextPage && (
+              <Button variant="outline" disabled={q.isFetchingNextPage} onClick={() => q.fetchNextPage()}>
+                Show older versions
+              </Button>
+            )}
+          </div>
         )
       }
     </Loading>
@@ -208,11 +217,13 @@ function Retain({ bucket, o }: { bucket: string; o: ObjectEntry }) {
   const saveHold = useAction((on: boolean) => client.putLegalHold(bucket, o.key, on), { done: (on) => (on ? 'Legal hold placed.' : 'Legal hold lifted.'), invalidate: [['legal-hold', bucket, o.key]] })
   const saveRet = useAction((x: NonNullable<Retention>) => client.putRetention(bucket, o.key, x, undefined, bypass), { done: () => 'Retention saved.', invalidate: [['retention', bucket, o.key]] })
   const cur = r.data
+  const failed = r.error ?? hold.error
   const d = draft ?? cur ?? { mode: 'GOVERNANCE' as const, until: month }
   return (
     <div className="flex flex-col gap-6">
+      {failed && <Problem error={failed} retry={() => (r.refetch(), hold.refetch())} />}
       <Field orientation="horizontal">
-        <Switch id="legal-hold" checked={!!hold.data} disabled={hold.isPending || saveHold.isPending} onCheckedChange={(on) => saveHold.mutate(on)} />
+        <Switch id="legal-hold" checked={!!hold.data} disabled={!hold.isSuccess || saveHold.isPending} onCheckedChange={(on) => saveHold.mutate(on)} />
         <FieldLabel htmlFor="legal-hold" className="flex flex-col items-start gap-0.5 font-normal">
           <span className="font-medium">Legal hold</span>
           <span className="text-muted-foreground">Keeps this version from deletion until lifted, whatever its retention says.</span>
@@ -226,7 +237,7 @@ function Retain({ bucket, o }: { bucket: string; o: ObjectEntry }) {
         }}
       >
         <p className="text-sm font-medium">
-          Retention {cur ? <span className="font-normal text-muted-foreground">until {date(cur.until)}, {cur.mode.toLowerCase()} mode</span> : <span className="font-normal text-muted-foreground">none</span>}
+          Retention {cur ? <span className="font-normal text-muted-foreground">until {date(cur.until)}, {cur.mode.toLowerCase()} mode</span> : <span className="font-normal text-muted-foreground">{r.isSuccess ? 'none' : r.error ? 'unknown' : ''}</span>}
         </p>
         <div className="flex flex-wrap gap-3">
           <NativeSelect aria-label="Mode" value={d.mode} onChange={(e) => setDraft({ ...d, mode: e.target.value as 'GOVERNANCE' })}>

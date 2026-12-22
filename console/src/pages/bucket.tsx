@@ -16,7 +16,7 @@ import { Page } from '@/components/page'
 import { QuotaDialog } from '@/components/quota'
 import { RateDialog } from '@/components/rate'
 import { Status } from '@/components/status'
-import { tagsXml, type BucketSub, type Policy, type Tags, type User } from '@/lib/api'
+import { tagsXml, type BucketSub, type Group, type Policy, type Tags, type User } from '@/lib/api'
 import {
   BLOCKS,
   accessLogging,
@@ -30,6 +30,7 @@ import {
   lock,
   lockXml,
   parsePolicy,
+  reaches,
   tags as parseTags,
   useBucketConfig,
   useKmsKeys,
@@ -48,6 +49,7 @@ import {
   type Block,
   type Encryption,
   type Lock,
+  type PolicyDoc,
 } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, plural, rateText } from '@/lib/format'
@@ -82,7 +84,9 @@ function VersioningSection({ bucket }: { bucket: string }) {
             checked={versioning(q.data) === 'Enabled'}
             disabled={save.isPending || (lock(l.data).enabled && versioning(q.data) === 'Enabled')}
             onCheckedChange={async (on) => {
-              if (!on && !(await confirm({ title: 'Suspend versioning?', detail: 'New writes replace the current version instead of adding one. Versions kept so far stay.', action: 'Suspend' }))) return
+              const left = exclusions(q.data)
+              const cleared = left.prefixes.length || left.folders ? ' The prefixes and folders left out are cleared: set them again after you turn versioning back on.' : ''
+              if (!on && !(await confirm({ title: 'Suspend versioning?', detail: `New writes replace the current version instead of adding one. Versions kept so far stay.${cleared}`, action: 'Suspend' }))) return
               save.mutate(versioningXml(on))
             }}
           />
@@ -137,7 +141,7 @@ function LockSection({ bucket }: { bucket: string }) {
   const current = lock(q.data)
   const [draft, setDraft] = useState<Lock | null>(null)
   const d = draft ?? current
-  const unit = d.years ? 'years' : 'days'
+  const unit = d.years != null ? 'years' : 'days'
   return (
     <Section
       title="Object lock"
@@ -171,7 +175,7 @@ function LockSection({ bucket }: { bucket: string }) {
             >
               <Field className="w-auto">
                 <FieldLabel htmlFor="lock-mode">Default retention</FieldLabel>
-                <NativeSelect id="lock-mode" value={d.mode ?? ''} onChange={(e) => setDraft({ ...d, mode: (e.target.value || null) as Lock['mode'], days: d.days ?? (d.years ? null : 30) })}>
+                <NativeSelect id="lock-mode" value={d.mode ?? ''} onChange={(e) => setDraft({ ...d, mode: (e.target.value || null) as Lock['mode'], days: d.days ?? (d.years != null ? null : 30) })}>
                   <option value="">None</option>
                   <option value="GOVERNANCE">Governance: admins can lift it</option>
                   <option value="COMPLIANCE">Compliance: nobody can lift it</option>
@@ -754,16 +758,15 @@ function WhoSection({ bucket }: { bucket: string }) {
   const { client, root } = useSession()
   const users = useQuery({ queryKey: ['users'], queryFn: () => client.admin<User[]>('GET', 'users'), enabled: root })
   const policies = useQuery({ queryKey: ['policies'], queryFn: () => client.admin<Policy[]>('GET', 'policies'), enabled: root })
+  const groups = useQuery({ queryKey: ['groups'], queryFn: () => client.admin<Group[]>('GET', 'groups'), enabled: root })
   if (!root) return null
-  if (!users.data || !policies.data) return <Skeleton className="h-24" />
-  const reaches = (p: Policy) => {
-    const text = JSON.stringify(p.policy)
-    return text.includes(`arn:aws:s3:::${bucket}`) || /arn:aws:s3:::\*|"Resource":"\*"|"Resource":\["\*"\]/.test(text)
-  }
-  const granting = policies.data.filter(reaches).map((p) => p.name)
-  const who = users.data.filter((u) => u.policies.some((p) => granting.includes(p)) || u.policies.length === 0)
+  if (!users.data || !policies.data || !groups.data) return <Skeleton className="h-24" />
+  const granting = policies.data.filter((p) => reaches(p.policy as PolicyDoc, bucket)).map((p) => p.name)
+  const who = users.data
+    .map((u) => ({ id: u.id, policies: [...new Set([...u.policies, ...groups.data.filter((g) => u.groups.includes(g.name)).flatMap((g) => g.policies)])] }))
+    .filter((u) => u.policies.some((p) => granting.includes(p)) || u.policies.length === 0)
   return (
-    <Section title="Users with access" description="Users whose policies name this bucket or every bucket, and users with no policy, who reach the buckets they own.">
+    <Section title="Users with access" description="Users whose policies, their own or their groups', name this bucket or every bucket, and users with no policy, who reach the buckets they own.">
       <Facts items={[['Policies', granting.length ? granting.join(', ') : 'None name it']]} />
       <ul className="flex flex-wrap gap-2">
         {who.map((u) => (
