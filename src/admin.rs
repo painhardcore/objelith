@@ -1278,6 +1278,7 @@ pub async fn run(args: &[String]) -> Res<()> {
                         job["tags"][tag] = json!(value);
                         continue;
                     }
+                    None if name == "prefix" => json!(value),
                     None => serde_json::from_str::<Value>(value).ok().filter(|v| !v.is_string()).unwrap_or_else(|| json!(value)),
                 };
                 job[name.replace('-', "_")] = value;

@@ -13,8 +13,8 @@ when someone reads it.
 A tier is a storage class name, such as `COLD`, that points at a bucket on a remote server. A
 [lifecycle rule](../lifecycle/) with a `Transition` names the tier and when to move versions
 there. When a version is due, the leader node uploads it to the tier bucket under
-`<source bucket>/<id>`, checks the upload, and only then drops the local copy. The metadata stays
-local.
+`<source bucket>/<id>`, checks the upload, and only then drops the local copy. An object over
+5 GiB goes up in parts. The metadata stays local.
 
 A read of a tiered version, ranges included, is passed on to the remote. Deleting the version
 deletes the remote copy too.

@@ -63,7 +63,8 @@ objelith admin job-rm expire-b1a1f5b2  # forget a job that is not running
 ```
 
 A job's `state` is `running`, `paused`, `done`, `failed` or `cancelled`. Its `progress` counts the
-versions `scanned`, `matched`, `done`, `skipped` and `failed`, and the bytes they hold.
+versions `scanned`, `matched`, `done`, `skipped` and `failed`, and the bytes they hold. A failed job
+goes on where it stopped when you resume it.
 
 The leader node runs jobs 1000 versions at a time and records its place after each batch, so a
 job carries on after a restart or a change of leader. A paused job stays paused.

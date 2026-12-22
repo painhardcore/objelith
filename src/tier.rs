@@ -3,12 +3,9 @@
 //! stays local; reads are proxied to the remote copy, and deleting the version queues the copy's
 //! deletion.
 
-use std::sync::{Arc, Mutex};
-
 use base64::Engine;
 use http_body_util::BodyExt;
 use hyper::{HeaderMap, Method, StatusCode, header};
-use crate::md5::Md5;
 
 use crate::{
     import::{self, Conn},
@@ -16,6 +13,16 @@ use crate::{
     s3::{self, Body, S3Error, State},
     store::{Tags, Tiered},
 };
+
+/// The most S3 takes in one PUT, and the least a part of a larger object is given.
+const MAX_PUT: u64 = 5 << 30;
+const PART: u64 = 128 << 20;
+
+/// The parts of an object of `size` bytes: at most 10,000, S3's limit.
+fn part_lens(size: u64) -> Vec<u64> {
+    let part = PART.max(size.div_ceil(10_000));
+    (0..size.div_ceil(part)).map(|i| part.min(size - i * part)).collect()
+}
 
 pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Tags, class: &str) -> Result<(), Failure> {
     let remotes = st.remotes();
@@ -27,6 +34,7 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
         _ => return Ok(()),
     };
     let remote_key = format!("{bucket}/{}", uuid::Uuid::new_v4().simple());
+    let mut conn = Conn::new(server);
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_LENGTH, meta.size.into());
     // The local copy goes only once the remote one is known whole: a single-part version's MD5
@@ -35,25 +43,14 @@ pub async fn transition(st: &State, bucket: &str, key: &str, seq: u64, tags: &Ta
     if let Some(md5) = crate::hex::decode(&meta.etag) {
         headers.insert("content-md5", base64::engine::general_purpose::STANDARD.encode(md5).parse().expect("base64 is a valid header value"));
     }
-    let sum = Arc::new(Mutex::new(Md5::new()));
-    let s = sum.clone();
-    let body = s3::stream_blobs(st.store.clone(), meta.blobs().to_vec(), 0, meta.size, None)
-        .map_frame(move |f| {
-            if let Some(d) = f.data_ref() {
-                s.lock().expect("md5 lock poisoned").update(d);
-            }
-            f
-        })
-        .boxed_unsync();
     let put = async {
-        let res = Conn::new(server).send(Method::PUT, tier_bucket, &remote_key, &[], headers, body).await?;
-        let etag = res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|e| e.trim_matches('"').to_ascii_lowercase());
-        import::body_text(res).await?;
-        let sent = crate::hex::encode(sum.lock().expect("md5 lock poisoned").clone().finalize());
-        match etag {
-            Some(e) if e.len() == 32 && e.bytes().all(|b| b.is_ascii_hexdigit()) && e != sent => Err(format!("the tier stored MD5 {e}, not the {sent} sent").into()),
-            _ => Ok::<_, Box<dyn std::error::Error + Send + Sync>>(()),
+        if meta.size > MAX_PUT {
+            return crate::replicate::upload_parts(st, &mut conn, (tier_bucket, &remote_key), &meta, &part_lens(meta.size), Default::default(), None).await;
         }
+        let (body, sum) = import::summed(s3::stream_blobs(st.store.clone(), meta.blobs().to_vec(), 0, meta.size, None));
+        let res = conn.send(Method::PUT, tier_bucket, &remote_key, &[], headers, body).await?;
+        sum.check(res.headers())?;
+        import::body_text(res).await.map(drop)
     };
     // A crash between this upload and the commit below leaves the copy orphaned on the tier.
     put.await.map_err(|e| {
@@ -86,4 +83,18 @@ pub async fn read(remotes: &crate::replicate::Remotes, t: &Tiered, start: u64, e
         return Err(unavailable(format!("the tier answered {} with {len:?} bytes for bytes {start}-{}", res.status(), end - 1)));
     }
     Ok(res.into_body().map_err(std::io::Error::other).boxed_unsync())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_objects_go_in_parts_s3_takes() {
+        for size in [MAX_PUT + 1, 10_000 * PART + 1, 48 << 40] {
+            let lens = part_lens(size);
+            assert!(lens.len() <= 10_000 && lens.iter().all(|l| (1..=MAX_PUT).contains(l)));
+            assert_eq!(lens.iter().sum::<u64>(), size);
+        }
+    }
 }

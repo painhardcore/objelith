@@ -56,8 +56,8 @@ removes them all.
 |---|---|
 | `Expiration` with `Days` or `Date` | The current version. In a versioned bucket this adds a delete marker, as a DELETE would. |
 | `Expiration` with `ExpiredObjectDeleteMarker` | A delete marker with no older versions behind it. |
-| `NoncurrentVersionExpiration` | Old versions, a number of days after they stopped being current. `NewerNoncurrentVersions` keeps that many of the newest. |
-| `AbortIncompleteMultipartUpload` | Multipart uploads not completed within `DaysAfterInitiation`. |
+| `NoncurrentVersionExpiration` | Old versions, a number of days after they stopped being current. `NewerNoncurrentVersions` keeps that many of the newest, and needs `NoncurrentDays` beside it. |
+| `AbortIncompleteMultipartUpload` | Multipart uploads not completed within `DaysAfterInitiation`. Its rule, like one with `ExpiredObjectDeleteMarker`, can filter only by prefix. |
 | `Transition`, `NoncurrentVersionTransition` | Nothing: they move versions to a [tier](../tiering/). |
 
 objelith also accepts two MinIO extensions:

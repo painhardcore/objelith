@@ -3,6 +3,7 @@
 //! ORC files, a `manifest.json` naming them, its `manifest.checksum`, and a Hive `symlink.txt`. The leader
 //! delivers each report when it falls due; the admin API can also deliver one at once.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -323,15 +324,35 @@ fn schema(c: &Config) -> String {
     format!("message s3.inventory {{ {} }}", fields.join(" "))
 }
 
-async fn put(st: &State, bucket: &str, key: String, body: Vec<u8>, content_type: &'static str) -> Result<(), S3Error> {
+fn origin() -> crate::notify::Origin {
+    crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:inventory".into(), source: crate::notify::Source::Client }
+}
+
+async fn put(st: &State, bucket: &str, key: String, body: Vec<u8>, content_type: &'static str, written: &mut Vec<String>) -> Result<(), S3Error> {
     let h = HeaderMap::from_iter([(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type))]);
     let body = Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync();
-    let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:inventory".into(), source: crate::notify::Source::Client };
-    crate::s3::put_object(st, bucket.to_owned(), key, &h, crate::auth::Payload::new(body, crate::auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", &origin).await.map(drop)
+    crate::s3::put_object(st, bucket.to_owned(), key.clone(), &h, crate::auth::Payload::new(body, crate::auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", &origin()).await?;
+    written.push(key);
+    Ok(())
 }
 
 /// Delivers a report of `bucket` for `c` now, and records when; returns the manifest's key.
 pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3Error> {
+    let mut written = Vec::new();
+    let result = write(st, bucket, c, &mut written).await;
+    if result.is_err() {
+        for key in written {
+            if let Err(e) = crate::s3::delete_small(st, &c.destination, &key, None, &origin()).await
+                && e.code != "NoSuchKey"
+            {
+                warn!("inventory {} of {bucket}: cannot remove {key} of the report that failed: {e}", c.id);
+            }
+        }
+    }
+    result
+}
+
+async fn write(st: &State, bucket: &str, c: &Config, written: &mut Vec<String>) -> Result<String, S3Error> {
     let source = st.store.bucket(bucket)?;
     let dest = st.store.bucket(&c.destination).map_err(|e| if e.code == "NoSuchBucket" { invalid("The inventory's destination bucket does not exist") } else { e })?;
     let users = st.users();
@@ -357,7 +378,7 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
         let key = format!("{base}/data/{}.{extension}", uuid::Uuid::new_v4());
         let md5 = crate::hex::encode(Md5::digest(&gz));
         let size = gz.len();
-        put(st, &c.destination, key.clone(), gz, content_type).await?;
+        put(st, &c.destination, key.clone(), gz, content_type, written).await?;
         files.push(json!({"key": key, "size": size, "MD5checksum": md5}));
     }
     let t = iso8601(now);
@@ -373,11 +394,11 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
     });
     let manifest = serde_json::to_vec_pretty(&manifest).expect("JSON values serialize");
     let symlinks: String = files.iter().map(|f| format!("s3://{}/{}\n", c.destination, f["key"].as_str().unwrap_or_default())).collect();
-    put(st, &c.destination, format!("{base}/hive/dt={}-{}-{}/symlink.txt", &t[..10], &t[11..13], &t[14..16]), symlinks.into_bytes(), "text/plain").await?;
+    put(st, &c.destination, format!("{base}/hive/dt={}-{}-{}/symlink.txt", &t[..10], &t[11..13], &t[14..16]), symlinks.into_bytes(), "text/plain", written).await?;
     let checksum = crate::hex::encode(Md5::digest(&manifest));
     let manifest_key = format!("{base}/{stamp}/manifest.json");
-    put(st, &c.destination, manifest_key.clone(), manifest, "application/json").await?;
-    put(st, &c.destination, format!("{base}/{stamp}/manifest.checksum"), checksum.into_bytes(), "text/plain").await?;
+    put(st, &c.destination, manifest_key.clone(), manifest, "application/json", written).await?;
+    put(st, &c.destination, format!("{base}/{stamp}/manifest.checksum"), checksum.into_bytes(), "text/plain", written).await?;
     st.store.update_bucket(bucket, BucketChange::InventoryRan { id: c.id.clone(), at: now }).await?;
     info!("inventory {} of {bucket}: {total} rows in {} files, manifest {}/{manifest_key}", c.id, files.len(), c.destination);
     Ok(manifest_key)
@@ -385,7 +406,10 @@ pub async fn deliver(st: &State, bucket: &str, c: &Config) -> Result<String, S3E
 
 /// Delivers every report as it falls due, while this node leads.
 pub async fn run(st: Arc<State>) {
-    let every = Duration::from_millis((*DAY / 24).clamp(1000, 60_000) as u64);
+    let mut failed: HashMap<(String, String), i64> = HashMap::new();
+    let hour = *DAY / 24;
+    let retry_after = hour;
+    let every = Duration::from_millis(hour.clamp(1000, 60_000) as u64);
     loop {
         tokio::time::sleep(every).await;
         if !st.store.leads() {
@@ -396,8 +420,16 @@ pub async fn run(st: Arc<State>) {
             let Ok(meta) = st.store.bucket(&bucket) else { continue };
             let now = unix_ms();
             for c in meta.inventory.iter().filter(|c| c.enabled && c.last_run.is_none_or(|t| now - t >= *DAY * if c.weekly { 7 } else { 1 })) {
-                if let Err(e) = deliver(&st, &bucket, c).await {
-                    warn!("inventory {} of {bucket}: {}", c.id, e.message);
+                let id = (bucket.clone(), c.id.clone());
+                if failed.get(&id).is_some_and(|t| now - t < retry_after) {
+                    continue;
+                }
+                match deliver(&st, &bucket, c).await {
+                    Ok(_) => drop(failed.remove(&id)),
+                    Err(e) => {
+                        warn!("inventory {} of {bucket}: {e}", c.id);
+                        failed.insert(id, now);
+                    }
                 }
             }
         }

@@ -20,7 +20,8 @@ mc cp a.txt local/photos/a.txt
 s3 -X PUT -d '<InventoryConfiguration><Id>weekly</Id><IsEnabled>true</IsEnabled><Destination><S3BucketDestination><Bucket>arn:aws:s3:::reports</Bucket><Format>CSV</Format><Prefix>inventory</Prefix></S3BucketDestination></Destination><IncludedObjectVersions>Current</IncludedObjectVersions><OptionalFields><Field>Size</Field><Field>LastModifiedDate</Field><Field>ETag</Field><Field>StorageClass</Field></OptionalFields><Schedule><Frequency>Weekly</Frequency></Schedule></InventoryConfiguration>' 'http://localhost:9000/photos?inventory&id=weekly'
 ```
 
-The first report arrives within a minute, then one each day or week. To get one now:
+The first report arrives within a minute, then one each day or week. If a report fails, its
+files are removed and the next attempt comes an hour later. To get one now:
 
 ```sh
 objelith admin inventory-run photos weekly

@@ -37,6 +37,12 @@ pub struct Filter {
     pub size_lt: Option<u64>,
 }
 
+impl Filter {
+    fn only_prefix(&self) -> bool {
+        self.tags.is_empty() && self.size_gt.is_none() && self.size_lt.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Rule {
     pub id: String,
@@ -205,11 +211,22 @@ pub fn parse(xml: &str, mut new_id: impl FnMut() -> String, tiers: &BTreeMap<Str
         if rule.expire_all_versions && rule.expire_days.is_none() && rule.expire_date.is_none() {
             return Err(invalid("ExpiredObjectAllVersions needs Days or Date in the same Expiration"));
         }
-        if rule.delete_marker_days.is_some() && (!rule.filter.tags.is_empty() || rule.filter.size_gt.is_some() || rule.filter.size_lt.is_some()) {
-            return Err(invalid("DelMarkerExpiration can only be filtered by prefix"));
+        if !rule.filter.only_prefix() {
+            for (set, name) in [(rule.delete_marker_days.is_some(), "DelMarkerExpiration"), (rule.expired_delete_marker, "ExpiredObjectDeleteMarker"), (rule.abort_upload_days.is_some(), "AbortIncompleteMultipartUpload")] {
+                if set {
+                    return Err(invalid(&format!("{name} can only be filtered by prefix")));
+                }
+            }
         }
         if rule.noncurrent_transition.as_ref().is_some_and(|t| t.date.is_some()) {
             return Err(S3Error::malformed_xml());
+        }
+        if noncurrent.is_some() && rule.noncurrent_days.is_none() {
+            return Err(invalid("NoncurrentVersionExpiration needs NoncurrentDays"));
+        }
+        let expires = rule.expire_days.is_some() || rule.expire_date.is_some() || rule.expired_delete_marker || rule.noncurrent_days.is_some() || rule.delete_marker_days.is_some();
+        if !expires && rule.abort_upload_days.is_none() && rule.transition.is_none() && rule.noncurrent_transition.is_none() {
+            return Err(invalid("At least one action needs to be specified in a rule"));
         }
         if rule.expire_days.is_some() && rule.expire_date.is_some() {
             return Err(S3Error::malformed_xml());
@@ -333,44 +350,51 @@ pub async fn run(state: Arc<State>) {
 
 /// Applies every bucket's due rules; returns when the next current version falls due.
 async fn apply_all(state: &State) -> Result<Option<i64>, S3Error> {
-    let store = &state.store;
-    let s = store.clone();
+    let s = state.store.clone();
     let buckets = tokio::task::spawn_blocking(move || s.list_buckets()).await??;
     let mut soonest = None;
     for (bucket, _, _) in buckets {
-        let (s, b) = (store.clone(), bucket.clone());
-        let Due { rules, actions, next } = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
-        soonest = soonest.into_iter().chain(next).min();
-        let mut targets = Vec::new();
-        let mut tier_down = false;
-        for a in actions {
-            match a {
-                Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
-                Action::Transition { key, seq, tags, class } => {
-                    if !tier_down && let Err(e) = tier::transition(state, &bucket, &key, seq, &tags, &class).await {
-                        warn!("lifecycle: transitioning {bucket}/{key} to {class}: {e}");
-                        tier_down = matches!(e, crate::notify::Failure::Down(_));
-                    }
-                }
-                Action::Abort(id, key) => match store.abort_upload(&id, &bucket, &key).await {
-                    Ok(garbage) => store.remove_blobs(&garbage),
-                    Err(e) if e.is_internal() => return Err(e),
-                    Err(_) => {} // completed or aborted meanwhile
-                },
-            }
-        }
-        for batch in targets.chunks(1000) {
-            // Client errors, such as a locked version, leave that version alone.
-            for d in store.expire(&bucket, rules.clone(), batch.to_vec()).await?.into_iter().flatten() {
-                store.remove_blobs(&d.garbage);
-            }
+        match apply(state, &bucket).await {
+            Ok(next) => soonest = soonest.into_iter().chain(next).min(),
+            Err(e) if e.is_retryable() => return Err(e),
+            Err(e) if e.code == "NoSuchBucket" => {}
+            Err(e) => warn!("lifecycle of {bucket}: {e}"),
         }
     }
     Ok(soonest)
 }
 
-/// The rules of `bucket`, and everything in it they expire at time `now`. Blocking.
-// Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
+async fn apply(state: &State, bucket: &str) -> Result<Option<i64>, S3Error> {
+    let store = &state.store;
+    let (s, b) = (store.clone(), bucket.to_owned());
+    let Due { rules, actions, next } = tokio::task::spawn_blocking(move || due(&s, &b, unix_ms(), *DAY)).await??;
+    let mut targets = Vec::new();
+    let mut tier_down = false;
+    for a in actions {
+        match a {
+            Action::Expire(e) => targets.push(Expiry { proposed_marker_seq: store.next_seq(), ..e }),
+            Action::Transition { key, seq, tags, class } => {
+                if !tier_down && let Err(e) = tier::transition(state, bucket, &key, seq, &tags, &class).await {
+                    warn!("lifecycle: transitioning {bucket}/{key} to {class}: {e}");
+                    tier_down = matches!(e, crate::notify::Failure::Down(_));
+                }
+            }
+            Action::Abort(id, key) => match store.abort_upload(&id, bucket, &key).await {
+                Ok(garbage) => store.remove_blobs(&garbage),
+                Err(e) if e.code == "NoSuchUpload" => {} // completed or aborted meanwhile
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    for batch in targets.chunks(1000) {
+        // Client errors, such as a locked version, leave that version alone.
+        for d in store.expire(bucket, rules.clone(), batch.to_vec()).await?.into_iter().flatten() {
+            store.remove_blobs(&d.garbage);
+        }
+    }
+    Ok(next)
+}
+
 /// A bucket's rules, what is due, and when its next current version falls due.
 struct Due {
     rules: Vec<Rule>,
@@ -378,6 +402,7 @@ struct Due {
     next: Option<i64>,
 }
 
+// Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
 fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Due, S3Error> {
     let rules = store.bucket(bucket)?.lifecycle;
     let (mut out, mut next) = (Vec::new(), None);
@@ -425,7 +450,7 @@ fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Due, S3Error> 
                 }
                 if meta.delete_marker {
                     // Only removable once no older versions remain; decided at the next key.
-                    let expired = |r: &Rule| r.expired_delete_marker || r.expire_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
+                    let expired = |r: &Rule| r.expired_delete_marker || r.filter.only_prefix() && r.expire_days.is_some_and(|d| after_days(meta.mtime, d, day) <= now);
                     if rules.iter().any(|r| r.enabled && key.starts_with(&r.filter.prefix) && expired(r)) {
                         lone_marker = Some((key.clone(), seen(key, meta, false)));
                     }
@@ -498,6 +523,8 @@ mod tests {
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Days>0</Days></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>20200101</Date></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><Expiration><Date>1970-08-23T03:28:21Z</Date></Expiration>"), "InvalidArgument", "not midnight");
+        assert_eq!(bad("<Status>Enabled</Status>"), "InvalidArgument", "no action");
+        assert_eq!(bad("<Status>Enabled</Status><NoncurrentVersionExpiration><NewerNoncurrentVersions>3</NewerNoncurrentVersions></NoncurrentVersionExpiration>"), "InvalidArgument", "no days");
         let expire = |filter: &str| bad(&format!("<Filter>{filter}</Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration>"));
         assert_eq!(expire("<Prefix xml:space=\"preserve\">logs/</Prefix>"), "NotImplemented");
         assert_eq!(expire("<s3:Prefix>logs/</s3:Prefix>"), "NotImplemented");
@@ -689,6 +716,7 @@ mod tests {
         let bad = |rule: &str| parse(&format!("<LifecycleConfiguration><Rule>{rule}</Rule></LifecycleConfiguration>"), String::new, &BTreeMap::new()).unwrap_err().code;
         assert_eq!(bad("<Status>Enabled</Status><Expiration><ExpiredObjectAllVersions>true</ExpiredObjectAllVersions></Expiration>"), "InvalidArgument");
         assert_eq!(bad("<Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter><Status>Enabled</Status><DelMarkerExpiration><Days>1</Days></DelMarkerExpiration>"), "InvalidArgument");
+        assert_eq!(bad("<Filter><ObjectSizeGreaterThan>5</ObjectSizeGreaterThan></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>"), "InvalidArgument");
         assert_eq!(bad("<Status>Enabled</Status><DelMarkerExpiration></DelMarkerExpiration>"), "MalformedXML");
         std::fs::remove_dir_all(dir).unwrap();
     }
