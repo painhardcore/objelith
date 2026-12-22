@@ -43,6 +43,7 @@ const CONSOLE_SECS: i64 = 12 * 3600;
 const LEEWAY_SECS: i64 = 60;
 /// JWKS is fetched again for an unknown key id at most this often.
 const REFETCH: Duration = Duration::from_secs(60);
+const META_AGE: Duration = Duration::from_secs(3600);
 const COOKIE: &str = "objelith_oidc";
 const CALLBACK: &str = "/_console/oidc/callback";
 
@@ -62,7 +63,8 @@ struct Config {
 /// What the issuer publishes: its discovery document and keys, fetched when first needed.
 #[derive(Default)]
 struct Cache {
-    meta: Option<Meta>,
+    /// With when to read it again.
+    meta: Option<(Meta, Instant)>,
     keys: Vec<Value>,
     fetched: Option<Instant>,
 }
@@ -188,19 +190,25 @@ fn open(token: &str) -> Option<Claims> {
     serde_json::from_slice(&payload).ok()
 }
 
-/// A bearer token naming user `id` until `expires`, as the Iceberg catalog's OAuth2 token
-/// endpoint hands out: `id.expires.mac`, the id base64url.
-pub fn bearer(id: &str, expires: i64) -> String {
-    let body = format!("{}.{expires}", B64.encode(id));
-    format!("{body}.{}", B64.encode(mac(key(), &[b"bearer\0", body.as_bytes()])))
+/// A bearer token for an access key until `expires`, as the Iceberg catalog's OAuth2 token
+/// endpoint hands out: `key.expires.mac`, the key base64url. It ends early if the key goes or its
+/// secret changes.
+pub fn bearer(creds: &auth::Credentials, expires: i64) -> String {
+    let body = format!("{}.{expires}", B64.encode(&creds.access_key));
+    format!("{body}.{}", B64.encode(mac(&bearer_key(creds), &[body.as_bytes()])))
 }
 
-/// The user a bearer token names, if it is ours and not expired at `now`.
-pub fn bearer_user(token: &str, now: i64) -> Option<String> {
+fn bearer_key(creds: &auth::Credentials) -> [u8; 32] {
+    mac(key(), &[b"bearer\0", creds.secret_key.as_bytes()])
+}
+
+/// The user whose access key a bearer token names, if it is ours and not expired at `now`.
+pub fn bearer_user<'a>(token: &str, users: &'a auth::Users, now: i64) -> Option<&'a auth::User> {
     let (body, tag) = token.rsplit_once('.')?;
-    HmacSha256::new_from_slice(key()).ok()?.chain_update(b"bearer\0").chain_update(body.as_bytes()).verify_slice(&B64.decode(tag).ok()?).ok()?;
-    let (id, expires) = body.split_once('.')?;
-    (expires.parse::<i64>().ok()? > now).then(|| String::from_utf8(B64.decode(id).ok()?).ok()).flatten()
+    let (name, expires) = body.split_once('.')?;
+    let user = users.get(std::str::from_utf8(&B64.decode(name).ok()?).ok()?)?;
+    HmacSha256::new_from_slice(&bearer_key(&user.creds)).ok()?.chain_update(body.as_bytes()).verify_slice(&B64.decode(tag).ok()?).ok()?;
+    (expires.parse::<i64>().ok()? > now).then_some(user)
 }
 
 pub struct Session {
@@ -274,9 +282,23 @@ async fn fetch(url: &str, form: Option<String>) -> Result<Value, String> {
 impl Provider {
     async fn meta(&self) -> Result<Meta, S3Error> {
         let mut cache = self.cache.lock().await;
-        if let Some(m) = &cache.meta {
-            return Ok(m.clone());
-        }
+        let old = match &cache.meta {
+            Some((m, until)) if Instant::now() < *until => return Ok(m.clone()),
+            old => old.as_ref().map(|(m, _)| m.clone()),
+        };
+        let (m, good_for) = match (self.discover().await, old) {
+            (Ok(m), _) => (m, META_AGE),
+            (Err(e), Some(m)) => {
+                warn!("cannot read the identity provider's configuration again, so the last one stays: {e}");
+                (m, REFETCH)
+            }
+            (Err(e), None) => return Err(e),
+        };
+        cache.meta = Some((m.clone(), Instant::now() + good_for));
+        Ok(m)
+    }
+
+    async fn discover(&self) -> Result<Meta, S3Error> {
         let url = format!("{}/.well-known/openid-configuration", self.cfg.issuer.trim_end_matches('/'));
         let doc = fetch(&url, None).await.map_err(idp_error)?;
         let s = |k: &str| doc[k].as_str().map(str::to_owned).ok_or_else(|| idp_error(format!("{url} has no {k}")));
@@ -284,9 +306,7 @@ impl Provider {
         if s("issuer")? != self.cfg.issuer {
             return Err(idp_error(format!("{url} names issuer {}, not OBJELITH_OIDC_ISSUER {}", s("issuer")?, self.cfg.issuer)));
         }
-        let m = Meta { authorization_endpoint: s("authorization_endpoint")?, token_endpoint: s("token_endpoint")?, jwks_uri: s("jwks_uri")? };
-        cache.meta = Some(m.clone());
-        Ok(m)
+        Ok(Meta { authorization_endpoint: s("authorization_endpoint")?, token_endpoint: s("token_endpoint")?, jwks_uri: s("jwks_uri")? })
     }
 
     /// The issuer's keys that may have signed with `alg` under `kid`; fetched again, at most once
@@ -563,14 +583,16 @@ impl Provider {
     }
 }
 
+/// Tests share one process, where the key can be set only once.
+#[cfg(test)]
+pub(crate) fn init_key() {
+    let _ = KEY.set([7; 32]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use aws_lc_rs::{rand::SystemRandom, rsa::KeySize, signature::{self as s, KeyPair}};
-
-    fn init_key() {
-        let _ = KEY.set([7; 32]);
-    }
 
     #[test]
     fn sessions_round_trip_and_refuse_tampering() {
@@ -592,14 +614,29 @@ mod tests {
         assert!(session_user(&HeaderMap::new(), "a=b", 1000).unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn an_unreachable_provider_does_not_end_what_is_known_of_it() {
+        let text = |s: &str| s.to_owned();
+        let cfg = Config { issuer: text("http://127.0.0.1:1"), client_id: text("c"), client_secret: None, claim: text("g"), policies: vec![], scopes: text("openid"), redirect: None };
+        let p = Provider { cfg, cache: Default::default() };
+        assert!(p.meta().await.is_err());
+        let known = Meta { authorization_endpoint: text("a"), token_endpoint: text("t"), jwks_uri: text("j") };
+        p.cache.lock().await.meta = Some((known, Instant::now()));
+        assert_eq!(p.meta().await.unwrap().jwks_uri, "j");
+    }
+
     #[test]
     fn bearer_tokens_name_their_user_until_they_expire() {
         init_key();
-        let t = bearer("alice.x", 2000);
-        assert_eq!(bearer_user(&t, 1999).as_deref(), Some("alice.x"));
-        assert_eq!(bearer_user(&t, 2000), None);
+        let creds = |secret: &str| auth::Credentials { access_key: "alice.x".into(), secret_key: secret.into() };
+        let users = |secret| auth::Users::load(creds(secret), None).unwrap();
+        let (now, later) = (users("secret"), users("changed"));
+        let t = bearer(&creds("secret"), 2000);
+        assert_eq!(bearer_user(&t, &now, 1999).unwrap().creds.access_key, "alice.x");
+        assert!(bearer_user(&t, &now, 2000).is_none());
+        assert!(bearer_user(&t, &later, 1999).is_none(), "the secret changed");
         let (body, tag) = t.rsplit_once('.').unwrap();
-        assert_eq!(bearer_user(&format!("{}.{tag}", body.replace("2000", "9000")), 1000), None, "a longer life is not ours");
+        assert!(bearer_user(&format!("{}.{tag}", body.replace("2000", "9000")), &now, 1000).is_none(), "a longer life is not ours");
     }
 
     #[test]

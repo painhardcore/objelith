@@ -13,7 +13,8 @@
 //! the client id and its secret key as the secret), and each operation needs the S3 permission
 //! it amounts to on the warehouse bucket: `s3:ListBucket` to list, `s3:GetObject` to load,
 //! `s3:PutObject` to create and commit, `s3:DeleteObject` to drop, on the key
-//! `<namespace>/<table>`. Tables keep format version 2.
+//! `<namespace>/<table>`, and on each file the catalog reads, writes or purges at a location the
+//! client chose. Tables keep format version 2.
 
 use std::{net::IpAddr, sync::Arc};
 
@@ -35,6 +36,7 @@ const ROOT: &str = ".iceberg/";
 const NS: &str = ".ns";
 const TABLE: &str = ".tbl";
 const TOKEN_SECS: i64 = 3600;
+const TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 const MAX_BODY: usize = 8 << 20;
 const MAX_METADATA: usize = 64 << 20;
 
@@ -150,6 +152,11 @@ impl Cx<'_> {
         let Some((pointer, etag)) = self.read(&table_key(ns, name)).await? else { return Ok(None) };
         let location = pointer["metadata-location"].as_str().unwrap_or_default();
         let key = self.key_of(location)?;
+        // After a rename, or with a location of its own, the file is not where the table's
+        // permission reaches.
+        if !key.starts_with(&format!("{}/", resource(ns, Some(name)))) {
+            self.may("s3:GetObject", &key).await?;
+        }
         let (metadata, _) = self.read(&key).await?.ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailureException", format!("The metadata file {location} is gone")))?;
         Ok(Some((pointer, etag, metadata)))
     }
@@ -234,7 +241,7 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
 
     let unauthorized = || fail(StatusCode::UNAUTHORIZED, "NotAuthorizedException", "Sign in with OAuth2 client credentials: an access key and its secret key, at /v1/oauth/tokens");
     let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
-    let user = oidc::bearer_user(token.trim(), unix_ms() / 1000).filter(|id| users.by_id(id).is_some_and(|u| !u.disabled)).ok_or_else(unauthorized)?;
+    let user = oidc::bearer_user(token.trim(), &users, unix_ms() / 1000).ok_or_else(unauthorized)?.id.clone();
     let origin = Origin { request_id: request_id.to_owned(), ip, principal: user.clone(), source: Source::Client };
 
     if segs == ["config"] {
@@ -329,7 +336,10 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
             cx.may("s3:PutObject", &resource(&ns, Some(&table))).await?;
             cx.need_namespace(&ns).await?;
             let location = b["metadata-location"].as_str().ok_or_else(|| bad("metadata-location is required"))?;
-            let (metadata, _) = cx.read(&cx.key_of(location)?).await?.ok_or_else(|| bad(format!("No metadata file at {location}")))?;
+            let file = cx.key_of(location)?;
+            cx.may("s3:GetObject", &file).await?;
+            let (metadata, _) = cx.read(&file).await?.ok_or_else(|| bad(format!("No metadata file at {location}")))?;
+            whole(&metadata)?;
             match cx.write(&table_key(&ns, &table), &json!({"metadata-location": location}), None).await {
                 Err(e) if e.kind == "CommitFailedException" => Err(fail(StatusCode::CONFLICT, "AlreadyExistsException", format!("Table already exists: {}.{table}", ns.join(".")))),
                 r => r.and_then(|()| reply(json!({"metadata-location": location, "metadata": metadata, "config": cx.config()}))),
@@ -355,14 +365,20 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
         (Method::DELETE, ["namespaces", ns, "tables", table]) => {
             let (ns, table) = (namespace(ns)?, name(table)?);
             cx.may("s3:DeleteObject", &resource(&ns, Some(&table))).await?;
-            let (_, etag, metadata) = cx.table(&ns, &table).await?.ok_or_else(|| no_table(&ns, &table))?;
-            cx.delete(&table_key(&ns, &table), Some(&etag)).await?;
+            let (_, etag) = cx.read(&table_key(&ns, &table)).await?.ok_or_else(|| no_table(&ns, &table))?;
+            let mut files = Vec::new();
             if param("purgeRequested") == Some("true") {
-                // ponytail: deletes the latest version of each key, one at a time; fine for a table's files, slow for millions.
+                let (_, _, metadata) = cx.table(&ns, &table).await?.ok_or_else(|| no_table(&ns, &table))?;
                 let dir = cx.key_of(metadata["location"].as_str().unwrap_or_default())?;
-                for key in cx.list(&format!("{}/", dir.trim_end_matches('/')), false).await?.0 {
-                    cx.delete(&key, None).await?;
-                }
+                files = cx.list(&format!("{}/", dir.trim_end_matches('/')), false).await?.0;
+            }
+            for key in &files {
+                cx.may("s3:DeleteObject", key).await?;
+            }
+            cx.delete(&table_key(&ns, &table), Some(&etag)).await?;
+            // ponytail: deletes the latest version of each key, one at a time; fine for a table's files, slow for millions.
+            for key in &files {
+                cx.delete(key, None).await?;
             }
             no_content()
         }
@@ -399,7 +415,8 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
 
 /// OAuth2 client credentials (RFC 6749 section 4.4): an access key and its secret key, in the
 /// form or in HTTP Basic authorization (section 2.3.1), for a bearer token, as Iceberg clients ask
-/// at `/v1/oauth/tokens`.
+/// at `/v1/oauth/tokens`. Iceberg's Java client renews a token by exchanging it (RFC 8693) for a
+/// new one, or once it has expired, with its keys in Basic authorization.
 fn token(users: &Users, form: &str, h: &HeaderMap) -> Res<Response<Body>> {
     let mut pairs = auth::decode_query(&form.replace('+', "%20"));
     let basic = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic "));
@@ -412,19 +429,21 @@ fn token(users: &Users, form: &str, h: &HeaderMap) -> Res<Response<Body>> {
         let body = json!({"error": error, "error_description": why}).to_string();
         Ok(Response::builder().status(status).header(header::CONTENT_TYPE, "application/json").body(full(body)).expect("valid response"))
     };
-    if get("grant_type") != "client_credentials" {
-        return refuse(StatusCode::BAD_REQUEST, "unsupported_grant_type", "Only client_credentials is offered");
-    }
     let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0;
-    let Some(user) = users.get(get("client_id")).filter(|u| same(&u.creds.secret_key, get("client_secret"))) else {
-        return refuse(StatusCode::UNAUTHORIZED, "invalid_client", "Unknown access key or wrong secret key");
+    let user = match get("grant_type") {
+        TOKEN_EXCHANGE if basic.is_none() => oidc::bearer_user(get("subject_token"), users, unix_ms() / 1000),
+        "client_credentials" | TOKEN_EXCHANGE => users.get(get("client_id")).filter(|u| same(&u.creds.secret_key, get("client_secret"))),
+        _ => return refuse(StatusCode::BAD_REQUEST, "unsupported_grant_type", "Only client_credentials and token exchange are offered"),
+    };
+    let Some(user) = user else {
+        return refuse(StatusCode::UNAUTHORIZED, "invalid_client", "Unknown access key, wrong secret key or expired token");
     };
     // A token names only the user, so it would carry all of the user's policies.
     if user.limit.is_some() {
         return refuse(StatusCode::UNAUTHORIZED, "invalid_client", "Keys limited to some of their user's policies can't sign in to the catalog");
     }
     reply(json!({
-        "access_token": oidc::bearer(&user.id, unix_ms() / 1000 + TOKEN_SECS),
+        "access_token": oidc::bearer(&user.creds, unix_ms() / 1000 + TOKEN_SECS),
         "token_type": "bearer",
         "expires_in": TOKEN_SECS,
         "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
@@ -506,7 +525,9 @@ async fn commit(cx: &Cx<'_>, ns: &[String], table: &str, requirements: &[Value],
         version = previous.rsplit('/').next().and_then(|f| f.split('-').next()).and_then(|n| n.parse::<u64>().ok()).map_or(0, |n| n + 1);
     }
     let location = format!("{}/metadata/{version:05}-{}.metadata.json", m["location"].as_str().expect("finish checks it").trim_end_matches('/'), uuid::Uuid::new_v4());
-    cx.write(&cx.key_of(&location)?, &m, None).await?;
+    let file = cx.key_of(&location)?;
+    cx.may("s3:PutObject", &file).await?;
+    cx.write(&file, &m, None).await?;
     let pointer = json!({"metadata-location": location});
     cx.write(&table_key(ns, table), &pointer, current.as_ref().map(|(_, etag, _)| etag.as_str())).await.map_err(|e| {
         if e.kind == "CommitFailedException" { commit_failed(format!("{}.{table} changed meanwhile: retry", ns.join("."))) } else { e }
@@ -549,8 +570,28 @@ struct Builder {
     now: i64,
 }
 
+const LISTS: [&str; 8] = ["schemas", "partition-specs", "sort-orders", "snapshots", "snapshot-log", "metadata-log", "statistics", "partition-statistics"];
+
 fn int(v: &Value, k: &str) -> Res<i64> {
     v[k].as_i64().ok_or_else(|| bad(format!("{k} must be an integer")))
+}
+
+fn object(v: &Value, what: &str) -> Res<Value> {
+    if v.is_object() { Ok(v.clone()) } else { Err(bad(format!("{what} must be an object"))) }
+}
+
+fn whole(m: &Value) -> Res<()> {
+    object(m, "Table metadata")?;
+    if m["format-version"] != 2 {
+        return Err(bad("objelith's catalog keeps tables at format version 2"));
+    }
+    if let Some(k) = LISTS.iter().find(|k| !m[**k].is_null() && m[**k].as_array().is_none_or(|l| l.iter().any(|e| !e.is_object()))) {
+        return Err(bad(format!("The table's {k} must be a list of objects")));
+    }
+    if let Some(k) = ["refs", "properties"].iter().find(|k| !m[**k].is_null() && !m[**k].is_object()) {
+        return Err(bad(format!("The table's {k} must be an object")));
+    }
+    Builder::new(Some(m.clone()), 0).finish().map(drop)
 }
 
 /// The highest field id anywhere in a schema: of fields, list elements and map keys and values.
@@ -616,7 +657,7 @@ impl Builder {
                 }
             }
             "add-schema" => {
-                let mut schema = u["schema"].clone();
+                let mut schema = object(&u["schema"], "schema")?;
                 if schema["fields"].as_array().is_none() {
                     return Err(bad("A schema needs fields"));
                 }
@@ -637,9 +678,10 @@ impl Builder {
                 self.m["current-schema-id"] = json!(id);
             }
             "add-spec" => {
-                let mut spec = u["spec"].clone();
+                let mut spec = object(&u["spec"], "spec")?;
                 let mut next = self.m["last-partition-id"].as_i64().unwrap_or(999);
                 for f in spec["fields"].as_array_mut().ok_or_else(|| bad("A partition spec needs fields"))? {
+                    object(f, "A partition field")?;
                     if f["field-id"].as_i64().is_none() {
                         next += 1;
                         f["field-id"] = json!(next);
@@ -662,7 +704,7 @@ impl Builder {
                 self.m["default-spec-id"] = json!(id);
             }
             "add-sort-order" => {
-                let mut order = u["sort-order"].clone();
+                let mut order = object(&u["sort-order"], "sort-order")?;
                 let unsorted = order["fields"].as_array().ok_or_else(|| bad("A sort order needs fields"))?.is_empty();
                 // Order 0 is reserved for unsorted.
                 let (id, new) = if unsorted { (0, !self.list("sort-orders").iter().any(|o| o["order-id"] == 0)) } else { self.place("sort-orders", "order-id", &order, 1) };
@@ -883,6 +925,87 @@ mod tests {
         assert!(check(&json!({"type": "assert-last-assigned-field-id", "last-assigned-field-id": 3}), Some(&m)).is_err());
         assert_eq!(check(&json!({"type": "assert-default-spec-id", "default-spec-id": 0}), None).unwrap_err().kind, "CommitFailedException");
         assert_eq!(check(&json!({"type": "assert-nothing"}), Some(&m)).unwrap_err().status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn malformed_metadata_and_updates_are_refused() {
+        whole(&created()).unwrap();
+        for (k, v) in [("schemas", json!(5)), ("snapshots", json!([1])), ("refs", json!([])), ("format-version", json!(1)), ("location", json!(null))] {
+            let mut m = created();
+            m[k] = v;
+            assert!(whole(&m).is_err(), "{k}");
+        }
+        assert!(whole(&json!(["secret"])).is_err());
+        for u in [json!({"action": "add-spec", "spec": 5}), json!({"action": "add-spec", "spec": {"fields": [5]}}), json!({"action": "add-schema"}), json!({"action": "add-sort-order", "sort-order": "x"})] {
+            assert!(Builder::new(Some(created()), 1).apply(&u).is_err(), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_location_opens_nothing_the_user_may_not_touch() {
+        let root = std::env::temp_dir().join(format!("objelith-iceberg-{}", uuid::Uuid::new_v4().simple()));
+        oidc::init_key();
+        let st = crate::sftp::harness::server(&root);
+        let policy = r#"{"Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::lake/team/*"},{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::lake"},{"Effect":"Deny","Action":["s3:PutObject","s3:DeleteObject","s3:DeleteObjectVersion"],"Resource":"arn:aws:s3:::lake/.iceberg/*"}]}"#;
+        st.store.put_policy("team", policy).await.unwrap();
+        st.store.put_user(crate::store::IamUser { id: "bob".into(), email: None, access_key: "bobkey".into(), secret_key: "bobsecret".into(), policies: vec!["team".into()], keys: Vec::new(), disabled: false, rate: None, limits: Default::default() }).await.unwrap();
+        let origin = || Origin { request_id: String::new(), ip: None, principal: "root".into(), source: Source::Client };
+        st.store.create_bucket("lake", false, "root", None, None).await.unwrap();
+        for (key, v) in [("private/secret.json", json!({"password": "hunter2"})), (".iceberg/team/.ns", json!({"properties": {}}))] {
+            s3::write_small(&st, "lake", key, v.to_string().into_bytes(), None, &origin()).await.unwrap();
+        }
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, format!("Bearer {}", oidc::bearer(&auth::Credentials { access_key: "bobkey".into(), secret_key: "bobsecret".into() }, unix_ms() / 1000 + 60)).parse().unwrap());
+        let call = async |method: Method, path: &str, query: &str, body: Value| {
+            let body = http_body_util::BodyExt::boxed_unsync(http_body_util::BodyExt::map_err(http_body_util::Full::new(bytes::Bytes::from(body.to_string())), |never| match never {}));
+            handle(&st, &method, &format!("/_iceberg/v1/lake/{path}"), query, &h, Payload::new(body, auth::Mode::Unsigned, &h).unwrap(), None, "r").await.status()
+        };
+        let schema = json!({"type": "struct", "fields": [{"id": 1, "name": "a", "required": true, "type": "long"}]});
+        let create = |name: &str, location: Option<&str>| json!({"name": name, "schema": schema, "location": location});
+
+        assert_eq!(call(Method::POST, "namespaces/team/register", "", json!({"name": "t", "metadata-location": "s3://lake/private/secret.json"})).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::POST, "namespaces/team/tables", "", create("t", Some("s3://lake/private"))).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::POST, "namespaces/team/tables", "", create("t", None)).await, StatusCode::OK);
+        let moved = json!({"requirements": [], "updates": [{"action": "set-location", "location": "s3://lake/private"}]});
+        assert_eq!(call(Method::POST, "namespaces/team/tables/t", "", moved).await, StatusCode::FORBIDDEN);
+
+        let m = {
+            let mut m = created();
+            m["location"] = json!("s3://lake/private");
+            m
+        };
+        for (key, v) in [("team/m.json", m), (".iceberg/team/bad.tbl", json!({"metadata-location": "s3://lake/team/m.json"}))] {
+            s3::write_small(&st, "lake", key, v.to_string().into_bytes(), None, &origin()).await.unwrap();
+        }
+        assert_eq!(call(Method::DELETE, "namespaces/team/tables/bad", "purgeRequested=true", json!({})).await, StatusCode::FORBIDDEN);
+        assert!(s3::read_small(&st, "lake", "private/secret.json", 1000).await.unwrap().is_some());
+
+        s3::write_small(&st, "lake", ".iceberg/team/peek.tbl", json!({"metadata-location": "s3://lake/private/secret.json"}).to_string().into_bytes(), None, &origin()).await.unwrap();
+        assert_eq!(call(Method::GET, "namespaces/team/tables/peek", "", json!({})).await, StatusCode::FORBIDDEN, "a pointer to a file the user may not read");
+        assert_eq!(call(Method::POST, "namespaces/team/tables/peek", "", json!({"requirements": [], "updates": []})).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(Method::GET, "namespaces/team/tables/t", "", json!({})).await, StatusCode::OK);
+        assert_eq!(call(Method::DELETE, "namespaces/team/tables/t", "purgeRequested=true", json!({})).await, StatusCode::NO_CONTENT);
+        s3::write_small(&st, "lake", ".iceberg/team/gone.tbl", json!({"metadata-location": "s3://lake/team/gone.json"}).to_string().into_bytes(), None, &origin()).await.unwrap();
+        assert_eq!(call(Method::DELETE, "namespaces/team/tables/gone", "", json!({})).await, StatusCode::NO_CONTENT, "a table whose metadata file is gone");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tokens_are_renewed_by_exchange() {
+        oidc::init_key();
+        let creds = auth::Credentials { access_key: "alice".into(), secret_key: "alicesecret".into() };
+        let users = Users::load(auth::Credentials { access_key: "alice".into(), secret_key: "alicesecret".into() }, None).unwrap();
+        let now = unix_ms() / 1000;
+        let exchange = |bearer: &str, basic: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::AUTHORIZATION, basic.map_or(format!("Bearer {bearer}"), |b| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(b))).parse().unwrap());
+            token(&users, &format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&scope=catalog&subject_token={bearer}"), &h).unwrap().status()
+        };
+        let (current, expired) = (oidc::bearer(&creds, now + 60), oidc::bearer(&creds, now - 60));
+        assert_eq!(exchange(&current, None), StatusCode::OK);
+        assert_eq!(exchange(&expired, None), StatusCode::UNAUTHORIZED);
+        assert_eq!(exchange(&expired, Some("alice:alicesecret")), StatusCode::OK);
+        assert_eq!(exchange(&current, Some("alice:wrong")), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

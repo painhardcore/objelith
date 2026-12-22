@@ -17,7 +17,8 @@ needed.
 
 Clients use OAuth2 client credentials. The client id is an objelith access key and the client
 secret is its secret key. The token endpoint is `/_iceberg/v1/oauth/tokens`, and tokens last one
-hour.
+hour. Clients renew them there, also by token exchange as Spark, Trino and Flink do. A token stops working at once if its access key is removed or disabled, or its secret key
+changes.
 
 Each catalog operation needs the S3 permission it amounts to on the warehouse bucket:
 
@@ -27,6 +28,13 @@ Each catalog operation needs the S3 permission it amounts to on the warehouse bu
 | Load a namespace or table | `s3:GetObject` | `bucket/<namespace>/<table>` |
 | Create, commit, register, rename (to) | `s3:PutObject` | `bucket/<namespace>/<table>` |
 | Drop, rename (from) | `s3:DeleteObject` | `bucket/<namespace>/<table>` |
+
+Where the client chooses a location, the catalog also checks the files there: `s3:GetObject` on
+the metadata file to register, `s3:PutObject` on the metadata file each create or commit writes,
+and `s3:DeleteObject` on every file `purgeRequested` deletes. If one file may not be deleted, the
+table is not dropped. A table whose metadata file is outside `<namespace>/<table>/`, as after a
+rename, also needs `s3:GetObject` on that file for every operation but a rename or a drop
+without `purgeRequested`.
 
 The built-in `readonly` policy therefore allows loading and scanning tables. `readwrite` allows
 everything. Bucket policies apply too.
@@ -85,9 +93,18 @@ that changes nothing writes nothing.
 These are ordinary objects, so the bucket's encryption, versioning, replication and event
 notifications apply to them. Do not change objects under `.iceberg/` by hand.
 
+Whoever may write or delete objects under `.iceberg/` over S3 can change or drop tables without the
+catalog's checks. The catalog itself needs no permission there, so a user policy can shut it off and
+leave the catalog working:
+
+```json
+{"Effect": "Deny", "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"], "Resource": "arn:aws:s3:::lake/.iceberg/*"}
+```
+
 ## Limits
 
 - Format version 2 only. A request for version 1 or 3 is refused.
 - No multi-table transactions (`/v1/transactions/commit`), views or scan planning.
 - Renaming a table is two writes: a crash between them can leave the table under both names.
+- Registering a table needs the metadata file of a complete format version 2 table.
 - `purgeRequested` deletes the table's files one at a time.
