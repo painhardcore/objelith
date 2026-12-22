@@ -59,6 +59,9 @@
 every object version written on one site is copied to the other, and so are users, policies and
 groups. Clients can use either site. If one site is lost, the other has the data and the same
 users and keys.</p>
+<p>When both sites write the same key before they hear from each other, the newest write wins on both.
+The other write stays an older version on the site that took it, and is not copied. Copies keep the
+time of the original, so keep the clocks of both sites in step, for example with NTP.</p>
 <p>It builds on <a href="../replication/">bucket replication</a>: the same queue, the same ordering, and the
 same retries when the other site is down.</p>
 <div class="sl-heading-wrapper level-h2"><h2 id="set-it-up">Set it up</h2><a class="sl-anchor-link" href="#set-it-up"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Set it up”</span></a></div>
@@ -106,14 +109,17 @@ many it queued. From then on, writes on either site reach the other:</p>
 </tbody>
 </table>
 <p>When both sites change users or policies at the same time, the sites merge the changes, so users
-added on each site end up on both. Objects encrypted with a customer key (SSE-C) are not copied.</p>
+added on each site end up on both. A site refuses users whose id or access key it already has from
+its environment or <a href="../../security/iam/#users-from-a-file">users file</a>: nothing more is merged until
+you rename one of them, and <code dir="auto">objelith admin site</code> shows the error. Objects encrypted with a customer key (SSE-C) are not copied.</p>
 <div class="sl-heading-wrapper level-h2"><h2 id="versioning">Versioning</h2><a class="sl-anchor-link" href="#versioning"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Versioning”</span></a></div>
 <p>Site replication turns versioning on for every bucket, and creates new buckets with versioning
 on, so that a delete on one site can be undone on the other. While it is on, versioning cannot be
 suspended.</p>
 <div class="sl-heading-wrapper level-h2"><h2 id="catch-up-and-stop">Catch up and stop</h2><a class="sl-anchor-link" href="#catch-up-and-stop"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Catch up and stop”</span></a></div>
 <p>If a site was restored from a backup, or you dropped jobs from the queue, queue the current
-version of every key again:</p>
+version of every key again, delete markers included. A version that is no newer than the other
+site’s is left out, so this is safe while clients write to both sites:</p>
 <div class="expressive-code"><figure class="frame is-terminal not-content"><figcaption class="header"><span class="title"></span><span class="sr-only">Terminal window</span></figcaption><pre data-language="sh"><code><div class="ec-line"><div class="code"><span style="--0:#82AAFF;--1:#3B61B0">objelith</span><span style="--0:#D6DEEB;--1:#403F53"> </span><span style="--0:#ECC48D;--1:#3B61B0">admin</span><span style="--0:#D6DEEB;--1:#403F53"> </span><span style="--0:#ECC48D;--1:#3B61B0">site-resync</span></div></div></code></pre><div class="copy"><div aria-live="polite"></div><button title="Copy to clipboard" data-copied="Copied!" data-code="objelith admin site-resync"><div></div></button></div></figure></div>
 <p>To stop, run <code dir="auto">site-off</code> on each site. Buckets keep versioning on.</p>
 <div class="expressive-code"><figure class="frame is-terminal not-content"><figcaption class="header"><span class="title"></span><span class="sr-only">Terminal window</span></figcaption><pre data-language="sh"><code><div class="ec-line"><div class="code"><span style="--0:#82AAFF;--1:#3B61B0">objelith</span><span style="--0:#D6DEEB;--1:#403F53"> </span><span style="--0:#ECC48D;--1:#3B61B0">admin</span><span style="--0:#D6DEEB;--1:#403F53"> </span><span style="--0:#ECC48D;--1:#3B61B0">site-off</span></div></div></code></pre><div class="copy"><div aria-live="polite"></div><button title="Copy to clipboard" data-copied="Copied!" data-code="objelith admin site-off"><div></div></button></div></figure></div>

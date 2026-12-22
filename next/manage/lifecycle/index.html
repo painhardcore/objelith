@@ -90,11 +90,11 @@ removes them all.</p>
 </tr>
 <tr>
 <td><code dir="auto">NoncurrentVersionExpiration</code></td>
-<td>Old versions, a number of days after they stopped being current. <code dir="auto">NewerNoncurrentVersions</code> keeps that many of the newest.</td>
+<td>Old versions, a number of days after they stopped being current. <code dir="auto">NewerNoncurrentVersions</code> keeps that many of the newest, and needs <code dir="auto">NoncurrentDays</code> beside it.</td>
 </tr>
 <tr>
 <td><code dir="auto">AbortIncompleteMultipartUpload</code></td>
-<td>Multipart uploads not completed within <code dir="auto">DaysAfterInitiation</code>.</td>
+<td>Multipart uploads not completed within <code dir="auto">DaysAfterInitiation</code>. Its rule, like one with <code dir="auto">ExpiredObjectDeleteMarker</code>, can filter only by prefix.</td>
 </tr>
 <tr>
 <td><code dir="auto">Transition</code>, <code dir="auto">NoncurrentVersionTransition</code></td>

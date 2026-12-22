@@ -171,7 +171,7 @@ path, such as <code dir="auto">OBJELITH_TLS_CERT</code>.</p>
 <tr>
 <td><code dir="auto">OBJELITH_RAFT_KEEP_MIB</code></td>
 <td><code dir="auto">64</code></td>
-<td>Raft log kept in memory for nodes that fall behind, in MiB.</td>
+<td>Raft log kept in memory for nodes that fall behind, in MiB. While a node recovers from a snapshot, the leader keeps up to 8 times as much.</td>
 </tr>
 </tbody>
 </table>
@@ -667,7 +667,7 @@ with <code dir="auto">objelith admin connection-add remote</code> and <code dir=
 <tr>
 <td><code dir="auto">OBJELITH_REMOTE_ENDPOINT_&lt;ID&gt;</code></td>
 <td><code dir="auto">endpoint</code></td>
-<td>URL of the remote server.</td>
+<td>URL of the remote server, such as <code dir="auto">https://backup:9000</code>. An IPv6 address goes in brackets: <code dir="auto">http://[fd00::1]:9000</code>.</td>
 </tr>
 <tr>
 <td><code dir="auto">OBJELITH_REMOTE_ACCESS_KEY_&lt;ID&gt;</code></td>
@@ -716,12 +716,12 @@ with <code dir="auto">objelith admin connection-add remote</code> and <code dir=
 <tr>
 <td><code dir="auto">OBJELITH_AUDIT_BUCKET_SECS</code></td>
 <td><code dir="auto">60</code></td>
-<td>How often each node writes audit records to the bucket. <strong>set</strong>, applies after restart</td>
+<td>How often each node writes audit records to the bucket, in whole seconds. <strong>set</strong>, applies after restart</td>
 </tr>
 <tr>
 <td><code dir="auto">OBJELITH_ACCESS_LOG_SECS</code></td>
 <td><code dir="auto">300</code></td>
-<td>How often server access logs reach their target buckets. <strong>set</strong>, applies after restart</td>
+<td>How often server access logs reach their target buckets, in whole seconds. <strong>set</strong>, applies after restart</td>
 </tr>
 <tr>
 <td><code dir="auto">OBJELITH_METRICS_TOKEN</code></td>

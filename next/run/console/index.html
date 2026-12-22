@@ -77,7 +77,8 @@ host, the console disables <strong>Sign in</strong> and says why. Serve it over 
 Create a bucket here, with versioning or Object Lock.</p>
 <p>Opening a bucket shows its objects by folder. You can:</p>
 <ul>
-<li>upload files and folders by dragging them in, four at a time;</li>
+<li>upload files and folders by dragging them in, four at a time, with no limit on
+a file’s size: large ones go up in parts;</li>
 <li>download one object, or several objects and folders as a ZIP built in the browser, up to
 2 GiB;</li>
 <li>open an object to preview it, see its metadata, versions, tags and retention, and create a
@@ -88,7 +89,10 @@ as it was at an earlier time.</li>
 <p>A bucket’s management tabs cover its settings: versioning, Object Lock, default encryption,
 quota, rate limit, tags, CORS, website hosting, access logging, public access, bucket policy,
 lifecycle rules, event rules, replication rules and inventory reports. <strong>Access</strong> lists the users
-who can reach the bucket. Root also gets <strong>Activity</strong>, a live feed of object changes.</p>
+who can reach the bucket through their own policies or those of their groups. Root also gets
+<strong>Activity</strong>, a live feed of object changes.</p>
+<p>Rules can also be edited as XML or JSON. The console sends that document as you wrote it, and the
+server checks it.</p>
 <p>What a user can do in the console is what their policies allow. The console runs the same S3
 requests an SDK would.</p>
 <div class="sl-heading-wrapper level-h2"><h2 id="pages-for-root">Pages for root</h2><a class="sl-anchor-link" href="#pages-for-root"><span aria-hidden="true" class="sl-anchor-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="m12.11 15.39-3.88 3.88a2.52 2.52 0 0 1-3.5 0 2.47 2.47 0 0 1 0-3.5l3.88-3.88a1 1 0 1 0-1.42-1.42l-3.88 3.89a4.48 4.48 0 0 0 6.33 6.33l3.89-3.88a1 1 0 0 0-1.42-1.42m8.58-12.08a4.49 4.49 0 0 0-6.33 0l-3.89 3.88a1 1 0 1 0 1.42 1.42l3.88-3.88a2.52 2.52 0 0 1 3.5 0 2.47 2.47 0 0 1 0 3.5l-3.88 3.88a1 1 0 0 0 0 1.42 1 1 0 0 0 1.42 0l3.88-3.89a4.49 4.49 0 0 0 0-6.33M8.83 15.17a1 1 0 0 0 .71.29 1 1 0 0 0 .71-.29l4.92-4.92a1 1 0 1 0-1.42-1.42l-4.92 4.92a1 1 0 0 0 0 1.42"></path></svg></span><span class="sr-only" data-pagefind-ignore>Section titled “Pages for root”</span></a></div>

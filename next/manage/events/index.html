@@ -188,6 +188,8 @@ trust the system’s CAs and <code dir="auto">OBJELITH_TLS_CA</code>.</p>
 </tr>
 </tbody>
 </table>
+<p>Waiting records take disk space, and nothing limits how many wait: watch the queue’s length
+with <code dir="auto">objelith_events_queued</code>.</p>
 <p>Brokers never set records aside: their errors usually mean a setup problem, which retrying
 outlasts once fixed. <code dir="auto">objelith admin queue</code> shows the waiting and set-aside records with the last
 error. <code dir="auto">queue-retry</code> sends set-aside records again and <code dir="auto">queue-drop</code> deletes them. See

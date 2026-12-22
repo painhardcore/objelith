@@ -88,6 +88,7 @@ those prefixes. They behave as if versioning were suspended: one <code dir="auto
 <li>Up to 10 prefixes. A <code dir="auto">*</code> in a prefix matches any characters.</li>
 <li><code dir="auto">ExcludeFolders</code> leaves out keys that end in <code dir="auto">/</code>, which tools write as folder markers.</li>
 <li>Each request replaces the list, so a request without <code dir="auto">ExcludedPrefixes</code> clears it.</li>
+<li>Suspending versioning clears the list too: send it again when you turn versioning back on.</li>
 <li>Exclusions need versioning enabled, and a bucket with Object Lock cannot have them.</li>
 </ul>
 <p>This is a MinIO extension that the AWS SDKs do not model, so send it with curl, <code dir="auto">mc</code> or the

@@ -79,6 +79,9 @@ stop a runaway job from filling your disks.</p>
 <li>The quota is in bytes and counts what <code dir="auto">usage</code> counts, old versions included.</li>
 <li>objelith checks the size a request declares before it reads the body, and checks again when it
 commits the write, so parallel uploads cannot overshoot.</li>
+<li>Parts of an unfinished multipart upload take disk space, but count toward neither usage nor the
+quota until the upload completes. A <a href="../../manage/lifecycle/">lifecycle rule</a> with
+<code dir="auto">AbortIncompleteMultipartUpload</code> removes abandoned ones.</li>
 <li>Overwriting an object in an unversioned bucket frees the old copy, so an overwrite that fits
 succeeds even when the bucket is full.</li>
 <li>A refused write gets <code dir="auto">400 QuotaExceeded</code>. This error code is not part of Amazon S3.</li>
