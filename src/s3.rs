@@ -2625,7 +2625,8 @@ pub(crate) fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> O
 }
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
-/// else 503 and the reasons. Either needs a known leader, through whom a node catches up.
+/// else 503 and the reasons. Either needs a known leader, through whom a node catches up, and a
+/// Raft driver that is not held up.
 pub(crate) fn health(st: &State, write: bool) -> Response<Body> {
     let disks = &st.store.disks;
     let what = if write { "writes" } else { "reads" };
@@ -2643,6 +2644,9 @@ pub(crate) fn health(st: &State, write: bool) -> Response<Body> {
     let leader = st.store.leads() || disks.endpoints.iter().any(|e| matches!(e, crate::cluster::Endpoint::Remote { node, .. } if node.leads.load(Ordering::Relaxed)));
     if !leader {
         problems.push("no leader is known".to_owned());
+    }
+    if let Some(since) = st.store.raft_held_up() {
+        problems.push(format!("the Raft log has been busy for {:.1} s; its disk may be slow", since.as_secs_f32()));
     }
     let (code, text) = match problems.is_empty() {
         true => (StatusCode::OK, "ok\n".to_owned()),

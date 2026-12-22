@@ -18,9 +18,9 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -43,6 +43,7 @@ use crate::{
 };
 
 const TICK: Duration = Duration::from_millis(100);
+pub const HELD_UP_AFTER: Duration = TICK.saturating_mul(raft::ELECTION);
 /// How long a batch may wait for its entry to commit before the writes fail with an unknown
 /// outcome.
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,13 +51,11 @@ const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OPS: usize = 1024;
 const MAX_INPUTS: usize = 1024;
 const MAX_BYTES: usize = 16 << 20;
-/// Default MiB of applied entries kept for followers that fall behind
+/// Default MiB of applied entries kept in memory for followers that fall behind
 /// (`OBJELITH_RAFT_KEEP_MIB`); compaction keeps half.
 const KEEP_MIB: usize = 64;
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often a node with nothing to do makes what it applied durable.
-const IDLE: Duration = Duration::from_secs(1);
 /// How long after sending an append that a quorum answered the leader answers reads alone.
 /// A follower that got it votes for no one else for ELECTION of its ticks, which come at least
 /// TICK apart, though the first may come at once: (ELECTION - 1) × TICK, with a margin.
@@ -78,6 +77,7 @@ pub enum Input {
     LeaderIndex(Option<u64>),
     /// Another node asks this one, as leader, for its read index.
     AskIndex(oneshot::Sender<Option<u64>>),
+    CompactionWritten(io::Result<File>),
     /// A snapshot transfer to a node ended: through which entry, if it succeeded.
     SnapshotSent(Id, Option<u64>),
 }
@@ -96,7 +96,7 @@ fn no_leader() -> S3Error {
 
 /// Starts the driver of `node`, which takes the store's jobs from `queue` and its messages from
 /// the other nodes; `tx` feeds `queue`. Sets `leads` while this node leads.
-pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc::Receiver<Input>, leads: Arc<AtomicBool>) -> io::Result<()> {
+pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc::Receiver<Input>, leads: Arc<AtomicBool>, last_ran: Arc<Mutex<Instant>>) -> io::Result<()> {
     let dir = raft_dir(&ap.disks)?;
     fs::create_dir_all(&dir)?;
     let (log, hard, entries) = Log::open(&dir)?;
@@ -141,7 +141,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         }
     })?;
     LAST_APPLIED_INDEX.store(applied, Ordering::Relaxed);
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), tx, rt, leads };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), tx, rt, leads, last_ran };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
@@ -445,10 +445,13 @@ pub fn install_snapshot(disks: &crate::erasure::Disks) -> io::Result<()> {
 /// holds. Otherwise the log keeps the entries after it if they continue it, and none if they
 /// don't. Entries the node acknowledged after the snapshot stay: the leader counted them.
 fn trim_log(raft: &Path, index: u64, term: u64) -> io::Result<bool> {
-    let (mut log, _, entries) = Log::open(raft)?;
+    let (mut log, hard, entries) = Log::open(raft)?;
     let first = entries.first().map_or(index + 1, |e| e.index);
     if first > index + 1 {
         return Ok(false);
+    }
+    if hard.term < term {
+        log.save_hard(HardState { term, vote: None })?;
     }
     if first == index + 1 || entries.iter().any(|e| e.index == index && e.term == term) {
         log.compact(index)?;
@@ -459,12 +462,44 @@ fn trim_log(raft: &Path, index: u64, term: u64) -> io::Result<bool> {
     Ok(true)
 }
 
+#[derive(Default)]
+struct BatchTicks(u32);
+
+impl BatchTicks {
+    const MAX: u32 = raft::HEARTBEAT;
+
+    fn tick(&mut self, raft: &mut Raft) {
+        if self.0 < Self::MAX {
+            self.0 += 1;
+            raft.tick();
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.0 > 0
+    }
+}
+
 type ReadReply = oneshot::Sender<Result<(), S3Error>>;
+
+type GiveIndex = Box<dyn FnOnce(Option<u64>) + Send>;
+
+struct Confirming {
+    first_append_after: u64,
+    since: Instant,
+    to: GiveIndex,
+}
 
 struct CatchUp {
     index: u64,
     since: Instant,
     reply: ReadReply,
+}
+
+struct InFlight {
+    since: Instant,
+    term: u64,
+    jobs: Vec<Pending>,
 }
 
 struct Driver {
@@ -477,9 +512,9 @@ struct Driver {
     /// The appends sent in the last LEASE, by `seq`, with when.
     sent: VecDeque<(u64, Instant)>,
     /// This node's batches, proposed or forwarded, waiting for their entry: by batch id.
-    inflight: HashMap<u64, (Instant, Vec<Pending>)>,
+    inflight: HashMap<u64, InFlight>,
     next_batch: u64,
-    /// Applied entries still in the log, oldest first, with their sizes.
+    /// Applied entries still kept for followers, oldest first, with their sizes.
     kept: VecDeque<(u64, usize)>,
     /// Bytes of applied entries to keep.
     keep: usize,
@@ -491,9 +526,11 @@ struct Driver {
     reads: Vec<ReadReply>,
     asked: Option<Vec<ReadReply>>,
     catching_up: Vec<CatchUp>,
+    confirming: Vec<Confirming>,
     tx: mpsc::Sender<Input>,
     rt: tokio::runtime::Handle,
     leads: Arc<AtomicBool>,
+    last_ran: Arc<Mutex<Instant>>,
 }
 
 /// However the driver ends, this node no longer leads nor knows who does: its leader's work stops,
@@ -508,26 +545,15 @@ impl Drop for Driver {
 impl Driver {
     fn run(mut self, queue: mpsc::Receiver<Input>) {
         loop {
-            let first = match queue.recv_timeout(IDLE) {
-                Ok(i) => i,
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Err(e) = self.ap.idle() {
-                        return warn!("writes stop until restart: {e}");
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
+            let Ok(first) = queue.recv() else { return };
+            *self.last_ran.lock().expect("last_ran lock") = Instant::now();
             let (mut jobs, mut local) = (Vec::new(), Vec::new());
             let mut input = Some(first);
-            let mut taken = 0;
+            let (mut taken, mut ticks) = (0, BatchTicks::default());
             while let Some(i) = input.take() {
                 taken += 1;
                 match i {
-                    Input::Tick => {
-                        self.raft.tick();
-                        self.expire();
-                    }
+                    Input::Tick => ticks.tick(&mut self.raft),
                     Input::Msg(from, m) => self.raft.step(from, m),
                     Input::Job(j) if j.local => local.push(j),
                     Input::Job(j) => jobs.push(j),
@@ -535,13 +561,18 @@ impl Driver {
                         let _ = reply.send(self.raft.propose(Bytes::from(data)).is_some());
                     }
                     Input::Refused(id) => {
-                        if let Some((_, jobs)) = self.inflight.remove(&id) {
-                            jobs.into_iter().for_each(|j| j.reply(Err(no_leader())));
+                        if let Some(b) = self.inflight.remove(&id) {
+                            b.jobs.into_iter().for_each(|j| j.reply(Err(no_leader())));
                         }
                     }
                     Input::ReadIndex(r) => self.reads.push(r),
-                    Input::AskIndex(r) => {
-                        let _ = r.send(self.leased_index());
+                    Input::AskIndex(r) => self.give_read_index(Box::new(move |i| {
+                        let _ = r.send(i);
+                    })),
+                    Input::CompactionWritten(file) => {
+                        if let Err(e) = file.and_then(|f| self.finish_compaction(f)) {
+                            return warn!("the metadata log failed, writes stop until restart: {e}");
+                        }
                     }
                     Input::SnapshotSent(p, through) => match through {
                         Some(index) => {
@@ -580,6 +611,16 @@ impl Driver {
             if let Err(e) = self.ready() {
                 return warn!("the metadata log failed, writes stop until restart: {e}");
             }
+            if ticks.any() {
+                self.expire();
+                if let Err(e) = self.ap.checkpoint_if_due() {
+                    return warn!("writes stop until restart: {e}");
+                }
+                if let Err(e) = self.compact() {
+                    return warn!("the metadata log failed, writes stop until restart: {e}");
+                }
+            }
+            self.confirm_reads();
             self.serve_reads();
         }
     }
@@ -588,13 +629,35 @@ impl Driver {
     /// than LEASE ago, so no other node can lead yet.
     fn leased_index(&mut self) -> Option<u64> {
         let (index, seq) = self.raft.read_index()?;
+        if self.node.voters == 1 {
+            return Some(index);
+        }
         let i = self.sent.partition_point(|(s, _)| *s < seq);
         self.sent.drain(..i); // the lease only moves forward
         self.sent.front().is_some_and(|(s, at)| *s == seq && at.elapsed() < LEASE).then_some(index)
     }
 
+    fn give_read_index(&mut self, to: GiveIndex) {
+        match self.leased_index() {
+            Some(i) => to(Some(i)),
+            None if self.raft.read_index().is_some() => self.confirming.push(Confirming { first_append_after: self.raft.last_append_seq() + 1, since: Instant::now(), to }),
+            None => to(None),
+        }
+    }
+
+    fn confirm_reads(&mut self) {
+        let read = self.raft.read_index();
+        for c in std::mem::take(&mut self.confirming) {
+            match read {
+                Some((index, answered)) if answered >= c.first_append_after => (c.to)(Some(index)),
+                Some(_) if c.since.elapsed() < HELD_UP_AFTER => self.confirming.push(c),
+                _ => (c.to)(None),
+            }
+        }
+    }
+
     /// Answers reads this node has caught up for, and asks the leader for a read index for
-    /// those that wait, one request at a time. A leader without a lease fails them.
+    /// those that wait, one request at a time.
     fn serve_reads(&mut self) {
         let applied = self.applied;
         let (done, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|c| c.index <= applied);
@@ -607,6 +670,11 @@ impl Driver {
             // The leader has applied all it committed: its reads go ahead.
             self.catching_up.extend(std::mem::take(&mut self.reads).into_iter().map(|reply| CatchUp { index: i, since: Instant::now(), reply }));
             return self.serve_reads();
+        }
+        if self.raft.read_index().is_some() {
+            self.asked = Some(std::mem::take(&mut self.reads));
+            let tx = self.tx.clone();
+            return self.give_read_index(Box::new(move |i| drop(tx.send(Input::LeaderIndex(i)))));
         }
         let Some(peer) = self.raft.leader.and_then(|l| self.node.peers[l].clone()) else {
             return std::mem::take(&mut self.reads).into_iter().for_each(|r| drop(r.send(Err(no_leader()))));
@@ -661,23 +729,25 @@ impl Driver {
                     continue;
                 }
             }
-            self.inflight.insert(id, (Instant::now(), batch));
+            self.inflight.insert(id, InFlight { since: Instant::now(), term: self.raft.term(), jobs: batch });
         }
     }
 
     /// Fails batches whose entry did not commit in time: they may still, so their outcome is
     /// unknown. Fails reads this node did not catch up for in time, and drops abandoned ones.
     fn expire(&mut self) {
-        let late: Vec<u64> = self.inflight.iter().filter(|(_, (at, _))| at.elapsed() > COMMIT_TIMEOUT).map(|(id, _)| *id).collect();
-        for id in late {
-            let (_, jobs) = self.inflight.remove(&id).expect("listed");
-            let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "the write did not commit in time; it may still").unknown_outcome();
-            jobs.into_iter().for_each(|j| j.reply(Err(e.clone())));
-        }
+        self.give_up("the write did not commit in time; it may still", |b| b.since.elapsed() > COMMIT_TIMEOUT);
         let (late, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.catching_up).into_iter().partition(|c| c.reply.is_closed() || c.since.elapsed() > CATCH_UP_TIMEOUT);
         self.catching_up = waiting;
         let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this node did not catch up with the leader in time");
         late.into_iter().for_each(|c| drop(c.reply.send(Err(e.clone()))));
+    }
+
+    fn give_up(&mut self, why: &'static str, on: impl Fn(&InFlight) -> bool) {
+        let e = S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", why).unknown_outcome();
+        for (_, b) in self.inflight.extract_if(|_, b| on(b)) {
+            b.jobs.into_iter().for_each(|j| j.reply(Err(e.clone())));
+        }
     }
 
     /// Does the Raft core's work until it has none: persist, send, apply.
@@ -710,10 +780,11 @@ impl Driver {
                 }
             }
         }
-        self.leads.store(self.raft.is_leader(), Ordering::Relaxed);
+        let leader = self.raft.settled_leader();
+        self.leads.store(leader == Some(self.node.id), Ordering::Relaxed);
         for (i, p) in self.node.peers.iter().enumerate() {
             if let Some(p) = p {
-                p.leads.store(self.raft.leader == Some(i), Ordering::Relaxed);
+                p.leads.store(leader == Some(i), Ordering::Relaxed);
             }
         }
         Ok(())
@@ -786,18 +857,19 @@ impl Driver {
                 ops.push(&r[r.len() - *op_len as usize..]);
             }
         }
-        // The Raft log holds the entries until the store's log is synced.
+        // The Raft log holds the entries until the store has checkpointed them.
         let mut results = self.ap.apply(&records, &ops, false, false).map_err(|e| io::Error::other(e.message))?.into_iter().skip(1);
         for b in batches {
             let mine: Vec<_> = results.by_ref().take(b.records.len()).collect();
             if b.origin as usize == self.node.id
-                && let Some((_, jobs)) = self.inflight.remove(&b.id)
+                && let Some(InFlight { jobs, .. }) = self.inflight.remove(&b.id)
             {
                 for (job, r) in jobs.into_iter().zip(mine) {
                     job.reply(r);
                 }
             }
         }
+        self.give_up("the leader changed before the write committed; it may still", |b| b.term < last.term);
         for e in &committed {
             self.kept.push_back((e.index, e.data.len()));
         }
@@ -808,19 +880,35 @@ impl Driver {
 
     fn compact(&mut self) -> io::Result<()> {
         let total: usize = self.kept.iter().map(|k| k.1).sum();
-        if total <= self.keep {
-            return Ok(());
+        if total > self.keep {
+            let (mut dropped, mut through) = (0, 0);
+            while total - dropped > self.keep / 2
+                && let Some((index, len)) = self.kept.pop_front()
+            {
+                (dropped, through) = (dropped + len, index);
+            }
+            self.raft.compact(through);
         }
-        let (mut dropped, mut through) = (0, 0);
-        while total - dropped > self.keep / 2
-            && let Some((index, len)) = self.kept.pop_front()
+        if self.ap.all_durable()
+            && self.log.bytes_before(self.applied) > self.keep as u64
+            && let Some(rest) = self.log.drop_applied(self.applied)?
         {
-            (dropped, through) = (dropped + len, index);
+            let dir = self.dir.clone();
+            self.write_compacted(move || write_rest(&dir, &rest))?;
         }
-        // A restart replays the store's log, then re-applies the entries it lost.
-        self.ap.sync_logs().map_err(|e| io::Error::other(e.message))?;
-        self.raft.compact(through);
-        self.log.compact(through)
+        Ok(())
+    }
+
+    fn finish_compaction(&mut self, file: File) -> io::Result<()> {
+        match self.log.finish_compaction(&file)? {
+            Some(backlog) => self.write_compacted(move || backlog.write_at_half_speed(&file).map(|()| file)),
+            None => Ok(()),
+        }
+    }
+
+    fn write_compacted(&self, write: impl FnOnce() -> io::Result<File> + Send + 'static) -> io::Result<()> {
+        let tx = self.tx.clone();
+        std::thread::Builder::new().name("raft-compaction".into()).spawn(move || tx.send(Input::CompactionWritten(write()))).map(drop)
     }
 }
 
@@ -833,6 +921,7 @@ struct Log {
     starts: Vec<u64>,
     first: u64,
     end: u64,
+    rewrite: Option<Rewrite>,
 }
 
 fn crc(b: &[u8]) -> u32 {
@@ -876,7 +965,7 @@ impl Log {
             file.sync_all()?;
         }
         let first = entries.first().map_or(1, |e| e.index);
-        Ok((Log { dir: dir.to_owned(), file, starts, first, end: at as u64 }, hard, entries))
+        Ok((Log { dir: dir.to_owned(), file, starts, first, end: at as u64, rewrite: None }, hard, entries))
     }
 
     fn save_hard(&self, h: HardState) -> io::Result<()> {
@@ -903,6 +992,9 @@ impl Log {
             self.starts.truncate(keep);
             self.file.set_len(self.end)?;
         }
+        if let Some(r) = &mut self.rewrite {
+            r.overwritten |= self.end < r.end;
+        }
         let mut buf = Vec::new();
         for e in entries {
             let body = codec::encode(e);
@@ -916,25 +1008,88 @@ impl Log {
         self.file.sync_data()
     }
 
-    /// Drops entries through `index`, rewriting the file.
-    fn compact(&mut self, index: u64) -> io::Result<()> {
+    fn bytes_before(&self, index: u64) -> u64 {
+        index.checked_sub(self.first).and_then(|i| self.starts.get(i as usize)).copied().unwrap_or(0)
+    }
+
+    fn drop_applied(&mut self, applied: u64) -> io::Result<Option<Vec<u8>>> {
+        self.begin_compaction(applied.saturating_sub(1))
+    }
+
+    fn begin_compaction(&mut self, index: u64) -> io::Result<Option<Vec<u8>>> {
         let drop = (index + 1).saturating_sub(self.first).min(self.starts.len() as u64) as usize;
-        if drop == 0 {
-            return Ok(());
+        if drop == 0 || self.rewrite.is_some() {
+            return Ok(None);
         }
         let cut = self.starts.get(drop).copied().unwrap_or(self.end);
-        let mut rest = vec![0; (self.end - cut) as usize];
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut rest, cut)?;
-        let tmp = self.dir.join("log.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(&rest)?;
-        f.sync_all()?;
-        fs::rename(&tmp, self.dir.join("log"))?;
+        let rest = self.read(cut)?;
+        self.rewrite = Some(Rewrite { drop, cut, end: self.end, overwritten: false });
+        Ok(Some(rest))
+    }
+
+    fn finish_compaction(&mut self, file: &File) -> io::Result<Option<Backlog>> {
+        let Some(Rewrite { drop, cut, end, overwritten: false }) = self.rewrite.take() else { return Ok(None) };
+        let since = self.read(end)?;
+        if since.len() > SYNC_EVERY {
+            self.rewrite = Some(Rewrite { drop, cut, end: self.end, overwritten: false });
+            return Ok(Some(Backlog { at: end - cut, entries: since }));
+        }
+        if !since.is_empty() {
+            std::os::unix::fs::FileExt::write_all_at(file, &since, end - cut)?;
+            file.sync_data()?;
+        }
+        fs::rename(self.dir.join("log.tmp"), self.dir.join("log"))?;
         File::open(&self.dir)?.sync_all()?;
-        self.file = OpenOptions::new().read(true).write(true).open(self.dir.join("log"))?;
+        self.file = file.try_clone()?;
         self.starts = self.starts[drop..].iter().map(|s| s - cut).collect();
         self.first += drop as u64;
         self.end -= cut;
+        Ok(None)
+    }
+
+    fn read(&self, from: u64) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0; (self.end - from) as usize];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut buf, from)?;
+        Ok(buf)
+    }
+
+    fn compact(&mut self, index: u64) -> io::Result<()> {
+        match self.begin_compaction(index)? {
+            Some(rest) => self.finish_compaction(&write_rest(&self.dir, &rest)?).map(drop),
+            None => Ok(()),
+        }
+    }
+}
+
+struct Rewrite {
+    drop: usize,
+    cut: u64,
+    end: u64,
+    overwritten: bool,
+}
+
+fn write_rest(dir: &Path, rest: &[u8]) -> io::Result<File> {
+    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("log.tmp"))?;
+    f.write_all(rest)?;
+    f.sync_all()?;
+    Ok(f)
+}
+
+const SYNC_EVERY: usize = 256 << 10;
+
+struct Backlog {
+    at: u64,
+    entries: Vec<u8>,
+}
+
+impl Backlog {
+    fn write_at_half_speed(&self, file: &File) -> io::Result<()> {
+        for (offset, chunk) in (self.at..).step_by(SYNC_EVERY).zip(self.entries.chunks(SYNC_EVERY)) {
+            std::os::unix::fs::FileExt::write_all_at(file, chunk, offset)?;
+            let synced = Instant::now();
+            file.sync_data()?;
+            std::thread::sleep(synced.elapsed());
+        }
         Ok(())
     }
 }
@@ -989,6 +1144,278 @@ mod tests {
         std::os::unix::fs::FileExt::write_all_at(&OpenOptions::new().write(true).open(dir.join("log")).unwrap(), b"X", 20).unwrap();
         assert_eq!(Log::open(&dir).err().unwrap().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), len);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn finish(log: &mut Log, applied: u64) {
+        if let Some(rest) = log.drop_applied(applied).unwrap() {
+            assert!(log.finish_compaction(&write_rest(&log.dir, &rest).unwrap()).unwrap().is_none());
+        }
+    }
+
+    fn compacted(last: u64, applied: u64) -> (PathBuf, Vec<Entry>) {
+        let dir = std::env::temp_dir().join(format!("objelith-raftlog-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<Entry> = (1..=last).map(|index| Entry { term: 1, index, data: Bytes::from(vec![index as u8; 100_000]) }).collect();
+        let (mut log, ..) = Log::open(&dir).unwrap();
+        log.append(&entries).unwrap();
+        finish(&mut log, applied);
+        (dir, entries)
+    }
+
+    #[test]
+    fn compaction_rewrites_only_what_a_restart_needs() {
+        let (dir, entries) = compacted(50, 47);
+        assert!(Log::open(&dir).unwrap().2 == entries[46..], "keeps the last applied entry, and those after it");
+        assert!(fs::metadata(dir.join("log")).unwrap().len() < 500_000);
+        let log = Log::open(&dir).unwrap().0;
+        assert_eq!([46, 47, 51].map(|i| log.bytes_before(i)), [0, 0, 0]);
+        assert_eq!(log.bytes_before(48), log.end / 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_snapshot_is_dropped_after_compaction() {
+        let (dir, entries) = compacted(50, 50);
+        assert!(!trim_log(&dir, 40, 1).unwrap());
+        assert!(Log::open(&dir).unwrap().2 == entries[49..]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_compaction_loses_nothing() {
+        let next = Entry { term: 1, index: 51, data: Bytes::from_static(b"next") };
+        for published in [false, true] {
+            let (dir, mut entries) = compacted(50, if published { 47 } else { 0 });
+            entries.drain(..if published { 46 } else { 0 });
+            fs::write(dir.join("log.tmp"), &fs::read(dir.join("log")).unwrap()[..150_000]).unwrap();
+            let (mut log, _, found) = Log::open(&dir).unwrap();
+            assert!(found == entries, "published: {published}");
+            log.append(std::slice::from_ref(&next)).unwrap();
+            entries.push(next.clone());
+            assert!(Log::open(&dir).unwrap().2 == entries, "published: {published}");
+            finish(&mut log, 50);
+            assert!(Log::open(&dir).unwrap().2 == entries[entries.len() - 2..], "published: {published}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn entries_that_arrive_during_a_compaction_are_written_off_the_raft_thread() {
+        let entry = |index, term| Entry { term, index, data: Bytes::from(vec![index as u8; 10_000]) };
+        for overwritten in [false, true] {
+            let (dir, mut entries) = compacted(50, 0);
+            let (mut log, ..) = Log::open(&dir).unwrap();
+            let rest = log.drop_applied(48).unwrap().unwrap();
+            let file = write_rest(&dir, &rest).unwrap();
+            let late: Vec<Entry> = (51..=80).map(|i| entry(i, 1)).collect();
+            log.append(&late).unwrap();
+            let backlog = log.finish_compaction(&file).unwrap().expect("the late entries");
+            assert!(Log::open(&dir).unwrap().2.len() == 80, "the old log stays until they are durable");
+            backlog.write_at_half_speed(&file).unwrap();
+            let last = if overwritten { entry(70, 2) } else { entry(81, 1) };
+            log.append(std::slice::from_ref(&last)).unwrap();
+            assert!(log.finish_compaction(&file).unwrap().is_none());
+            entries.extend(late);
+            entries.truncate(last.index as usize - 1);
+            entries.push(last);
+            assert!(Log::open(&dir).unwrap().2 == entries[if overwritten { 0 } else { 47 }..], "overwritten: {overwritten}");
+            finish(&mut log, 60);
+            assert!(Log::open(&dir).unwrap().2 == entries[59..], "overwritten: {overwritten}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_large_backlog_stays_off_the_raft_thread_until_it_is_small() {
+        let entry = |index| Entry { term: 1, index, data: Bytes::from(vec![index as u8; 10_000]) };
+        let (dir, mut entries) = compacted(50, 0);
+        let (mut log, ..) = Log::open(&dir).unwrap();
+        let file = write_rest(&dir, &log.drop_applied(48).unwrap().unwrap()).unwrap();
+        for late in [51..=80, 81..=110] {
+            let late: Vec<Entry> = late.map(entry).collect();
+            log.append(&late).unwrap();
+            entries.extend(late);
+            let backlog = log.finish_compaction(&file).unwrap().expect("a backlog of over 256 KiB");
+            backlog.write_at_half_speed(&file).unwrap();
+        }
+        let last = entry(111);
+        log.append(std::slice::from_ref(&last)).unwrap();
+        entries.push(last);
+        assert!(log.finish_compaction(&file).unwrap().is_none(), "a small rest is written on the Raft thread");
+        assert!(Log::open(&dir).unwrap().2 == entries[47..]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    const HOLD: u32 = 4 * raft::ELECTION;
+
+    struct Replica {
+        raft: Raft,
+        log: Log,
+        queue: VecDeque<Option<(usize, Msg)>>,
+        applied: Vec<Entry>,
+    }
+
+    impl Replica {
+        fn new(id: usize) -> Replica {
+            let dir = std::env::temp_dir().join(format!("objelith-replica-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            let raft = Raft::new(id, 3, 3, HardState::default(), 0, 0, Vec::new(), 2 * id as u64 + 1);
+            Replica { raft, log: Log::open(&dir).unwrap().0, queue: VecDeque::new(), applied: Vec::new() }
+        }
+
+        fn drain(&mut self) -> Vec<(usize, usize, Msg)> {
+            let mut ticks = BatchTicks::default();
+            for input in std::mem::take(&mut self.queue) {
+                match input {
+                    None => ticks.tick(&mut self.raft),
+                    Some((from, m)) => self.raft.step(from, m),
+                }
+            }
+            let mut sent = Vec::new();
+            loop {
+                let r = self.raft.ready();
+                if let Some(h) = r.hard {
+                    self.log.save_hard(h).unwrap();
+                }
+                if let Some(last) = r.entries.last() {
+                    self.log.append(&r.entries).unwrap();
+                    self.raft.persisted(last.index);
+                }
+                let idle = r.entries.is_empty() && r.messages.is_empty() && r.committed.is_empty();
+                self.applied.extend(r.committed);
+                sent.extend(r.messages.into_iter().map(|(to, m)| (self.raft.id, to, m)));
+                if idle {
+                    return sent;
+                }
+            }
+        }
+
+        fn start_compaction(&mut self) -> Vec<u8> {
+            let applied = self.applied.last().unwrap().index;
+            self.raft.compact(applied / 2);
+            self.log.drop_applied(applied).unwrap().unwrap()
+        }
+
+        fn end_compaction(&mut self, rest: &[u8]) {
+            let file = write_rest(&self.log.dir, rest).unwrap();
+            while let Some(backlog) = self.log.finish_compaction(&file).unwrap() {
+                backlog.write_at_half_speed(&file).unwrap();
+            }
+        }
+
+        fn on_disk(&self) -> Vec<Entry> {
+            Log::open(&self.log.dir).unwrap().2
+        }
+    }
+
+    fn deliver(running: &mut [Replica], held: &mut VecDeque<Option<(usize, Msg)>>) {
+        loop {
+            let sent: Vec<_> = running.iter_mut().flat_map(Replica::drain).collect();
+            if sent.is_empty() {
+                return;
+            }
+            for (from, to, m) in sent {
+                running.iter_mut().find(|r| r.raft.id == to).map_or(&mut *held, |r| &mut r.queue).push_back(Some((from, m)));
+            }
+        }
+    }
+
+    fn run(running: &mut [Replica], held: &mut VecDeque<Option<(usize, Msg)>>, ticks: u32) {
+        for _ in 0..ticks {
+            running.iter_mut().for_each(|r| r.queue.push_back(None));
+            held.push_back(None);
+            deliver(running, held);
+        }
+    }
+
+    fn cluster_with_writes() -> Vec<Replica> {
+        let mut all: Vec<Replica> = (0..3).map(Replica::new).collect();
+        run(&mut all, &mut VecDeque::new(), 3 * raft::ELECTION);
+        write(&mut all, 0..20);
+        all
+    }
+
+    fn write(running: &mut [Replica], values: std::ops::Range<u8>) {
+        let leader = running.iter_mut().find(|r| r.raft.is_leader()).unwrap();
+        values.for_each(|v| assert!(leader.raft.propose(Bytes::from(vec![v])).is_some()));
+        run(running, &mut VecDeque::new(), raft::HEARTBEAT);
+    }
+
+    fn values(r: &Replica) -> Vec<u8> {
+        r.applied.iter().filter_map(|e| e.data.first().copied()).collect()
+    }
+
+    fn leaders(all: &[Replica]) -> Vec<(Option<usize>, u64)> {
+        all.iter().map(|r| (r.raft.leader, r.raft.term())).collect()
+    }
+
+    #[test]
+    fn a_stall_of_every_node_keeps_the_leader() {
+        let mut all = cluster_with_writes();
+        let before = leaders(&all);
+        for _ in 0..5 {
+            all.iter_mut().for_each(|r| r.queue.extend((0..HOLD).map(|_| None)));
+            deliver(&mut all, &mut VecDeque::new());
+            assert_eq!(leaders(&all), before);
+        }
+        all.iter().for_each(|r| fs::remove_dir_all(&r.log.dir).unwrap());
+    }
+
+    #[test]
+    fn raft_goes_on_while_every_node_waits_for_its_compaction() {
+        let mut all = cluster_with_writes();
+        let before = leaders(&all);
+        let held: Vec<_> = all.iter_mut().map(Replica::start_compaction).collect();
+        for t in 0..HOLD as u8 {
+            write(&mut all, 20 + t..21 + t);
+            assert_eq!(leaders(&all), before);
+        }
+        for (r, rest) in all.iter_mut().zip(held) {
+            assert_eq!(values(r), (0..60).collect::<Vec<_>>());
+            r.end_compaction(&rest);
+        }
+        write(&mut all, 60..61);
+        for r in &all {
+            assert!(r.on_disk() == r.applied[r.applied.len() - 42..], "the entry applied last at the start, and all since");
+            fs::remove_dir_all(&r.log.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_compaction_that_ends_under_a_new_leader_keeps_its_log() {
+        let mut all = cluster_with_writes();
+        let at = all.iter().position(|r| r.raft.is_leader()).unwrap();
+        let mut old = all.remove(at);
+        old.raft.propose(Bytes::from_static(&[99])).unwrap();
+        drop(old.drain());
+        let rest = old.start_compaction();
+        run(&mut all, &mut VecDeque::new(), HOLD);
+        write(&mut all, 20..30);
+        assert_eq!(old.on_disk().last().unwrap().data[..], [99]);
+        all.push(old);
+        run(&mut all, &mut VecDeque::new(), raft::ELECTION);
+        assert!(!all[2].raft.is_leader());
+        all[2].end_compaction(&rest);
+        for r in &mut all {
+            assert_eq!(values(r), (0..30).collect::<Vec<_>>());
+            assert!(r.applied.ends_with(&r.on_disk()));
+            let rest = r.start_compaction();
+            r.end_compaction(&rest);
+            assert!(r.on_disk() == r.applied[r.applied.len() - 1..]);
+            fs::remove_dir_all(&r.log.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_snapshot_from_a_later_term_raises_the_saved_term() {
+        let (dir, _) = compacted(50, 47);
+        let hard = |term, vote| HardState { term, vote };
+        for (saved, snapshot_term, expected) in [(hard(2, Some(1)), 3, hard(3, None)), (hard(3, Some(1)), 3, hard(3, Some(1))), (hard(4, Some(2)), 3, hard(4, Some(2)))] {
+            Log::open(&dir).unwrap().0.save_hard(saved).unwrap();
+            assert!(trim_log(&dir, 60, snapshot_term).unwrap());
+            assert!(Log::open(&dir).unwrap().1 == expected, "snapshot of term {snapshot_term}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

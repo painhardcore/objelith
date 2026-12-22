@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub type Id = usize;
 
 /// Ticks between heartbeats.
-const HEARTBEAT: u32 = 2;
+pub const HEARTBEAT: u32 = 2;
 /// A follower that hears from no leader for this many ticks (randomized up to twice as many)
 /// starts an election.
 pub const ELECTION: u32 = 10;
@@ -156,9 +156,12 @@ impl Raft {
         r
     }
 
-    #[cfg(test)]
     pub fn term(&self) -> u64 {
         self.hard.term
+    }
+
+    pub fn last_append_seq(&self) -> u64 {
+        self.seq
     }
 
     pub fn is_leader(&self) -> bool {
@@ -180,7 +183,11 @@ impl Raft {
     /// other nodes.
     pub fn read_index(&self) -> Option<(u64, u64)> {
         let answered = self.answered()?;
-        (self.term_at(self.commit) == Some(self.hard.term)).then_some((self.commit, answered))
+        self.settled_leader().map(|_| (self.commit, answered))
+    }
+
+    pub fn settled_leader(&self) -> Option<Id> {
+        self.leader.filter(|_| self.term_at(self.commit) == Some(self.hard.term))
     }
 
     /// On the leader, the `seq` of the latest append a quorum of voters has answered.
@@ -818,6 +825,24 @@ mod tests {
         run(&mut nodes, ELECTION);
         assert!(nodes[l].is_leader());
         assert_eq!((nodes[f].last_index(), nodes[f].commit), (last, last));
+    }
+
+    #[test]
+    fn a_leader_is_settled_once_an_entry_of_its_term_commits() {
+        let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
+        for term in 1..=2 {
+            nodes[0].campaign();
+            nodes[0].step(1, Msg::VoteReply { term, granted: true });
+            assert!(nodes[0].is_leader());
+            assert_eq!(nodes[0].settled_leader(), None);
+            pump(&mut nodes, &[true; 3]);
+            assert!(nodes[0].read_index().is_some());
+            for _ in 0..HEARTBEAT {
+                nodes[0].tick();
+            }
+            pump(&mut nodes, &[true; 3]);
+            assert!(nodes.iter().all(|r| r.settled_leader() == Some(0)), "term {term}");
+        }
     }
 
     #[test]

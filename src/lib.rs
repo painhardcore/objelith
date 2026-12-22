@@ -338,7 +338,8 @@ async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, pee
         // An upload refused early is still on its way. Closing with some of it unread resets the
         // connection, and the client may lose the answer: read on until it closes its side.
         Ok(()) => drop(tokio::time::timeout(LINGER, tokio::io::copy(&mut io, &mut tokio::io::sink())).await),
-        Err(e) if e.is_incomplete_message() => {}
+        // Clients leave, and connections that idle time out waiting for the next request.
+        Err(e) if e.is_incomplete_message() || e.is_timeout() => {}
         Err(e) => warn!("connection from {peer}: {e}"),
     }
 }

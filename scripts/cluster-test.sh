@@ -235,6 +235,7 @@ echo "ok: a second process on node 1's disks exits saying they are locked; node 
 L=$(leader 1 2 3); Q=$WORK/n$L/d1/raft
 mv "$Q" "$WORK/raft-away"; touch "$Q"
 for i in $(seq 60); do rg -q "the metadata log failed" "$WORK/n$L.log" && break; s3 -T "$WORK/inline" "$(ep "$L")/bkt/lost-log/$i" > /dev/null; done # inline, so the log grows
+for _ in $(seq 50); do rg -q "the metadata log failed" "$WORK/n$L.log" && break; sleep 0.1; done
 rg -q "the metadata log failed" "$WORK/n$L.log" || fail "node $L goes on without its Raft log"
 rg -q "no leader" <<< "$(curl -s "$(ep "$L")/_health")" || fail "node $L, without its Raft log, answers health with: $(curl -s "$(ep "$L")/_health")"
 REST=(); for n in 1 2 3; do [ "$n" = "$L" ] || REST+=("$n"); done
@@ -258,6 +259,30 @@ same "$F" after-lost-log "$WORK/mid" && same "$F" big "$WORK/big" || fail "node 
 for _ in $(seq 300); do [ "$(shards "$F")" = "$want" ] && break; sleep 0.1; done
 [ "$(shards "$F")" = "$want" ] || fail "node $F holds $(shards "$F") shards after starting over, want $want"
 echo "ok: node $F started over from empty disks, caught up and got its $want shards back"
+
+L=$(leader 1 2 3); F=$((L % 3 + 1)); Q=$WORK/n$F/d1/raft
+block_raft_state_writes() { mkfifo "$1/hard.tmp"; }
+block_raft_state_writes "$Q"
+stalled() { rg -q "Raft" <<< "$(curl -s -m 2 "$(ep "$F")/_health")"; }
+kill -STOP "${PIDS[$L]}"
+for _ in $(seq 60); do stalled && break; sleep 0.1; done
+kill -CONT "${PIDS[$L]}"
+stalled || fail "node $F, held up by its disk, answers health with: $(curl -s -m 2 "$(ep "$F")/_health")"
+for _ in $(seq 100); do [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$(ep "$L")/_health")" = 200 ] && break; sleep 0.1; done
+expect 200 "$(s3 -T "$WORK/small" "$(ep "$L")/bkt/while-stalled")" "PUT with node $F held up"
+kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null; rm "$Q/hard.tmp"; start "$F"
+for _ in $(seq 100); do same "$F" while-stalled "$WORK/small" && break; sleep 0.1; done
+same "$F" while-stalled "$WORK/small" || fail "node $F did not catch up after its disk held it up"
+echo "ok: node $F, held up by its disk, said it was not ready; the others went on, and it caught up"
+
+for i in $(seq 10); do expect 200 "$(s3 -T "$WORK/small" "$(ep "$F")/bkt/last/$i")" "PUT last/$i"; done
+sleep 3; before=$(wc -l < "$WORK/n$F.log")
+kill -9 "${PIDS[$F]}"; wait "${PIDS[$F]}" 2>/dev/null; start "$F"
+tail -n +$((before + 1)) "$WORK/n$F.log" | rg "replayed" && fail "node $F replayed its log after 3 idle seconds"
+echo "ok: an idle node leaves nothing to replay"
+
+rg "header from client timeout" "$WORK"/n*.log && fail "idle connections are logged as warnings"
+echo "ok: idle connections close quietly"
 
 # With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
 # its diagnostics still answer, and show the dead nodes' disks offline.

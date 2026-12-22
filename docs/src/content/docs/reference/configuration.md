@@ -49,7 +49,7 @@ See [Disks and clusters](../../run/cluster/) for how nodes find each other.
 | `OBJELITH_NODE_SECRET` | derived from the root secret | Secret the nodes authenticate to each other with, at least 16 characters. Same on every node. |
 | `OBJELITH_NODE_SECRET_PREVIOUS` | none | An old node secret still accepted, to change the node secret one node at a time. |
 | `OBJELITH_VOTERS` | nodes of the first pool | How many nodes vote in Raft, counted from the start of the endpoint list. Cannot change after the first start. |
-| `OBJELITH_RAFT_KEEP_MIB` | `64` | Raft log kept for nodes that fall behind, in MiB. |
+| `OBJELITH_RAFT_KEEP_MIB` | `64` | Raft log kept in memory for nodes that fall behind, in MiB. |
 
 ## TLS
 
