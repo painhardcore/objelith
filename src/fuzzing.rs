@@ -64,7 +64,7 @@ pub fn xml(data: &[u8], parser: Option<&str>) -> bool {
 pub fn policy(data: &[u8]) -> bool {
     let Ok(s) = std::str::from_utf8(data) else { return false };
     let bucket = crate::policy::parse(s, "bucket").is_ok();
-    crate::policy::parse_identity(s).is_ok() || bucket
+    crate::policy::parse_new_identity(s).is_ok() || bucket
 }
 
 /// A Range header against an object of the size in the first 8 bytes. A range it gives lies

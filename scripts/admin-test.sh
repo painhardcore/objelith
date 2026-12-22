@@ -156,7 +156,10 @@ kill -9 $SERVER; wait $SERVER 2>/dev/null; start
 expect 200 "$(alice -T "$WORK/body" "$EP/data/w")" "alice after a restart"
 expect 403 "$(bob -T "$WORK/body" "$EP/bobs/y")" "bob, now governed by logs-read, after a restart"
 admin usage | jq -e '.[] | select(.bucket == "data") | .bytes == 1800000 and .objects == 3' > /dev/null || fail "usage after restart: $(admin usage)"
+admin user-add 'x' 'a/b' longsecret > /dev/null && fail "accepted an access key with a slash"
+admin group-set crew alice readonly > /dev/null || fail "group-set: $(cat "$WORK/admin.err")"
 admin user-rm alice > /dev/null || fail "user-rm"
+admin groups | jq -e '.[] | select(.name == "crew") | .members == []' > /dev/null || fail "deleted alice is still in a group: $(admin groups)"
 expect 403 "$(alice "$EP/data/w")" "deleted alice"
 echo "ok: users, policies and usage survive a restart; deleted users' keys stop working"
 

@@ -57,7 +57,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
     match (method.clone(), parts.as_slice()) {
         (Method::GET, ["users"]) => users(st),
         (Method::PUT, ["users", id]) => put_user(st, id, &body(&mut payload).await?).await,
-        (Method::DELETE, ["users", id]) => delete_if_allowed(st, async { st.store.delete_user(id).await }, |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
+        (Method::DELETE, ["users", id]) => delete_if_allowed(st, delete_user_and_memberships(st, id), |u| u.by_id(id).is_none_or(|u| u.stored), &format!("user {id}")).await,
         (Method::POST, ["users", id, action @ ("disable" | "enable")]) => {
             change_stored_user(st, id, |u| {
                 u.disabled = *action == "disable";
@@ -618,8 +618,6 @@ async fn decommission(st: &State, tag: &str, on: bool) -> Result<Response<Body>,
     Ok(Response::new(full("")))
 }
 
-/// Event records and replication jobs waiting and set aside, by target, and the first 1000 set
-/// aside, with why.
 /// This node's settings, secrets left out: those it was started with and those added through the
 /// admin API. With the event targets, remote servers and tiers they configure, by the names bucket
 /// configurations use, and where each comes from: "environment" or "admin".
@@ -671,6 +669,7 @@ fn config(st: &State) -> Result<Response<Body>, S3Error> {
 /// Turns site replication on to the remote in `body` {"remote"}, and queues a copy of every
 /// object for it, or turns it off.
 async fn put_site(st: &State, body: Option<&str>) -> Result<Response<Body>, S3Error> {
+    let guard = CHANGES.lock().await;
     let Some(b) = body else {
         st.store.put_settings(Vec::new(), vec![store::SITE.into(), store::SITE_SYNCED.into()]).await?;
         return json(json!({"site": null}));
@@ -684,6 +683,7 @@ async fn put_site(st: &State, body: Option<&str>) -> Result<Response<Body>, S3Er
         return Err(bad(&format!("No remote {remote}: add it first")));
     }
     st.store.put_settings(vec![(store::SITE.into(), remote.clone())], vec![store::SITE_SYNCED.into()]).await?;
+    drop(guard);
     json(json!({"site": remote, "queued": site::resync(st, &remote).await?}))
 }
 
@@ -708,6 +708,7 @@ async fn put_general(st: &State, name: &str, body: Option<&str>) -> Result<Respo
             Some(v)
         }
     };
+    let _guard = CHANGES.lock().await;
     let mut vars = st.store.settings()?;
     match &value {
         Some(v) => vars.insert(name.to_owned(), v.clone()),
@@ -926,6 +927,17 @@ struct UserBody {
     create: bool,
 }
 
+async fn delete_user_and_memberships(st: &State, id: &str) -> Result<(), S3Error> {
+    st.store.delete_user(id).await?;
+    for mut g in st.store.iam()?.groups {
+        if g.members.iter().any(|m| m == id) {
+            g.members.retain(|m| m != id);
+            st.store.put_group(g).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Adds or changes a user. A change keeps the keys, email and policies it doesn't send.
 async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3Error> {
     let b: UserBody = serde_json::from_str(body).map_err(|e| bad(&format!("Expected {{\"access_key\", \"secret_key\", \"email\", \"policies\", \"create\"}}: {e}")))?;
@@ -940,6 +952,9 @@ async fn put_user(st: &State, id: &str, body: &str) -> Result<Response<Body>, S3
     }
     if old.is_some_and(|u| !u.stored) {
         return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("User {id} is defined at startup, not through the admin API")));
+    }
+    if b.access_key.as_ref().is_some_and(|k| !k.bytes().all(|c| c.is_ascii_graphic() && !b"/,=:".contains(&c))) {
+        return Err(bad("Access keys take ASCII characters other than spaces and / , = :"));
     }
     let user = IamUser {
         id: id.to_owned(),
@@ -979,7 +994,7 @@ async fn put_policy(st: &State, name: &str, raw: &str) -> Result<Response<Body>,
     if policy::BUILTIN.iter().any(|(n, _)| *n == name) {
         return Err(S3Error::new(StatusCode::CONFLICT, "Conflict", format!("{name} is a built-in policy")));
     }
-    policy::parse_identity(raw)?;
+    policy::parse_new_identity(raw)?;
     let _guard = CHANGES.lock().await;
     st.store.put_policy(name, raw).await?;
     st.reload_users()?;

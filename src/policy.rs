@@ -114,14 +114,19 @@ impl Policy {
 }
 
 impl Request<'_> {
-    /// A condition key's value in this request; `None` if it is absent or unknown.
     fn value(&self, key: &str) -> Option<String> {
+        self.look_up(key).unwrap_or(None)
+    }
+
+    /// A condition key's value in this request, `None` if absent; an error for keys objelith does
+    /// not know.
+    fn look_up(&self, key: &str) -> Result<Option<String>, UnknownKey> {
         let header = |name: &str| self.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
         if let Some(name) = key.strip_prefix("s3:").filter(|n| n.starts_with("x-amz-")) {
-            return header(name);
+            return Ok(header(name));
         }
         let query = |name: &str| self.query.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
-        match key {
+        Ok(match key {
             "s3:prefix" | "s3:delimiter" | "s3:max-keys" | "s3:versionid" => query(&key[3..]),
             "aws:sourceip" => self.ip.map(|ip| ip.to_string()),
             "aws:securetransport" => Some(SECURE_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed).to_string()),
@@ -136,18 +141,20 @@ impl Request<'_> {
                 // the key's case in `Condition` if tags differing only in case must be told apart.
                 let tag = |tags: &[(String, String)], t: &str| tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(t)).map(|(_, v)| v.clone());
                 if let Some(t) = key.strip_prefix(OBJECT_TAG) {
-                    tag(self.tags?, t)
+                    self.tags.and_then(|tags| tag(tags, t))
                 } else if let Some(t) = key.strip_prefix(REQUEST_TAG) {
                     // PutObjectTagging's tags, in its body, are not seen here, so the key
                     // is absent for it; read the body before authorizing to support that.
-                    tag(&crate::auth::decode_query(&header("x-amz-tagging")?.replace('+', "%20")), t)
+                    header("x-amz-tagging").and_then(|h| tag(&crate::auth::decode_query(&h.replace('+', "%20")), t))
                 } else {
-                    None
+                    return Err(UnknownKey);
                 }
             }
-        }
+        })
     }
 }
+
+struct UnknownKey;
 
 /// `*` matches any run of characters, `?` any one.
 pub fn glob(pattern: &str, value: &str) -> bool {
@@ -232,6 +239,20 @@ impl Policy {
         effect
     }
 
+    fn check_supported(&self) -> Result<(), S3Error> {
+        let any = Request { action: "", resource: String::new(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None, source: None };
+        let known = |k: &str| FIXING_KEYS.contains(&k) || any.look_up(k).is_ok();
+        for s in &self.statements {
+            if let Some(c) = s.conditions.iter().find(|c| !known(&c.key)) {
+                return Err(malformed(&format!("Unknown condition key {}", c.key)));
+            }
+            if let Some(v) = s.resources.iter().chain(s.conditions.iter().flat_map(|c| &c.values)).find(|v| v.contains("${")) {
+                return Err(malformed(&format!("Policy variables are not supported: {v}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the policy grants anything to everyone, unless conditions hold the callers to
     /// fixed sources or accounts (see `FIXING_KEYS`).
     pub fn is_public(&self) -> bool {
@@ -295,12 +316,21 @@ pub const BUILTIN: &[(&str, &str)] = &[
 
 /// A bucket policy for `bucket`: its statements name principals and resources in the bucket.
 pub fn parse(raw: &str, bucket: &str) -> Result<Policy, S3Error> {
-    parse_doc(raw, Some(bucket))
+    let p = parse_doc(raw, Some(bucket))?;
+    p.check_supported()?;
+    Ok(p)
 }
 
-/// An IAM policy, attached to users: its statements name no principal, and any S3 resources.
-pub fn parse_identity(raw: &str) -> Result<Policy, S3Error> {
+/// An IAM policy, attached to users: its statements name no principal, and any S3 resources. One
+/// stored by an older version may hold what [`parse_new_identity`] refuses.
+pub fn parse_stored_identity(raw: &str) -> Result<Policy, S3Error> {
     parse_doc(raw, None)
+}
+
+pub fn parse_new_identity(raw: &str) -> Result<Policy, S3Error> {
+    let p = parse_doc(raw, None)?;
+    p.check_supported()?;
+    Ok(p)
 }
 
 /// Parses and validates a policy for `bucket`. Elements objelith cannot enforce, such as
@@ -535,16 +565,22 @@ mod tests {
     #[test]
     fn identity_policies() {
         let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::logs","arn:aws:s3:::logs/*"]}]}"#;
-        let p = parse_identity(raw).unwrap();
+        let p = parse_new_identity(raw).unwrap();
         let h = HeaderMap::new();
         let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None, tags: None, source: None });
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::logs/a"), Effect::Allow, "applies to whoever it is attached to");
         assert_eq!(req("s3:PutObject", "arn:aws:s3:::logs/a"), Effect::None);
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::other/a"), Effect::None);
-        assert!(parse_identity(&raw.replace(r#""Effect""#, r#""Principal":"*","Effect""#)).is_err(), "IAM policies name no principal");
+        assert!(parse_new_identity(&raw.replace(r#""Effect""#, r#""Principal":"*","Effect""#)).is_err(), "IAM policies name no principal");
         assert!(parse(raw, "logs").is_err(), "bucket policies need a principal");
+        let limited = raw.replace(r#""Action""#, r#""Condition":{"StringLike":{"s3:prefix":"a/*"}},"Action""#);
+        assert!(parse_new_identity(&limited).is_ok());
+        for unsupported in [limited.replace("a/*", "${aws:username}/*"), limited.replace("s3:prefix", "s3:prefx"), raw.replace("logs/*", "${aws:username}/*")] {
+            assert!(parse_stored_identity(&unsupported).is_ok(), "{unsupported}");
+            assert_eq!(parse_new_identity(&unsupported).err().unwrap().code, "MalformedPolicy", "{unsupported}");
+        }
         for (name, doc) in BUILTIN {
-            assert!(parse_identity(doc).is_ok(), "{name}");
+            assert!(parse_new_identity(doc).is_ok(), "{name}");
         }
     }
 }

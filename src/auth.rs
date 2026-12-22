@@ -112,7 +112,7 @@ impl Users {
     fn new(users: Vec<User>, stored: Iam) -> Result<Users, String> {
         let mut policies = BTreeMap::new();
         for (name, raw) in policy::BUILTIN.iter().map(|(n, r)| (n.to_string(), r.to_string())).chain(stored.policies) {
-            let parsed = policy::parse_identity(&raw).map_err(|e| format!("policy {name}: {}", e.message))?;
+            let parsed = policy::parse_stored_identity(&raw).map_err(|e| format!("policy {name}: {}", e.message))?;
             policies.insert(name, parsed);
         }
         for (i, u) in users.iter().enumerate() {
