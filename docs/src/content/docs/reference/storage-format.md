@@ -15,6 +15,7 @@ written at version 1 and serves their data. Each disk's `meta.redb` keeps the ve
 <disk>/blobs/<xx>/<id>    one shard of a large object or multipart part; <id> is 32 hex
                           digits and <xx> is its low byte
 <disk>/raft/              cluster nodes only, on the node's first local disk
+<disk>/last-scrub         when the last scrub ended, in Unix milliseconds
 ```
 
 Every local disk holds the same metadata and segments, and a different shard of each blob.

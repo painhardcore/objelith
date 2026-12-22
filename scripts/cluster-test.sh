@@ -80,9 +80,54 @@ rg -q "disk $D is back online" "$WORK/n2.log" || fail "node 2's disk did not com
 for n in 1 2 3; do same $n while-down "$WORK/big" || fail "node $n reads while-down wrong"; done
 echo "ok: node 2's disk came back without a restart and got the shard it missed"
 
+# As the orphan sweep does to an upload that was idle for over an hour.
+s3 --limit-rate 1M -T "$WORK/big" "$(ep 1)/bkt/swept" > /dev/null & SLOW=$!
+sleep 2
+[ "$(fd -t f 'put-' "$WORK/n2/d1/blobs" -X rm -v | wc -l)" = 1 ] || fail "node 2 has no temporary file of an upload under way"
+wait $SLOW
+rg -q "disk $WORK/n2/d1 is" "$WORK/n2.log" && fail "node 2 took a disk offline for a temporary file that was swept"
+expect 204 "$(s3 -X DELETE "$(ep 1)/bkt/swept")" "DELETE swept"
+echo "ok: an upload whose temporary file was swept leaves the disk online"
+
 code=$(curl -s -o /dev/null -w '%{http_code}' "$(ep 2)/_node/v1/shard?disk=$WORK/n2/d1&id=1" -H "Authorization: Node bad")
 expect 403 "$code" "a request with a wrong node key"
 echo "ok: a wrong node key is refused"
+
+for d in n2/d2 n3/d2; do mv "$WORK/$d/blobs" "$WORK/$d/gone"; touch "$WORK/$d/blobs"; done
+for i in $(seq 4); do s3 -T "$WORK/big" "$(ep 1)/bkt/bad$i" > /dev/null; done
+for i in $(seq 12); do
+  expect 200 "$(s3 -T "$WORK/big" "$(ep 1)/bkt/bad$i")" "PUT $i with a broken disk on nodes 2 and 3"
+  same 1 "bad$i" "$WORK/big" || fail "GET $i with a broken disk on nodes 2 and 3"
+  sleep 1
+done
+for d in n2/d2 n3/d2; do rm "$WORK/$d/blobs"; mv "$WORK/$d/gone" "$WORK/$d/blobs"; done
+want=$(fd -t f . "$WORK/n1/d1/blobs" | wc -l)
+for _ in $(seq 400); do [ "$(fd -t f . "$WORK/n2/d2/blobs" | wc -l) $(fd -t f . "$WORK/n3/d2/blobs" | wc -l)" = "$want $want" ] && break; sleep 0.1; done
+expect "$want $want" "$(fd -t f . "$WORK/n2/d2/blobs" | wc -l) $(fd -t f . "$WORK/n3/d2/blobs" | wc -l)" "shards on the repaired disks"
+online() { curl -s "$(ep 1)/_metrics" | rg -c '^objelith_disk_online\{.*\} 1'; }
+wait_all_online() {
+  for _ in $(seq 400); do [ "$(online)" = 6 ] && return; sleep 0.1; done
+  expect 6 "$(online)" "disks node 1 finds online"
+}
+# Shards deleted while node 1 takes a disk for offline stay until a scrub.
+wait_all_online
+for i in $(seq 12); do expect 204 "$(s3 -X DELETE "$(ep 1)/bkt/bad$i")" "DELETE bad$i"; done
+echo "ok: with a broken disk on two nodes, reads and writes went on for 12 s; both got their shards back"
+
+yes needle | head -c 3000 > "$WORK/needle"
+expect 200 "$(s3 -T "$WORK/needle" "$(ep 1)/bkt/needle")" "PUT needle"
+same 3 needle "$WORK/needle" || fail "node 3 reads needle wrong"
+rotten=0
+while read -r f; do
+  at=$(rg -a -o -b -m1 needle "$f" | head -1 | cut -d: -f1)
+  printf rot | dd of="$f" bs=1 seek="$at" conv=notrunc status=none && rotten=$((rotten + 1))
+done < <(rg -a -l needle "$WORK/n3" -g '*.seg')
+[ "$rotten" = 2 ] || fail "damaged $rotten copies of needle on node 3, want 2"
+same 3 needle "$WORK/needle" && fail "node 3 served a damaged object"
+for _ in $(seq 100); do same 3 needle "$WORK/needle" && break; sleep 0.1; done
+same 3 needle "$WORK/needle" || fail "node 3 did not repair needle"
+expect 204 "$(s3 -X DELETE "$(ep 1)/bkt/needle")" "DELETE needle"
+echo "ok: a small object damaged on every disk of a node was repaired from another node"
 
 # A follower that hangs (SIGSTOP) fails the write that tries it once a ping goes unanswered,
 # rather than at the 60 s stall limit; later writes go around it until it answers again.

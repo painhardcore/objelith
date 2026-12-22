@@ -39,6 +39,7 @@ jobs:
       - run: cargo build --release --locked
       - run: scripts/disk-test.sh
       - run: scripts/disk-return-test.sh
+      - run: sudo -E scripts/disk-full-test.sh
       - run: scripts/crash-test.sh
         env:
           DISKS: 4

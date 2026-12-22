@@ -251,6 +251,9 @@ impl From<io::Error> for S3Error {
         if e.get_ref().is_some_and(|i| i.is::<crate::erasure::NoQuorum>()) {
             return S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", e.to_string());
         }
+        if crate::erasure::is_full(&e) {
+            return S3Error::new(StatusCode::INSUFFICIENT_STORAGE, "InsufficientStorage", e.to_string());
+        }
         S3Error::internal(e.to_string())
     }
 }

@@ -16,6 +16,10 @@ Reads use the data shards only, so damaged parity is found by the scrub, or by a
 data shard fails too. As long as no more disks are damaged than the parity, every object reads
 correctly while repairs run.
 
+Objects of up to 128 KiB have no shards: every node keeps them whole in its metadata, on each of
+its disks. Every week each node reads all of them, and rewrites those that are damaged on one disk
+from another disk, or from another node. A read that finds a damaged copy starts the same repair.
+
 ## Check an object
 
 `objelith admin inspect` reads a version's shards and reports where each one is and whether it
@@ -40,11 +44,11 @@ one hard disk's bandwidth.
 
 | Setting | Default | |
 |---|---|---|
-| `OBJELITH_SCRUB_HOURS` | `168` | hours between scrubs. `0` turns scrubbing off. Read at startup. |
+| `OBJELITH_SCRUB_HOURS` | `168` | hours between scrubs, also across restarts. `0` turns scrubbing off. Read at startup. |
 | `OBJELITH_SCRUB_MIBPS` | `64` | read budget in MiB/s, shared by all disks. Changes live with `objelith admin set`. |
 
 Raise the budget if you have more data than a week covers; lower it if scrubs slow down
-clients. In a cluster, the leader scrubs every pool. A scrub also deletes shard files that no
+clients. In a cluster, the leader scrubs every pool, and each node its own small objects. A scrub also deletes shard files that no
 object refers to any more, such as those left by an upload that crashed.
 
 Each scrub logs a line such as:
@@ -73,11 +77,29 @@ if the drive was unmounted or replaced. Every 5 seconds it probes the offline di
 that were missing when objelith started, such as a drive that got mounted late:
 
 - A disk that works again comes back online. objelith recreates any shard folders that are
-  missing, then checks every object for shards the disk missed.
+  missing, then checks every object for shards the disk missed, even while other disks are offline.
 - A disk that is now empty, as after a replacement, is formatted as the disk it replaces, comes
   back online and gets its shards rebuilt.
 
 A server with a single disk does not probe it. Fix the disk and restart objelith.
+
+In a cluster, a broken disk takes only itself offline: the node's other disks stay in use. The
+node that owns the disk probes it, and the other nodes use it again once that node finds it
+working. If a node does not answer at all, the others take all its disks offline until it does.
+
+## Disks that fill up
+
+objelith keeps 5% of each disk free, 1 GiB at most, so that deletes still work on a full disk. A
+disk with less free space takes no new shards. It stays online, serves reads, and gets the shards
+it missed once it has room again. When too few disks have room for a write, uploads fail with
+`507 InsufficientStorage`, while reads and deletes go on. Delete objects or add a
+[pool](../cluster/) to make room.
+
+If something else fills the disk completely, its metadata can no longer be written. objelith then
+stops using that copy, and refreshes it from another disk once there is room. With a single
+disk, writes and deletes stop: free some space and restart objelith.
+
+## Replace a disk
 
 To replace a disk, mount the new, empty drive at the old path while objelith runs. Within about
 35 seconds objelith notices, prepares the new drive, copies the metadata onto it and starts

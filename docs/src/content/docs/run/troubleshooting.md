@@ -93,6 +93,12 @@ out which disk is ahead.
 In a cluster, a node whose metadata log failed answers `writes have stopped until a restart`. Fix
 the disk and restart that node. See [Self-healing](../healing/#disks-that-fail).
 
+## Uploads fail with 507 InsufficientStorage
+
+Too few disks have room: objelith keeps 5% of each disk free, 1 GiB at most, so that deletes still
+work. Delete objects, or add disks as a new pool. See
+[Disks that fill up](../healing/#disks-that-fill-up).
+
 ## Downloads fail with 503 ServiceUnavailable or 500 InternalError
 
 `only 1 of 4 disks are online; reads need 2` with a 503 means too few disks of the object's pool
