@@ -176,6 +176,9 @@ impl Connections {
             if let Some(v) = vars.get(g.name).filter(|v| !v.parse::<f64>().is_ok_and(|n| n > 0.0)) {
                 return Err(format!("{}: {v:?} is not a positive number", g.name));
             }
+            if let Some(v) = vars.get(g.name).filter(|v| g.name.ends_with("_SECS") && v.parse::<u32>().is_err()) {
+                return Err(format!("{}: {v:?} is not a whole number of seconds", g.name));
+            }
         }
         crate::oidc::check(&vars)?;
         Ok(Connections { vars, targets, remotes })
@@ -248,6 +251,10 @@ mod tests {
         let mut slow = vars.clone();
         slow.insert("OBJELITH_SCRUB_MIBPS".into(), "fast".into());
         assert!(Connections::parse(slow).is_err(), "a number setting that is not a number is refused");
+
+        let mut part = vars.clone();
+        part.insert("OBJELITH_ACCESS_LOG_SECS".into(), "0.5".into());
+        assert!(Connections::parse(part).is_err(), "part of a second, which would stop the next start, is refused");
 
         let mut orphan = vars;
         orphan.remove("OBJELITH_REMOTE_ENDPOINT_FAR");

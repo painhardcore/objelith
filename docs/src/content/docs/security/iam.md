@@ -36,7 +36,8 @@ objelith admin users
 ```
 
 Users, groups and policies are stored with the metadata, so every node sees a change at once,
-and the next request uses it. A user's secret needs at least 8 characters. Pass `-` as the
+and the next request uses it. A user's secret needs at least 8 characters. An access key takes
+ASCII characters other than spaces and `/`, `,`, `=` and `:`. Pass `-` as the
 secret to read it from standard input, so it does not show in the process list.
 
 ```bash
@@ -107,8 +108,9 @@ As in S3, side effects of a request need their own permission: an upload that se
 [Object Lock](../../data/object-lock/#permissions) retention needs `s3:PutObjectRetention`.
 
 Not supported: `NotAction`, `NotResource`, `Principal` in user policies, numeric and date
-operators, `ForAnyValue` and `ForAllValues`, and policy variables such as `${aws:username}`. A
-policy is at most 20 KB. A policy cannot be deleted while a user or group uses it.
+operators, `ForAnyValue` and `ForAllValues`, and policy variables such as `${aws:username}`.
+objelith refuses a policy that uses them, or a condition key it does not know. A policy is at most
+20 KB. A policy cannot be deleted while a user or group uses it.
 
 ## Groups
 
@@ -121,7 +123,8 @@ objelith admin group-set readers alice,carol readonly
 objelith admin groups
 ```
 
-`group-set` replaces the group's members and policies. `group-rm readers` removes it.
+`group-set` replaces the group's members and policies. `group-rm readers` removes it. Deleting a
+user also takes it out of its groups, so a new user with the same name does not get their policies.
 
 ## Extra keys
 

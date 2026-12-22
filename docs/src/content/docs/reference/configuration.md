@@ -210,8 +210,8 @@ Site replication, which mirrors everything to another objelith, has no variable.
 | `OBJELITH_AUDIT_WEBHOOK_ENDPOINT` | off | URL that gets a JSON record of every S3 request, in batches of up to 100. Records beyond 10,000 waiting are dropped. |
 | `OBJELITH_AUDIT_WEBHOOK_AUTH_TOKEN` | none | Bearer token for the audit webhook. |
 | `OBJELITH_AUDIT_BUCKET` | off | Existing bucket that also gets the audit records, as JSON lines. The console's audit page reads them. **set**, applies after restart |
-| `OBJELITH_AUDIT_BUCKET_SECS` | `60` | How often each node writes audit records to the bucket. **set**, applies after restart |
-| `OBJELITH_ACCESS_LOG_SECS` | `300` | How often server access logs reach their target buckets. **set**, applies after restart |
+| `OBJELITH_AUDIT_BUCKET_SECS` | `60` | How often each node writes audit records to the bucket, in whole seconds. **set**, applies after restart |
+| `OBJELITH_ACCESS_LOG_SECS` | `300` | How often server access logs reach their target buckets, in whole seconds. **set**, applies after restart |
 | `OBJELITH_METRICS_TOKEN` | none | Bearer token that `/_metrics` then requires. With it, metrics also name buckets and disks. **set** |
 
 ## Limits
