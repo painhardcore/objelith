@@ -3187,7 +3187,7 @@ async fn parquet_groups(object: &Object, tx: &mpsc::Sender<Result<select::Rows, 
         }
         let bytes = object.bytes(start, end).await?;
         let f = file.clone();
-        let rows = tokio::task::spawn_blocking(move || f.rows(g, &bytes, start)).await.map_err(|e| S3Error::internal(e.to_string()))?.map_err(bad)?;
+        let rows = tokio::task::spawn_blocking(move || f.group(g, &bytes, start)).await.map_err(|e| S3Error::internal(e.to_string()))?.map_err(bad)?;
         scanned += end - start;
         if tx.send(Ok(select::Rows { names: names.clone(), rows, bytes: std::mem::take(&mut scanned) })).await.is_err() {
             return Ok(());

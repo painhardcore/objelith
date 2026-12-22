@@ -640,7 +640,7 @@ pub(crate) fn parse_sql(sql: &str) -> Result<Query, S3Error> {
 enum Row<'a> {
     Csv { fields: &'a [String], names: &'a [String] },
     /// A Parquet row: typed values, named by their columns.
-    Columns { values: &'a [Value], names: &'a [String] },
+    Columns { values: &'a [&'a Value], names: &'a [String] },
     Json(&'a Value),
     /// The final row of an aggregate query: only aggregates have values.
     None,
@@ -749,6 +749,9 @@ fn truthy(v: &Value) -> bool {
     *v == Value::Bool(true)
 }
 
+/// Doubles from here on do not fit an `i64`.
+const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+
 fn cast_failed(v: &Value, ty: Ty) -> S3Error {
     bad("CastFailed", format!("Cannot cast {v} to {ty:?}"))
 }
@@ -780,7 +783,7 @@ impl Query {
                         Some(n) if n >= 1 => Some(n - 1),
                         _ => names.iter().position(|h| if *quoted { h == k } else { h.eq_ignore_ascii_case(k) }),
                     };
-                    at.and_then(|i| values.get(i)).cloned().unwrap_or(Value::Null)
+                    at.and_then(|i| values.get(i)).map_or(Value::Null, |v| (*v).clone())
                 }
                 _ => Value::Null,
             },
@@ -849,16 +852,19 @@ impl Query {
             }
             Expr::In { e, list, neg } => {
                 let v = ev(e)?;
-                let mut hit = false;
+                let (mut hit, mut null) = (false, v.is_null());
                 for item in list {
-                    hit |= compare(&v, &ev(item)?) == Some(Ordering::Equal);
+                    let item = ev(item)?;
+                    null |= item.is_null();
+                    hit |= compare(&v, &item) == Some(Ordering::Equal);
                 }
-                if v.is_null() { Value::Null } else { Value::Bool(hit != *neg) }
+                if null && !hit { Value::Null } else { Value::Bool(hit != *neg) }
             }
             Expr::Between { e, lo, hi, neg } => {
                 let v = ev(e)?;
                 match (compare(&v, &ev(lo)?), compare(&v, &ev(hi)?)) {
-                    (Some(a), Some(b)) => Value::Bool((a != Ordering::Less && b != Ordering::Greater) != *neg),
+                    (Some(Ordering::Less), _) | (_, Some(Ordering::Greater)) => Value::Bool(*neg),
+                    (Some(_), Some(_)) => Value::Bool(!*neg),
                     _ => Value::Null,
                 }
             }
@@ -868,7 +874,7 @@ impl Query {
                 match (ty, &v) {
                     (_, Value::Null) => Value::Null,
                     (Ty::Int, Value::Bool(b)) => Value::from(i64::from(*b)),
-                    (Ty::Int, _) => int(&v).map(Value::from).or_else(|| num(&v).map(|f| Value::from(f.trunc() as i64))).ok_or_else(|| cast_failed(&v, *ty))?,
+                    (Ty::Int, _) => int(&v).or_else(|| num(&v).filter(|f| (-TWO_63..TWO_63).contains(f)).map(|f| f as i64)).map(Value::from).ok_or_else(|| cast_failed(&v, *ty))?,
                     (Ty::Float, _) => num(&v).map(Value::from).ok_or_else(|| cast_failed(&v, *ty))?,
                     (Ty::Str, _) => Value::String(text(&v)),
                     (Ty::Bool, Value::Bool(_)) => v,
@@ -954,7 +960,13 @@ impl Run {
                 acc.count += 1;
                 match kind {
                     AggKind::Count => {}
-                    AggKind::Sum | AggKind::Avg => acc.sum = if acc.sum.is_null() { arith(Op::Add, &Value::from(0), &v) } else { arith(Op::Add, &acc.sum, &v) },
+                    AggKind::Sum | AggKind::Avg => {
+                        let sum = if acc.sum.is_null() { arith(Op::Add, &Value::from(0), &v) } else { arith(Op::Add, &acc.sum, &v) };
+                        if sum.is_null() {
+                            return Err(bad("CastFailed", "SUM and AVG take numbers only, and a sum of integers must fit 64 bits"));
+                        }
+                        acc.sum = sum;
+                    }
                     AggKind::Min | AggKind::Max => {
                         let better = if *kind == AggKind::Min { Ordering::Less } else { Ordering::Greater };
                         if acc.best.is_null() || compare(&v, &acc.best) == Some(better) {
@@ -976,7 +988,7 @@ impl Run {
         if let [Proj::Star] = q.projs.as_slice() {
             return Ok(match row {
                 Row::Csv { fields, names } => Out::Named(fields.iter().enumerate().map(|(i, f)| (names.get(i).cloned().unwrap_or_else(|| format!("_{}", i + 1)), Value::String(f.clone()))).collect()),
-                Row::Columns { values, names } => Out::Named(names.iter().cloned().zip(values.iter().cloned()).collect()),
+                Row::Columns { values, names } => Out::Named(names.iter().cloned().zip(values.iter().map(|v| (*v).clone())).collect()),
                 Row::Json(v) => Out::Whole((*v).clone()),
                 Row::None => Out::Named(Vec::new()),
             });
@@ -1038,9 +1050,17 @@ impl Run {
             Input::Csv { header, delim, quote, comment } => {
                 let mut pos = 0;
                 while !self.done() {
+                    if comment.is_some() && buf.get(pos).copied() == comment {
+                        match buf[pos..].iter().position(|b| *b == b'\n') {
+                            Some(end) => pos += end + 1,
+                            None if last => return Ok(buf.len()),
+                            None => break,
+                        }
+                        continue;
+                    }
                     let Some((fields, used)) = csv_record(&buf[pos..], delim, quote, last) else { break };
                     pos += used;
-                    if comment.is_some_and(|c| buf[pos - used..].first() == Some(&c)) || fields.len() == 1 && fields[0].is_empty() {
+                    if fields.len() == 1 && fields[0].is_empty() {
                         continue;
                     }
                     if std::mem::take(&mut self.first) && header != Header::None {
@@ -1237,7 +1257,7 @@ pub fn run(req: Request, mut body: Body) -> mpsc::Receiver<io::Result<Bytes>> {
 /// A Parquet row group, decoded: its column names and rows, and the bytes read for it.
 pub struct Rows {
     pub names: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
+    pub rows: crate::parquet::Table,
     pub bytes: u64,
 }
 
@@ -1251,14 +1271,15 @@ pub fn run_rows(req: Request, mut groups: mpsc::Receiver<Result<Rows, S3Error>>)
             while let Some(group) = groups.recv().await {
                 let group = group?;
                 scanned += group.bytes;
-                for row in &group.rows {
+                for row in group.rows.rows() {
                     if run.done() {
                         return Ok(());
                     }
-                    run.record(&Row::Columns { values: row, names: &group.names })?;
-                }
-                if !run.flush(&tx).await {
-                    return Ok(());
+                    run.record(&Row::Columns { values: &row, names: &group.names })?;
+                    if !run.flush(&tx).await {
+                        return Ok(());
+                    }
+                    tokio::task::consume_budget().await;
                 }
             }
             run.finish()
@@ -1277,7 +1298,7 @@ impl Run {
 
     /// Sends the records gathered once there are 64 KiB; false if the client left.
     async fn flush(&mut self, tx: &mpsc::Sender<io::Result<Bytes>>) -> bool {
-        self.out.len() < 64 << 10 || tx.send(Ok(records_event(&std::mem::take(&mut self.out)))).await.is_ok()
+        !tx.is_closed() && (self.out.len() < 64 << 10 || tx.send(Ok(records_event(&std::mem::take(&mut self.out)))).await.is_ok())
     }
 
     /// Sends what is left, then the Stats and End events, or the error.
@@ -1327,7 +1348,7 @@ mod tests {
         Ok(String::from_utf8(run.out).unwrap())
     }
 
-    const CSV: &[u8] = b"name,age,city\n# a comment\nAnn,31,\"Oslo, NO\"\r\nbob,25,Rome\n\"Cy \"\"C\"\"\",40,Oslo";
+    const CSV: &[u8] = b"name,age,city\n# a 5\" comment\nAnn,31,\"Oslo, NO\"\r\nbob,25,Rome\n\"Cy \"\"C\"\"\",40,Oslo";
 
     #[test]
     fn deep_or_long_expressions_are_refused_not_overflowing() {
@@ -1352,6 +1373,10 @@ mod tests {
         assert_eq!(q("SELECT COUNT(*), SUM(CAST(age AS INT)), AVG(age), MIN(name), MAX(age) FROM S3Object"), "3,96,32.0,Ann,40\n");
         assert_eq!(q("SELECT UPPER(_1) || '!', _2 * 2 FROM S3Object WHERE _3 IN ('Rome', 'Paris')"), "BOB!,50\n");
         assert_eq!(q("SELECT SUBSTRING(name FROM 2 FOR 2), CHAR_LENGTH(city) FROM S3Object WHERE name NOT LIKE '%b%' AND age <> 40"), "nn,8\n");
+        for (unknown, rows) in [("age NOT IN (25, NULL)", ""), ("age IN (25, NULL)", "bob\n"), ("age NOT BETWEEN 30 AND NULL", "bob\n"), ("age BETWEEN 30 AND NULL", "")] {
+            let sql = format!("SELECT name FROM S3Object WHERE {unknown}");
+            assert_eq!(select(&sql, CSV, Some(Header::Use), false).unwrap(), rows, "{unknown}");
+        }
         assert_eq!(select("SELECT _1 FROM S3Object", CSV, Some(Header::Ignore), false).unwrap(), "Ann\nbob\n\"Cy \"\"C\"\"\"\n");
         assert_eq!(select("SELECT s.name AS n, age FROM S3Object s LIMIT 1", CSV, Some(Header::Use), true).unwrap(), "{\"n\":\"Ann\",\"age\":\"31\"}\n");
     }
@@ -1366,6 +1391,9 @@ mod tests {
         assert_eq!(q("SELECT s.\"A\" FROM S3Object s WHERE s.\"A\" = 3"), "{\"A\":3}\n");
         let doc = b"[{\"k\":1},{\"k\":2}]";
         assert_eq!(select("SELECT s.k FROM S3Object[*] s WHERE s.k > 1", doc, None, false).unwrap(), "2\n");
+        for sql in ["SELECT SUM(s.k) FROM S3Object s", "SELECT AVG(s.k) FROM S3Object s"] {
+            assert!(select(sql, b"{\"k\":1}\n{\"k\":\"n/a\"}\n{\"k\":2}\n", None, true).is_err(), "{sql}: not the sum of the numbers after the text");
+        }
     }
 
     #[test]
@@ -1376,6 +1404,9 @@ mod tests {
         assert_eq!(code("SELECT a FROM S3Object WHERE COUNT(*) > 1"), "InvalidQuery");
         assert_eq!(code("SELECT nope(a) FROM S3Object"), "UnsupportedFunction");
         assert_eq!(select("SELECT CAST(name AS INT) FROM S3Object", CSV, Some(Header::Use), false).unwrap_err().code, "CastFailed");
+        for number in ["'1e30'", "'9223372036854775808'", "'NaN'"] {
+            assert_eq!(select(&format!("SELECT CAST({number} AS INT) FROM S3Object"), CSV, Some(Header::Use), false).unwrap_err().code, "CastFailed", "{number}");
+        }
         assert!(like("abc", "a%c", None) && like("a%c", "a!%c", Some('!')) && !like("abc", "a_", None) && like("", "%", None));
     }
 
