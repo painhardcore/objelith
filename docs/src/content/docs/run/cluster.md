@@ -47,7 +47,9 @@ with an error instead. Unset it to add a pool, or to start a cluster node whose 
 ## Clusters
 
 Give every node the same list of disks, as URLs. Each node finds its own disks in the list: a
-URL whose host is this machine and whose port is this node's `OBJELITH_LISTEN` port.
+URL whose host is this machine and whose port is this node's `OBJELITH_LISTEN` port. A host name
+that does not resolve is taken for another node's, so a node starts while others are missing from
+DNS.
 
 ```bash
 # on node1, node2 and node3:
@@ -68,11 +70,12 @@ docker compose -f docker/compose.yml up -d
 
 ### Security between nodes
 
-Nodes sign every request to each other with a key derived from `OBJELITH_NODE_SECRET`, or from
+Nodes send each other a key with every request, derived from `OBJELITH_NODE_SECRET`, or from
 the root secret key if it is not set. Use a node secret of its own: then the root keys open
 nothing on the node API.
 
-Over `http://` URLs, shards and Raft messages cross the network unencrypted. Use `https://` URLs
+Over `http://` URLs, shards, Raft messages and that key cross the network unencrypted, and whoever
+reads the key can use the node API. Use `https://` URLs
 and set `OBJELITH_TLS_CERT` and `OBJELITH_TLS_KEY` on every node, or keep the nodes on a network
 you trust.
 

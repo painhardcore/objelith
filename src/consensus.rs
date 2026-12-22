@@ -13,7 +13,7 @@
 //! puts it on every local disk.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -54,6 +54,7 @@ const MAX_BYTES: usize = 16 << 20;
 /// Default MiB of applied entries kept in memory for followers that fall behind
 /// (`OBJELITH_RAFT_KEEP_MIB`); compaction keeps half.
 const KEEP_MIB: usize = 64;
+const SNAPSHOT_KEEP_FACTOR: usize = 8;
 const SNAPSHOT_RETRY: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long after sending an append that a quorum answered the leader answers reads alone.
@@ -141,7 +142,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         }
     })?;
     LAST_APPLIED_INDEX.store(applied, Ordering::Relaxed);
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), tx, rt, leads, last_ran };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), recovering: BTreeSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), tx, rt, leads, last_ran };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
@@ -227,10 +228,13 @@ fn check_voters(dir: &Path, node: &Node) -> io::Result<()> {
 async fn send_loop(peer: Arc<crate::cluster::Peer>, from: Id, mut rx: tokio::sync::mpsc::Receiver<Msg>, disks: Arc<Disks>, leads: Arc<AtomicBool>) {
     let mut down = false;
     while let Some(first) = rx.recv().await {
+        let mut bytes = first.bytes();
         let mut msgs = vec![first];
         while msgs.len() < 64
+            && bytes < MAX_BYTES
             && let Ok(m) = rx.try_recv()
         {
+            bytes += m.bytes();
             msgs.push(m);
         }
         let body = codec::encode(&msgs);
@@ -285,13 +289,10 @@ pub async fn handle(node: &Node, req: Request<Incoming>) -> io::Result<Response<
         receive_snapshot(&dir, req.into_body()).await?;
         *received = true;
         info!("received a metadata snapshot; restarting to install it");
-        // Restart in place once the leader has the answer: the same program and arguments.
+        // Once the leader has the answer.
         tokio::spawn(async {
-            use std::os::unix::process::CommandExt;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            let exe = std::env::current_exe();
-            let err = exe.map_or_else(|e| e, |exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).exec());
-            warn!("cannot restart: {err}");
+            warn!("cannot restart: {}", crate::exec_self());
             std::process::exit(1);
         });
         return Ok(reply(StatusCode::OK, ""));
@@ -349,7 +350,6 @@ async fn stream_dir(dir: &Path, out: tokio::sync::mpsc::Sender<Bytes>) -> io::Re
     out.send(Bytes::new()).await.map_err(|_| gone())
 }
 
-/// Receives a snapshot `stream_dir` sent into `<raft dir>/snapshot/`, durably.
 async fn clear(dir: &Path) -> io::Result<()> {
     match tokio::fs::remove_dir_all(dir).await {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -521,6 +521,7 @@ struct Driver {
     dir: PathBuf,
     /// Snapshot transfers per follower: `None` while one runs, else when the last one failed.
     snapshots: HashMap<Id, Option<Instant>>,
+    recovering: BTreeSet<Id>,
     applied: u64,
     /// Reads waiting for a read index request to start, and those whose request is out.
     reads: Vec<ReadReply>,
@@ -582,6 +583,7 @@ impl Driver {
                         }
                         None => {
                             self.snapshots.insert(p, Some(Instant::now()));
+                            self.recovering.remove(&p);
                         }
                     },
                     Input::LeaderIndex(index) => {
@@ -794,6 +796,7 @@ impl Driver {
     /// `p`.
     fn send_snapshot(&mut self, p: Id) {
         self.snapshots.insert(p, None);
+        self.recovering.insert(p);
         let dir = self.dir.join(format!("snapshot-{p}"));
         let (peer, tx, build, from) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot(), self.node.id);
         self.rt.spawn(async move {
@@ -879,14 +882,15 @@ impl Driver {
     }
 
     fn compact(&mut self) -> io::Result<()> {
-        let total: usize = self.kept.iter().map(|k| k.1).sum();
-        if total > self.keep {
-            let (mut dropped, mut through) = (0, 0);
-            while total - dropped > self.keep / 2
-                && let Some((index, len)) = self.kept.pop_front()
-            {
-                (dropped, through) = (dropped + len, index);
-            }
+        if !self.recovering.is_empty() {
+            let (raft, kept, snapshots, keep) = (&self.raft, &self.kept, &self.snapshots, self.keep);
+            self.recovering.retain(|p| match raft.matched(*p) {
+                Some(m) => snapshots.contains_key(p) || kept.iter().rev().take_while(|k| k.0 > m).map(|k| k.1).sum::<usize>() > keep / 2,
+                None => false,
+            });
+        }
+        let limit = if self.recovering.is_empty() { self.keep } else { self.keep * SNAPSHOT_KEEP_FACTOR };
+        if let Some(through) = trim(&mut self.kept, limit, self.keep / 2) {
             self.raft.compact(through);
         }
         if self.ap.all_durable()
@@ -910,6 +914,20 @@ impl Driver {
         let tx = self.tx.clone();
         std::thread::Builder::new().name("raft-compaction".into()).spawn(move || tx.send(Input::CompactionWritten(write()))).map(drop)
     }
+}
+
+fn trim(kept: &mut VecDeque<(u64, usize)>, limit: usize, rest: usize) -> Option<u64> {
+    let mut total: usize = kept.iter().map(|k| k.1).sum();
+    if total <= limit {
+        return None;
+    }
+    let mut through = None;
+    while total > rest
+        && let Some((index, len)) = kept.pop_front()
+    {
+        (total, through) = (total - len, Some(index));
+    }
+    through
 }
 
 /// The Raft log on disk: `log` holds entries as records of length (u32), CRC32C (u32) and the
@@ -1172,6 +1190,15 @@ mod tests {
         assert_eq!([46, 47, 51].map(|i| log.bytes_before(i)), [0, 0, 0]);
         assert_eq!(log.bytes_before(48), log.end / 4);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recovering_node_keeps_the_log_longer() {
+        let kept: VecDeque<(u64, usize)> = (1..=20).map(|i| (i, 10)).collect();
+        let mut usual = kept.clone();
+        assert_eq!((trim(&mut usual, 100, 50), usual.len()), (Some(15), 5));
+        let mut recovering = kept;
+        assert_eq!((trim(&mut recovering, 100 * SNAPSHOT_KEEP_FACTOR, 50), recovering.len()), (None, 20));
     }
 
     #[test]

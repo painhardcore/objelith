@@ -220,7 +220,7 @@ impl S3Error {
         Self::new(StatusCode::NOT_IMPLEMENTED, "NotImplemented", "A header or query you provided implies functionality that is not implemented.")
     }
 
-    fn into_response(self, head: bool, target: &str, request_id: &str, html: bool) -> Response<Body> {
+    pub(crate) fn into_response(self, head: bool, target: &str, request_id: &str, html: bool) -> Response<Body> {
         let message = if self.is_internal() {
             warn!("{} {target}: {}", self.code, self.message);
             "We encountered an internal error. Please try again."

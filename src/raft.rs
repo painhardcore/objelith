@@ -52,6 +52,13 @@ pub enum Msg {
 }
 
 impl Msg {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Msg::Append { entries, .. } => entries.iter().map(|e| e.data.len()).sum(),
+            _ => 0,
+        }
+    }
+
     fn term(&self) -> u64 {
         match self {
             Msg::Vote { term, .. } | Msg::VoteReply { term, .. } | Msg::Append { term, .. } | Msg::AppendReply { term, .. } => *term,
@@ -500,6 +507,13 @@ impl Raft {
             let e = self.log.pop_front().expect("compacted entries were in the log");
             self.first_term = e.term;
             self.first += 1;
+        }
+    }
+
+    pub fn matched(&self, p: Id) -> Option<u64> {
+        match &self.role {
+            Role::Leader { matched, .. } => Some(matched[p]),
+            _ => None,
         }
     }
 
