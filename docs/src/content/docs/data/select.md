@@ -58,11 +58,15 @@ objelith supports the S3 Select dialect:
 
 - `SELECT *`, columns, expressions and aliases. Positional columns `_1`, `_2` when a CSV file has
   no header.
-- `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+- `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`. `SUM` and `AVG` fail on a value that is not a number;
+  leave such rows out with `WHERE`.
 - `FROM S3Object`, with an alias, and `S3Object[*]` for the elements of a JSON array.
 - `WHERE` with comparisons, `AND`, `OR`, `NOT`, `LIKE`, `IN`, `BETWEEN`, `IS NULL`, arithmetic and
   `||`.
-- `CAST` to integer, float, decimal, string and boolean types.
+- `CAST` to integer, float, decimal, string and boolean types. A value that does not fit the type fails the query with `CastFailed`.
+- NULL follows SQL: a comparison with NULL is neither true nor false, so `WHERE` leaves the row
+  out. `x NOT IN (1, NULL)` therefore matches no row, and neither does a `BETWEEN` whose value is
+  NULL. Test for NULL with `IS NULL`.
 - `LOWER`, `UPPER`, `TRIM`, `CHAR_LENGTH`, `SUBSTRING`, `COALESCE` and `NULLIF`.
 - `LIMIT`, and paths into nested JSON such as `s.a.b` and `s.tags[0]`.
 
@@ -76,5 +80,7 @@ mc sql --csv-input 'fh=USE' --query "SELECT status, COUNT(*) FROM S3Object GROUP
 ## Limits
 
 - One record is at most 1 MiB.
-- The `ScanRange` parameter is not supported. Each query reads the whole object.
+- A Parquet row group is at most 512 MiB decompressed, and 16 million cells (rows times columns).
+- The `ScanRange` parameter is not supported. Each query reads the whole object, unless `LIMIT` ends
+  it sooner or the client disconnects, which stops it.
 - Encrypted objects can be queried. For SSE-C objects, send the key with the request.

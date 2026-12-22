@@ -155,7 +155,7 @@ pub fn parquet(data: &[u8]) -> bool {
         let start = usize::try_from(size.checked_sub(8 + len).ok_or(crate::parquet::Error::Invalid("short".into()))?).expect("within data");
         let file = crate::parquet::footer(&data[start..data.len() - 8], size)?;
         for g in 0..file.groups() {
-            file.rows(g, data, 0)?;
+            file.group(g, data, 0)?.rows().for_each(drop);
         }
         Ok(())
     };

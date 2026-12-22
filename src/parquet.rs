@@ -280,6 +280,34 @@ type Res<T> = Result<T, Error>;
 const MAX_CELLS: usize = 16 << 20;
 /// The most a page may hold once decompressed.
 const MAX_PAGE: usize = 256 << 20;
+const MAX_GROUP: usize = 512 << 20;
+
+/// A row group's columns. Values of a dictionary stay in it until a row is read: a few bytes of
+/// a file can repeat a large one millions of times.
+pub struct Table {
+    columns: Vec<Cells>,
+    rows: usize,
+}
+
+struct Cells {
+    dict: Vec<serde_json::Value>,
+    cells: Vec<Cell>,
+}
+
+enum Cell {
+    Value(serde_json::Value),
+    Dict(u32),
+}
+
+impl Table {
+    pub fn rows<'a>(&'a self) -> impl Iterator<Item = Vec<&'a serde_json::Value>> {
+        let cell = |c: &'a Cells, i: usize| match &c.cells[i] {
+            Cell::Value(v) => v,
+            Cell::Dict(d) => &c.dict[*d as usize],
+        };
+        (0..self.rows).map(move |i| self.columns.iter().map(|c| cell(c, i)).collect())
+    }
+}
 
 struct In<'a> {
     b: &'a [u8],
@@ -426,6 +454,7 @@ fn thrift(r: &mut In, kind: u8, depth: usize) -> Res<T> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shown {
     Number,
+    Unsigned,
     Text,
     Decimal(u32),
     Date,
@@ -502,6 +531,8 @@ pub fn footer(b: &[u8], size: u64) -> Res<File> {
                     Some(u) if u.get(3).is_some() => Shown::Nanos,
                     _ => Shown::Millis,
                 },
+                (Some(l), _) if matches!(l.get(10).and_then(|i| i.get(2)), Some(T::Bool(false))) => Shown::Unsigned,
+                (_, Some(11..=14)) => Shown::Unsigned,
                 (_, Some(0 | 4 | 19)) => Shown::Text,
                 (_, Some(5)) => Shown::Decimal(scale()),
                 (_, Some(6)) => Shown::Date,
@@ -555,20 +586,20 @@ impl File {
         (chunks.iter().map(|c| c.start).min().unwrap_or(0), chunks.iter().map(|c| c.start + c.len).max().unwrap_or(0))
     }
 
-    /// Row group `g`'s rows, from `bytes`, which start at `base` in the file.
-    pub fn rows(&self, g: usize, bytes: &[u8], base: u64) -> Res<Vec<Vec<serde_json::Value>>> {
+    /// Row group `g`, from `bytes`, which start at `base` in the file.
+    pub fn group(&self, g: usize, bytes: &[u8], base: u64) -> Res<Table> {
         let group = &self.groups[g];
-        let mut columns = Vec::new();
+        let (mut columns, mut left) = (Vec::new(), MAX_GROUP);
         for (col, chunk) in self.columns.iter().zip(&group.chunks) {
             let at = usize::try_from(chunk.start - base).map_err(|_| invalid("a chunk out of range"))?;
             let data = bytes.get(at..at + chunk.len as usize).ok_or_else(|| invalid("a chunk out of range"))?;
-            columns.push(column(col, chunk.codec, data, group.rows)?.into_iter());
+            columns.push(column(col, chunk.codec, data, group.rows, &mut left)?);
         }
-        Ok((0..group.rows).map(|_| columns.iter_mut().map(|c| c.next().unwrap_or(serde_json::Value::Null)).collect()).collect())
+        Ok(Table { columns, rows: group.rows })
     }
 }
 
-fn column(col: &Column, codec: i64, data: &[u8], rows: usize) -> Res<Vec<serde_json::Value>> {
+fn column(col: &Column, codec: i64, data: &[u8], rows: usize, left: &mut usize) -> Res<Cells> {
     let mut r = In { b: data, at: 0 };
     let mut dict: Option<Vec<serde_json::Value>> = None;
     let mut out = Vec::with_capacity(rows.min(1 << 16));
@@ -579,11 +610,13 @@ fn column(col: &Column, codec: i64, data: &[u8], rows: usize) -> Res<Vec<serde_j
         if plain_len > MAX_PAGE {
             return Err(Error::Unsupported(format!("pages over {MAX_PAGE} bytes")));
         }
+        *left = left.checked_sub(plain_len).ok_or_else(|| Error::Unsupported(format!("row groups over {MAX_GROUP} bytes once decompressed")))?;
         let count = |header: &T| -> Res<usize> {
             let n = usize::try_from(header.need(1, "value count")?).map_err(|_| invalid("a negative value count"))?;
             if n > rows - out.len() { Err(invalid("more values than rows")) } else { Ok(n) }
         };
         match h.need(1, "page type")? {
+            2 if dict.is_some() => return Err(invalid("a second dictionary in a column chunk")),
             2 => {
                 let d = h.get(7).ok_or_else(|| invalid("a dictionary page without its header"))?;
                 let n = usize::try_from(d.need(1, "dictionary size")?).map_err(|_| invalid("a negative dictionary size"))?;
@@ -617,26 +650,30 @@ fn column(col: &Column, codec: i64, data: &[u8], rows: usize) -> Res<Vec<serde_j
             _ => {} // index pages
         }
     }
-    Ok(out)
+    Ok(Cells { dict: dict.unwrap_or_default(), cells: out })
 }
 
-fn merge(out: &mut Vec<serde_json::Value>, present: &[bool], values: Vec<serde_json::Value>) {
+fn merge(out: &mut Vec<Cell>, present: &[bool], values: Vec<Cell>) {
     let mut values = values.into_iter();
-    out.extend(present.iter().map(|p| if *p { values.next().unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null }));
+    out.extend(present.iter().map(|p| p.then(|| values.next()).flatten().unwrap_or(Cell::Value(serde_json::Value::Null))));
 }
 
-fn page_values(col: &Column, encoding: i64, page: &[u8], n: usize, dict: Option<&[serde_json::Value]>) -> Res<Vec<serde_json::Value>> {
+fn page_values(col: &Column, encoding: i64, page: &[u8], n: usize, dict: Option<&[serde_json::Value]>) -> Res<Vec<Cell>> {
+    let cells = |v: Vec<serde_json::Value>| v.into_iter().map(Cell::Value).collect();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     match encoding {
-        0 => plain(col, page, n),
+        0 => plain(col, page, n).map(cells),
         2 | 8 => {
             let dict = dict.ok_or_else(|| invalid("dictionary indexes without a dictionary"))?;
             let (width, rest) = page.split_first().ok_or_else(|| invalid("an empty page"))?;
-            hybrid(rest, *width, n)?.into_iter().map(|i| dict.get(i as usize).cloned().ok_or_else(|| invalid("an index past the dictionary"))).collect()
+            hybrid(rest, *width, n)?.into_iter().map(|i| if (i as usize) < dict.len() { Ok(Cell::Dict(i)) } else { Err(invalid("an index past the dictionary")) }).collect()
         }
         3 if col.physical == BOOLEAN => {
             let mut p = In { b: page, at: 0 };
             let len = p.le(4)? as usize;
-            Ok(hybrid(p.take(len)?, 1, n)?.into_iter().map(|b| serde_json::Value::Bool(b == 1)).collect())
+            Ok(hybrid(p.take(len)?, 1, n)?.into_iter().map(|b| Cell::Value(serde_json::Value::Bool(b == 1))).collect())
         }
         e => Err(Error::Unsupported(format!("Parquet encoding {e}"))),
     }
@@ -673,7 +710,7 @@ fn hybrid(b: &[u8], width: u8, n: usize) -> Res<Vec<u32>> {
                 bit += width;
             }
             if width == 0 {
-                out.extend(std::iter::repeat_n(0, (run * 8).min(n - out.len())));
+                out.extend(std::iter::repeat_n(0, run.saturating_mul(8).min(n - out.len())));
             }
         }
     }
@@ -697,6 +734,7 @@ fn plain(col: &Column, page: &[u8], n: usize) -> Res<Vec<serde_json::Value>> {
     for i in 0..n {
         out.push(match col.physical {
             0 => V::Bool(page.get(i / 8).ok_or_else(|| invalid("fewer values than the page says"))? >> (i % 8) & 1 == 1),
+            1 | 2 if col.shown == Shown::Unsigned => r.le(size)?.into(),
             1 => int(col.shown, r.le(4)? as u32 as i32 as i64),
             2 => int(col.shown, r.le(8)? as i64),
             3 => {
@@ -723,7 +761,7 @@ fn int(shown: Shown, v: i64) -> serde_json::Value {
         Shown::Millis => crate::s3::iso8601(v).into(),
         Shown::Micros => crate::s3::iso8601(v.div_euclid(1000)).into(),
         Shown::Nanos => crate::s3::iso8601(v.div_euclid(1_000_000)).into(),
-        Shown::Number | Shown::Text => v.into(),
+        Shown::Number | Shown::Unsigned | Shown::Text => v.into(),
     }
 }
 
@@ -746,7 +784,9 @@ fn bytes(shown: Shown, b: &[u8]) -> serde_json::Value {
 }
 
 fn decompress(codec: i64, b: &[u8], len: usize) -> Res<Vec<u8>> {
+    // A version 2 page of only nulls may hold no bytes, compressed or not.
     let out = match codec {
+        _ if b.is_empty() => Vec::new(),
         0 => b.to_vec(),
         1 => snappy(b, len)?,
         2 => {
@@ -824,7 +864,7 @@ mod tests {
         let f = footer(&file[file.len() - 8 - len as usize..file.len() - 8], file.len() as u64)?;
         let mut rows = Vec::new();
         for g in 0..f.groups() {
-            rows.extend(f.rows(g, file, 0)?);
+            rows.extend(f.group(g, file, 0)?.rows().map(|r| r.into_iter().cloned().collect::<Vec<_>>()));
         }
         Ok((f.columns.iter().map(|c| c.name.clone()).collect(), rows))
     }
@@ -842,6 +882,22 @@ mod tests {
             assert_eq!(rows[1], row(serde_json::json!([1, "name 1", "Rome", 0.25, 1, false, "2024-01-02", "2024-01-01T00:00:01.000Z", 0.01])), "{name}");
             assert_eq!(rows[0][1], serde_json::Value::Null, "{name}");
             assert_eq!(rows[199], row(serde_json::json!([199, "name 199", "Rome", 49.75, 99, false, "2024-01-20", "2024-01-01T00:03:19.000Z", 1.99])), "{name}");
+        }
+    }
+
+    #[test]
+    fn unsigned_columns_stay_positive() {
+        let file = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/seeds/parquet/unsigned.parquet")).unwrap();
+        let (names, rows) = read(&file).unwrap();
+        assert_eq!(names[..3], ["u8", "u32", "u64"]);
+        assert_eq!(rows[2][..3], [serde_json::json!(255), serde_json::json!(4_000_000_000u32), serde_json::json!(u64::MAX)]);
+    }
+
+    #[test]
+    fn a_page_of_only_nulls_may_be_empty() {
+        for codec in 0..=2 {
+            assert_eq!(decompress(codec, &[], 0), Ok(Vec::new()));
+            assert!(decompress(codec, &[], 1).is_err());
         }
     }
 
