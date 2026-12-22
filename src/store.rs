@@ -31,7 +31,7 @@
 //! bytes behind: segment garbage is reclaimed by compaction, blob files by the healer.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     error::Error,
     fs,
     io::ErrorKind,
@@ -76,6 +76,8 @@ const FORMAT_VERSION: u64 = 1;
 pub const INLINE_MAX: usize = 128 << 10;
 const MIN_PART: u64 = 5 << 20;
 const MAX_BATCH: usize = 1024;
+const LAST_SCRUB: &str = "last-scrub";
+const MIB: f64 = (1 << 20) as f64;
 const COMPACT_EVERY: Duration = Duration::from_secs(10);
 /// How often the healer probes failed local disks and looks for writes that missed a disk now
 /// back.
@@ -235,7 +237,6 @@ pub struct Parked {
     pub at: i64,
 }
 
-/// See [`Store::queue_status`].
 /// Each bucket's default encryption; versions and bytes per encryption and key id.
 pub type EncryptionUsage = (Vec<(String, sse::Mode)>, BTreeMap<(String, Option<String>), (u64, u64)>);
 pub type QueueStatus = (BTreeMap<String, u64>, BTreeMap<String, u64>, Vec<(String, u64, Parked)>);
@@ -264,7 +265,7 @@ pub struct IamUser {
     /// Turned off: none of its keys work, but it keeps them, its policies and its groups.
     #[serde(default)]
     pub disabled: bool,
-    /// Requests per second its own access key may make to each node.
+    /// Requests per second its own access key may make to the cluster.
     #[serde(default)]
     pub rate: Option<u32>,
     #[serde(default)]
@@ -284,7 +285,7 @@ pub struct AccessKey {
     /// None for all of them.
     #[serde(default)]
     pub policies: Option<Vec<String>>,
-    /// Requests per second it may make to each node.
+    /// Requests per second it may make to the cluster.
     #[serde(default)]
     pub rate: Option<u32>,
     #[serde(default)]
@@ -333,7 +334,7 @@ pub struct BucketMeta {
     pub quota: Option<u64>,
     #[serde(default)]
     pub versioning_exclusions: Exclusions,
-    /// Requests per second each node serves the bucket.
+    /// Requests per second the cluster serves the bucket.
     #[serde(default)]
     pub rate: Option<u32>,
     #[serde(default)]
@@ -454,7 +455,7 @@ pub enum BucketChange {
     Ownership(Option<Ownership>),
     /// Server access logging; a configuration that differs only in `changed` keeps the old one.
     Logging(Option<Logging>),
-    /// Requests per second each node serves; None for no limit.
+    /// Requests per second the cluster serves; None for no limit.
     Rate(Option<u32>),
     /// Adds or replaces the inventory configuration of that id; a replaced one keeps when it last ran.
     PutInventory(crate::inventory::Config),
@@ -920,6 +921,13 @@ pub struct Store {
     /// How long a removed blob's shards stay, so reads that chose it before can finish.
     grace: Duration,
     doomed: std::sync::mpsc::Sender<(Instant, u128)>,
+    damaged: Arc<Mutex<DamagedSegments>>,
+}
+
+#[derive(Default)]
+struct DamagedSegments {
+    waiting: BTreeSet<u64>,
+    done: BTreeSet<u64>,
 }
 
 struct Opened {
@@ -1213,7 +1221,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, raft_last_ran, grace, doomed };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
         store.remove_blobs(&garbage);
         Ok(Opened { store, missed_writes: !behind.is_empty() })
     }
@@ -1313,19 +1321,23 @@ impl Store {
         }
         let hours = std::env::var("OBJELITH_SCRUB_HOURS").ok().and_then(|h| h.parse::<f64>().ok()).unwrap_or(168.0);
         let every = (hours > 0.0).then(|| Duration::from_secs_f64(hours * 3600.0));
-        let mut next = every.map(|e| Instant::now() + e);
+        let mut next = every.map(|e| self.first_scrub(e));
         loop {
             let wake = next.map_or(MISSED_EVERY, |at| at.saturating_duration_since(Instant::now()).min(MISSED_EVERY));
+            self.rewrite_damaged();
             let got = damaged.recv_timeout(wake);
             match got {
-                Ok((id, len)) => self.heal_reported(id, len),
+                Ok(first) => self.heal_reported(first, &damaged),
                 Err(RecvTimeoutError::Timeout) => {
                     self.probe();
                     if next.is_some_and(|at| at <= Instant::now()) {
+                        self.scrub_segments(&damaged);
+                        self.rewrite_damaged();
                         // Shards are shared: in a cluster, the leader scrubs them all.
                         if self.leads() {
                             self.check_blobs(Some(&damaged));
                         }
+                        self.note_scrub();
                         next = every.map(|e| Instant::now() + e);
                     } else if self.disks.take_missed() {
                         // First it catches up: a node that started empty knows of no blobs yet.
@@ -1340,16 +1352,75 @@ impl Store {
         }
     }
 
-    fn heal_reported(&self, id: u128, len: u64) {
-        match self.disks.heal(id, len, true) {
-            Ok(n) if n > 0 => {
-                METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
-                info!("rebuilt {n} shards of blob {id:032x}");
+    fn pace(&self, start: Instant, read: u64, damaged: &mpsc::Receiver<(u128, u64)>) -> bool {
+        let mibps = crate::settings::var("OBJELITH_SCRUB_MIBPS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
+        let due = start + Duration::from_secs_f64(read as f64 / (mibps * MIB));
+        while let Some(wait) = due.checked_duration_since(Instant::now()).filter(|w| !w.is_zero()) {
+            match damaged.recv_timeout(wait.min(MISSED_EVERY)) {
+                Ok(first) => self.heal_reported(first, damaged),
+                Err(RecvTimeoutError::Timeout) => self.probe(),
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
-            Ok(_) => {}
+        }
+        true
+    }
+
+    fn heal_reported(&self, first: (u128, u64), more: &mpsc::Receiver<(u128, u64)>) {
+        let blobs: BTreeMap<u128, u64> = std::iter::once(first).chain(more.try_iter()).collect();
+        let mut failed = Vec::new();
+        for (id, len) in blobs {
+            match self.disks.heal(id, len, true) {
+                Ok(n) if n > 0 => {
+                    METRICS.shards_rebuilt.fetch_add(n as u64, Ordering::Relaxed);
+                    info!("rebuilt {n} shards of blob {id:032x}");
+                }
+                Ok(_) => {}
+                Err(e) => failed.push((id, e)),
+            }
+        }
+        self.beyond_repair(failed);
+    }
+
+    fn beyond_repair(&self, failed: Vec<(u128, std::io::Error)>) -> u64 {
+        if failed.is_empty() {
+            return 0;
+        }
+        let still_there: std::collections::HashSet<u128> = match self.all_blobs() {
+            Ok(b) => b.iter().map(|b| b.id).collect(),
             Err(e) => {
-                METRICS.blobs_beyond_repair.fetch_add(1, Ordering::Relaxed);
-                warn!("cannot heal blob {id:032x}: {e}");
+                warn!("cannot list blobs to tell which are beyond repair: {e}");
+                return 0;
+            }
+        };
+        let mut lost = 0;
+        for (id, e) in failed.into_iter().filter(|(id, _)| still_there.contains(id)) {
+            warn!("cannot heal blob {id:032x}: {e}");
+            if !e.get_ref().is_some_and(|i| i.is::<crate::erasure::NoQuorum>()) {
+                lost += 1;
+            }
+        }
+        METRICS.blobs_beyond_repair.fetch_add(lost, Ordering::Relaxed);
+        lost
+    }
+
+    /// A restart does not start the interval over, but leaves the server a minute to come up.
+    fn first_scrub(&self, every: Duration) -> Instant {
+        let since_last = self.last_scrub().map_or(Duration::ZERO, |ms| Duration::from_millis(unix_ms().saturating_sub(ms).max(0) as u64));
+        let to_come_up = every.min(Duration::from_secs(60));
+        Instant::now() + every.saturating_sub(since_last).max(to_come_up)
+    }
+
+    fn last_scrub(&self) -> Option<i64> {
+        let read = |d| fs::read_to_string(self.disks.local(d)?.join(LAST_SCRUB)).ok()?.trim().parse().ok();
+        (0..self.disks.len()).filter_map(read).max()
+    }
+
+    fn note_scrub(&self) {
+        for d in (0..self.disks.len()).filter(|&d| self.disks.is_online(d)) {
+            if let Some(dir) = self.disks.local(d)
+                && let Err(e) = fs::write(dir.join(LAST_SCRUB), unix_ms().to_string())
+            {
+                warn!("cannot note the time of the scrub on disk {}: {e}", self.disks.endpoints[d]);
             }
         }
     }
@@ -1368,7 +1439,6 @@ impl Store {
     // that hurts foreground traffic.
     fn check_blobs(&self, scrub: Option<&mpsc::Receiver<(u128, u64)>>) {
         let deep = scrub.is_some();
-        const MIB: f64 = (1 << 20) as f64;
         // Listed before the metadata is read, so a blob written in between is not taken for an
         // orphan. Shards are shared, so one node sweeps: the leader. Its view must hold every
         // reference committed before the read, which a barrier makes sure of; a node that lost
@@ -1384,31 +1454,22 @@ impl Store {
             Ok(b) => b,
             Err(e) => return warn!("cannot list blobs to check: {e}"),
         };
-        let mibps = crate::settings::var("OBJELITH_SCRUB_MIBPS").and_then(|v| v.parse::<f64>().ok()).unwrap_or(64.0);
-        let (mut rebuilt, mut failed, mut read) = (0, 0, 0);
+        let (mut rebuilt, mut failed, mut read) = (0, Vec::new(), 0);
         let start = Instant::now();
         for b in &blobs {
             match self.disks.heal(b.id, b.stored, deep) {
                 Ok(n) => rebuilt += n,
-                Err(e) => {
-                    failed += 1;
-                    warn!("cannot heal blob {:032x}: {e}", b.id);
-                }
+                Err(e) => failed.push((b.id, e)),
             }
             if let Some(damaged) = scrub {
                 read += self.disks.pool(b.id).map_or(0, |p| p.shard_file_len(b.stored) * p.len as u64);
-                let due = start + Duration::from_secs_f64(read as f64 / (mibps * MIB));
-                while let Some(wait) = due.checked_duration_since(Instant::now()).filter(|w| !w.is_zero()) {
-                    match damaged.recv_timeout(wait.min(MISSED_EVERY)) {
-                        Ok((id, len)) => self.heal_reported(id, len),
-                        Err(RecvTimeoutError::Timeout) => self.probe(),
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
+                if !self.pace(start, read, damaged) {
+                    return;
                 }
             }
         }
         METRICS.shards_rebuilt.fetch_add(rebuilt as u64, Ordering::Relaxed);
-        METRICS.blobs_beyond_repair.fetch_add(failed, Ordering::Relaxed);
+        let failed = self.beyond_repair(failed);
         if deep {
             METRICS.scrubs.fetch_add(1, Ordering::Relaxed);
             let (mib, secs) = (read as f64 / MIB, start.elapsed().as_secs_f64());
@@ -1668,6 +1729,7 @@ impl Store {
     pub async fn put_checking_sse(&self, bucket: &str, key: &str, mut meta: ObjectMeta, body: Option<&[u8]>, expect: Expect, refuse_if_bucket_encrypts: bool, notice: Option<Notice>) -> Result<(Vec<Blob>, Option<String>), S3Error> {
         let seq = meta.seq;
         if body.is_some() {
+            self.disks.check_room()?;
             meta.data = Data::Segment(Loc { seg: 0, offset: 0 }); // the record's own location, once logged
         }
         let (b, k) = (bucket.to_owned(), key.to_owned());
@@ -1693,6 +1755,7 @@ impl Store {
 
     /// `initiator`: the user starting it; `None` if anonymous.
     pub async fn create_upload(&self, upload: Upload, initiator: Option<&str>) -> Result<String, S3Error> {
+        self.disks.check_room()?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let op = match initiator {
             Some(initiator) => Op::CreateUploadBy { id: id.clone(), upload, initiator: initiator.to_owned() },
@@ -2005,14 +2068,14 @@ impl Store {
         bucket_meta(&tx.open_table(BUCKETS)?, bucket)
     }
 
-    /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
-    /// segment-stored object, verified against its ETag, and the bucket's configuration. Delete
-    /// markers come back as errors, as S3 reports them.
     pub fn version_by_seq(&self, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         find_seq(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, seq)
     }
 
+    /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
+    /// segment-stored object, checked against its CRC, and the bucket's configuration. Delete
+    /// markers come back as errors, as S3 reports them.
     pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, BucketMeta), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
@@ -2039,10 +2102,12 @@ impl Store {
                 match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
                     Ok(body) => return Ok((meta, Some(body), b)),
                     Err(e) if e.kind() == ErrorKind::NotFound => missing_maybe_compacted = true,
-                    Err(e) => failure = Some(e.into()),
+                    Err(e) => {
+                        self.segment_damaged(loc.seg);
+                        failure = Some(e.into());
+                    }
                 }
             }
-            // A corrupt or unreadable copy is skipped, not repaired.
             if let (false, Some(e)) = (missing_maybe_compacted, failure) {
                 return Err(e);
             }
@@ -2215,14 +2280,148 @@ impl Store {
         let segments = &primary.segments;
         let active = segments.active();
         for seg in segments.ids()? {
-            if seg < active && live.get(&seg).copied().unwrap_or(0) * 2 < segments.size(seg)? {
-                self.compact_segment(seg)?;
+            let live = live.get(&seg).copied().unwrap_or(0);
+            if seg >= active || live * 2 >= segments.size(seg)? {
+                continue;
             }
+            if live > 0 {
+                let damaged = self.damaged.lock().expect("damaged lock");
+                if damaged.waiting.contains(&seg) || damaged.done.contains(&seg) {
+                    continue;
+                }
+                drop(damaged);
+                match self.move_live(seg) {
+                    Err(e) if e.is_internal() => {
+                        warn!("compacting segment {seg:016x}: {e}");
+                        self.segment_damaged(seg);
+                        continue;
+                    }
+                    r => r?,
+                }
+            }
+            self.retire_segment(seg)?;
         }
         Ok(())
     }
 
-    fn compact_segment(&self, seg: u64) -> Result<(), S3Error> {
+    fn segment_damaged(&self, seg: u64) {
+        let mut damaged = self.damaged.lock().expect("damaged lock");
+        if !damaged.done.contains(&seg) {
+            damaged.waiting.insert(seg);
+        }
+    }
+
+    /// Those that hold small objects.
+    fn live_segments(&self) -> Result<Vec<u64>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        tx.open_table(SEGMENTS)?.iter()?.map(|e| e.map(|(k, v)| (k.value(), v.value()))).filter_map(|e| e.map(|(seg, live)| (live > 0).then_some(seg)).transpose()).collect::<Result<_, _>>().map_err(S3Error::from)
+    }
+
+    fn scrub_segments(&self, reports: &mpsc::Receiver<(u128, u64)>) {
+        self.damaged.lock().expect("damaged lock").done.clear();
+        let live = match self.live_segments() {
+            Ok(l) => l,
+            Err(e) => return warn!("cannot list segments to check: {e}"),
+        };
+        let (start, mut read) = (Instant::now(), 0);
+        for (d, seg) in (0..self.replicas.len()).flat_map(|d| live.iter().map(move |s| (d, *s))) {
+            let Some(r) = self.replicas[d].read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d)) else { continue };
+            match r.segments.sound(seg) {
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!("segment {seg:016x} on disk {} has a bad record", self.disks.endpoints[d]);
+                    self.segment_damaged(seg);
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    let compacted_since = self.live_segments().is_ok_and(|l| !l.contains(&seg));
+                    if !compacted_since {
+                        warn!("segment {seg:016x} on disk {} is gone", self.disks.endpoints[d]);
+                        self.segment_damaged(seg);
+                    }
+                }
+                Err(e) => {
+                    warn!("cannot read segment {seg:016x} on disk {}: {e}", self.disks.endpoints[d]);
+                    self.segment_damaged(seg);
+                }
+            }
+            read += r.segments.size(seg).unwrap_or(0);
+            if !self.pace(start, read, reports) {
+                return;
+            }
+        }
+    }
+
+    fn rewrite_damaged(&self) {
+        let segs = {
+            let mut damaged = self.damaged.lock().expect("damaged lock");
+            let segs = std::mem::take(&mut damaged.waiting);
+            damaged.done.extend(&segs);
+            segs
+        };
+        if segs.is_empty() {
+            return;
+        }
+        let (moved, lost) = match self.rewrite(&segs) {
+            Ok(n) => n,
+            Err(e) => return warn!("cannot rewrite damaged segments: {e}"),
+        };
+        METRICS.blobs_beyond_repair.fetch_add(lost, Ordering::Relaxed);
+        if moved + lost > 0 {
+            info!("rewrote {moved} small objects of damaged segments, {lost} beyond repair");
+        }
+    }
+
+    fn rewrite(&self, segs: &BTreeSet<u64>) -> Result<(u64, u64), S3Error> {
+        let mut found = Vec::new();
+        {
+            let tx = self.primary().db.begin_read()?;
+            let mut add = |bucket: &str, key: &str, meta: ObjectMeta| {
+                if let Data::Segment(loc) = meta.data
+                    && segs.contains(&loc.seg)
+                {
+                    found.push((bucket.to_owned(), key.to_owned(), meta.seq, loc));
+                }
+            };
+            for e in tx.open_table(OBJECTS)?.iter()? {
+                let (k, v) = e?;
+                add(k.value().0, k.value().1, decode(v.value())?);
+            }
+            for e in tx.open_table(VERSIONS)?.iter()? {
+                let (k, v) = e?;
+                add(k.value().0, k.value().1, decode(v.value())?);
+            }
+        }
+        let (mut moved, mut lost) = (0, 0);
+        for (bucket, key, seq, from) in found {
+            let body = match self.small_body(&bucket, &key, seq)? {
+                Some(b) => Some(b),
+                None => self.disks.small_elsewhere(&bucket, &key, seq),
+            };
+            let Some(body) = body else {
+                if self.version_by_seq(&bucket, &key, seq)?.is_some_and(|m| m.data == Data::Segment(from)) {
+                    lost += 1;
+                    warn!("{bucket}/{key}: no intact copy of this small object is left");
+                }
+                continue;
+            };
+            let op = Op::Relocate { bucket: bucket.clone(), key: key.clone(), seq, from };
+            self.submit(op, Some((&bucket, &key, seq, &body)))?.blocking_recv().map_err(|_| stopped())??;
+            moved += 1;
+        }
+        Ok((moved, lost))
+    }
+
+    pub fn small_body(&self, bucket: &str, key: &str, seq: u64) -> Result<Option<Vec<u8>>, S3Error> {
+        let Some(meta) = self.version_by_seq(bucket, key, seq)? else { return Ok(None) };
+        let Data::Segment(loc) = meta.data else { return Ok(None) };
+        let copy = |d: usize| {
+            let r = self.replicas[d].read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d))?;
+            r.segments.read_body(loc, bucket, key, meta.stored_len()).ok()
+        };
+        Ok((0..self.replicas.len()).filter_map(copy).find(|b| check_body(bucket, key, &meta, b).is_ok()))
+    }
+
+    fn move_live(&self, seg: u64) -> Result<(), S3Error> {
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
         segment::scan(&self.primary().segments.path(seg), 0, |rec| -> Result<(), S3Error> {
@@ -2232,7 +2431,7 @@ impl Store {
             let Some(current) = body_at(&objs, &versions, &rec.bucket, &rec.key, rec.proposed_seq, old)? else {
                 return Ok(()); // garbage: deleted, or a record whose write never committed
             };
-            // Refuse to propagate a corrupt body; the segment stays until someone looks at it.
+            // Refuse to propagate a corrupt body: the healer looks for an intact copy.
             check_body(&rec.bucket, &rec.key, &current, &rec.body)?;
             pending_bytes += rec.body.len();
             let op = Op::Relocate { bucket: rec.bucket.clone(), key: rec.key.clone(), seq: current.seq, from: old };
@@ -2243,7 +2442,10 @@ impl Store {
             }
             Ok(())
         })?;
-        wait_all(&mut pending)?;
+        wait_all(&mut pending)
+    }
+
+    fn retire_segment(&self, seg: u64) -> Result<(), S3Error> {
         // Retiring forces a checkpoint, so replay never needs this segment again.
         let Outcome::Retired(retired) = self.submit(Op::Retire { seg }, None)?.blocking_recv().map_err(|_| stopped())?? else {
             unreachable!("retiring reports whether it did")
@@ -3618,7 +3820,7 @@ impl Applier {
                 Ok(o) => {
                     outcomes.get_or_insert(o);
                 }
-                Err(e) => self.disks.fail(d, &e),
+                Err(e) => self.disks.meta_failed(d, &e),
             }
         }
         // The disks' own errors are logged; what the client needs is that writes stopped.
@@ -3679,7 +3881,7 @@ impl Applier {
         let mut writers = writers.lock().expect("writers lock");
         for w in writers.iter_mut() {
             if let Err(err) = checkpoint(&w.meta.db, &mut w.log) {
-                self.disks.fail(w.disk, &format!("checkpoint failed: {err}"));
+                self.disks.meta_failed(w.disk, &format!("checkpoint failed: {err}"));
             }
         }
         // Done with too few disks left too: those that are have it.
@@ -4204,6 +4406,52 @@ mod tests {
         let live: u64 = tx.open_table(SEGMENTS).unwrap().iter().unwrap().map(|e| e.unwrap().1.value()).sum();
         assert_eq!(live, (0..200).map(|i| segment::record_len("b", &key(i), 1000)).sum::<u64>());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_blobs_still_referenced_count_as_beyond_repair() {
+        let (dir, store) = temp_store();
+        store.note_scrub();
+        assert!(unix_ms() - store.last_scrub().unwrap() < 10_000);
+        assert_eq!(store.beyond_repair(vec![(7, ErrorKind::InvalidData.into())]), 0, "deleted while it was checked");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scrub_rewrites_damaged_small_objects_from_another_disk() {
+        use std::os::unix::fs::FileExt;
+        let dirs = [(); 2].map(|()| std::env::temp_dir().join(format!("objelith-test-{}", uuid::Uuid::new_v4().simple())));
+        let store = Store::open(Arc::new(crate::erasure::Disks::open(dirs.to_vec(), None).unwrap()), 1 << 20).unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        for i in 0..150 {
+            put_small(&store, "b", format!("k{i:03}"), vec![i as u8; 1000]).await.unwrap();
+        }
+        let copies = || store.replicas.iter().map(|r| r.read().unwrap().clone().unwrap()).collect::<Vec<_>>();
+        let first = copies()[0].segments.ids().unwrap()[0];
+        for (r, at) in copies().iter().zip([5_000, 30_000]) {
+            let file = fs::OpenOptions::new().write(true).open(r.segments.path(first)).unwrap();
+            file.write_all_at(b"rot", at).unwrap();
+            assert!(!r.segments.sound(first).unwrap());
+        }
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || {
+            s.scrub_segments(&mpsc::channel().1);
+            s.rewrite_damaged();
+            s.compact().unwrap();
+        })
+        .await
+        .unwrap();
+        for r in copies() {
+            let ids = r.segments.ids().unwrap();
+            assert!(!ids.contains(&first), "the damaged segment is gone");
+            assert!(ids.into_iter().all(|s| r.segments.sound(s).unwrap()));
+        }
+        for i in 0..150 {
+            assert_eq!(body(&store, &format!("k{i:03}"), None).unwrap(), vec![i as u8; 1000]);
+        }
+        for d in dirs {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

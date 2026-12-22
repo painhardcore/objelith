@@ -180,8 +180,10 @@ pub struct Disks {
     /// Blobs a read found damaged, for the healer: (id, len).
     heal: Mutex<Option<mpsc::Sender<(u128, u64)>>>,
     rt: Option<tokio::runtime::Handle>,
-    /// Whether a write may have missed a disk since the last check.
-    missed: AtomicBool,
+    /// Per disk, whether a write may have missed it since the last check.
+    missed: Vec<AtomicBool>,
+    /// Per disk, the smallest shard the healer found no room for; `u64::MAX` if none.
+    no_room_for: Vec<AtomicU64>,
 }
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -213,6 +215,23 @@ pub fn free_bytes(dir: &Path) -> io::Result<(u64, u64)> {
         return Err(io::Error::last_os_error());
     }
     Ok((st.f_bavail as u64 * st.f_frsize as u64, st.f_blocks as u64 * st.f_frsize as u64))
+}
+
+fn metadata_reserve(total: u64) -> u64 {
+    (total / 20).min(1 << 30)
+}
+
+fn full(free: u64) -> io::Error {
+    io::Error::new(ErrorKind::StorageFull, format!("the disk is full: {} MiB free, which are kept for metadata", free >> 20))
+}
+
+pub fn is_full(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
+}
+
+pub fn room_on(dir: &Path) -> io::Result<()> {
+    let (free, total) = free_bytes(dir)?;
+    if free > metadata_reserve(total) { Ok(()) } else { Err(full(free)) }
 }
 
 pub async fn disk_space(e: &Endpoint) -> io::Result<(u64, Option<u64>)> {
@@ -278,13 +297,23 @@ pub async fn disk_speed(e: &Endpoint, bytes: u64) -> io::Result<(f64, f64)> {
     }
 }
 
+/// Local disks are measured this often, since small objects are refused by what was last seen.
+const MEASURE_LOCAL_SECS: u64 = 1;
+/// Every disk is measured, and local ones have their format checked, this often.
+const CHECK_ALL_SECS: u64 = 30;
+
 pub async fn watch_free(disks: Arc<Disks>) {
+    let mut seconds = 0u64;
     loop {
-        for d in 0..disks.len() {
+        let check_all = seconds.is_multiple_of(CHECK_ALL_SECS);
+        for d in (0..disks.len()).filter(|&d| check_all || disks.local(d).is_some()) {
             match disk_space(&disks.endpoints[d]).await {
                 Ok((free, total)) => {
                     disks.free[d].store(free, Ordering::Relaxed);
                     disks.total[d].store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+                    if !check_all {
+                        continue;
+                    }
                     let disks = disks.clone();
                     if let Err(e) = tokio::task::spawn_blocking(move || disks.check_format(d)).await {
                         warn!("checking disk {d}: {e}");
@@ -296,32 +325,33 @@ pub async fn watch_free(disks: Arc<Disks>) {
                 Err(_) => {}
             }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(MEASURE_LOCAL_SECS)).await;
+        seconds += MEASURE_LOCAL_SECS;
     }
 }
 
-/// Brings back the disks of a node that failed once the node answers again. Until then writes
-/// go around them: a node that hangs would hold up each write that tried it for the stall
-/// limit.
+/// Brings back the disks of other nodes that failed, once their node answers and finds them
+/// working. Until then writes go around them: a node that hangs would hold up each write that
+/// tried it for the stall limit.
 pub async fn watch_nodes(disks: Arc<Disks>) {
     loop {
         tokio::time::sleep(NODE_PROBE_EVERY).await;
-        let mut asked = Vec::new();
+        let mut unreachable = Vec::new();
         for d in 0..disks.len() {
             let Endpoint::Remote { node, path } = &disks.endpoints[d] else { continue };
-            if disks.down_until[d].load(Ordering::Acquire) != u64::MAX || asked.contains(&&node.base) {
+            if disks.down_until[d].load(Ordering::Acquire) != u64::MAX || unreachable.contains(&&node.base) {
                 continue;
             }
-            asked.push(&node.base);
-            if !matches!(tokio::time::timeout(NODE_PROBE_LIMIT, node.free(path)).await, Ok(Ok(_))) {
-                continue;
-            }
-            // Set first, so the healer's next look finds the node's disks online.
-            disks.missed.store(true, Ordering::Release);
-            for e in (0..disks.len()).filter(|&e| matches!(&disks.endpoints[e], Endpoint::Remote { node: n, .. } if n.base == node.base)) {
-                if disks.down_until[e].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    info!("disk {} is back online", disks.endpoints[e]);
+            match tokio::time::timeout(NODE_PROBE_LIMIT, node.free(path)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) if is_disk_error(&e) => continue,
+                _ => {
+                    unreachable.push(&node.base);
+                    continue;
                 }
+            }
+            if disks.bring_online(d) {
+                info!("disk {} is back online", disks.endpoints[d]);
             }
         }
     }
@@ -756,6 +786,44 @@ impl Drop for LocalSink {
     }
 }
 
+struct Finished {
+    durable: Vec<usize>,
+    /// A disk, itself fine, where the orphan sweep removed the temporary file of a write idle for
+    /// over an hour.
+    swept: Option<(usize, io::Error)>,
+}
+
+/// Tells a client more than the missing quorum it led to.
+struct DiskFull(io::Error);
+
+impl DiskFull {
+    fn of(e: io::Error) -> Option<DiskFull> {
+        is_full(&e).then_some(DiskFull(e))
+    }
+}
+
+enum WriteFailure {
+    DiskFull,
+    DiskBroken,
+    NodeUnreachable,
+}
+
+impl WriteFailure {
+    fn of(e: &io::Error) -> WriteFailure {
+        if is_full(e) {
+            WriteFailure::DiskFull
+        } else if is_disk_error(e) {
+            WriteFailure::DiskBroken
+        } else {
+            WriteFailure::NodeUnreachable
+        }
+    }
+}
+
+fn is_disk_error(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<crate::cluster::DiskError>())
+}
+
 type Fetch = tokio::task::JoinHandle<io::Result<Bytes>>;
 
 enum Source {
@@ -801,7 +869,9 @@ impl Disks {
         let total = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
         let up = |d: usize| matches!(endpoints[d], Endpoint::Local(_)) && down_until[d].load(Ordering::Relaxed) == 0;
         let meta_current = (0..endpoints.len()).map(|d| AtomicBool::new(up(d))).collect();
-        let disks = Disks { endpoints, down_until, formats, on_root_ok, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed: AtomicBool::new(missed) };
+        let missed = endpoints.iter().map(|_| AtomicBool::new(missed)).collect();
+        let no_room_for = endpoints.iter().map(|_| AtomicU64::new(u64::MAX)).collect();
+        let disks = Disks { endpoints, down_until, formats, on_root_ok, meta_current, pools: opened, free, total, draining: Mutex::new(Vec::new()), heal: Mutex::new(None), rt, missed, no_room_for };
         disks.check_quorum().map_err(|e| e.to_string())?;
         Ok(disks)
     }
@@ -829,9 +899,27 @@ impl Disks {
         self.meta_current[d].load(Ordering::Acquire)
     }
 
-    /// Whether disk `d` is back, with metadata that is out of date.
+    /// Whether disk `d` is back, or has room again, with metadata that is out of date.
     pub fn needs_meta(&self, d: usize) -> bool {
-        self.probes(d) && self.is_online(d) && !self.meta_current(d)
+        self.probes(d) && self.is_online(d) && !self.meta_current(d) && self.local(d).is_some_and(|dir| room_on(dir).is_ok())
+    }
+
+    fn low(&self, d: usize) -> bool {
+        let (free, total) = (self.free[d].load(Ordering::Relaxed), self.total[d].load(Ordering::Relaxed));
+        free <= metadata_reserve(total)
+    }
+
+    fn pool_has_room(&self, p: &Pool) -> bool {
+        p.disks().filter(|&d| self.is_online(d) && !self.low(d)).count() >= p.write_quorum()
+    }
+
+    pub fn check_room(&self) -> io::Result<()> {
+        let draining = self.draining.lock().expect("draining lock").clone();
+        let mut open = self.pools.iter().filter(|p| !draining.contains(&p.tag) && self.check_pool(p).is_ok()).peekable();
+        if open.peek().is_none() || open.any(|p| self.pool_has_room(p)) {
+            return Ok(());
+        }
+        Err(full(self.online().filter(|&d| self.low(d)).map(|d| self.free[d].load(Ordering::Relaxed)).min().unwrap_or(0)))
     }
 
     /// Records that disk `d`'s metadata is current, unless the disk failed meanwhile.
@@ -845,27 +933,63 @@ impl Disks {
         self.meta_current(d)
     }
 
-    /// Takes a local disk offline until it passes a probe (or until restart), after an error
-    /// that leaves it out of date, or a remote disk until its node answers ([`watch_nodes`]),
-    /// with the node's other disks: a node that hangs would otherwise make reads wait on each
-    /// of its disks in turn.
-    pub fn fail(&self, disk: usize, e: &dyn std::fmt::Display) {
-        self.missed.store(true, Ordering::Release);
-        let (until, how, disks): (_, _, Vec<usize>) = match &self.endpoints[disk] {
-            Endpoint::Local(_) if self.probes(disk) => (u64::MAX, "offline until it passes a probe".to_owned(), vec![disk]),
-            Endpoint::Local(_) => (u64::MAX, "offline until restart".to_owned(), vec![disk]),
-            Endpoint::Remote { node, .. } => {
-                let same = |d: &usize| matches!(&self.endpoints[*d], Endpoint::Remote { node: n, .. } if n.base == node.base);
-                (u64::MAX, "unreachable until its node answers".to_owned(), (0..self.len()).filter(same).collect())
-            }
+    /// Takes a disk offline, after an error that leaves it out of date: a local one until it
+    /// passes a probe (or until restart), a remote one until its node finds it working
+    /// ([`watch_nodes`]).
+    pub fn fail(&self, d: usize, e: &dyn std::fmt::Display) {
+        let how = match &self.endpoints[d] {
+            Endpoint::Local(_) if self.probes(d) => "offline until it passes a probe",
+            Endpoint::Local(_) => "offline until restart",
+            Endpoint::Remote { .. } => "offline until its node finds it working",
         };
-        for d in disks {
-            let was_up = self.down_until[d].swap(until, Ordering::AcqRel) <= now_ms();
-            // After it is offline: see `set_meta_current`.
-            self.meta_current[d].store(false, Ordering::Release);
-            if was_up {
-                warn!("disk {} is {how}: {e}", self.endpoints[d]);
-            }
+        self.take_offline(d, how, e);
+    }
+
+    /// Returns whether the disk was offline.
+    fn bring_online(&self, d: usize) -> bool {
+        // Set first, so the healer's next look finds the disk online.
+        self.missed[d].store(true, Ordering::Release);
+        self.down_until[d].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn take_offline(&self, d: usize, how: &str, e: &dyn std::fmt::Display) {
+        self.missed[d].store(true, Ordering::Release);
+        let was_up = self.down_until[d].swap(u64::MAX, Ordering::AcqRel) <= now_ms();
+        // After it is offline: see `set_meta_current`.
+        self.meta_current[d].store(false, Ordering::Release);
+        if was_up {
+            warn!("disk {} is {how}: {e}", self.endpoints[d]);
+        }
+    }
+
+    fn fail_node(&self, d: usize, e: &io::Error) {
+        let Endpoint::Remote { node, .. } = &self.endpoints[d] else { return self.fail(d, e) };
+        for o in (0..self.len()).filter(|&o| matches!(&self.endpoints[o], Endpoint::Remote { node: n, .. } if n.base == node.base)) {
+            self.take_offline(o, "unreachable until its node answers", e);
+        }
+    }
+
+    pub fn write_failed(&self, d: usize, e: &io::Error) {
+        match WriteFailure::of(e) {
+            WriteFailure::DiskFull => {} // it still serves reads
+            WriteFailure::DiskBroken => self.fail(d, e),
+            WriteFailure::NodeUnreachable => self.fail_node(d, e),
+        }
+    }
+
+    pub fn meta_failed(&self, d: usize, e: &dyn std::fmt::Display) {
+        if self.local(d).is_none_or(|dir| room_on(dir).is_ok() || free_bytes(dir).is_err()) {
+            return self.fail(d, e);
+        }
+        if self.meta_current[d].swap(false, Ordering::AcqRel) {
+            let then = if self.probes(d) { "until it has room again" } else { "until you free space on it and restart objelith" };
+            warn!("disk {} is full and takes no writes {then}: {e}", self.endpoints[d]);
+        }
+    }
+
+    fn note_missed(&self, p: &Pool, has: impl Fn(usize) -> bool) {
+        for d in p.disks().filter(|&d| !has(d)) {
+            self.missed[d].store(true, Ordering::Release);
         }
     }
 
@@ -922,9 +1046,7 @@ impl Disks {
             if !probe().unwrap_or(false) {
                 continue;
             }
-            // Set first, so the healer's next look finds it with every disk online.
-            self.missed.store(true, Ordering::Release);
-            if self.down_until[d].compare_exchange(u64::MAX, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if self.bring_online(d) {
                 info!("disk {} is back online for shards", self.endpoints[d]);
             }
         }
@@ -951,7 +1073,6 @@ impl Disks {
     /// Whether enough disks hold current metadata for writes to go on. Alone, that is a write
     /// quorum of every pool; in a cluster, where Raft keeps the metadata on the other nodes too,
     /// any local disk, so that other nodes' disks being unreachable for a while stops nothing.
-    /// Disks back from a failure do not count: their metadata waits for a restart.
     pub fn check_meta(&self) -> io::Result<()> {
         if self.endpoints.iter().all(|e| matches!(e, Endpoint::Local(_))) {
             for p in &self.pools {
@@ -1016,7 +1137,7 @@ impl Disks {
         let open: Vec<(&Pool, u128)> = self
             .pools
             .iter()
-            .filter(|p| !draining.contains(&p.tag) && self.check_pool(p).is_ok())
+            .filter(|p| !draining.contains(&p.tag) && self.pool_has_room(p))
             .map(|p| {
                 let free = p.disks().filter(|&d| self.is_online(d)).map(|d| self.free[d].load(Ordering::Relaxed)).min().unwrap_or(0);
                 (p, free as u128 * p.data as u128 + 1)
@@ -1045,6 +1166,7 @@ impl Disks {
     fn sink(&self, d: usize, id: u128) -> io::Result<Sink> {
         match &self.endpoints[d] {
             Endpoint::Local(dir) => {
+                room_on(dir)?;
                 let path = shard_path(dir, id);
                 let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
                 let file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -1072,14 +1194,18 @@ impl Disks {
         }
     }
 
-    fn write_chunk(&self, sink: &mut Sink, shard: &Bytes) -> io::Result<()> {
+    fn write_chunk(&self, d: usize, sink: &mut Sink, shard: &Bytes) -> io::Result<()> {
+        if let Some(dir) = self.local(d) {
+            room_on(dir)?;
+        }
         let mut crc = Crc32c::new();
         crc.update(shard);
         self.write(sink, shard.clone())?;
         self.write(sink, Bytes::copy_from_slice(&crc.value().to_le_bytes()))
     }
 
-    fn finish(&self, sinks: Vec<(usize, Sink)>) -> Vec<(usize, io::Result<()>)> {
+    /// Disks that fail go offline here, so the caller only counts those that did not.
+    fn finish(&self, sinks: Vec<(usize, Sink)>) -> Finished {
         // Remote uploads end first, so their nodes sync while the local disks do.
         let mut stuck = Vec::new();
         for (d, sink) in &sinks {
@@ -1105,7 +1231,15 @@ impl Disks {
                 }))
             })
             .collect();
-        let mut out: Vec<(usize, io::Result<()>)> = synced.into_iter().map(|(d, rx)| (d, rx.recv().unwrap_or_else(|_| Err(io::Error::other("shard sync panicked"))))).collect();
+        let mut out = Finished { durable: Vec::new(), swept: None };
+        let mut note = |d: usize, res: io::Result<()>| match res {
+            Ok(()) => out.durable.push(d),
+            Err(e) if e.kind() == ErrorKind::NotFound => out.swept = Some((d, e)),
+            Err(e) => self.write_failed(d, &e),
+        };
+        for (d, rx) in synced {
+            note(d, rx.recv().unwrap_or_else(|_| Err(io::Error::other("shard sync panicked"))));
+        }
         for (d, sink) in remote {
             let Sink::Remote { task, .. } = sink else { unreachable!("partitioned") };
             // A node found hung on one disk is not waited for again on its others.
@@ -1117,12 +1251,7 @@ impl Disks {
             } else {
                 self.block_on(task).map_err(io::Error::other).and_then(|r| r)
             };
-            if let Err(e) = &res
-                && e.kind() != ErrorKind::NotFound
-            {
-                self.fail(d, e);
-            }
-            out.push((d, res));
+            note(d, res);
         }
         out
     }
@@ -1167,16 +1296,26 @@ impl Disks {
         }
     }
 
-    /// Whether writes missed a disk that is back online: their blobs need checking. Clears the
-    /// flag; it stays set while any disk is offline.
+    /// Whether writes missed a disk that can take them now: their blobs need checking. Clears the
+    /// flags of those disks; the others keep theirs.
     pub fn take_missed(&self) -> bool {
-        self.online().count() == self.len() && self.missed.swap(false, Ordering::AcqRel)
+        self.online().filter(|&d| !self.low(d)).fold(false, |any, d| self.missed[d].swap(false, Ordering::AcqRel) | self.take_fitting(d) | any)
     }
 
-    /// Has the healer check every blob once every disk is online, as after writes that missed
-    /// a disk: for a node that is back after an outage.
+    /// Whether disk `d` now has room for a shard the healer had to leave out.
+    fn take_fitting(&self, d: usize) -> bool {
+        let (free, total) = (self.free[d].load(Ordering::Relaxed), self.total[d].load(Ordering::Relaxed));
+        let fits = free.saturating_sub(metadata_reserve(total)) > self.no_room_for[d].load(Ordering::Relaxed);
+        if fits {
+            self.no_room_for[d].store(u64::MAX, Ordering::Relaxed);
+        }
+        fits
+    }
+
+    /// Has the healer check every blob, as after writes that missed every disk: for a node that is
+    /// back after an outage.
     pub fn recheck(&self) {
-        self.missed.store(true, Ordering::Release);
+        self.missed.iter().for_each(|m| m.store(true, Ordering::Release));
     }
 
     pub fn report_damage(&self, id: u128, len: u64) {
@@ -1189,22 +1328,24 @@ impl Disks {
         *self.heal.lock().expect("heal queue lock") = Some(tx);
     }
 
-    /// Runs `f` on every online disk of pool `p`; disks it fails on go offline. Fails if fewer
-    /// than a write quorum of the pool's disks remain.
+    /// Runs `f`, which writes, on every online disk of pool `p`; disks it fails on go offline.
+    /// Fails if fewer than a write quorum of the pool's disks remain.
     fn each<T>(&self, p: &Pool, mut f: impl FnMut(usize) -> io::Result<T>) -> io::Result<Vec<(usize, T)>> {
         let mut out = Vec::new();
         let online: Vec<usize> = p.disks().filter(|&d| self.is_online(d)).collect();
-        if online.len() < p.len {
-            self.missed.store(true, Ordering::Release);
-        }
+        let mut no_room = None;
         for d in online {
             match f(d) {
                 Ok(v) => out.push((d, v)),
-                Err(e) => self.fail(d, &e),
+                Err(e) => {
+                    self.write_failed(d, &e);
+                    no_room = no_room.or(DiskFull::of(e));
+                }
             }
         }
+        self.note_missed(p, |d| out.iter().any(|(o, _)| *o == d));
         // What counts is the disks that did it: one back online meanwhile did nothing.
-        p.enough(out.len())?;
+        p.enough(out.len()).map_err(|e| no_room.map_or(e, |DiskFull(full)| full))?;
         Ok(out)
     }
 
@@ -1212,19 +1353,29 @@ impl Disks {
     /// counts as reading none of them: they get only the removal grace.
     pub fn being_read(&self, ids: &[u128]) -> HashSet<u128> {
         let mut read: HashSet<u128> = read_here(ids).into_iter().collect();
-        let mut asked: Vec<&Arc<crate::cluster::Peer>> = Vec::new();
-        for e in &self.endpoints {
-            if let Endpoint::Remote { node, .. } = e
-                && !asked.iter().any(|p| Arc::ptr_eq(p, node))
-            {
-                asked.push(node);
-                match self.block_on(node.reading(ids)) {
-                    Ok(r) => read.extend(r),
-                    Err(e) => warn!("removing blobs without knowing whether {} reads them: {e}", node.base),
-                }
+        for node in self.other_nodes() {
+            match self.block_on(node.reading(ids)) {
+                Ok(r) => read.extend(r),
+                Err(e) => warn!("removing blobs without knowing whether {} reads them: {e}", node.base),
             }
         }
         read
+    }
+
+    pub fn other_nodes(&self) -> Vec<&Arc<crate::cluster::Peer>> {
+        let mut nodes: Vec<&Arc<crate::cluster::Peer>> = Vec::new();
+        for e in &self.endpoints {
+            if let Endpoint::Remote { node, .. } = e
+                && !nodes.iter().any(|p| Arc::ptr_eq(p, node))
+            {
+                nodes.push(node);
+            }
+        }
+        nodes
+    }
+
+    pub fn small_elsewhere(&self, bucket: &str, key: &str, seq: u64) -> Option<Vec<u8>> {
+        self.other_nodes().into_iter().find_map(|n| self.block_on(n.small(bucket, key, seq)).ok())
     }
 
     /// Removes a blob's shards. Best effort: a shard left behind, such as one on an offline
@@ -1354,6 +1505,7 @@ impl Disks {
         let to = std::iter::repeat_with(|| pool.id(uuid::Uuid::new_v4().as_u128())).find(|&to| pool.disk_of(to, 0) == pool.disk_of(from, 0)).expect("endless");
         let copied = self.each(pool, |d| match &self.endpoints[d] {
             Endpoint::Local(dir) => {
+                room_on(dir)?;
                 let path = shard_path(dir, to);
                 match fs::copy(shard_path(dir, from), &path) {
                     Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -1365,7 +1517,10 @@ impl Disks {
             }
             Endpoint::Remote { node, path } => self.block_on(node.copy(path, from, to)),
         });
-        if copied.as_ref().is_ok_and(|c| pool.enough(c.iter().filter(|(_, c)| *c).count()).is_ok()) {
+        if let Ok(c) = &copied
+            && pool.enough(c.iter().filter(|(_, c)| *c).count()).is_ok()
+        {
+            self.note_missed(pool, |d| c.contains(&(d, true)));
             return Ok(to);
         }
         self.remove(to);
@@ -1423,7 +1578,7 @@ impl Disks {
             match self.shard_file_len_on(d, id) {
                 Ok(Some(l)) if l == want => {}
                 Ok(_) => bad.push(d),
-                Err(e) => self.fail(d, &e),
+                Err(e) => self.write_failed(d, &e),
             }
         }
         let mut r = ShardReader::new(self.clone(), id, len);
@@ -1440,30 +1595,42 @@ impl Disks {
         // Rebuilt shards replace the bad ones only once complete. A disk that cannot take one goes
         // offline: its probe repairs what it can, and the healer then comes back to it.
         let mut sinks = Vec::new();
-        bad.retain(|&d| match self.sink(d, id) {
-            Ok(s) => {
-                sinks.push(s);
-                true
+        for &d in &bad {
+            match self.sink(d, id) {
+                Ok(s) => sinks.push((d, s)),
+                Err(e) => self.write_failed(d, &e),
             }
-            Err(e) => {
-                self.fail(d, &e);
-                false
-            }
-        });
-        if bad.is_empty() {
-            return Ok(0);
         }
         for b in 0..len.div_ceil(BLOCK as u64) {
+            if sinks.is_empty() {
+                break;
+            }
             let block = r.block(b)?;
             let shards = pool.encode(&block)?;
-            for (&d, sink) in bad.iter().zip(&mut sinks) {
-                self.write_chunk(sink, &shards[pool.shard_on(id, d)])?;
-            }
+            self.write_shards(pool, id, &shards, &mut sinks);
         }
-        for (_, res) in self.finish(bad.iter().copied().zip(sinks).collect()) {
-            res?;
+        let durable = self.finish(sinks).durable;
+        for &d in bad.iter().filter(|d| self.is_online(**d) && !durable.contains(d)) {
+            self.no_room_for[d].fetch_min(want, Ordering::Relaxed);
         }
-        Ok(bad.len())
+        Ok(durable.len())
+    }
+
+    fn write_shards(&self, pool: &Pool, id: u128, shards: &[Bytes], sinks: &mut Vec<(usize, Sink)>) -> Option<DiskFull> {
+        let mut no_room = None;
+        // A disk that went offline, as with another of its node's disks, gets no more.
+        sinks.retain_mut(|(d, sink)| {
+            self.is_online(*d)
+                && match self.write_chunk(*d, sink, &shards[pool.shard_on(id, *d)]) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.write_failed(*d, &e);
+                        no_room = no_room.take().or(DiskFull::of(e));
+                        false
+                    }
+                }
+        });
+        no_room
     }
 }
 
@@ -1499,34 +1666,20 @@ impl ShardWriter {
         let disks = self.disks.clone();
         let pool = disks.pool(self.id)?;
         let shards = pool.encode(&block)?;
-        let id = self.id;
-        // A disk that went offline, as with another of its node's disks, gets no more.
-        self.sinks.retain_mut(|(d, sink)| disks.is_online(*d) && match disks.write_chunk(sink, &shards[pool.shard_on(id, *d)]) {
-            Ok(()) => true,
-            Err(e) => {
-                disks.fail(*d, &e);
-                false
-            }
-        });
-        pool.enough(self.sinks.len())
+        let no_room = disks.write_shards(pool, self.id, &shards, &mut self.sinks);
+        pool.enough(self.sinks.len()).map_err(|e| no_room.map_or(e, |DiskFull(full)| full))
     }
 
     /// Makes the shards durable under their final names, so the caller can then log the record
     /// that references them. Dropped unfinished, the writer removes its temporary files.
     pub fn finish(self) -> io::Result<()> {
-        let mut durable = 0;
-        for (d, res) in self.disks.finish(self.sinks) {
-            match res {
-                Ok(()) => durable += 1,
-                // The orphan sweep removed the temporary file of a write idle for over an hour;
-                // the disk is fine.
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    return Err(io::Error::new(ErrorKind::NotFound, format!("the temporary shard file on disk {} is gone, as after an hour idle: {e}", self.disks.endpoints[d])));
-                }
-                Err(e) => self.disks.fail(d, &e),
-            }
+        let pool = self.disks.pool(self.id)?;
+        let Finished { durable, swept } = self.disks.finish(self.sinks);
+        if let Some((d, e)) = swept {
+            return Err(io::Error::new(ErrorKind::NotFound, format!("the temporary shard file on disk {} is gone, as after an hour idle: {e}", self.disks.endpoints[d])));
         }
-        self.disks.pool(self.id)?.enough(durable)
+        self.disks.note_missed(pool, |d| durable.contains(&d));
+        pool.enough(durable.len())
     }
 }
 
@@ -1604,8 +1757,9 @@ impl ShardReader {
         if let Some(Err(e)) = &read
             && matches!(src, Some(Source::Remote(..)))
             && e.kind() != ErrorKind::NotFound
+            && !is_disk_error(e)
         {
-            disks.fail(d, e);
+            disks.fail_node(d, e);
         }
         let ok = read.is_some_and(|r| r.is_ok()) && {
             let mut crc = Crc32c::new();
@@ -1663,7 +1817,9 @@ impl ShardReader {
                     if up < k {
                         return Err(no_quorum(format!("only {up} of {} disks are online; reads need {k}", pool.len)));
                     }
-                    return Err(io::Error::new(ErrorKind::InvalidData, format!("blob {:032x}: block {b} has only {} of the {k} intact shards it needs", self.id, k - missing + parity.len())));
+                    let (intact, offline) = (k - missing + parity.len(), pool.len - up);
+                    let what = format!("blob {:032x}: block {b} has only {intact} of the {k} intact shards it needs", self.id);
+                    return Err(if intact + offline >= k { no_quorum(format!("{what}; others may be on the {offline} offline disks")) } else { io::Error::new(ErrorKind::InvalidData, what) });
                 }
                 let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block.as_ref()[d * s..(d + 1) * s]));
                 let restored = reed_solomon_simd::decode(k, pool.parity, present, parity.iter().map(|(p, x)| (*p, x))).map_err(io::Error::other)?;
@@ -1713,6 +1869,32 @@ mod tests {
         assert!(!root.exists(), "the unmounted disk's directory was created");
         assert!(paths[0].join("format.json").exists());
         fs::remove_dir_all(&mounted).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_cannot_finish_a_shard_goes_offline() {
+        let (root, disks) = set(3, Some(1));
+        let id = disks.new_id();
+        let mut w = ShardWriter::create(disks.clone(), id).unwrap();
+        w.write_block(Bytes::from_static(b"hello")).unwrap();
+        // The shard cannot be renamed over a directory.
+        fs::create_dir(shard_path(&root.join("d0"), id)).unwrap();
+        w.finish().unwrap();
+        assert_eq!(disks.online().collect::<Vec<_>>(), [1, 2]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_shard_left_out_for_room_is_tried_again_once_it_fits() {
+        let (root, disks) = set(3, Some(1));
+        disks.take_missed();
+        disks.total[0].store(1000, Ordering::Relaxed);
+        disks.no_room_for[0].store(100, Ordering::Relaxed);
+        for (free, fits) in [(50, false), (150, false), (151, true), (1000, false)] {
+            disks.free[0].store(free, Ordering::Relaxed);
+            assert_eq!(disks.take_missed(), fits, "{free} free, 50 of them kept");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

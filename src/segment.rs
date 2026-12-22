@@ -215,6 +215,22 @@ impl Segments {
         Ok(rec)
     }
 
+    pub fn sound(&self, seg: u64) -> io::Result<bool> {
+        let mut end = 0;
+        let scanned = scan(&self.path(seg), 0, |r| -> io::Result<()> {
+            end = r.offset + record_len(&r.bucket, &r.key, r.body.len() as u64) + r.op.len() as u64;
+            Ok(())
+        });
+        match scanned {
+            Ok(()) => {
+                let still_written_to = seg == self.active();
+                Ok(still_written_to || end == self.size(seg)?)
+            }
+            Err(e) if e.kind() == ErrorKind::InvalidData => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Deletes a segment. Readers that already hold its handle can still finish.
     pub fn remove(&self, seg: u64) -> io::Result<()> {
         fs::remove_file(self.path(seg))?;

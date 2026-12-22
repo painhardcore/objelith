@@ -583,6 +583,11 @@ impl Peer {
         parse_hex_lines(&body).ok_or_else(|| io::Error::other(format!("{}: bad list of blobs being read", self.base)))
     }
 
+    pub async fn small(&self, bucket: &str, key: &str, seq: u64) -> io::Result<Vec<u8>> {
+        let enc = |s| utf8_percent_encode(s, NON_ALPHANUMERIC);
+        self.get(&format!("/_node/v1/small?bucket={}&key={}&seq={seq}", enc(bucket), enc(key))).await.map(|b| b.to_vec())
+    }
+
     pub async fn remove(&self, path: &str, id: u128) -> io::Result<()> {
         self.send(Method::DELETE, path, id, "", HeaderMap::new(), empty()).await.map(drop)
     }
@@ -594,18 +599,31 @@ impl Peer {
     }
 }
 
+#[derive(Debug)]
+pub struct DiskError(String);
+
+impl std::fmt::Display for DiskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DiskError {}
+
 /// An error for an unwanted answer, with its status and body. A 404 is NotFound, as for a local
 /// file: a missing shard, or a shard write's temporary file the node's orphan sweep removed. A
 /// node answers a disk it doesn't have, or one it can't write, with a 500.
 async fn status_error(base: &str, res: Response<Incoming>) -> io::Error {
     let status = res.status();
     let body = res.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-    let kind = match status {
-        StatusCode::SERVICE_UNAVAILABLE => io::ErrorKind::ResourceBusy,
-        StatusCode::NOT_FOUND => io::ErrorKind::NotFound,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, format!("{base}: {status} {}", String::from_utf8_lossy(&body).trim()))
+    let message = format!("{base}: {status} {}", String::from_utf8_lossy(&body).trim());
+    match status {
+        StatusCode::INTERNAL_SERVER_ERROR => io::Error::other(DiskError(message)),
+        StatusCode::SERVICE_UNAVAILABLE => io::Error::new(io::ErrorKind::ResourceBusy, message),
+        StatusCode::INSUFFICIENT_STORAGE => io::Error::new(io::ErrorKind::StorageFull, message),
+        StatusCode::NOT_FOUND => io::Error::new(io::ErrorKind::NotFound, message),
+        _ => io::Error::other(message),
+    }
 }
 
 fn empty() -> Body {
@@ -628,7 +646,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), `POST /_node/v1/rate`
 /// for what another node charged rate limits (see [`crate::rate`]), `GET /_node/v1/status` for its
 /// [`NodeStatus`], `POST /_node/v1/restart` to restart it, `GET /_node/v1/trace`, `/_node/v1/metrics`
-/// and `/_node/v1/samples` for its live requests, metrics and graph data, `POST
+/// and `/_node/v1/samples` for its live requests, metrics and graph data, `GET
+/// /_node/v1/small?bucket=<name>&key=<key>&seq=<n>` for a small version's stored body, `POST
 /// /_node/v1/profile/<seconds>` for a CPU profile, and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
 pub async fn handle(node: &Node, st: &crate::s3::State, req: Request<Incoming>) -> Response<Body> {
@@ -653,15 +672,17 @@ pub async fn handle(node: &Node, st: &crate::s3::State, req: Request<Incoming>) 
             Ok(reply(StatusCode::OK, ""))
         }
         "/_node/v1/trace" => Ok(Response::new(heartbeats(crate::audit::trace_here(), STALL / 3))),
+        "/_node/v1/small" => small(&req, &st.store).await,
         "/_node/v1/samples" => Ok(json(&crate::metrics::history())),
         "/_node/v1/metrics" => crate::s3::metrics_response(st, true).await.or_else(refused),
         p if p.starts_with("/_node/v1/profile/") && req.method() == Method::POST => crate::admin::profile(&p["/_node/v1/profile/".len()..]).await.map(|p| json(&p)).or_else(refused),
         "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
-        _ => serve(req, &node.local).await,
+        _ => serve(req, &st.store.disks).await,
     };
     match res {
         Ok(res) => res,
         Err(e) if e.kind() == io::ErrorKind::NotFound => reply(StatusCode::NOT_FOUND, ""),
+        Err(e) if crate::erasure::is_full(&e) => reply(StatusCode::INSUFFICIENT_STORAGE, e.to_string()),
         Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -731,19 +752,28 @@ fn parse_hex_lines(body: &[u8]) -> Option<Vec<u128>> {
     std::str::from_utf8(body).ok()?.lines().map(|l| u128::from_str_radix(l, 16).ok()).collect()
 }
 
-async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response<Body>> {
-    let q: Vec<(String, String)> = req
-        .uri()
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k.to_owned(), percent_decode_str(v).decode_utf8_lossy().into_owned()))
-        .collect();
+fn query(req: &Request<Incoming>) -> Vec<(String, String)> {
+    let pairs = req.uri().query().unwrap_or_default().split('&').filter_map(|p| p.split_once('='));
+    pairs.map(|(k, v)| (k.to_owned(), percent_decode_str(v).decode_utf8_lossy().into_owned())).collect()
+}
+
+async fn small(req: &Request<Incoming>, store: &crate::store::Store) -> io::Result<Response<Body>> {
+    let [bucket, key, seq] = ["bucket", "key", "seq"].map(|k| query(req).into_iter().find(|(n, _)| n == k).map_or(String::new(), |(_, v)| v));
+    let (seq, store) = (seq.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad sequence number"))?, store.clone());
+    let body = tokio::task::spawn_blocking(move || store.small_body(&bucket, &key, seq)).await.map_err(io::Error::other)?.map_err(|e| io::Error::other(e.message))?;
+    body.map(|b| reply(StatusCode::OK, b)).ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+async fn serve(req: Request<Incoming>, disks: &crate::erasure::Disks) -> io::Result<Response<Body>> {
+    let q = query(&req);
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
-    let disk = local.iter().find(|p| Some(p.to_string_lossy().as_ref()) == get("disk")).ok_or_else(|| io::Error::other("no such disk"))?;
+    let wanted = |d: &usize| disks.local(*d).is_some_and(|p| Some(p.to_string_lossy().as_ref()) == get("disk"));
+    let d = (0..disks.len()).find(wanted).ok_or_else(|| io::Error::other("no such disk"))?;
+    let disk = disks.local(d).expect("found among the local disks").to_owned();
+    let online = || if disks.is_online(d) { Ok(()) } else { Err(io::Error::other("the disk is offline")) };
     if req.uri().path() == "/_node/v1/df" {
+        online()?;
         let dir = disk.clone();
         let (free, total) = tokio::task::spawn_blocking(move || crate::erasure::free_bytes(&dir)).await.map_err(io::Error::other)??;
         // Nodes of older versions ask without `total` and expect one number.
@@ -770,7 +800,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         return Ok(reply(StatusCode::OK, shards.iter().map(|(id, len)| format!("{id:032x} {len}\n")).collect::<String>()));
     }
     let id = u128::from_str_radix(get("id").unwrap_or_default(), 16).map_err(|_| bad("bad shard id"))?;
-    let path = crate::erasure::shard_path(disk, id);
+    let path = crate::erasure::shard_path(&disk, id);
     match *req.method() {
         Method::GET => {
             let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()?.strip_prefix("bytes=")?.split_once('-').map(|(a, b)| (a.parse::<u64>().ok(), b.parse::<u64>().ok())));
@@ -793,11 +823,17 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
             Ok(res)
         }
         Method::PUT => {
+            online()?;
             let tmp = path.with_extension(format!("put-{:016x}", uuid::Uuid::new_v4().as_u128() as u64));
-            // A shard directory gone (as on a disk that is unmounted) fails the disk, unlike a 404.
-            let t = tmp.clone();
-            let file = tokio::task::spawn_blocking(move || std::fs::File::create(&t)).await.map_err(io::Error::other)?;
-            let file = file.map_err(|e| io::Error::other(format!("cannot create {}: {e}", tmp.display())))?;
+            let (t, dir) = (tmp.clone(), disk.clone());
+            let file = tokio::task::spawn_blocking(move || crate::erasure::room_on(&dir).and_then(|()| std::fs::File::create(&t))).await.map_err(io::Error::other)?;
+            let file = file.map_err(|e| {
+                // A shard directory gone (as on a disk that is unmounted) fails the disk, unlike a 404.
+                let kind = if e.kind() == io::ErrorKind::NotFound { io::ErrorKind::Other } else { e.kind() };
+                let e = io::Error::new(kind, format!("cannot create {}: {e}", tmp.display()));
+                disks.write_failed(d, &e);
+                e
+            })?;
             let mut body = req.into_body();
             let (t, p) = (tmp.clone(), path.clone());
             let res: io::Result<()> = async move {
@@ -807,7 +843,7 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                 const CHUNK: usize = 1 << 20;
                 let (mut file, mut buf, mut len) = (crate::erasure::Direct::new(file), Vec::<Bytes>::new(), 0);
                 loop {
-                    let frame = body.frame().await.transpose().map_err(io::Error::other)?;
+                    let frame = body.frame().await.transpose().map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
                     let end = frame.is_none();
                     if let Some(data) = frame.and_then(|f| f.into_data().ok()) {
                         len += data.len();
@@ -816,8 +852,9 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                     if len < CHUNK && !end {
                         continue;
                     }
-                    let (t, p) = (t.clone(), p.clone());
+                    let (t, p, dir) = (t.clone(), p.clone(), disk.clone());
                     (file, buf) = tokio::task::spawn_blocking(move || {
+                        crate::erasure::room_on(&dir)?;
                         let mut file = file;
                         for b in &buf {
                             file.write(b)?;
@@ -839,8 +876,12 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
                 }
             }
             .await;
-            if res.is_err() {
+            if let Err(e) = &res {
                 let _ = tokio::fs::remove_file(&tmp).await; // the error at hand is the one to report
+                // Not found: the orphan sweep removed the file of a write idle for over an hour.
+                if !matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::NotFound) {
+                    disks.write_failed(d, e);
+                }
             }
             res.map(|()| reply(StatusCode::OK, ""))
         }
@@ -850,13 +891,17 @@ async fn serve(req: Request<Incoming>, local: &[PathBuf]) -> io::Result<Response
         },
         Method::POST => {
             let from = u128::from_str_radix(get("copy-from").unwrap_or_default(), 16).map_err(|_| bad("bad copy-from id"))?;
-            match tokio::fs::copy(crate::erasure::shard_path(disk, from), &path).await {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(reply(StatusCode::NO_CONTENT, "")),
-                res => res?,
+            let copy = async {
+                crate::erasure::room_on(&disk)?;
+                match tokio::fs::copy(crate::erasure::shard_path(&disk, from), &path).await {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(StatusCode::NO_CONTENT),
+                    res => res?,
+                };
+                tokio::fs::File::open(&path).await?.sync_data().await?;
+                sync_dir(&path).await?;
+                Ok(StatusCode::OK)
             };
-            tokio::fs::File::open(&path).await?.sync_data().await?;
-            sync_dir(&path).await?;
-            Ok(reply(StatusCode::OK, ""))
+            copy.await.inspect_err(|e| disks.write_failed(d, e)).map(|status| reply(status, ""))
         }
         _ => Err(bad("unsupported method")),
     }
