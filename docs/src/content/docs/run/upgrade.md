@@ -15,7 +15,7 @@ A transfer that takes longer is cut off, and the client must send it again.
 Replace the binary, then tell the server to restart from the new one:
 
 ```bash
-sudo install objelith-v1.0.2-linux-amd64/objelith /usr/local/bin/
+sudo install objelith-v1.1.0-linux-amd64/objelith /usr/local/bin/
 objelith admin restart
 ```
 
@@ -29,9 +29,9 @@ restart the service instead.
 Pull the new tag and recreate the container with the same volumes and settings:
 
 ```bash
-docker pull ghcr.io/painhardcore/objelith:1.0.2
+docker pull ghcr.io/painhardcore/objelith:1.1.0
 docker rm -f objelith
-docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.0.2
+docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.1.0
 ```
 
 ## Clusters
