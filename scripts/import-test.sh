@@ -30,6 +30,9 @@ src -T "$WORK/one" -H "x-amz-meta-color: blue" -H "x-amz-tagging: k=v" "$SRC/pla
 ID=$(src -X POST "$SRC/plain/mp1?uploads" | sed -n 's:.*<UploadId>\(.*\)</UploadId>.*:\1:p')
 E1=$(src -T "$WORK/big" -D - -o /dev/null "$SRC/plain/mp1?partNumber=1&uploadId=$ID" | etag)
 src -X POST "$SRC/plain/mp1?uploadId=$ID" -d "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$E1</ETag></Part></CompleteMultipartUpload>" > /dev/null
+ID=$(src -X POST "$SRC/plain/mp0?uploads" | sed -n 's:.*<UploadId>\(.*\)</UploadId>.*:\1:p')
+E0=$(src -X PUT --data-binary "" -D - -o /dev/null "$SRC/plain/mp0?partNumber=1&uploadId=$ID" | etag)
+src -X POST "$SRC/plain/mp0?uploadId=$ID" -d "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>$E0</ETag></Part></CompleteMultipartUpload>" > /dev/null
 src -X PUT "$SRC/ver" > /dev/null
 src -X PUT "$SRC/ver?versioning" -d "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>" > /dev/null
 src -T "$WORK/one" "$SRC/ver/k" > /dev/null; src -T "$WORK/two" "$SRC/ver/k" > /dev/null; src -X DELETE "$SRC/ver/k" > /dev/null
@@ -38,6 +41,7 @@ import
 grep -q "<Value>v</Value>" <<< "$(dst "$DST/plain/tagged?tagging")" || fail "tags not imported"
 grep -qi "^x-amz-meta-color: blue" <<< "$(dst -I "$DST/plain/tagged")" || fail "metadata not imported"
 [ "$(dst -I "$DST/plain/mp1" | etag)" = "$(src -I "$SRC/plain/mp1" | etag)" ] || fail "the one-part multipart object's ETag changed"
+[ "$(dst -I "$DST/plain/mp0" | etag)" = "$(src -I "$SRC/plain/mp0" | etag)" ] || fail "the empty multipart object's ETag changed"
 [ "$(versions)" = 3 ] || fail "the target has $(versions) versions of ver/k, want 3"
 NEWEST=$(dst "$DST/ver?versions" | grep -o "<Version><Key>k</Key><VersionId>[^<]*" | head -1 | sed 's/.*<VersionId>//')
 grep -q two <<< "$(dst "$DST/ver/k?versionId=$NEWEST")" || fail "the newest version is not the source's newest"

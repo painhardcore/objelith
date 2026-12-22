@@ -153,6 +153,11 @@ impl std::fmt::Display for S3Error {
 impl std::error::Error for S3Error {}
 
 impl S3Error {
+    /// Too few disks, or no leader: the same request can work later.
+    pub(crate) fn is_retryable(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
+    }
+
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         S3Error { status, code, message: message.into(), headers: Vec::new(), outcome_unknown: false }
     }

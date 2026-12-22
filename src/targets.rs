@@ -666,10 +666,11 @@ async fn amqp_connect(c: &Common, vhost: &str, exchange: &str, exchange_type: Op
     short(&mut start_ok, "en_US");
     send(&mut io, &method(0, 10, 11, &start_ok)).await?;
     let tune = amqp_expect(&mut io, 10, 30).await.map_err(|e| format!("login: {e}"))?;
+    let tune = tune.get(..6).ok_or("the broker sent a short Tune")?;
     let channel_max = u16::from_be_bytes([tune[0], tune[1]]);
     let frame_max = match u32::from_be_bytes(tune[2..6].try_into().expect("4 bytes")) {
         0 => 131_072,
-        f => f,
+        f => f.max(4096), // the least the protocol allows
     };
     // No heartbeats, so an idle connection stays open.
     let tune_ok = [&channel_max.to_be_bytes()[..], &frame_max.to_be_bytes(), &0u16.to_be_bytes()].concat();

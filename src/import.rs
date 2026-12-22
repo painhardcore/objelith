@@ -246,7 +246,6 @@ fn object_headers(src: &HeaderMap) -> HeaderMap {
         "content-encoding",
         "content-language",
         "expires",
-        "x-amz-website-redirect-location",
         "x-amz-server-side-encryption",
         "x-amz-server-side-encryption-aws-kms-key-id",
         "x-amz-object-lock-mode",
@@ -258,6 +257,10 @@ fn object_headers(src: &HeaderMap) -> HeaderMap {
         if KEEP.contains(&name.as_str()) || name.as_str().starts_with("x-amz-meta-") {
             h.append(name.clone(), value.clone());
         }
+    }
+    // Some servers name a hold that is off, which objelith does not.
+    if h.get("x-amz-object-lock-legal-hold").is_some_and(|v| v != "ON") {
+        h.remove("x-amz-object-lock-legal-hold");
     }
     // An expired retention date cannot be set again; the copy is unlocked, as the original now is.
     let expired = h.get("x-amz-object-lock-retain-until-date").and_then(|v| v.to_str().ok()).and_then(parse_iso8601_ms).is_some_and(|t| t <= unix_ms());
@@ -422,7 +425,9 @@ impl Worker {
         }
         // A server that ignores partNumber sends the whole object, which is copied in one PUT.
         let count = first.headers().get("x-amz-mp-parts-count").and_then(|v| v.to_str().ok()?.parse::<u32>().ok());
-        let size = match (first.status() == StatusCode::PARTIAL_CONTENT, count) {
+        // An empty part comes whole, as it has no range.
+        let is_part = first.status() == StatusCode::PARTIAL_CONTENT || first.headers().get(header::CONTENT_LENGTH).is_some_and(|l| l == "0");
+        let size = match (is_part, count) {
             (true, Some(n)) if n >= 1 => self.copy_parts(bucket, key, &query, first, n, headers).await?,
             _ => {
                 let len = first.headers().get(header::CONTENT_LENGTH).cloned().ok_or("GET response without Content-Length")?;
@@ -653,5 +658,15 @@ mod tests {
         let e = entries(xml, true).unwrap();
         let got: Vec<_> = e.iter().map(|e| (e.key.as_str(), e.version.as_deref(), e.etag.as_str(), e.delete_marker)).collect();
         assert_eq!(got, [("a b", Some("2"), "e2-3", false), ("a b", Some("1"), "", true), ("a b", Some("0"), "e0", false)]);
+    }
+
+    #[test]
+    fn only_headers_the_target_keeps_are_compared() {
+        let kept = |pairs: &[(&'static str, &'static str)]| {
+            let h = object_headers(&pairs.iter().map(|(k, v)| (header::HeaderName::from_static(k), header::HeaderValue::from_static(v))).collect());
+            h.keys().map(|k| k.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&[("content-type", "a/b"), ("x-amz-object-lock-legal-hold", "OFF"), ("x-amz-website-redirect-location", "/x")]), ["content-type"]);
+        assert_eq!(kept(&[("x-amz-object-lock-legal-hold", "ON")]), ["x-amz-object-lock-legal-hold"]);
     }
 }

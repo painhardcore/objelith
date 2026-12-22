@@ -266,18 +266,25 @@ pub async fn run(st: Arc<State>) {
             let st = st.clone();
             tokio::spawn(async move {
                 let id = job.id.clone();
-                let progress = job.progress.clone();
-                if let Err(e) = work(&st, job).await {
-                    warn!("batch job {id}: {}", e.message);
-                    let end = Some((JobState::Failed, Some(e.message)));
-                    if let Err(e) = st.store.change_job(&id, Change::Progress { progress, marker: None, end, at: unix_ms() }).await {
-                        warn!("batch job {id}: cannot record that it failed: {}", e.message);
+                match work(&st, job).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_retryable() => warn!("batch job {id} goes on later: {e}"),
+                    Err(e) => {
+                        warn!("batch job {id}: {e}");
+                        if let Err(e) = fail(&st, &id, e.message).await {
+                            warn!("batch job {id}: cannot record that it failed: {e}");
+                        }
                     }
                 }
                 WORKING.lock().expect("batch lock poisoned").remove(&id);
             });
         }
     }
+}
+
+async fn fail(st: &State, id: &str, error: String) -> Result<(), S3Error> {
+    let Some(job) = st.store.job(id)? else { return Ok(()) };
+    st.store.change_job(id, Change::Progress { progress: job.progress, marker: job.marker, end: Some((JobState::Failed, Some(error))), at: unix_ms() }).await
 }
 
 async fn work(st: &Arc<State>, mut job: Job) -> Result<(), S3Error> {
