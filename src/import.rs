@@ -163,6 +163,33 @@ impl Conn {
     }
 }
 
+/// The MD5 of what was sent of a body: of all of it only once the server answered.
+pub(crate) struct SentMd5(Arc<std::sync::Mutex<Md5>>);
+
+pub(crate) fn summed(body: Body) -> (Body, SentMd5) {
+    let sum = Arc::new(std::sync::Mutex::new(Md5::new()));
+    let s = sum.clone();
+    let body = body.map_frame(move |f| {
+        if let Some(d) = f.data_ref() {
+            s.lock().expect("md5 lock poisoned").update(d);
+        }
+        f
+    });
+    (body.boxed_unsync(), SentMd5(sum))
+}
+
+impl SentMd5 {
+    /// Checks the ETag a server answered against the MD5 of the body sent, where the ETag is one:
+    /// not for a body the server encrypts with a KMS key, nor for one it stores in parts.
+    pub(crate) fn check(self, answer: &HeaderMap) -> Res<()> {
+        let get = |name: &str| answer.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let etag = get("etag").trim_matches('"').to_ascii_lowercase();
+        let sent = crate::hex::encode(self.0.lock().expect("md5 lock poisoned").clone().finalize());
+        let is_md5 = etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit()) && !get("x-amz-server-side-encryption").starts_with("aws:kms");
+        if is_md5 && etag != sent { Err(format!("the server stored MD5 {etag}, not the {sent} sent").into()) } else { Ok(()) }
+    }
+}
+
 pub(crate) async fn body_text(res: Response<Incoming>) -> Res<String> {
     Ok(String::from_utf8(res.into_body().collect().await?.to_bytes().to_vec())?)
 }

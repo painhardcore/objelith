@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     auth::Credentials,
     import::{self, Conn, Server},
-    notify::{self, Event, Failure, Sink},
+    notify::{self, Event, Failure, Sink, Written},
     s3::{self, S3Error, State, XMLNS, tag, xml_tags, xml_unescape},
     sse::{self, DataKey},
-    store::{ObjectMeta, VersionRef},
+    store::{ObjectMeta, PAST_1_0_2, VersionRef},
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -43,11 +43,37 @@ pub struct Rule {
 }
 
 /// Marks the writes replication makes, so that a server replicating back does not send them
-/// on again; honored from callers allowed `s3:ReplicateObject`.
+/// on again; honored from callers allowed `s3:ReplicateObject`. Its value is `<time>;<ETag>` of
+/// the original (see [`Written`]), or `true` from 1.0.2 and older.
 pub const REPLICA: &str = "x-objelith-replica";
 
-fn replica_headers() -> HeaderMap {
-    HeaderMap::from_iter([(HeaderName::from_static(REPLICA), "true".parse().expect("a valid header value"))])
+fn replica_headers(w: &Written) -> HeaderMap {
+    HeaderMap::from_iter([(HeaderName::from_static(REPLICA), format!("{};{}", w.at_ms, w.etag).parse().expect("a number and an ETag are a valid header value"))])
+}
+
+/// ISO 8601 dates, as listings have them, end before it.
+const YEAR_10000_MS: i64 = 253_402_300_800_000;
+
+pub fn written(h: &HeaderMap) -> Option<Written> {
+    let (at, etag) = h.get(REPLICA)?.to_str().ok()?.split_once(';')?;
+    let at = at.parse().ok().filter(|t| (0..YEAR_10000_MS).contains(t))?;
+    Some(Written { at_ms: at, etag: etag.to_owned() })
+}
+
+/// Notes in the shared state that every node of the cluster runs a release after 1.0.2.
+pub async fn note_upgrade(st: Arc<State>) {
+    while !st.store.setting(PAST_1_0_2).is_ok_and(|s| s.is_some()) {
+        if st.store.leads() {
+            let mut upgraded = true;
+            for node in st.store.disks.other_nodes() {
+                upgraded &= node.status().await.is_ok_and(|s| s.past_1_0_2);
+            }
+            if upgraded && let Err(e) = st.store.put_settings(vec![(PAST_1_0_2.into(), "1".into())], Vec::new()).await {
+                warn!("cannot note that every node is upgraded: {e}");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -57,6 +83,33 @@ pub(crate) struct Job {
     /// Copy this version, or, with none, delete the key, which leaves a delete marker there.
     version: Option<String>,
     dest: String,
+    /// Left out if none, so that nodes of 1.0.2 and older can read the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker: Option<String>,
+}
+
+enum Task<'a> {
+    CopyVersion(&'a str),
+    /// With the delete marker to repeat, unless the job was queued by 1.0.2 or older.
+    DeleteKey { marker: Option<&'a str> },
+    DropTieredCopy,
+}
+
+impl Job {
+    /// The fields' stored form is kept, so that queued jobs stay readable.
+    fn task(&self) -> Task<'_> {
+        match &self.version {
+            Some(v) => Task::CopyVersion(v),
+            None if self.bucket.is_empty() => Task::DropTieredCopy,
+            None => Task::DeleteKey { marker: self.marker.as_deref() },
+        }
+    }
+}
+
+enum Marker {
+    WrittenAt(i64),
+    /// The key is back, so its deletion must not be repeated.
+    Removed,
 }
 
 /// Configured remote servers, by id, and tiers: storage classes, each a remote's bucket.
@@ -153,15 +206,19 @@ pub fn render(rules: &[Rule]) -> String {
 
 /// The jobs `event` queues: new versions, and delete markers where a rule asks for them. The
 /// first enabled rule whose prefix matches the key decides. Deleting a version is not replicated.
-pub fn records(rules: &[Rule], bucket: &str, event: &Event) -> Option<(String, Vec<u8>)> {
+pub fn records(rules: &[Rule], bucket: &str, event: &Event, past_1_0_2: bool) -> Option<(String, Vec<u8>)> {
     let rule = rules.iter().find(|r| r.enabled && event.key.starts_with(&r.prefix))?;
-    let version = match event.name {
-        "s3:ObjectRemoved:DeleteMarkerCreated" if rule.delete_markers => None,
-        n if n.starts_with("s3:ObjectCreated:") => Some(event.version_id?.to_owned()),
+    let marker = match event.name {
+        "s3:ObjectRemoved:DeleteMarkerCreated" if rule.delete_markers => true,
+        n if n.starts_with("s3:ObjectCreated:") => false,
         _ => return None,
     };
-    let job = Job { bucket: bucket.to_owned(), key: event.key.to_owned(), version, dest: rule.bucket.clone() };
-    Some((queue(&rule.remote), crate::codec::encode(&job)))
+    if marker && !past_1_0_2 {
+        // Nodes of 1.0.2 cannot read a job that names the marker.
+        let job = Job { bucket: bucket.to_owned(), key: event.key.to_owned(), version: None, dest: rule.bucket.clone(), marker: None };
+        return Some((queue(&rule.remote), crate::codec::encode(&job)));
+    }
+    Some(copy_job(&rule.remote, bucket, event.key, event.version_id?, marker, &rule.bucket))
 }
 
 /// Queues a copy of the latest version of each key in `bucket` written before the rules that
@@ -175,14 +232,14 @@ pub async fn backfill(st: &State, bucket: &str, old: &[Rule], rules: &[Rule]) ->
     let (mut queued, mut after) = (0, String::new());
     loop {
         let batch = st.store.latest_versions(bucket, &after, 1000)?;
-        let Some((last, _)) = batch.last() else { return Ok(queued) };
-        after = last.clone();
+        let Some(last) = batch.last() else { return Ok(queued) };
+        after = last.key.clone();
         let jobs: Vec<_> = batch
             .into_iter()
-            .filter_map(|(key, version)| {
-                let rule = rules.iter().find(|r| r.enabled && key.starts_with(&r.prefix)).filter(|r| added(r))?;
-                let job = Job { bucket: bucket.to_owned(), key, version: Some(version), dest: rule.bucket.clone() };
-                Some((queue(&rule.remote), crate::codec::encode(&job)))
+            .filter(|v| !v.delete_marker)
+            .filter_map(|v| {
+                let rule = rules.iter().find(|r| r.enabled && v.key.starts_with(&r.prefix)).filter(|r| added(r))?;
+                Some(copy_job(&rule.remote, bucket, &v.key, &v.version_id, false, &rule.bucket))
             })
             .collect();
         queued += jobs.len() as u64;
@@ -190,15 +247,17 @@ pub async fn backfill(st: &State, bucket: &str, old: &[Rule], rules: &[Rule]) ->
     }
 }
 
-/// A job that copies `version` of `bucket`/`key` to the same bucket on `remote`.
-pub fn copy_job(remote: &str, bucket: &str, key: &str, version: &str) -> (String, Vec<u8>) {
-    let job = Job { bucket: bucket.to_owned(), key: key.to_owned(), version: Some(version.to_owned()), dest: bucket.to_owned() };
+/// A job that copies `version` of `bucket`/`key`, a delete marker or not, to `dest` on `remote`.
+pub fn copy_job(remote: &str, bucket: &str, key: &str, version: &str, marker: bool, dest: &str) -> (String, Vec<u8>) {
+    let id = Some(version.to_owned());
+    let (version, marker) = if marker { (None, id) } else { (id, None) };
+    let job = Job { bucket: bucket.to_owned(), key: key.to_owned(), version, dest: dest.to_owned(), marker };
     (queue(remote), crate::codec::encode(&job))
 }
 
 /// A job that deletes `key` from a remote's `bucket`: a tiered copy no version needs anymore.
 pub fn delete_job(remote: &str, bucket: &str, key: &str) -> (String, Vec<u8>) {
-    let job = Job { bucket: String::new(), key: key.to_owned(), version: None, dest: bucket.to_owned() };
+    let job = Job { bucket: String::new(), key: key.to_owned(), version: None, dest: bucket.to_owned(), marker: None };
     (queue(remote), crate::codec::encode(&job))
 }
 
@@ -231,11 +290,17 @@ impl Sink for Replica {
         let what = if job.version.is_some() { "copying to" } else { "deleting" };
         self.run(&job).await.map_err(|e| {
             // Such as NoSuchBucket, for a remote bucket deleted since.
-            let refused = import::status_of(e.as_ref()).is_some_and(notify::refuses);
+            let refused = import::status_of(e.as_ref()).is_some_and(notify::refuses) || unreadable(e.as_ref());
             let e = format!("{what} {}/{}: {e}", job.dest, job.key);
             if refused { Failure::Refused(e) } else { Failure::Down(e) }
         })
     }
+}
+
+fn unreadable(e: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(e), |e| e.source()).any(|e| {
+        e.downcast_ref::<S3Error>().is_some_and(S3Error::is_internal) || e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+    })
 }
 
 impl Replica {
@@ -250,33 +315,55 @@ impl Replica {
         }
     }
 
+    /// With all its versions, so that a tier bucket with versioning does not keep its data behind a
+    /// delete marker. Its key is unique.
+    async fn drop_tiered_copy(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let q = [("versions", String::new()), ("prefix", job.key.clone())];
+        let res = self.conn.send(Method::GET, &job.dest, "", &q, HeaderMap::new(), import::empty()).await?;
+        let listed = import::body_text(res).await?;
+        let mut versions = Vec::new();
+        for entry in xml_tags(&listed, "Version").into_iter().chain(xml_tags(&listed, "DeleteMarker")) {
+            let field = |name| xml_tags(entry, name).first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message);
+            if field("Key")?.as_deref() == Some(job.key.as_str())
+                && let Some(id) = field("VersionId")?
+            {
+                versions.push(id);
+            }
+        }
+        if versions.is_empty() {
+            return self.delete_key(job, None).await;
+        }
+        for id in versions {
+            let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("versionId", id)], HeaderMap::new(), import::empty()).await?;
+            import::body_text(res).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_key(&mut self, job: &Job, marker: Option<&str>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let headers = match marker.and_then(VersionRef::parse) {
+            None => HeaderMap::from_iter([(HeaderName::from_static(REPLICA), header::HeaderValue::from_static("true"))]),
+            Some(marker) => match self.marker(job, marker).await? {
+                Marker::WrittenAt(at_ms) => replica_headers(&Written { at_ms, etag: String::new() }),
+                Marker::Removed => return Ok(()),
+            },
+        };
+        let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], headers, import::empty()).await?;
+        import::body_text(res).await?;
+        Ok(())
+    }
+
+    async fn marker(&self, job: &Job, marker: VersionRef) -> Result<Marker, Box<dyn std::error::Error + Send + Sync>> {
+        let (b, k, store) = (job.bucket.clone(), job.key.clone(), self.state.store.clone());
+        let at = tokio::task::spawn_blocking(move || store.written_at(&b, &k, marker)).await?.map_err(|e| e.message)?;
+        Ok(at.map_or(Marker::Removed, Marker::WrittenAt))
+    }
+
     async fn copy(&mut self, job: &Job) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(v) = &job.version else {
-            // A tiered copy, with no source bucket, goes with all its versions, so a tier bucket
-            // with versioning does not keep its data behind a delete marker. Its key is unique.
-            let mut versions = Vec::new();
-            if job.bucket.is_empty() {
-                let q = [("versions", String::new()), ("prefix", job.key.clone())];
-                let res = self.conn.send(Method::GET, &job.dest, "", &q, HeaderMap::new(), import::empty()).await?;
-                let listed = import::body_text(res).await?;
-                for entry in xml_tags(&listed, "Version").into_iter().chain(xml_tags(&listed, "DeleteMarker")) {
-                    let field = |name| xml_tags(entry, name).first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message);
-                    if field("Key")?.as_deref() == Some(job.key.as_str())
-                        && let Some(id) = field("VersionId")?
-                    {
-                        versions.push(id);
-                    }
-                }
-            }
-            if versions.is_empty() {
-                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[], replica_headers(), import::empty()).await?;
-                import::body_text(res).await?;
-            }
-            for id in versions {
-                let res = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("versionId", id)], HeaderMap::new(), import::empty()).await?;
-                import::body_text(res).await?;
-            }
-            return Ok(());
+        let v = match job.task() {
+            Task::CopyVersion(v) => v,
+            Task::DeleteKey { marker } => return self.delete_key(job, marker).await,
+            Task::DropTieredCopy => return self.drop_tiered_copy(job).await,
         };
         let version = VersionRef::parse(v).ok_or("bad version id")?;
         let (b, k, store) = (job.bucket.clone(), job.key.clone(), self.state.store.clone());
@@ -284,14 +371,14 @@ impl Replica {
             Ok(got) => got,
             // Deleted since: nothing left to copy.
             Err(e) if matches!(e.code, "NoSuchBucket" | "NoSuchKey" | "NoSuchVersion") => return Ok(()),
-            Err(e) => return Err(e.message.into()),
+            Err(e) => return Err(e.into()),
         };
         if meta.sse.as_ref().is_some_and(|s| s.mode == sse::Mode::Customer) {
             warn!("not replicating {}/{} version {v}: it is encrypted with a customer key", job.bucket, job.key);
             return Ok(());
         }
         let data_key = self.state.keys.open(meta.sse.as_ref(), None).await.map_err(|e| e.message)?;
-        let mut headers = replica_headers();
+        let mut headers = replica_headers(&Written { at_ms: meta.mtime, etag: meta.etag.clone() });
         for (k, v) in &meta.headers {
             headers.insert(HeaderName::from_bytes(k.as_bytes())?, crate::s3::stored_header_value(k, v)?);
         }
@@ -302,57 +389,68 @@ impl Replica {
         // A multipart version is copied in the same parts, so its ETag is the same on the remote
         // and one over the remote's single-PUT limit (5 GiB on S3) goes through.
         if meta.etag.contains('-') {
-            return self.copy_parts(job, &meta, headers, data_key).await;
+            let complete = replica_headers(&Written { at_ms: meta.mtime, etag: meta.etag.clone() });
+            return upload_parts(&self.state, &mut self.conn, (&job.dest, &job.key), &meta, &meta.part_lens(), UploadHeaders { create: headers, complete }, data_key).await;
         }
         headers.insert(header::CONTENT_LENGTH, meta.size.into());
-        let body = s3::object_body(&self.state, &meta, small, 0, meta.size, data_key).await.map_err(|e| e.message)?;
+        let body = s3::object_body(&self.state, &meta, small, 0, meta.size, data_key).await?;
         let res = self.conn.send(Method::PUT, &job.dest, &job.key, &[], headers, body).await?;
         import::body_text(res).await?;
         Ok(())
     }
+}
 
-    async fn copy_parts(&mut self, job: &Job, meta: &ObjectMeta, headers: HeaderMap, key: Option<DataKey>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let res = self.conn.send(Method::POST, &job.dest, &job.key, &[("uploads", String::new())], headers, import::empty()).await?;
-        let created = import::body_text(res).await?;
-        let id = xml_tags(&created, "UploadId").first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message)?.ok_or("CreateMultipartUpload returned no UploadId")?;
-        let result = self.upload_parts(job, meta, &id, key).await;
-        if result.is_err()
-            && let Err(e) = self.conn.send(Method::DELETE, &job.dest, &job.key, &[("uploadId", id.clone())], HeaderMap::new(), import::empty()).await
-        {
-            warn!("aborting upload {id} of {}/{}: {e}", job.dest, job.key);
-        }
-        result
-    }
+#[derive(Default)]
+pub(crate) struct UploadHeaders {
+    create: HeaderMap,
+    complete: HeaderMap,
+}
 
-    async fn upload_parts(&mut self, job: &Job, meta: &ObjectMeta, id: &str, key: Option<DataKey>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) async fn upload_parts(st: &State, conn: &mut Conn, to: (&str, &str), meta: &ObjectMeta, lens: &[u64], headers: UploadHeaders, key: Option<DataKey>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (bucket, name) = to;
+    let res = conn.send(Method::POST, bucket, name, &[("uploads", String::new())], headers.create, import::empty()).await?;
+    let created = import::body_text(res).await?;
+    let id = xml_tags(&created, "UploadId").first().map(|v| xml_unescape(v)).transpose().map_err(|e| e.message)?.ok_or("CreateMultipartUpload returned no UploadId")?;
+    let result = async {
         let (mut start, mut done) = (0, String::from("<CompleteMultipartUpload>"));
-        for (i, len) in meta.part_lens().into_iter().enumerate() {
-            let body = s3::object_body(&self.state, meta, None, start, start + len, key.clone()).await.map_err(|e| e.message)?;
+        for (len, n) in lens.iter().zip(1..) {
+            let (body, sum) = import::summed(s3::object_body(st, meta, None, start, start + len, key.clone()).await?);
             start += len;
-            let mut h = HeaderMap::new();
-            h.insert(header::CONTENT_LENGTH, len.into());
-            let n = i + 1;
-            let up = self.conn.send(Method::PUT, &job.dest, &job.key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, body).await?;
+            let h = HeaderMap::from_iter([(header::CONTENT_LENGTH, (*len).into())]);
+            let up = conn.send(Method::PUT, bucket, name, &[("partNumber", format!("{n}")), ("uploadId", id.clone())], h, body).await?;
             let etag = up.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart returned no ETag")?.to_owned();
+            sum.check(up.headers())?;
             import::body_text(up).await?;
             done += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
         }
         done += "</CompleteMultipartUpload>";
-        let mut h = replica_headers();
+        let mut h = headers.complete;
         h.insert(header::CONTENT_LENGTH, done.len().into());
-        let res = self.conn.send(Method::POST, &job.dest, &job.key, &[("uploadId", id.to_owned())], h, import::full(done)).await?;
+        let res = conn.send(Method::POST, bucket, name, &[("uploadId", id.clone())], h, import::full(done)).await?;
         // CompleteMultipartUpload can fail after a 200, in its body.
         let body = import::body_text(res).await?;
-        if body.contains("<Error>") {
-            return Err(format!("CompleteMultipartUpload failed: {body}").into());
-        }
-        Ok(())
+        if body.contains("<Error>") { Err(format!("CompleteMultipartUpload failed: {body}").into()) } else { Ok(()) }
     }
+    .await;
+    if result.is_err()
+        && let Err(e) = conn.send(Method::DELETE, bucket, name, &[("uploadId", id.clone())], HeaderMap::new(), import::empty()).await
+    {
+        warn!("aborting upload {id} of {bucket}/{name}: {e}");
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_version_that_cannot_be_read_is_set_aside() {
+        assert!(unreadable(&S3Error::internal("b/k: too few intact shards")));
+        assert!(unreadable(&std::io::Error::from(std::io::ErrorKind::InvalidData)));
+        assert!(!unreadable(&S3Error::new(hyper::StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "disks are offline")));
+        assert!(!unreadable(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)));
+    }
 
     #[test]
     fn parses_renders_and_queues() {
@@ -370,13 +468,16 @@ mod tests {
         assert!(parse(&xml.replace("::R1:", "::R2:"), &remotes).is_err());
 
         let ev = |name, key| Event { name, key, created: None, version_id: Some("v1"), seq: 1 };
-        let (q, rec) = records(&rules, "src", &ev("s3:ObjectCreated:Put", "img/a")).unwrap();
+        let (q, rec) = records(&rules, "src", &ev("s3:ObjectCreated:Put", "img/a"), true).unwrap();
         assert_eq!(q, "arn:objelith:s3::R1");
         let job: Job = crate::codec::decode(&rec).unwrap();
-        assert_eq!(job, Job { bucket: "src".into(), key: "img/a".into(), version: Some("v1".into()), dest: "dst".into() });
-        let (_, rec) = records(&rules, "src", &ev("s3:ObjectRemoved:DeleteMarkerCreated", "img/a")).unwrap();
-        assert_eq!(crate::codec::decode::<Job>(&rec).unwrap().version, None);
-        assert!(records(&rules, "src", &ev("s3:ObjectRemoved:Delete", "img/a")).is_none());
-        assert!(records(&rules, "src", &ev("s3:ObjectCreated:Put", "doc/a")).is_none());
+        assert_eq!(job, Job { bucket: "src".into(), key: "img/a".into(), version: Some("v1".into()), dest: "dst".into(), marker: None });
+        let (_, rec) = records(&rules, "src", &ev("s3:ObjectRemoved:DeleteMarkerCreated", "img/a"), true).unwrap();
+        let job: Job = crate::codec::decode(&rec).unwrap();
+        assert_eq!((job.version, job.marker.as_deref()), (None, Some("v1")));
+        let (_, rec) = records(&rules, "src", &ev("s3:ObjectRemoved:DeleteMarkerCreated", "img/a"), false).unwrap();
+        assert_eq!(rec, crate::codec::encode(&("src", "img/a", None::<String>, "dst")), "as 1.0.2 writes it");
+        assert!(records(&rules, "src", &ev("s3:ObjectRemoved:Delete", "img/a"), true).is_none());
+        assert!(records(&rules, "src", &ev("s3:ObjectCreated:Put", "doc/a"), true).is_none());
     }
 }

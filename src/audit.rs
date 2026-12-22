@@ -42,7 +42,7 @@ use hyper::{HeaderMap, header};
 
 use crate::{
     auth,
-    notify::{Origin, Sender, Webhook, post},
+    notify::{Origin, Sender, Source, Webhook, post},
     s3::{Body, State, civil_from_days, unix_ms},
 };
 
@@ -208,7 +208,7 @@ async fn store(st: Arc<State>, bucket: String, every: Duration, mut rx: mpsc::Re
         let key = format!("{y:04}/{m:02}/{d:02}/{hh:02}/{y:04}-{m:02}-{d:02}T{hh:02}{mm:02}{ss:02}Z-{unique}.ndjson");
         let h = HeaderMap::from_iter([(header::CONTENT_TYPE, header::HeaderValue::from_static("application/x-ndjson"))]);
         let body = Full::new(Bytes::from(lines)).map_err(|never| match never {}).boxed_unsync();
-        let origin = Origin { request_id: String::new(), ip: None, principal: "objelith:audit".to_owned(), replica: false };
+        let origin = Origin { request_id: String::new(), ip: None, principal: "objelith:audit".to_owned(), source: Source::Client };
         let put = match auth::Payload::new(body, auth::Mode::Unsigned, &h) {
             Ok(payload) => crate::s3::put_object(&st, bucket.clone(), key, &h, payload, "s3:ObjectCreated:Put", &origin).await.map(drop),
             Err(e) => Err(e),

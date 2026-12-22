@@ -22,7 +22,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    admin::PREFIX,
+    admin::{CHANGES, PREFIX},
     import::{self, Conn},
     replicate,
     s3::{S3Error, State, iso8601, unix_ms, xml_tags, xml_unescape},
@@ -80,6 +80,13 @@ fn changes<T: Serialize + Clone>(key: impl Fn(&T) -> &str, ours: &[T], merged: &
     let keep: BTreeSet<&str> = merged.iter().map(&key).collect();
     let put = merged.iter().filter(|x| had.get(key(x)) != Some(&crate::codec::encode(x))).cloned().collect();
     (put, had.keys().filter(|k| !keep.contains(*k)).map(|k| (*k).to_owned()).collect())
+}
+
+async fn take_in_if_loadable(st: &State, base: &Iam, theirs: &Iam) -> Result<(), S3Error> {
+    let _guard = CHANGES.lock().await;
+    let merged = merge(base, &st.store.iam()?, theirs)?;
+    st.users().with_stored(merged).map_err(|e| S3Error::invalid_argument(&format!("cannot take in the peer's users, policies and groups: {e}")))?;
+    merge_in(&st.store, base, theirs).await
 }
 
 /// Takes in what the peer changed since `base`, a set both sites have had, and keeps `theirs` as
@@ -140,7 +147,7 @@ pub async fn receive(st: &State, body: &str) -> Result<Value, S3Error> {
         Some(b) => unwire(b)?,
         None => offer(&st.store)?.0, // a peer that runs 1.0.0
     };
-    merge_in(&st.store, &base, &theirs).await?;
+    take_in_if_loadable(st, &base, &theirs).await?;
     Ok(json!({"iam": wire(&st.store.iam()?)}))
 }
 
@@ -151,10 +158,13 @@ pub async fn resync(st: &State, site: &str) -> Result<u64, S3Error> {
         let mut after = String::new();
         loop {
             let batch = st.store.latest_versions(&bucket, &after, 1000)?;
-            let Some((last, _)) = batch.last() else { break };
-            after = last.clone();
-            queued += batch.len() as u64;
-            st.store.queue_events(batch.iter().map(|(key, version)| replicate::copy_job(site, &bucket, key, version)).collect()).await?;
+            let Some(last) = batch.last() else { break };
+            after = last.key.clone();
+            // Nodes of 1.0.2 cannot read a job for a delete marker.
+            let known = batch.iter().filter(|v| !v.delete_marker || st.store.past_1_0_2());
+            let jobs: Vec<_> = known.map(|v| replicate::copy_job(site, &bucket, &v.key, &v.version_id, v.delete_marker, &bucket)).collect();
+            queued += jobs.len() as u64;
+            st.store.queue_events(jobs).await?;
         }
     }
     Ok(queued)
@@ -215,12 +225,11 @@ pub fn spawn(st: Arc<State>) {
     });
 }
 
-/// Creates `bucket` on the peer, with versioning on; one that is already there is left as it is.
 pub async fn create(conn: &mut Conn, bucket: &str) -> Result<(), Error> {
-    if let Err(e) = import::body_text(conn.send(Method::PUT, bucket, "", &[], HeaderMap::new(), import::empty()).await?).await
-        && !e.to_string().contains("BucketAlreadyOwnedByYou")
-    {
-        return Err(e);
+    match conn.send(Method::PUT, bucket, "", &[], HeaderMap::new(), import::empty()).await {
+        Ok(res) => drop(import::body_text(res).await?),
+        Err(e) if e.to_string().contains("BucketAlreadyOwnedByYou") => {}
+        Err(e) => return Err(e),
     }
     let on = "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>";
     import::body_text(conn.send(Method::PUT, bucket, "", &[("versioning", String::new())], HeaderMap::new(), import::full(on.to_owned())).await?).await?;
@@ -247,7 +256,7 @@ async fn sync(st: &State, conn: &mut Conn, there: &mut BTreeSet<String>) -> Resu
     if body["base"] != body["iam"] {
         let reply = import::body_text(conn.send(Method::PUT, PREFIX, "v1/site/iam", &[], HeaderMap::new(), import::full(body.to_string())).await?).await?;
         let theirs = serde_json::from_str::<Value>(&reply)?["iam"].as_str().map(unwire).transpose().map_err(|e| e.message)?.ok_or("the peer sent no users")?;
-        merge_in(&st.store, &ours, &theirs).await.map_err(|e| e.message)?;
+        take_in_if_loadable(st, &ours, &theirs).await.map_err(|e| e.message)?;
     }
     Ok(())
 }

@@ -146,7 +146,30 @@ pub struct Origin {
     /// A user id; empty for anonymous requests.
     pub principal: String,
     #[serde(skip)]
-    pub replica: bool,
+    pub source: Source,
+}
+
+#[derive(Clone, Default)]
+pub enum Source {
+    #[default]
+    Client,
+    /// Sent by a server that does not say when the original was written, 1.0.2 and older, or taken
+    /// in by a cluster that still has such nodes.
+    UndatedReplica,
+    ReplicaOf(Written),
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Written {
+    pub at_ms: i64,
+    pub etag: String,
+}
+
+impl Written {
+    /// The same on every server: of two versions written in the same millisecond, one still wins.
+    pub fn is_newer_than(&self, other: &Written) -> bool {
+        (self.at_ms, &self.etag) > (other.at_ms, &other.etag)
+    }
 }
 
 pub struct Event<'a> {
@@ -772,7 +795,7 @@ mod tests {
     #[test]
     fn record_keys_decode() {
         let rules = [Rule { id: "r".into(), arn: "a".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: String::new(), suffix: String::new() }];
-        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), replica: false };
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), source: Source::Client };
         let ev = Event { name: "s3:ObjectCreated:Put", key: "dir/a b+c", created: None, version_id: None, seq: 1 };
         assert_eq!(record_key(&records(&rules, "bkt", "o", &origin, &ev, 0)[0].1).as_deref(), Some("bkt/dir/a b+c"));
         assert_eq!(record_key(b"not json"), None);
@@ -781,7 +804,7 @@ mod tests {
     #[test]
     fn records_keep_the_key_order_of_a_json_map() {
         let rules = [Rule { id: "r".into(), arn: "a".into(), events: vec!["s3:ObjectCreated:*".into()], prefix: String::new(), suffix: String::new() }];
-        let origin = Origin { request_id: "R".into(), ip: Some([10, 0, 0, 1].into()), principal: "u".into(), replica: false };
+        let origin = Origin { request_id: "R".into(), ip: Some([10, 0, 0, 1].into()), principal: "u".into(), source: Source::Client };
         for (created, version_id) in [(Some((5, "e")), Some("v")), (None, None)] {
             let ev = Event { name: "s3:ObjectCreated:Put", key: "k", created, version_id, seq: 1 };
             let record = records(&rules, "bkt", "o", &origin, &ev, 0).remove(0).1;
@@ -801,7 +824,7 @@ mod tests {
         assert!(parse(&xml.replace("::1:", "::2:"), &targets, || "gen".to_owned()).is_err());
         assert!(parse(&xml.replace("Created:*", "Created:Nope"), &targets, || "gen".to_owned()).is_err());
 
-        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), replica: false };
+        let origin = Origin { request_id: "R".into(), ip: None, principal: "u".into(), source: Source::Client };
         let ev = |name, key| Event { name, key, created: Some((5, "e")), version_id: None, seq: 1 };
         assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectRemoved:Delete", "img/a"), 0).is_empty());
         assert!(records(&rules, "b", "o", &origin, &ev("s3:ObjectCreated:Put", "doc/a"), 0).is_empty());

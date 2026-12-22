@@ -723,6 +723,8 @@ pub struct NodeStatus {
     version: String,
     started: String,
     applied: u64,
+    #[serde(default)]
+    pub past_1_0_2: bool,
 }
 
 pub fn status() -> NodeStatus {
@@ -730,6 +732,7 @@ pub fn status() -> NodeStatus {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         started: crate::s3::iso8601(*crate::STARTED_UNIX_MS),
         applied: crate::consensus::LAST_APPLIED_INDEX.load(std::sync::atomic::Ordering::Relaxed),
+        past_1_0_2: true,
     }
 }
 

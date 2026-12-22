@@ -31,7 +31,7 @@ pub const PREFIX: &str = "_admin";
 
 /// Changes to users and policies are checked against all the others before they are stored, one
 /// at a time, so a stored set never conflicts.
-static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payload, user: Option<&auth::User>) -> Result<Response<Body>, S3Error> {
     // The one call for users other than root: a new secret for the key the request is signed with.
@@ -628,7 +628,7 @@ fn config(st: &State) -> Result<Response<Body>, S3Error> {
     let hide = |k: &str, v: &str| if settings::secret(k) { "(set)".to_owned() } else { v.to_owned() };
     let env: BTreeMap<String, String> = std::env::vars().filter(|(k, _)| k.starts_with("OBJELITH_")).collect();
     let mut listed: Vec<Value> = env.iter().map(|(k, v)| json!({"name": k, "value": hide(k, v), "from": "environment"})).collect();
-    listed.extend(c.vars.iter().filter(|(k, _)| !env.contains_key(*k) && *k != crate::store::SITE_SYNCED).map(|(k, v)| json!({"name": k, "value": hide(k, v), "from": "admin"})));
+    listed.extend(c.vars.iter().filter(|(k, _)| !env.contains_key(*k) && ![store::SITE_SYNCED, store::PAST_1_0_2].contains(&k.as_str())).map(|(k, v)| json!({"name": k, "value": hide(k, v), "from": "admin"})));
     listed.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let from = |kind: &str, id: &str| {
         let (_, name) = settings::fields(kind, id).expect("a known kind").swap_remove(0);

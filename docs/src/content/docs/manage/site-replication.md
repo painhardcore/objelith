@@ -8,6 +8,10 @@ every object version written on one site is copied to the other, and so are user
 groups. Clients can use either site. If one site is lost, the other has the data and the same
 users and keys.
 
+When both sites write the same key before they hear from each other, the newest write wins on both.
+The other write stays an older version on the site that took it, and is not copied. Copies keep the
+time of the original, so keep the clocks of both sites in step, for example with NTP.
+
 It builds on [bucket replication](../replication/): the same queue, the same ordering, and the
 same retries when the other site is down.
 
@@ -63,7 +67,9 @@ objelith admin site
 | | Remote servers, tiers, event targets and `admin set` settings |
 
 When both sites change users or policies at the same time, the sites merge the changes, so users
-added on each site end up on both. Objects encrypted with a customer key (SSE-C) are not copied.
+added on each site end up on both. A site refuses users whose id or access key it already has from
+its environment or [users file](../../security/iam/#users-from-a-file): nothing more is merged until
+you rename one of them, and `objelith admin site` shows the error. Objects encrypted with a customer key (SSE-C) are not copied.
 
 ## Versioning
 
@@ -74,7 +80,8 @@ suspended.
 ## Catch up and stop
 
 If a site was restored from a backup, or you dropped jobs from the queue, queue the current
-version of every key again:
+version of every key again, delete markers included. A version that is no newer than the other
+site's is left out, so this is safe while clients write to both sites:
 
 ```sh
 objelith admin site-resync
