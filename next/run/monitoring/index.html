@@ -73,12 +73,12 @@
 </tr>
 <tr>
 <td><code dir="auto">/_health</code></td>
-<td>the node can take writes: every pool has enough disks online, enough disks hold current metadata, and a leader is known</td>
+<td>the node can take writes: every pool has enough disks online, enough disks hold current metadata, a leader is known and has committed an entry, and the Raft log is not held up by a slow disk</td>
 <td>a load balancer or readiness probe</td>
 </tr>
 <tr>
 <td><code dir="auto">/_health/read</code></td>
-<td>every pool has enough disks online to read, and a leader is known</td>
+<td>every pool has enough disks online to read, a leader is known and has committed an entry, and the Raft log is not held up</td>
 <td>routing reads to a node that cannot write</td>
 </tr>
 </tbody>
