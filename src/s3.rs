@@ -150,6 +150,8 @@ impl std::fmt::Display for S3Error {
     }
 }
 
+impl std::error::Error for S3Error {}
+
 impl S3Error {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         S3Error { status, code, message: message.into(), headers: Vec::new(), outcome_unknown: false }
@@ -987,7 +989,7 @@ fn limit_bucket(bucket: &str, requests: Option<u32>, limits: rate::Limits, op: &
 async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error> {
     let (parts, body) = req.into_parts();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
-    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), replica: false };
+    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), source: notify::Source::Client };
     let (method, uri, mut h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
@@ -1073,8 +1075,11 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         let a = action(&method, !key.is_empty(), &q).unwrap_or("s3:Unknown");
         meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
         authorize_side_actions(meta.as_ref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
-        origin.replica = h.contains_key(replicate::REPLICA)
-            && matches!(verdict(meta.as_ref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow);
+        if h.contains_key(replicate::REPLICA)
+            && matches!(verdict(meta.as_ref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow)
+        {
+            origin.source = replicate::written(&h).filter(|_| st.store.past_1_0_2()).map_or(notify::Source::UndatedReplica, notify::Source::ReplicaOf);
+        }
         if method == Method::PUT && h.contains_key("x-amz-copy-source") {
             if anonymous {
                 return Err(S3Error::access_denied());
@@ -2664,7 +2669,7 @@ pub(crate) async fn list_small(st: &State, bucket: &str, prefix: &str, delimiter
 pub(crate) fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
     // ponytail: a node that has not yet applied the change turning site replication on does not
     // queue its writes for it; resync the site to cover such a write.
-    (bm.queues_events() || settings::var(store::SITE).is_some()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
+    (bm.queues_events() || matches!(origin.source, notify::Source::ReplicaOf(_)) || settings::var(store::SITE).is_some()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
 }
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),

@@ -45,6 +45,10 @@ OBJELITH_ENDPOINT=http://node2:9000 objelith admin health
 
 The command exits with an error while the node is not ready.
 
+Until the last node of a cluster is upgraded from 1.0.2 or older, the cluster takes replicas from
+another server as 1.0.2 does: the one that arrives last wins, not the newest. `site-resync` leaves
+out delete markers until then, so run it after the upgrade.
+
 With the new binary in place on every node, you can restart them all from one: click **Restart**
 in the **Nodes** table of the console's **Overview** page, or name the node:
 
@@ -54,3 +58,17 @@ OBJELITH_ENDPOINT=http://node1:9000 objelith admin restart node2:9000
 
 The table shows the version each node runs. Nodes on 1.0.2 or older show as `Unknown`, and you
 restart those on the node itself.
+
+## Go back to an older release
+
+In a cluster, you can put 1.0.2 back on a node as long as another node still runs it. Once every node
+is upgraded, do not start 1.0.2 or older on any of them again: that node would apply some writes
+differently, and no longer hold the same data as the others.
+
+A single server can go back to 1.0.2 until it takes a replica from another server, through bucket or
+site replication. After that, 1.0.2 cannot read its log and does not serve requests. No data is lost:
+start the newer release again. 1.0.2 also sets aside deletes that still wait to be replicated:
+let the queue empty first.
+
+If you may need to go back later than that, stop the server, or every node, and copy the disks before
+you upgrade.

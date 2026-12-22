@@ -60,7 +60,8 @@ use crate::{
     erasure::Disks,
     lifecycle,
     metrics::METRICS,
-    notify, replicate,
+    notify::{self, Source, Written},
+    replicate,
     policy::{Policy, PublicBlock},
     s3::{S3Error, unix_ms},
     threads,
@@ -140,6 +141,9 @@ const SETTINGS: TableDefinition<&str, &str> = TableDefinition::new("settings");
 pub const SITE: &str = "OBJELITH_SITE";
 /// The users, policies and groups last taken in from the peer site; see `site.rs`.
 pub const SITE_SYNCED: &str = "OBJELITH_SITE_SYNCED";
+/// Set once no node runs 1.0.2 or older; see `replicate::note_upgrade`. Nodes that applied the same
+/// ops differently would drift apart, so until then they are applied as 1.0.2 does.
+pub const PAST_1_0_2: &str = "OBJELITH_PAST_1_0_2";
 /// bucket -> (bytes, object versions) its versions hold, delete markers included
 const USAGE: TableDefinition<&str, (u64, u64)> = TableDefinition::new("usage");
 /// bucket -> its website configuration, if it has one; apart from `buckets` to keep that
@@ -697,6 +701,12 @@ impl Expect {
             None => Ok(()),
         }
     }
+}
+
+pub struct LatestVersion {
+    pub key: String,
+    pub version_id: String,
+    pub delete_marker: bool,
 }
 
 pub struct Deleted {
@@ -1672,6 +1682,10 @@ impl Store {
         self.leads.load(Ordering::Relaxed)
     }
 
+    pub fn past_1_0_2(&self) -> bool {
+        crate::settings::var(PAST_1_0_2).is_some()
+    }
+
     pub fn raft_held_up(&self) -> Option<Duration> {
         let since = self.raft_last_ran.lock().expect("last_ran lock").elapsed();
         (self.clustered() && since >= crate::consensus::HELD_UP_AFTER).then_some(since)
@@ -1737,14 +1751,20 @@ impl Store {
             true => Op::PutEncryptionChecked { bucket: b, key: k, meta, expect },
             false => Op::Put { bucket: b, key: k, meta, expect },
         };
-        let Outcome::Put(garbage, version_id, _) = self.run(notified(op, notice), body.map(|b| (bucket, key, seq, b))).await? else { unreachable!("puts report a put") };
-        Ok((garbage, version_id))
+        match self.run(notified(op, notice), body.map(|b| (bucket, key, seq, b))).await? {
+            Outcome::Put(garbage, version_id, _) => Ok((garbage, version_id)),
+            Outcome::Superseded(garbage) => Ok((garbage, None)),
+            _ => unreachable!("puts report a put"),
+        }
     }
 
     pub async fn delete(&self, bucket: &str, targets: Vec<DeleteTarget>, notice: Option<Notice>) -> Result<Vec<Result<Deleted, S3Error>>, S3Error> {
         let op = Op::Delete { bucket: bucket.to_owned(), targets, now: unix_ms() };
-        let Outcome::Deleted(results) = self.run(notified(op, notice), None).await? else { unreachable!("deletes report deletions") };
-        Ok(results)
+        match self.run(notified(op, notice), None).await? {
+            Outcome::Deleted(results) => Ok(results),
+            Outcome::Superseded(garbage) => Ok(vec![Ok(Deleted { missing: true, version_id: None, delete_marker: false, garbage, seq: 0 })]),
+            _ => unreachable!("deletes report deletions"),
+        }
     }
 
     /// Expires what a lifecycle scan under `rules` chose, where nothing changed since.
@@ -1774,9 +1794,19 @@ impl Store {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_upload(&self, id: &str, bucket: &str, key: &str, parts: Vec<ChosenPart>, want_checksum: Option<String>, expect: Expect, notice: Option<Notice>) -> Result<Completed, S3Error> {
+        let original = notice.as_ref().and_then(|n| match &n.origin.source {
+            Source::ReplicaOf(w) => Some(w.clone()),
+            _ => None,
+        });
         let op = Op::CompleteUploadAt { id: id.to_owned(), bucket: bucket.to_owned(), key: key.to_owned(), parts, want_checksum, proposed_seq: self.next_seq(), expect, mtime: unix_ms() };
-        let Outcome::Completed(done) = self.run(notified(op, notice), None).await? else { unreachable!("completions report completion") };
-        Ok(done)
+        match self.run(notified(op, notice), None).await? {
+            Outcome::Completed(done) => Ok(done),
+            Outcome::Superseded(garbage) => {
+                let etag = original.map(|w| w.etag).unwrap_or_default();
+                Ok(Completed { etag, size: 0, new_version_seq: None, garbage, version_id: None, checksum: None, sse: None })
+            }
+            _ => unreachable!("completions report completion"),
+        }
     }
 
     /// Queues event records, as (webhook ARN, record), for delivery.
@@ -1899,9 +1929,8 @@ impl Store {
         Ok(tx.open_table(SETTINGS)?.get(name)?.map(|v| v.value().to_owned()))
     }
 
-    /// Up to `limit` keys of `bucket` after `after` whose latest version is not a delete marker,
-    /// with that version's id.
-    pub fn latest_versions(&self, bucket: &str, after: &str, limit: usize) -> Result<Vec<(String, String)>, S3Error> {
+    /// Of up to `limit` keys of `bucket` after `after`.
+    pub fn latest_versions(&self, bucket: &str, after: &str, limit: usize) -> Result<Vec<LatestVersion>, S3Error> {
         let tx = self.primary().db.begin_read()?;
         let t = tx.open_table(OBJECTS)?;
         let mut out = Vec::new();
@@ -1912,11 +1941,16 @@ impl Store {
                 break;
             }
             let meta: ObjectMeta = decode(v.value())?;
-            if key != after && !meta.delete_marker {
-                out.push((key.to_owned(), meta.version_id()));
+            if key != after {
+                out.push(LatestVersion { key: key.to_owned(), version_id: meta.version_id(), delete_marker: meta.delete_marker });
             }
         }
         Ok(out)
+    }
+
+    pub fn written_at(&self, bucket: &str, key: &str, version: VersionRef) -> Result<Option<i64>, S3Error> {
+        let tx = self.primary().db.begin_read()?;
+        Ok(find_version(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, version)?.map(|m| m.mtime))
     }
 
     /// Each bucket's (bytes, object versions), delete markers included.
@@ -2590,14 +2624,19 @@ pub(crate) enum Op {
     /// records and replication jobs it makes queued in the same transaction.
     Notified { op: Box<Op>, notice: Notice },
     NotifiedWithoutReplication { op: Box<Op>, notice: Notice },
+    /// Unknown to 1.0.2 and older, whose nodes stop at an op they cannot read: [`PAST_1_0_2`].
+    Replicated { op: Box<Op>, notice: Notice, written: Written },
     CompleteUploadAt { id: String, bucket: String, key: String, parts: Vec<ChosenPart>, want_checksum: Option<String>, proposed_seq: u64, expect: Expect, mtime: i64 },
     Job { id: String, change: batch::Change },
 }
 
 fn notified(op: Op, notice: Option<Notice>) -> Op {
     match notice {
-        Some(notice) if notice.origin.replica => Op::NotifiedWithoutReplication { op: Box::new(op), notice },
-        Some(notice) => Op::Notified { op: Box::new(op), notice },
+        Some(mut notice) => match std::mem::take(&mut notice.origin.source) {
+            Source::ReplicaOf(written) => Op::Replicated { op: Box::new(op), notice, written },
+            Source::UndatedReplica => Op::NotifiedWithoutReplication { op: Box::new(op), notice },
+            Source::Client => Op::Notified { op: Box::new(op), notice },
+        },
         None => op,
     }
 }
@@ -2650,6 +2689,8 @@ pub struct DeleteTarget {
 pub(crate) enum Outcome {
     Done,
     Put(Vec<Blob>, Option<String>, u64),
+    /// A replica older than the version here, not stored; what it leaves unreferenced.
+    Superseded(Vec<Blob>),
     Deleted(Vec<Result<Deleted, S3Error>>),
     /// Of the versions a lifecycle scan chose, each one still unchanged: its key, whether it was
     /// a noncurrent version, and how deleting it went.
@@ -2665,7 +2706,7 @@ impl Outcome {
     /// Blobs the op stopped referencing.
     fn garbage(self) -> Vec<Blob> {
         match self {
-            Outcome::Put(g, ..) | Outcome::Garbage(g) => g,
+            Outcome::Put(g, ..) | Outcome::Superseded(g) | Outcome::Garbage(g) => g,
             Outcome::Completed(c) => c.garbage,
             Outcome::Deleted(results) => results.into_iter().flatten().flat_map(|d| d.garbage).collect(),
             Outcome::Expired(results) => results.into_iter().filter_map(|(.., r)| r.ok()).flat_map(|d| d.garbage).collect(),
@@ -2731,6 +2772,13 @@ fn apply_op(tx: &WriteTransaction, op: Op, loc: Loc) -> Result<Outcome, S3Error>
         Op::Rehome { at, from, to } => Outcome::Garbage(rehome(tx, &at, from, to)?),
         Op::Notified { op, notice } => apply_notified(tx, *op, &notice, loc, true)?,
         Op::NotifiedWithoutReplication { op, notice } => apply_notified(tx, *op, &notice, loc, false)?,
+        Op::Replicated { mut op, notice, written } => {
+            give_time_of_original(&mut op, &written);
+            match superseded(tx, &mut op, &written)? {
+                Some(skipped) => skipped,
+                None => apply_notified(tx, *op, &notice, loc, false)?,
+            }
+        }
         Op::Applied { index, term } | Op::Entry { index, term, .. } => {
             let mut meta = tx.open_table(META)?;
             meta.insert("raft_index", index)?;
@@ -2905,16 +2953,18 @@ fn about(op: &Op) -> Option<(String, About)> {
     })
 }
 
-/// The events of an op [`about`] described, from its outcome; `created` names those of created versions.
-fn events<'a>(about: &'a About, created: &'a str, outcome: &'a Outcome) -> Vec<notify::Event<'a>> {
+/// The events of an op [`about`] described, from its outcome; `created` names those of created
+/// versions. `of_missing`: also those of conditional deletes that found nothing, as 1.0.2 has them.
+fn events<'a>(about: &'a About, created: &'a str, outcome: &'a Outcome, of_missing: bool) -> Vec<notify::Event<'a>> {
     match (about, outcome) {
+        (_, Outcome::Superseded(_)) => Vec::new(),
         (About::Created { key, size, etag }, Outcome::Put(_, version_id, seq)) => {
             vec![notify::Event { name: created, key, created: Some((*size, etag)), version_id: version_id.as_deref(), seq: *seq }]
         }
         (About::Completed { key }, Outcome::Completed(c)) => {
             c.new_version_seq.map(|seq| notify::Event { name: created, key, created: Some((c.size, &c.etag)), version_id: c.version_id.as_deref(), seq }).into_iter().collect()
         }
-        (About::Deleted(keys), Outcome::Deleted(results)) => keys.iter().zip(results).filter_map(|((key, versioned), r)| Some(deleted_event(key, *versioned, r.as_ref().ok()?))).collect(),
+        (About::Deleted(keys), Outcome::Deleted(results)) => keys.iter().zip(results).filter_map(|((key, versioned), r)| Some(deleted_event(key, *versioned, r.as_ref().ok().filter(|d| of_missing || !d.missing)?))).collect(),
         (About::Expired, Outcome::Expired(results)) => results
             .iter()
             .filter_map(|(key, versioned, r)| {
@@ -2926,21 +2976,75 @@ fn events<'a>(about: &'a About, created: &'a str, outcome: &'a Outcome) -> Vec<n
     }
 }
 
-fn apply_notified(tx: &WriteTransaction, op: Op, notice: &Notice, loc: Loc, replicate: bool) -> Result<Outcome, S3Error> {
+fn writes(op: &mut Op) -> Option<(&str, &str, &mut i64)> {
+    match op {
+        Op::Put { bucket, key, meta, .. } | Op::PutEncryptionChecked { bucket, key, meta, .. } => Some((bucket, key, &mut meta.mtime)),
+        Op::CompleteUploadAt { bucket, key, mtime, .. } => Some((bucket, key, mtime)),
+        Op::Delete { bucket, targets, now } => match &targets[..] {
+            [t] if t.version.is_none() => Some((bucket, &t.key, now)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn site(tx: &WriteTransaction) -> Result<Option<String>, S3Error> {
+    Ok(tx.open_table(SETTINGS)?.get(SITE)?.map(|v| v.value().to_owned()))
+}
+
+fn past_1_0_2(tx: &WriteTransaction) -> Result<bool, S3Error> {
+    Ok(tx.open_table(SETTINGS)?.get(PAST_1_0_2)?.is_some())
+}
+
+fn give_time_of_original(op: &mut Op, written: &Written) {
+    if let Some((.., time)) = writes(op) {
+        *time = written.at_ms;
+    }
+}
+
+/// Where writes also go the other way, a replica no newer than the version here is not stored, so
+/// that both servers end up with the newest. Returns the outcome of leaving it out.
+fn superseded(tx: &WriteTransaction, op: &mut Op, written: &Written) -> Result<Option<Outcome>, S3Error> {
+    let Some((bucket, key, _)) = writes(op) else { return Ok(None) };
+    let both_ways = site(tx)?.is_some() || !require_bucket(tx, bucket)?.replication.is_empty();
+    if !both_ways || latest_in(&tx.open_table(OBJECTS)?, bucket, key)?.is_none_or(|l| written.is_newer_than(&Written { at_ms: l.mtime, etag: l.etag })) {
+        return Ok(None);
+    }
+    Ok(Some(Outcome::Superseded(match op {
+        Op::Put { meta, .. } | Op::PutEncryptionChecked { meta, .. } => meta.blobs().to_vec(),
+        Op::CompleteUploadAt { id, bucket, key, .. } => match abort_upload(tx, id, bucket, key) {
+            Err(e) if e.code == "NoSuchUpload" => Vec::new(),
+            r => r?,
+        },
+        _ => Vec::new(),
+    })))
+}
+
+fn apply_notified(tx: &WriteTransaction, mut op: Op, notice: &Notice, loc: Loc, replicate: bool) -> Result<Outcome, S3Error> {
     let (bucket, about) = about(&op).ok_or_else(|| S3Error::internal("only version changes are notified"))?;
+    let (site, past_1_0_2) = (site(tx)?, past_1_0_2(tx)?);
+    if replicate
+        && past_1_0_2
+        && let Some((bucket, key, time)) = writes(&mut op)
+        && (site.is_some() || bucket_meta(&tx.open_table(BUCKETS)?, bucket)?.replication.iter().any(|r| r.enabled))
+        && let Some(l) = latest_in(&tx.open_table(OBJECTS)?, bucket, key)?
+    {
+        // Newer than what it replaces, also if that came from a server whose clock is ahead.
+        *time = (*time).max(l.mtime + 1);
+    }
     let created = match about {
         About::Deleted(_) | About::Expired => "",
         _ => notice.event.as_deref().ok_or_else(|| S3Error::internal("a notice of a created version names no event"))?,
     };
     let outcome = apply_op(tx, op, loc)?;
-    let events = events(&about, created, &outcome);
+    let events = events(&about, created, &outcome, !past_1_0_2);
     let b = bucket_meta(&tx.open_table(BUCKETS)?, &bucket)?;
     let mut records: Vec<_> = events.iter().flat_map(|e| notify::records(&b.notification, &bucket, &b.owner, &notice.origin, e, notice.at)).collect();
     if replicate {
-        records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e)));
-        if let Some(site) = tx.open_table(SETTINGS)?.get(SITE)?.map(|v| v.value().to_owned()) {
+        records.extend(events.iter().filter_map(|e| replicate::records(&b.replication, &bucket, e, past_1_0_2)));
+        if let Some(site) = site {
             let mirror = [replicate::Rule { id: String::new(), enabled: true, prefix: String::new(), remote: site, bucket: bucket.clone(), delete_markers: true, existing: false }];
-            records.extend(events.iter().filter_map(|e| replicate::records(&mirror, &bucket, e)));
+            records.extend(events.iter().filter_map(|e| replicate::records(&mirror, &bucket, e, past_1_0_2)));
         }
     }
     queue_events(tx, records)?;
@@ -3540,7 +3644,8 @@ fn delete(tx: &WriteTransaction, bucket: &str, key: &str, version: Option<Versio
             Ok(Deleted { missing: false, version_id: None, delete_marker: false, garbage, seq: in_apply_order(tx, proposed_seq)? })
         }
         (None, _) => {
-            let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), mtime: now, ..ObjectMeta::new(proposed_seq, vec![]) };
+            let latest = if past_1_0_2(tx)? { latest_in(&tx.open_table(OBJECTS)?, bucket, key)?.map_or(0, |l| l.mtime) } else { 0 };
+            let mut marker = ObjectMeta { null_version: versioning == Versioning::Suspended, delete_marker: true, etag: String::new(), mtime: now.max(latest + 1), ..ObjectMeta::new(proposed_seq, vec![]) };
             let garbage = add_version(tx, b.quota, bucket, key, &mut marker)?;
             Ok(Deleted { missing: false, version_id: Some(marker.version_id()), delete_marker: true, garbage, seq: marker.seq })
         }
@@ -3953,13 +4058,13 @@ fn watched(ops: &[&[u8]], outcomes: &Results) {
     for (op, outcome) in ops.iter().zip(outcomes) {
         let Ok(outcome) = outcome else { continue };
         let (op, notice) = match decode::<Op>(op).expect("applied ops decode") {
-            Op::Notified { op, notice } | Op::NotifiedWithoutReplication { op, notice } => (*op, Some(notice)),
+            Op::Notified { op, notice } | Op::NotifiedWithoutReplication { op, notice } | Op::Replicated { op, notice, .. } => (*op, Some(notice)),
             op => (op, None),
         };
         let Some((bucket, about)) = about(&op) else { continue };
         // Only buckets that queue events learn how a version was made.
         let created = notice.as_ref().and_then(|n| n.event.as_deref()).unwrap_or("s3:ObjectCreated:*");
-        for e in events(&about, created, outcome) {
+        for e in events(&about, created, outcome, false) {
             notify::watched(&bucket, &e, notice.as_ref().map(|n| (&n.origin, n.at)));
         }
     }
@@ -4155,6 +4260,42 @@ mod tests {
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
         Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_newest_write_wins_on_both_sites_in_any_order() {
+        let (dir, store) = temp_store();
+        store.put_settings(vec![(SITE.into(), "PEER".into()), (PAST_1_0_2.into(), "1".into())], Vec::new()).await.unwrap();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        let notice = |written: Option<Written>| {
+            let origin = notify::Origin { request_id: String::new(), ip: None, principal: String::new(), source: written.map_or(Source::Client, Source::ReplicaOf) };
+            Some(Notice { event: Some("s3:ObjectCreated:Put".into()), origin, at: 0 })
+        };
+        let etag = |body: &[u8]| crate::hex::encode(Md5::digest(body));
+        let put = async |body: &[u8], replica_of: Option<i64>| {
+            let meta = ObjectMeta { etag: etag(body), size: body.len() as u64, ..ObjectMeta::new(store.next_seq(), vec![]) };
+            store.put_checking_sse("b", "k", meta, Some(body), Expect::default(), false, notice(replica_of.map(|at| Written { at_ms: at, etag: etag(body) }))).await.unwrap()
+        };
+        let delete = async |at: i64| {
+            let target = DeleteTarget { key: "k".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+            store.delete("b", vec![target], notice(Some(Written { at_ms: at, etag: String::new() }))).await.unwrap().remove(0).unwrap();
+        };
+        let now = || store.get("b", "k", None, true).map(|(m, body, _)| (m.mtime, body.unwrap()));
+        let far = unix_ms() + 1_000_000;
+
+        put(b"theirs", Some(far)).await;
+        assert_eq!(now().unwrap(), (far, b"theirs".to_vec()), "a replica keeps its original's time");
+        put(b"late", Some(far - 1)).await;
+        delete(far - 1).await;
+        assert_eq!(now().unwrap().1, b"theirs", "an older version or delete that comes late does not win");
+        put(b"theirs", Some(far)).await;
+        assert_eq!(store.usage().unwrap()[0].2, 1, "nor is it kept, and one sent again is stored once");
+        put(b"ours", None).await;
+        assert_eq!(now().unwrap(), (far + 1, b"ours".to_vec()), "a write here wins, although the peer's clock is ahead");
+        assert_eq!(store.queued_event_count().unwrap(), 1, "only the write here goes to the peer");
+        delete(far + 2).await;
+        assert!(now().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

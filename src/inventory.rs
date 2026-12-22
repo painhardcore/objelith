@@ -326,7 +326,7 @@ fn schema(c: &Config) -> String {
 async fn put(st: &State, bucket: &str, key: String, body: Vec<u8>, content_type: &'static str) -> Result<(), S3Error> {
     let h = HeaderMap::from_iter([(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type))]);
     let body = Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync();
-    let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:inventory".into(), replica: false };
+    let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:inventory".into(), source: crate::notify::Source::Client };
     crate::s3::put_object(st, bucket.to_owned(), key, &h, crate::auth::Payload::new(body, crate::auth::Mode::Unsigned, &h)?, "s3:ObjectCreated:Put", &origin).await.map(drop)
 }
 

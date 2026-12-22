@@ -283,7 +283,7 @@ pub async fn run(st: Arc<State>) {
 async fn work(st: &Arc<State>, mut job: Job) -> Result<(), S3Error> {
     info!("batch job {}: {:?} of {} from {:?}", job.id, job.action, job.bucket, job.marker);
     let to = job.to.as_deref().and_then(target);
-    let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:batch".into(), replica: false };
+    let origin = crate::notify::Origin { request_id: String::new(), ip: None, principal: "service:batch".into(), source: crate::notify::Source::Client };
     loop {
         if !st.store.leads() {
             return Ok(());

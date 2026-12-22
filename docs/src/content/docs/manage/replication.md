@@ -68,13 +68,14 @@ enabled rule whose prefix matches a key decides where it goes.
 
 objelith replicates new versions and, if enabled, delete markers. Deleting a specific version is
 not replicated, so a replica keeps versions you purge on the source. Tag-only changes are not
-replicated either.
+replicated either. A copy keeps the original's `Last-Modified` time.
 
 ## Two ways
 
 To replicate in both directions, set up each server as the other's remote, with a rule on each
 side. objelith marks the writes it makes as replicas and never sends a replica back, so changes
-do not bounce between the servers.
+do not bounce between the servers. When both sides write the same key, the newest write wins on
+both, as with [site replication](../site-replication/).
 
 ## When the remote fails
 
@@ -82,6 +83,7 @@ do not bounce between the servers.
 |---|---|
 | is down, times out, or answers `5xx`, `401`, `403`, `408` or `429` | The job waits at the head of the queue and is retried forever, with backoff up to 30 seconds. |
 | refuses the job with another `4xx`, such as `NoSuchBucket`, five times | The job is set aside so the jobs behind it can go on. |
+| never gets the object, because too few of its shards are left on the source | The same. |
 
 `objelith admin queue` shows the jobs waiting per remote and the ones set aside, with the error
 that stopped them:

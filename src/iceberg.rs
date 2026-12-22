@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     auth::{self, Payload, Users},
-    notify::Origin,
+    notify::{Origin, Source},
     oidc,
     s3::{self, Body, S3Error, State, empty, full, unix_ms},
 };
@@ -235,7 +235,7 @@ async fn serve(st: &State, method: &Method, path: &str, query: &str, h: &HeaderM
     let unauthorized = || fail(StatusCode::UNAUTHORIZED, "NotAuthorizedException", "Sign in with OAuth2 client credentials: an access key and its secret key, at /v1/oauth/tokens");
     let token = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).ok_or_else(unauthorized)?;
     let user = oidc::bearer_user(token.trim(), unix_ms() / 1000).filter(|id| users.by_id(id).is_some_and(|u| !u.disabled)).ok_or_else(unauthorized)?;
-    let origin = Origin { request_id: request_id.to_owned(), ip, principal: user.clone(), replica: false };
+    let origin = Origin { request_id: request_id.to_owned(), ip, principal: user.clone(), source: Source::Client };
 
     if segs == ["config"] {
         let warehouse = param("warehouse").ok_or_else(|| bad("Name the warehouse: ?warehouse=s3://bucket"))?;
