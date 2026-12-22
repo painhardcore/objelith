@@ -10,8 +10,8 @@ Three endpoints answer without signing, on the S3 port:
 | Endpoint | `200 ok` when | Use it for |
 |---|---|---|
 | `/_health/live` | the process answers | a liveness probe: restart the process if it fails |
-| `/_health` | the node can take writes: every pool has enough disks online, enough disks hold current metadata, and a leader is known | a load balancer or readiness probe |
-| `/_health/read` | every pool has enough disks online to read, and a leader is known | routing reads to a node that cannot write |
+| `/_health` | the node can take writes: every pool has enough disks online, enough disks hold current metadata, a leader is known and has committed an entry, and the Raft log is not held up by a slow disk | a load balancer or readiness probe |
+| `/_health/read` | every pool has enough disks online to read, a leader is known and has committed an entry, and the Raft log is not held up | routing reads to a node that cannot write |
 
 When a check fails, it answers `503` with the reasons, one per line:
 

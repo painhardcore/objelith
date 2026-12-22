@@ -80,7 +80,7 @@ The last block may be shorter. With one disk K is 1 and M is 0, so the shard is 
 
 | File | Contents |
 |---|---|
-| `log` | records of a u32 length, a u32 CRC32C and an encoded `raft::Entry`, little-endian |
+| `log` | records of a u32 length, a u32 CRC32C and an encoded `raft::Entry`, little-endian: at least the last entry this node applied and those after it |
 | `hard` | an encoded `raft::HardState` |
 | `voters` | the voting nodes' addresses, one per line |
 | `snapshot/` | `meta.redb` and `segments/`, laid out as above |

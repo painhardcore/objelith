@@ -29,3 +29,13 @@ for _ in $(seq 150); do [ "$(s3 "$(ep 4)/bkt/k$MISSED_WRITES" 2>/dev/null)" = 20
 [ "$(s3 "$(ep 4)/bkt/k$MISSED_WRITES")" = 200 ] || fail "the learner did not catch up"
 grep -q "installed the metadata snapshot" "$WORK/n4.log" || fail "the learner caught up without a snapshot"
 echo "ok: a learner that missed $MISSED_WRITES writes catches up through a snapshot"
+
+kill -9 "${PIDS[@]}"; wait 2>/dev/null; rm -rf "$WORK"/n?
+export OBJELITH_VOTERS=1
+for n in 1 2 3 4; do start $n; done
+for _ in $(seq 50); do [ "$(s3 -X PUT "$(ep 1)/bkt")" = 200 ] && break; sleep 0.2; done
+kill -9 "${PIDS[@]:2}"; wait "${PIDS[@]:2}" 2>/dev/null
+for i in $(seq "$MISSED_WRITES"); do [ "$(s3 -T "$WORK/obj" "$(ep 1)/bkt/k$i")" = 200 ] || fail "PUT k$i with one voter"; done
+sleep 3
+[ "$(s3 "$(ep 1)/bkt/k1")" = 200 ] || fail "the only voter does not serve reads while every learner needs a snapshot"
+echo "ok: the only voter serves reads while every learner needs a snapshot"

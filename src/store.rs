@@ -916,6 +916,7 @@ pub struct Store {
     /// Whether this node runs the cluster's background work: lifecycle rules, webhook
     /// delivery, scrubbing. Always, with one node.
     leads: Arc<AtomicBool>,
+    raft_last_ran: Arc<Mutex<Instant>>,
     /// How long a removed blob's shards stay, so reads that chose it before can finish.
     grace: Duration,
     doomed: std::sync::mpsc::Sender<(Instant, u128)>,
@@ -1172,10 +1173,11 @@ impl Store {
         disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
         let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
+        let raft_last_ran = Arc::new(Mutex::new(Instant::now()));
         let node = match cluster {
             Some(c) => {
                 let node = (c.id as u64, c.peers.len() as u64);
-                crate::consensus::start(c, ap, jobs.clone(), queue, leads.clone())?;
+                crate::consensus::start(c, ap, jobs.clone(), queue, leads.clone(), raft_last_ran.clone())?;
                 node
             }
             None => {
@@ -1211,7 +1213,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, grace, doomed };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, raft_last_ran, grace, doomed };
         store.remove_blobs(&garbage);
         Ok(Opened { store, missed_writes: !behind.is_empty() })
     }
@@ -1607,6 +1609,11 @@ impl Store {
 
     pub fn leads(&self) -> bool {
         self.leads.load(Ordering::Relaxed)
+    }
+
+    pub fn raft_held_up(&self) -> Option<Duration> {
+        let since = self.raft_last_ran.lock().expect("last_ran lock").elapsed();
+        (self.clustered() && since >= crate::consensus::HELD_UP_AFTER).then_some(since)
     }
 
     /// Queues `op` for the committer, with the body its record carries, if any. The reply comes
@@ -3571,7 +3578,7 @@ pub(crate) struct Applier {
 impl Applier {
     /// Logs `records` (each ending in the op of the same place in `ops`) and applies them. With
     /// `sync`, the logged records are durable on return; without, the caller keeps them
-    /// elsewhere until [`Applier::sync_logs`]. With `durable`, or once a checkpoint is due, the
+    /// elsewhere until [`Applier::all_durable`]. With `durable`, or once a checkpoint is due, the
     /// metadata is made durable too. An error means too few disks have current metadata: with
     /// its outcome unknown, the batch is on those that do.
     pub(crate) fn apply(&mut self, records: &[&[u8]], ops: &[&[u8]], durable: bool, sync: bool) -> Result<Results, S3Error> {
@@ -3656,8 +3663,14 @@ impl Applier {
         Ok(quorum?)
     }
 
-    /// Makes what was applied durable, when there is nothing else to do. Fails as
-    /// [`Applier::apply`] does.
+    pub(crate) fn checkpoint_if_due(&mut self) -> Result<(), S3Error> {
+        if self.last_checkpoint.elapsed() < CHECKPOINT_EVERY {
+            return Ok(());
+        }
+        self.idle()
+    }
+
+    /// Makes what was applied durable. Fails as [`Applier::apply`] does.
     pub(crate) fn idle(&mut self) -> Result<(), S3Error> {
         if !self.dirty {
             return Ok(());
@@ -3674,16 +3687,8 @@ impl Applier {
         self.check_quorum(&mut writers)
     }
 
-    /// Makes every record logged so far durable. Fails as [`Applier::apply`] does.
-    pub(crate) fn sync_logs(&mut self) -> Result<(), S3Error> {
-        let writers = self.writers.clone();
-        let mut writers = writers.lock().expect("writers lock");
-        for w in writers.iter_mut() {
-            if let Err(e) = w.log.sync() {
-                self.disks.fail(w.disk, &format!("log sync failed: {e}"));
-            }
-        }
-        self.check_quorum(&mut writers)
+    pub(crate) fn all_durable(&self) -> bool {
+        !self.dirty
     }
 
     /// The Raft entry applied last, and its term, from the first online disk's metadata.
