@@ -704,7 +704,7 @@ impl Driver {
             let batch: Vec<Pending> = jobs.drain(..n).collect();
             let id = self.next_batch;
             self.next_batch = self.next_batch.wrapping_add(1);
-            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, ByteBuf::from((*j.record).clone()))).collect() };
+            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, ByteBuf::from(j.record.as_slice().to_vec()))).collect() };
             let data = codec::encode(&data);
             match self.raft.leader {
                 Some(l) if l == self.node.id => {
