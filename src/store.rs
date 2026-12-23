@@ -2752,8 +2752,9 @@ impl Store {
                 let item_ref = match decode_list_ref(raw, need_owner) {
                     Some(r) => r,
                     None => {
-                        fallback = ListObject::from(decode::<ListMeta>(raw)?);
-                        let dm = decode::<ListMeta>(raw)?.delete_marker;
+                        let lm: ListMeta = decode(raw)?;
+                        let dm = lm.delete_marker;
+                        fallback = ListObject::from(lm);
                         ListRef { delete_marker: dm, size: fallback.size, etag: &fallback.etag, mtime: fallback.mtime, owner: fallback.owner.as_deref(), storage_class: fallback.storage_class() }
                     }
                 };

@@ -3734,10 +3734,10 @@ async fn get_object<F: FnOnce() -> Origin>(st: &State, bucket: &str, key: &str, 
     for (k, v) in &meta.headers {
         if k == "content-type" {
             has_ct = true;
-            headers.insert(header::CONTENT_TYPE, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+            headers.append(header::CONTENT_TYPE, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
         } else {
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid name")))?;
-            headers.insert(name, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+            headers.append(name, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
         }
     }
     if !has_ct {
