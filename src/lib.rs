@@ -5,6 +5,7 @@ mod acme;
 mod admin;
 mod audit;
 mod auth;
+mod bench;
 mod checksum;
 mod cluster;
 mod codec;
@@ -68,7 +69,7 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} must be set"))
 }
 
-const USAGE: &str = "usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command>";
+const USAGE: &str = "usage: objelith <disk>... | objelith import <source-url> <target-url> [bucket...] | objelith admin <command> | objelith bench <endpoint> [options]";
 
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RESTART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -208,6 +209,13 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         Some("admin") => {
             if let Err(e) = admin::run(&args[2..]).await {
                 eprintln!("objelith admin: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("bench") => {
+            if let Err(e) = bench::run(&args[2..]).await {
+                eprintln!("objelith bench: {e}");
                 std::process::exit(1);
             }
             return Ok(());

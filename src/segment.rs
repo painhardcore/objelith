@@ -380,15 +380,22 @@ impl Segments {
         if got >= total {
             crc.update(&buf[8..total]);
         } else {
-            // Op extended past our prefetch window: hash what we have and read the remaining op tail.
+            // Op extended past our prefetch window: hash what we have and stream the remaining
+            // op tail in fixed stack chunks so a corrupt large `op_len` never allocates megabytes.
             crc.update(&buf[8..got]);
-            let rem = total - got;
-            let mut tail = vec![0; rem];
-            if let Err(e) = file.read_exact_at(&mut tail, loc.offset + got as u64) {
-                recycle_seg_buf(buf);
-                return Err(e);
+            let mut pos = loc.offset + got as u64;
+            let mut rem = total - got;
+            let mut scratch = [0u8; 8192];
+            while rem > 0 {
+                let take = rem.min(scratch.len());
+                if let Err(e) = file.read_exact_at(&mut scratch[..take], pos) {
+                    recycle_seg_buf(buf);
+                    return Err(e);
+                }
+                crc.update(&scratch[..take]);
+                pos += take as u64;
+                rem -= take;
             }
-            crc.update(&tail);
         }
         if u64::from(crc.value()) != want_crc {
             recycle_seg_buf(buf);
