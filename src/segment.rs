@@ -14,25 +14,122 @@ use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
+    os::fd::AsRawFd,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::Crc32c;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"OBJ2");
 const HEADER: u64 = 28;
-const MAX_KEPT_BUF: usize = 4 << 20;
 #[cfg(not(test))]
 const SEGMENT_MAX: u64 = 256 << 20;
 #[cfg(test)]
 const SEGMENT_MAX: u64 = 64 << 10;
+
+/// Pooled buffer size for small-object segment reads (up to 128 KiB body + header/key + op prefetch).
+const SEG_BUF: usize = 140 << 10;
+const OP_PREFETCH: usize = 512;
+
+static SEG_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn seg_buf(min_len: usize) -> Vec<u8> {
+    if min_len <= SEG_BUF {
+        if let Some(buf) = SEG_POOL.lock().expect("segment buf pool lock").pop() {
+            return buf;
+        }
+        return vec![0; SEG_BUF];
+    }
+    vec![0; min_len]
+}
+
+fn recycle_seg_buf(buf: Vec<u8>) {
+    if buf.len() != SEG_BUF {
+        return;
+    }
+    let mut pool = SEG_POOL.lock().expect("segment buf pool lock");
+    if pool.len() < 64 {
+        pool.push(buf);
+    }
+}
+
+struct SegReadBuf {
+    buf: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl AsRef<[u8]> for SegReadBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
+impl Drop for SegReadBuf {
+    fn drop(&mut self) {
+        recycle_seg_buf(std::mem::take(&mut self.buf));
+    }
+}
+
+/// Writes `slices` sequentially starting at `offset` using `pwritev` without staging copies.
+fn pwritev_all(file: &File, slices: &[&[u8]], mut offset: u64) -> io::Result<()> {
+    const MAX_IOV: usize = 64;
+    let fd = file.as_raw_fd();
+    let mut idx = 0;
+    let mut slice_off = 0;
+    while idx < slices.len() {
+        let mut iovs = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; MAX_IOV];
+        let mut count = 0;
+        let mut i = idx;
+        let mut off = slice_off;
+        while i < slices.len() && count < MAX_IOV {
+            let s = &slices[i][off..];
+            if !s.is_empty() {
+                iovs[count] = libc::iovec { iov_base: s.as_ptr().cast_mut().cast(), iov_len: s.len() };
+                count += 1;
+            }
+            i += 1;
+            off = 0;
+        }
+        if count == 0 {
+            break;
+        }
+        // SAFETY: every iovec points to a live slice borrowed from `slices` for the duration of the syscall.
+        let n = unsafe { libc::pwritev(fd, iovs.as_ptr(), count as libc::c_int, offset as libc::off_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(ErrorKind::WriteZero, "pwritev wrote 0 bytes"));
+        }
+        let mut written = n as usize;
+        offset += written as u64;
+        while idx < slices.len() && written > 0 {
+            let rem = slices[idx].len() - slice_off;
+            if written >= rem {
+                written -= rem;
+                idx += 1;
+                slice_off = 0;
+            } else {
+                slice_off += written;
+                written = 0;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Where a record starts.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +281,7 @@ impl Segments {
     /// Reads a record's body, checked against the record's CRC, bucket, key and body length:
     /// a mismatch is InvalidData. NotFound means compaction removed the segment: re-read the
     /// metadata.
-    pub fn read_body(&self, loc: Loc, bucket: &str, key: &str, len: u64) -> io::Result<Vec<u8>> {
+    pub fn read_body(&self, loc: Loc, bucket: &str, key: &str, len: u64) -> io::Result<Bytes> {
         let cached = self.files.read().expect("segment map lock").get(&loc.seg).cloned();
         let file = match cached {
             Some(f) => f,
@@ -194,25 +291,48 @@ impl Segments {
             }
         };
         let head = record_len(bucket, key, 0) as usize;
-        let mut rec = vec![0; head + len as usize];
-        file.read_exact_at(&mut rec, loc.offset)?;
-        let int = |a: usize, b: usize| rec[a..b].iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x));
-        let op_len = int(20, 24);
-        let (b, k) = rec[HEADER as usize..head].split_at(bucket.len());
+        let need = head + len as usize;
+        let want = need + OP_PREFETCH;
+        let mut buf = seg_buf(want);
+        // Single pread trying to capture header + body + op together (up to `want` bytes).
+        let mut got = 0usize;
+        while got < need {
+            let n = file.read_at(&mut buf[got..want], loc.offset + got as u64)?;
+            if n == 0 {
+                recycle_seg_buf(buf);
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+            }
+            got += n;
+        }
+        let int = |a: usize, b: usize| buf[a..b].iter().rev().fold(0u64, |n, &x| n << 8 | u64::from(x));
+        let op_len = int(20, 24) as usize;
+        let (b, k) = buf[HEADER as usize..head].split_at(bucket.len());
         let fits = int(0, 4) == u64::from(MAGIC) && int(16, 20) == len && int(24, 26) == bucket.len() as u64 && int(26, 28) == key.len() as u64;
-        if !fits || b != bucket.as_bytes() || k != key.as_bytes() || op_len > SEGMENT_MAX {
+        if !fits || b != bucket.as_bytes() || k != key.as_bytes() || op_len as u64 > SEGMENT_MAX {
+            recycle_seg_buf(buf);
             return Err(io::Error::new(ErrorKind::InvalidData, format!("segment {:x} offset {}: not the record of {bucket}/{key}", loc.seg, loc.offset)));
         }
-        let mut op = vec![0; op_len as usize];
-        file.read_exact_at(&mut op, loc.offset + rec.len() as u64)?;
+        let want_crc = int(4, 8);
         let mut crc = Crc32c::new();
-        crc.update(&rec[8..]);
-        crc.update(&op);
-        if u64::from(crc.value()) != int(4, 8) {
+        let total = need + op_len;
+        if got >= total {
+            crc.update(&buf[8..total]);
+        } else {
+            // Op extended past our prefetch window: hash what we have and read the remaining op tail.
+            crc.update(&buf[8..got]);
+            let rem = total - got;
+            let mut tail = vec![0; rem];
+            if let Err(e) = file.read_exact_at(&mut tail, loc.offset + got as u64) {
+                recycle_seg_buf(buf);
+                return Err(e);
+            }
+            crc.update(&tail);
+        }
+        if u64::from(crc.value()) != want_crc {
+            recycle_seg_buf(buf);
             return Err(io::Error::new(ErrorKind::InvalidData, format!("segment {:x} offset {}: {bucket}/{key} fails its CRC", loc.seg, loc.offset)));
         }
-        rec.drain(..head);
-        Ok(rec)
+        Ok(Bytes::from_owner(SegReadBuf { buf, start: head, end: need }))
     }
 
     pub fn sound(&self, seg: u64) -> io::Result<bool> {
@@ -260,7 +380,6 @@ pub struct Writer {
     seg: u64,
     len: u64,
     unsynced: bool,
-    buf: Vec<u8>,
 }
 
 impl Writer {
@@ -273,7 +392,7 @@ impl Writer {
     fn on(segments: Arc<Segments>, file: Arc<File>, at: Loc) -> Writer {
         segments.files.write().expect("segment map lock").insert(at.seg, file.clone());
         segments.active.store(at.seg, Ordering::Release);
-        Writer { segments, file, seg: at.seg, len: at.offset, unsynced: false, buf: Vec::new() }
+        Writer { segments, file, seg: at.seg, len: at.offset, unsynced: false }
     }
 
     pub fn position(&self) -> Loc {
@@ -288,20 +407,18 @@ impl Writer {
             self.sync()?;
             *self = Writer::create(self.segments.clone(), self.seg + 1)?;
         }
-        let mut buf = std::mem::take(&mut self.buf);
-        buf.clear();
-        buf.reserve(total as usize);
         let mut locs = Vec::with_capacity(records.len());
+        let mut pos = self.len;
         for r in records {
-            locs.push(Loc { seg: self.seg, offset: self.len + buf.len() as u64 });
-            buf.extend_from_slice(r);
+            locs.push(Loc { seg: self.seg, offset: pos });
+            pos += r.len() as u64;
         }
         // A failed write leaves `len` unchanged, so the next append overwrites the partial bytes.
-        let written = self.file.write_all_at(&buf, self.len);
-        if buf.capacity() <= MAX_KEPT_BUF {
-            self.buf = buf;
+        match records {
+            [] => {}
+            [single] => self.file.write_all_at(single, self.len)?,
+            many => pwritev_all(&self.file, many, self.len)?,
         }
-        written?;
         self.unsynced = true;
         if sync {
             self.sync()?;
@@ -330,8 +447,8 @@ mod tests {
         let mut w = segs.writer_at(1).unwrap();
         let (a, b) = (encode("b", "k1", 0, b"hello", b"op1"), encode("b", "key/2", 7, b"", b""));
         let locs = w.append(&[&a, &b], true).unwrap();
-        assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
-        let bad = |r: io::Result<Vec<u8>>| r.unwrap_err().kind() == ErrorKind::InvalidData;
+        assert_eq!(&segs.read_body(locs[0], "b", "k1", 5).unwrap()[..], b"hello");
+        let bad = |r: io::Result<Bytes>| r.unwrap_err().kind() == ErrorKind::InvalidData;
         assert!(bad(segs.read_body(locs[0], "b", "k2", 5)), "another key's record");
         assert!(bad(segs.read_body(locs[0], "b", "k1", 4)), "another length");
         let file = segs.files.read().unwrap()[&locs[0].seg].clone();
@@ -342,7 +459,7 @@ mod tests {
             assert!(bad(segs.read_body(locs[0], "b", "k1", 5)), "a flipped byte at {at}");
             file.write_all_at(&byte, at).unwrap();
         }
-        assert_eq!(segs.read_body(locs[0], "b", "k1", 5).unwrap(), b"hello");
+        assert_eq!(&segs.read_body(locs[0], "b", "k1", 5).unwrap()[..], b"hello");
 
         // A torn tail (crash mid-append) ends the scan without an error.
         let torn = encode("b", "k3", 0, b"lost", b"");
@@ -452,6 +569,24 @@ mod tests {
             fs::write(&path, &junk).unwrap();
             let _ = scan::<io::Error>(&path, 0, |_| Ok(()));
         });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_pwritev_and_large_op_read_body() {
+        let dir = std::env::temp_dir().join(format!("objelith-seg-batch-{}", uuid::Uuid::new_v4().simple()));
+        let segs = Arc::new(Segments::open(dir.clone()).unwrap());
+        let mut w = segs.writer_at(1).unwrap();
+        let big_op = vec![0xAB; OP_PREFETCH + 2048];
+        let body0 = vec![0x11; 100];
+        let body1 = vec![0x22; 70_000];
+        let r0 = encode("b", "k0", 1, &body0, &big_op);
+        let r1 = encode("b", "k1", 2, &body1, b"small-op");
+        let locs = w.append(&[r0.as_slice(), r1.as_slice()], true).unwrap();
+        assert_eq!(locs.len(), 2);
+
+        assert_eq!(segs.read_body(locs[0], "b", "k0", body0.len() as u64).unwrap().as_ref(), body0.as_slice());
+        assert_eq!(segs.read_body(locs[1], "b", "k1", body1.len() as u64).unwrap().as_ref(), body1.as_slice());
         fs::remove_dir_all(dir).unwrap();
     }
 }

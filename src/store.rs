@@ -44,6 +44,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
 use crate::md5::Md5;
 use redb::{Builder, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -172,6 +173,127 @@ pub struct Logging {
     pub partitioned: Option<bool>,
     /// Unix ms of the last change to the configuration.
     pub changed: i64,
+}
+
+const OBJ_SHARDS: usize = 16;
+const OBJ_SHARD_MAX: usize = 256;
+
+struct ObjectShard {
+    epoch: AtomicU64,
+    map: std::sync::RwLock<HashMap<String, HashMap<String, Arc<ObjectMeta>>>>,
+    count: AtomicU64,
+}
+
+impl Default for ObjectShard {
+    fn default() -> Self {
+        ObjectShard { epoch: AtomicU64::new(0), map: std::sync::RwLock::default(), count: AtomicU64::new(0) }
+    }
+}
+
+/// Sharded, bounded, linearizable cache of latest `ObjectMeta` by `(bucket, key)`.
+/// Never caches object bodies: segment reads always hit disk and check their CRC32C.
+struct ObjectCache {
+    shards: [ObjectShard; OBJ_SHARDS],
+}
+
+impl Default for ObjectCache {
+    fn default() -> Self {
+        ObjectCache { shards: std::array::from_fn(|_| ObjectShard::default()) }
+    }
+}
+
+enum ObjectInvalidation {
+    Keys(Vec<(String, String)>),
+    All,
+}
+
+impl ObjectInvalidation {
+    fn push(&mut self, bucket: &str, key: &str) {
+        if let ObjectInvalidation::Keys(keys) = self {
+            if keys.len() >= 128 {
+                *self = ObjectInvalidation::All;
+            } else {
+                keys.push((bucket.to_owned(), key.to_owned()));
+            }
+        }
+    }
+
+    fn clear_all(&mut self) {
+        *self = ObjectInvalidation::All;
+    }
+}
+
+impl ObjectCache {
+    #[inline]
+    fn shard_idx(bucket: &str, key: &str) -> usize {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in bucket.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for b in key.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h as usize) & (OBJ_SHARDS - 1)
+    }
+
+    #[inline]
+    fn epoch(&self, bucket: &str, key: &str) -> u64 {
+        self.shards[Self::shard_idx(bucket, key)].epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn get(&self, bucket: &str, key: &str) -> Option<Arc<ObjectMeta>> {
+        let shard = &self.shards[Self::shard_idx(bucket, key)];
+        shard.map.read().expect("object cache lock").get(bucket)?.get(key).cloned()
+    }
+
+    fn insert(&self, bucket: &str, key: &str, meta: Arc<ObjectMeta>, epoch: u64) {
+        let shard = &self.shards[Self::shard_idx(bucket, key)];
+        let mut map = shard.map.write().expect("object cache lock");
+        if shard.epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        if shard.count.load(Ordering::Relaxed) >= OBJ_SHARD_MAX as u64 {
+            map.clear();
+            shard.count.store(0, Ordering::Relaxed);
+        }
+        let bucket_map = match map.get_mut(bucket) {
+            Some(m) => m,
+            None => map.entry(bucket.to_owned()).or_default(),
+        };
+        if bucket_map.insert(key.to_owned(), meta).is_none() {
+            shard.count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn apply_invalidation(&self, inv: ObjectInvalidation) {
+        match inv {
+            ObjectInvalidation::All => {
+                for shard in &self.shards {
+                    let mut map = shard.map.write().expect("object cache lock");
+                    map.clear();
+                    shard.count.store(0, Ordering::Relaxed);
+                    shard.epoch.fetch_add(1, Ordering::Release);
+                }
+            }
+            ObjectInvalidation::Keys(keys) => {
+                for (bucket, key) in keys {
+                    let shard = &self.shards[Self::shard_idx(&bucket, &key)];
+                    let mut map = shard.map.write().expect("object cache lock");
+                    if let Some(bm) = map.get_mut(&bucket)
+                        && bm.remove(&key).is_some()
+                    {
+                        shard.count.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    shard.epoch.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
 }
 
 /// Every bucket's configuration and ownership, cached for requests and reloaded when any bucket
@@ -1014,6 +1136,7 @@ pub struct Store {
     /// Counts applied changes to users and policies, so every node reloads them.
     iam: Arc<AtomicU64>,
     buckets: Arc<BucketCache>,
+    objects: Arc<ObjectCache>,
     logs: Arc<LogConfigs>,
     /// (this node's place, the node count): version sequence numbers are unique per node.
     node: (u64, u64),
@@ -1281,10 +1404,11 @@ impl Store {
         let (jobs, queue) = mpsc::channel();
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
         let buckets = Arc::new(BucketCache::default());
+        let objects = Arc::new(ObjectCache::default());
         let logs = Arc::new(LogConfigs::default());
         // Before Raft starts: its state stays off pools being emptied.
         disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
-        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), buckets: buckets.clone(), logs: logs.clone(), seq: seq.clone() };
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), buckets: buckets.clone(), objects: objects.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let raft_last_ran = Arc::new(Mutex::new(Instant::now()));
         let node = match cluster {
@@ -1326,7 +1450,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, buckets, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, buckets, objects, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
         store.remove_blobs(&garbage);
         Ok(Opened { store, missed_writes: !behind.is_empty() })
     }
@@ -1793,7 +1917,7 @@ impl Store {
         let op_bytes = encode(&op)?;
         let record = segment::encode(bucket, key, version, body, &op_bytes);
         let (reply, result) = oneshot::channel();
-        let pending = Pending { record, op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), local: matches!(op, Op::Retire { .. } | Op::Relocate { .. }), reply };
+        let pending = Pending { record: Arc::new(record), op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), local: matches!(op, Op::Retire { .. } | Op::Relocate { .. }), reply };
         self.jobs.send(Input::Job(pending)).map_err(|_| stopped())?;
         Ok(result)
     }
@@ -2233,20 +2357,47 @@ impl Store {
         find_seq(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, seq)
     }
 
+    /// Fast path for HEAD of the latest version when both bucket and object metadata are cached:
+    /// touches neither redb nor disk. Returns `Ok(None)` on cache miss.
+    #[allow(clippy::type_complexity)]
+    pub fn get_cached_head(&self, bucket: &str, key: &str) -> Result<Option<(Arc<ObjectMeta>, Arc<BucketMeta>)>, S3Error> {
+        let b = self.bucket(bucket)?;
+        let Some(meta) = self.objects.get(bucket, key) else { return Ok(None) };
+        if meta.delete_marker {
+            return Err(S3Error::no_such_key().with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", meta.version_id()));
+        }
+        Ok(Some((meta, b)))
+    }
+
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
     /// segment-stored object, checked against its CRC, and the bucket's configuration. Delete
     /// markers come back as errors, as S3 reports them.
     #[allow(clippy::type_complexity)]
-    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, Arc<BucketMeta>), S3Error> {
+    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(Arc<ObjectMeta>, Option<Bytes>, Arc<BucketMeta>), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
-        for _ in 0..3 {
+        for attempt in 0..3 {
             let b = self.bucket(bucket)?;
-            let tx = self.primary().db.begin_read()?;
-            let objs = tx.open_table(OBJECTS)?;
             let meta = match version {
-                None => latest_in(&objs, bucket, key)?.ok_or_else(S3Error::no_such_key)?,
-                Some(v) => find_version(&objs, &tx.open_table(VERSIONS)?, bucket, key, v)?.ok_or_else(S3Error::no_such_version)?,
+                None => {
+                    if attempt == 0
+                        && let Some(cached) = self.objects.get(bucket, key)
+                    {
+                        cached
+                    } else {
+                        let epoch = self.objects.epoch(bucket, key);
+                        let tx = self.primary().db.begin_read()?;
+                        let objs = tx.open_table(OBJECTS)?;
+                        let meta = Arc::new(latest_in(&objs, bucket, key)?.ok_or_else(S3Error::no_such_key)?);
+                        self.objects.insert(bucket, key, meta.clone(), epoch);
+                        meta
+                    }
+                }
+                Some(v) => {
+                    let tx = self.primary().db.begin_read()?;
+                    let objs = tx.open_table(OBJECTS)?;
+                    Arc::new(find_version(&objs, &tx.open_table(VERSIONS)?, bucket, key, v)?.ok_or_else(S3Error::no_such_version)?)
+                }
             };
             if meta.delete_marker {
                 let err = if version.is_some() { S3Error::method_not_allowed() } else { S3Error::no_such_key() };
@@ -2579,7 +2730,7 @@ impl Store {
             let r = self.replicas[d].read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d))?;
             r.segments.read_body(loc, bucket, key, meta.stored_len()).ok()
         };
-        Ok((0..self.replicas.len()).filter_map(copy).find(|b| check_body(bucket, key, &meta, b).is_ok()))
+        Ok((0..self.replicas.len()).filter_map(copy).find(|b| check_body(bucket, key, &meta, b).is_ok()).map(|b| b.to_vec()))
     }
 
     fn move_live(&self, seg: u64) -> Result<(), S3Error> {
@@ -3958,7 +4109,7 @@ fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Res
 
 /// An op queued for the committer, with its encoded record, which ends with the op.
 pub(crate) struct Pending {
-    pub(crate) record: Vec<u8>,
+    pub(crate) record: Arc<Vec<u8>>,
     pub(crate) op_len: usize,
     /// Must be durable before the reply: a retired segment's file is deleted next.
     pub(crate) retire: bool,
@@ -4007,11 +4158,51 @@ pub(crate) struct Applier {
     dirty: bool,
     iam: Arc<AtomicU64>,
     buckets: Arc<BucketCache>,
+    objects: Arc<ObjectCache>,
     logs: Arc<LogConfigs>,
     seq: Arc<AtomicU64>,
 }
 
 impl Applier {
+    /// Applies a batch of [`Pending`] jobs without cloning record bytes when fanning out across
+    /// multiple local disks.
+    pub(crate) fn apply_batch(&mut self, batch: &[Pending], durable: bool, sync: bool) -> Result<Results, S3Error> {
+        let writers = self.writers.clone();
+        let mut writers = writers.lock().expect("writers lock");
+        self.check_quorum(&mut writers)?;
+        let durable = durable || self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
+        let waits_on_fsync = sync || durable;
+        let results: Vec<(usize, Result<DiskApply, S3Error>)> = if writers.len() > 1 && waits_on_fsync {
+            let shared: Arc<Vec<(Arc<Vec<u8>>, usize)>> = Arc::new(batch.iter().map(|j| (j.record.clone(), j.op_len)).collect());
+            let jobs: Vec<_> = std::mem::take(&mut *writers)
+                .into_iter()
+                .map(|mut w| {
+                    let shared = shared.clone();
+                    threads::run(move || {
+                        let records: Vec<&[u8]> = shared.iter().map(|(r, _)| r.as_slice()).collect();
+                        let ops: Vec<&[u8]> = shared.iter().map(|(r, op_len)| &r[r.len() - *op_len..]).collect();
+                        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apply_on(&w.meta.db, &mut w.log, &records, &ops, durable, sync)));
+                        (w, applied.unwrap_or_else(|_| Err(S3Error::internal("a commit thread panicked"))))
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|job| {
+                    let (w, applied) = job.recv().expect("a disk's apply catches its panic");
+                    let d = w.disk;
+                    writers.push(w);
+                    (d, applied)
+                })
+                .collect()
+        } else {
+            let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
+            let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
+            writers.iter_mut().map(|w| (w.disk, apply_on(&w.meta.db, &mut w.log, &records, &ops, durable, sync))).collect()
+        };
+        let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
+        self.finish_apply(&mut writers, results, &ops, durable)
+    }
+
     /// Logs `records` (each ending in the op of the same place in `ops`) and applies them. With
     /// `sync`, the logged records are durable on return; without, the caller keeps them
     /// elsewhere until [`Applier::all_durable`]. With `durable`, or once a checkpoint is due, the
@@ -4048,6 +4239,10 @@ impl Applier {
         } else {
             writers.iter_mut().map(|w| (w.disk, apply_on(&w.meta.db, &mut w.log, records, ops, durable, sync))).collect()
         };
+        self.finish_apply(&mut writers, results, ops, durable)
+    }
+
+    fn finish_apply(&mut self, writers: &mut Vec<DiskLog>, results: Vec<(usize, Result<DiskApply, S3Error>)>, ops: &[&[u8]], durable: bool) -> Result<Results, S3Error> {
         let mut outcomes = None;
         for (d, r) in results {
             match r {
@@ -4058,8 +4253,8 @@ impl Applier {
             }
         }
         // The disks' own errors are logged; what the client needs is that writes stopped.
-        let quorum = self.check_quorum(&mut writers).map_err(S3Error::unknown_outcome);
-        let Some(DiskApply { results: outcomes, iam_changed, buckets_changed, logs_changed, lifecycle_changed, seq }) = outcomes else {
+        let quorum = self.check_quorum(writers).map_err(S3Error::unknown_outcome);
+        let Some(DiskApply { results: outcomes, iam_changed, buckets_changed, object_inv, logs_changed, lifecycle_changed, seq }) = outcomes else {
             return Err(quorum.expect_err("a quorum of disks applied the batch"));
         };
         if iam_changed {
@@ -4068,6 +4263,7 @@ impl Applier {
         if buckets_changed {
             self.buckets.applied.fetch_add(1, Ordering::Release);
         }
+        self.objects.apply_invalidation(object_inv);
         if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
         }
@@ -4177,9 +4373,7 @@ fn committer(mut ap: Applier, queue: mpsc::Receiver<Input>) {
         {
             batch.push(job);
         }
-        let records: Vec<&[u8]> = batch.iter().map(|j| j.record.as_slice()).collect();
-        let ops: Vec<&[u8]> = batch.iter().map(Pending::op).collect();
-        let outcome = ap.apply(&records, &ops, batch.iter().any(|j| j.retire), true);
+        let outcome = ap.apply_batch(&batch, batch.iter().any(|j| j.retire), true);
         deliver(batch, outcome);
     }
 }
@@ -4206,9 +4400,66 @@ struct DiskApply {
     results: Results,
     iam_changed: bool,
     buckets_changed: bool,
+    object_inv: ObjectInvalidation,
     logs_changed: bool,
     lifecycle_changed: bool,
     seq: u64,
+}
+
+/// Exhaustively records every `(bucket, key)` whose latest `OBJECTS` entry `op` may mutate.
+fn note_object_invalidation(op: &Op, inv: &mut ObjectInvalidation) {
+    match op {
+        Op::Put { bucket, key, .. }
+        | Op::PutEncryptionChecked { bucket, key, .. }
+        | Op::UpdateVersion { bucket, key, .. }
+        | Op::CompleteUpload { bucket, key, .. }
+        | Op::CompleteUploadAt { bucket, key, .. }
+        | Op::Relocate { bucket, key, .. }
+        | Op::Transition { bucket, key, .. } => inv.push(bucket, key),
+        Op::Delete { bucket, targets, .. } => {
+            for t in targets {
+                inv.push(bucket, &t.key);
+            }
+        }
+        Op::Expire { bucket, targets, .. } => {
+            for t in targets {
+                inv.push(bucket, &t.key);
+            }
+        }
+        Op::Rehome { at, .. } => match at {
+            BlobAt::Version { bucket, key, .. } => inv.push(bucket, key),
+            BlobAt::Part { .. } => {}
+        },
+        Op::DeleteBucket { .. } => inv.clear_all(),
+        Op::Notified { op, .. } | Op::NotifiedWithoutReplication { op, .. } | Op::Replicated { op, .. } => {
+            note_object_invalidation(op, inv);
+        }
+        Op::CreateBucket { .. }
+        | Op::CreateBucketOwned { .. }
+        | Op::UpdateBucket { .. }
+        | Op::CreateUpload { .. }
+        | Op::CreateUploadBy { .. }
+        | Op::PutPart { .. }
+        | Op::AbortUpload { .. }
+        | Op::Retire { .. }
+        | Op::QueueEvents { .. }
+        | Op::EventsSent { .. }
+        | Op::PutUser { .. }
+        | Op::DeleteUser { .. }
+        | Op::PutPolicy { .. }
+        | Op::DeletePolicy { .. }
+        | Op::PutGroup { .. }
+        | Op::DeleteGroup { .. }
+        | Op::PutSettings { .. }
+        | Op::ReplaceIam { .. }
+        | Op::Applied { .. }
+        | Op::Drain { .. }
+        | Op::DrainOf { .. }
+        | Op::Entry { .. }
+        | Op::ParkEvent { .. }
+        | Op::Unpark { .. }
+        | Op::Job { .. } => {}
+    }
 }
 
 /// The log record that starts a node's apply of Raft entries through `index` (of `term`),
@@ -4226,13 +4477,16 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let mut out = Vec::with_capacity(ops.len());
     let (mut iam, mut buckets, mut logs, mut lifecycle) = (false, false, false, false);
+    let mut object_inv = ObjectInvalidation::Keys(Vec::new());
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         // The IAM generation counts every admin change State reloads: IAM and settings.
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. } | Op::PutGroup { .. } | Op::DeleteGroup { .. } | Op::PutSettings { .. } | Op::ReplaceIam { .. });
-        buckets |= matches!(op, Op::CreateBucket { .. } | Op::CreateBucketOwned { .. } | Op::DeleteBucket { .. } | Op::UpdateBucket { .. });
+        // PutSettings can set SITE, which turns versioning on in every bucket.
+        buckets |= matches!(op, Op::CreateBucket { .. } | Op::CreateBucketOwned { .. } | Op::DeleteBucket { .. } | Op::UpdateBucket { .. } | Op::PutSettings { .. });
         logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
         lifecycle |= matches!(op, Op::UpdateBucket { change: BucketChange::Lifecycle(_), .. });
+        note_object_invalidation(&op, &mut object_inv);
         // An op that fails with a client error keeps what it wrote before failing, as the batch
         // commits: ops check everything before they write. (redb has no savepoint to roll one
         // op back to once a table is open.)
@@ -4250,7 +4504,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok(DiskApply { results: out, iam_changed: iam, buckets_changed: buckets, logs_changed: logs, lifecycle_changed: lifecycle, seq })
+    Ok(DiskApply { results: out, iam_changed: iam, buckets_changed: buckets, object_inv, logs_changed: logs, lifecycle_changed: lifecycle, seq })
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {
@@ -4392,7 +4646,7 @@ mod tests {
     }
 
     fn body(store: &Store, key: &str, version: Option<&str>) -> Result<Vec<u8>, S3Error> {
-        Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap())
+        Ok(store.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true)?.1.unwrap().to_vec())
     }
 
     #[tokio::test]
@@ -4413,7 +4667,7 @@ mod tests {
             let target = DeleteTarget { key: "k".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
             store.delete("b", vec![target], notice(Some(Written { at_ms: at, etag: String::new() }))).await.unwrap().remove(0).unwrap();
         };
-        let now = || store.get("b", "k", None, true).map(|(m, body, _)| (m.mtime, body.unwrap()));
+        let now = || store.get("b", "k", None, true).map(|(m, body, _)| (m.mtime, body.unwrap().to_vec()));
         let far = unix_ms() + 1_000_000;
 
         put(b"theirs", Some(far)).await;
@@ -4928,7 +5182,7 @@ mod tests {
         // The healed disk alone serves reads; below the write quorum, writes stop.
         store.disks.fail(0, &"test");
         store.disks.fail(1, &"test");
-        assert_eq!(store.get("b", "degraded", None, true).unwrap().1.unwrap(), b"2");
+        assert_eq!(store.get("b", "degraded", None, true).unwrap().1.unwrap().as_ref(), b"2");
         assert_eq!(store.list("b", "", None, "", 100).unwrap().objects.len(), 22);
         assert!(put_small(&store, "b", "lost".into(), b"3".to_vec()).await.is_err());
         fs::remove_dir_all(root).unwrap();
@@ -5089,7 +5343,7 @@ mod tests {
         drop(raw);
 
         let recovered = Store::open(std::sync::Arc::new(crate::erasure::Disks::open(vec![copy.clone()], None).unwrap()), 1 << 20).unwrap();
-        let body = |key: &str, version: Option<&str>| recovered.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true).map(|r| r.1.unwrap());
+        let body = |key: &str, version: Option<&str>| recovered.get("b", key, version.map(|v| VersionRef::parse(v).unwrap()), true).map(|r| r.1.unwrap().to_vec());
         assert_eq!(body("k00", None).unwrap(), b"overwritten");
         assert!(body("k01", None).is_err(), "deleted object came back");
         assert_eq!(body("k02", Some(&v)).unwrap(), b"versioned");
@@ -5223,6 +5477,74 @@ mod tests {
         for i in 1..=n {
             assert_eq!(body(&copy, &key(i), None).unwrap(), data(i), "{}", key(i));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn list_meta_matches_object_meta() {
+        let cases = [
+            ObjectMeta {
+                size: 1234,
+                etag: "deadbeef".into(),
+                mtime: 1_700_000_000_123,
+                headers: vec![("content-type".into(), "application/json".into()), ("x-amz-meta-a".into(), "1".into())],
+                tags: vec![("k".into(), "v".into())],
+                retention: Some(Retention { mode: LockMode::Governance, until: 2_000_000_000_000 }),
+                legal_hold: true,
+                owner: Some("alice".into()),
+                data: Data::Segment(Loc { seg: 3, offset: 4096 }),
+                ..ObjectMeta::new(7, vec![])
+            },
+            ObjectMeta {
+                size: 9_000_000,
+                etag: "cafebabe-2".into(),
+                mtime: 1_710_000_000_456,
+                owner: None,
+                data: Data::Remote(Box::new(Tiered { class: "GLACIER".into(), remote: "cold".into(), bucket: "archive".into(), key: "t/k".into(), parts: Vec::new() })),
+                ..ObjectMeta::new(9, vec![])
+            },
+        ];
+        for meta in cases {
+            let bytes = encode(&meta).unwrap();
+            let list: ListObject = decode::<ListMeta>(&bytes).unwrap().into();
+            assert_eq!(list.size, meta.size);
+            assert_eq!(list.etag, meta.etag);
+            assert_eq!(list.mtime, meta.mtime);
+            assert_eq!(list.owner, meta.owner);
+            assert_eq!(list.storage_class(), meta.storage_class());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn object_cache_invalidates_on_mutations() {
+        let dir = std::env::temp_dir().join(format!("objelith-objcache-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(Arc::new(Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
+        store.create_bucket("b", false, "root", None, None).await.unwrap();
+        put_small(&store, "b", "k".into(), b"v1".to_vec()).await.unwrap();
+        assert!(store.get_cached_head("b", "k").unwrap().is_none());
+        let (m1, b1, _) = store.get("b", "k", None, true).unwrap();
+        assert_eq!(b1.unwrap().as_ref(), b"v1");
+        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.etag, m1.etag);
+
+        // Overwrite invalidates cached metadata.
+        put_small(&store, "b", "k".into(), b"v2-longer".to_vec()).await.unwrap();
+        assert!(store.get_cached_head("b", "k").unwrap().is_none());
+        let (m2, b2, _) = store.get("b", "k", None, true).unwrap();
+        assert_eq!(b2.unwrap().as_ref(), b"v2-longer");
+        assert_eq!(m2.size, 9);
+        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.size, 9);
+
+        // Tag update invalidates cached metadata.
+        store.update_version("b", "k", None, VersionChange::Tags(vec![("env".into(), "prod".into())])).await.unwrap();
+        assert!(store.get_cached_head("b", "k").unwrap().is_none());
+        assert_eq!(store.get("b", "k", None, false).unwrap().0.tags, vec![("env".into(), "prod".into())]);
+
+        // Delete invalidates cached metadata.
+        let target = DeleteTarget { key: "k".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        store.delete("b", vec![target], None).await.unwrap();
+        assert!(store.get_cached_head("b", "k").unwrap().is_none());
+        assert!(store.get("b", "k", None, false).is_err());
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

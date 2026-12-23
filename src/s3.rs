@@ -46,7 +46,137 @@ use crate::{
     },
 };
 
-pub type Body = UnsyncBoxBody<Bytes, io::Error>;
+pub struct Body {
+    inner: BodyInner,
+    report: Option<BodyReport>,
+}
+
+enum BodyInner {
+    Empty,
+    Full(Option<Bytes>),
+    Channel { first: Option<Bytes>, rx: mpsc::Receiver<io::Result<Bytes>> },
+    Boxed(UnsyncBoxBody<Bytes, io::Error>),
+}
+
+struct BodyReport {
+    sent: u64,
+    received: u64,
+    api: &'static str,
+    method: &'static str,
+    status: u16,
+    to_head: Duration,
+    began: Instant,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    extra: Option<Box<BodyReportExtra>>,
+}
+
+struct AuditContext {
+    bucket: String,
+    key: String,
+    ip: Option<String>,
+    access_key: Option<String>,
+    user_agent: Option<String>,
+    request_id: String,
+}
+
+struct BodyReportExtra {
+    access_log: Option<(store::Logging, crate::logging::Record)>,
+    audit: Option<AuditContext>,
+    principal: Option<String>,
+    head: bool,
+    declared: Option<u64>,
+}
+
+impl Drop for BodyReport {
+    fn drop(&mut self) {
+        let _ = self.permit.take();
+        let m = &metrics::METRICS;
+        m.received_bytes.fetch_add(self.received, Ordering::Relaxed);
+        m.sent_bytes.fetch_add(self.sent, Ordering::Relaxed);
+        m.request(self.api, self.method, self.status, self.to_head);
+        if let Some(mut extra) = self.extra.take() {
+            if let Some((config, mut r)) = extra.access_log.take() {
+                (r.sent, r.total_ms) = (self.sent, self.began.elapsed().as_millis());
+                crate::logging::record(config, &r);
+            }
+            if let Some(AuditContext { bucket, key, ip, access_key, user_agent, request_id }) = extra.audit.take() {
+                crate::audit::record(serde_json::json!({
+                    "time": iso8601(unix_ms()),
+                    "requestID": request_id,
+                    "api": self.api,
+                    "method": self.method,
+                    "bucket": bucket,
+                    "object": key,
+                    "status": self.status,
+                    // As the request names it; `principal` is the user its signature proved, if any.
+                    "accessKey": access_key,
+                    "principal": extra.principal,
+                    "remoteIP": ip,
+                    "userAgent": user_agent,
+                    // By Content-Length: 0 for a body streamed without one.
+                    "requestBytes": self.received,
+                    "responseBytes": self.sent,
+                    // Whether the whole body went out: false when the client left or the read failed.
+                    "complete": extra.head || extra.declared.is_none_or(|n| n == self.sent),
+                    "timeToResponseMs": self.to_head.as_secs_f64() * 1000.0,
+                    "timeToLastByteMs": self.began.elapsed().as_secs_f64() * 1000.0,
+                }));
+            }
+        }
+    }
+}
+
+impl Body {
+    pub(crate) fn boxed(b: UnsyncBoxBody<Bytes, io::Error>) -> Self {
+        Body { inner: BodyInner::Boxed(b), report: None }
+    }
+}
+
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let this = self.get_mut();
+        let res = match &mut this.inner {
+            BodyInner::Empty => Poll::Ready(None),
+            BodyInner::Full(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
+            BodyInner::Channel { first, rx } => {
+                if let Some(chunk) = first.take() {
+                    Poll::Ready(Some(Ok(Frame::data(chunk))))
+                } else {
+                    rx.poll_recv(cx).map(|o| o.map(|r| r.map(Frame::data)))
+                }
+            }
+            BodyInner::Boxed(b) => Pin::new(b).poll_frame(cx),
+        };
+        if let (Poll::Ready(Some(Ok(frame))), Some(rep)) = (&res, &mut this.report)
+            && let Some(d) = frame.data_ref()
+        {
+            rep.sent += d.len() as u64;
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            BodyInner::Empty => true,
+            BodyInner::Full(b) => b.is_none(),
+            BodyInner::Channel { .. } => false,
+            BodyInner::Boxed(b) => b.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match &self.inner {
+            BodyInner::Empty => hyper::body::SizeHint::with_exact(0),
+            BodyInner::Full(Some(b)) => hyper::body::SizeHint::with_exact(b.len() as u64),
+            BodyInner::Full(None) => hyper::body::SizeHint::with_exact(0),
+            BodyInner::Channel { .. } => hyper::body::SizeHint::default(),
+            BodyInner::Boxed(b) => b.size_hint(),
+        }
+    }
+}
 
 const H_AMZ_REQUEST_ID: HeaderName = HeaderName::from_static("x-amz-request-id");
 const H_AMZ_VERSION_ID: HeaderName = HeaderName::from_static("x-amz-version-id");
@@ -609,11 +739,16 @@ pub(crate) fn xml_unescape(s: &str) -> Result<String, S3Error> {
 }
 
 pub(crate) fn full(b: impl Into<Bytes>) -> Body {
-    Full::new(b.into()).map_err(|e| match e {}).boxed_unsync()
+    let bytes = b.into();
+    if bytes.is_empty() {
+        empty()
+    } else {
+        Body { inner: BodyInner::Full(Some(bytes)), report: None }
+    }
 }
 
 pub(crate) fn empty() -> Body {
-    Empty::new().map_err(|e| match e {}).boxed_unsync()
+    Body { inner: BodyInner::Empty, report: None }
 }
 
 fn xml(body: String) -> Result<Response<Body>, S3Error> {
@@ -829,7 +964,7 @@ where
         let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
         let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
         let access_key = crate::audit::access_key(header(&header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
-        (bucket.as_deref().unwrap_or_default().to_owned(), key, ip, access_key, header(&header::USER_AGENT), request_id.to_owned())
+        AuditContext { bucket: bucket.as_deref().unwrap_or_default().to_owned(), key, ip, access_key, user_agent: header(&header::USER_AGENT), request_id: request_id.to_owned() }
     });
     let mut access_log = bucket.as_deref().and_then(|b| {
         let config = st.store.logging_of(b)?;
@@ -872,7 +1007,7 @@ where
             } else {
                 None
             };
-            let mut res = route(&st, req.map(|b| b.map_err(Into::into).boxed_unsync()), request_id).await;
+            let mut res = route(&st, req, request_id).await;
             if let (Some(origin), Some(method)) = (origin, cors_method)
                 && let Some(bucket) = bucket.map(|b| b.into_owned())
                 && let Ok(b) = st.store.bucket(&bucket)
@@ -906,52 +1041,9 @@ where
         }
     }
     let principal = caller.principal;
+    let extra = (access_log.is_some() || audit.is_some()).then(|| Box::new(BodyReportExtra { access_log, audit, principal, head, declared }));
     // Bytes sent and the request's time are counted when its body ends, or the client leaves.
-    let report = move |sent: u64| {
-        drop(permit);
-        let m = &metrics::METRICS;
-        m.received_bytes.fetch_add(received, Ordering::Relaxed);
-        m.sent_bytes.fetch_add(sent, Ordering::Relaxed);
-        m.request(api, method, status, to_head);
-        if let Some((config, mut r)) = access_log {
-            (r.sent, r.total_ms) = (sent, began.elapsed().as_millis());
-            crate::logging::record(config, &r);
-        }
-        if let Some((bucket, key, ip, access_key, user_agent, request_id)) = audit {
-            crate::audit::record(serde_json::json!({
-                "time": iso8601(unix_ms()),
-                "requestID": request_id,
-                "api": api,
-                "method": method,
-                "bucket": bucket,
-                "object": key,
-                "status": status,
-                // As the request names it; `principal` is the user its signature proved, if any.
-                "accessKey": access_key,
-                "principal": principal,
-                "remoteIP": ip,
-                "userAgent": user_agent,
-                // By Content-Length: 0 for a body streamed without one.
-                "requestBytes": received,
-                "responseBytes": sent,
-                // Whether the whole body went out: false when the client left or the read failed.
-                "complete": head || declared.is_none_or(|n| n == sent),
-                "timeToResponseMs": to_head.as_secs_f64() * 1000.0,
-                "timeToLastByteMs": began.elapsed().as_secs_f64() * 1000.0,
-            }));
-        }
-    };
-    let mut done = OnDrop { sent: 0, report: Some(report) };
-    let res = res.map(|b| {
-        b.map_frame(move |f| {
-            let done = &mut done; // the whole guard, not just its field, lives with the body
-            if let Some(d) = f.data_ref() {
-                done.sent += d.len() as u64;
-            }
-            f
-        })
-        .boxed_unsync()
-    });
+    res.body_mut().report = Some(BodyReport { sent: 0, received, api, method, status, to_head, began, permit, extra });
     Ok(res)
 }
 
@@ -984,19 +1076,6 @@ fn unbarriered() -> bool {
 
 fn acl_required() {
     let _ = CALLER.try_with(|c| c.borrow_mut().acl_required = true);
-}
-
-struct OnDrop<F: FnOnce(u64)> {
-    sent: u64,
-    report: Option<F>,
-}
-
-impl<F: FnOnce(u64)> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        if let Some(f) = self.report.take() {
-            f(self.sent);
-        }
-    }
 }
 
 fn api_name<B>(req: &Request<B>) -> &'static str {
@@ -1166,10 +1245,15 @@ async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<R
     Err(e)
 }
 
-async fn route(st: &State, req: Request<InBody>, request_id: &str) -> Result<Response<Body>, S3Error> {
+async fn route<B>(st: &State, req: Request<B>, request_id: &str) -> Result<Response<Body>, S3Error>
+where
+    B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
+{
     let mut reads = Vec::new();
     let res = route_limited(st, req, request_id, &mut reads).await?;
-    if let Some(n) = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok()) {
+    if !reads.is_empty()
+        && let Some(n) = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok())
+    {
         for (subject, limits) in &reads {
             rate::charge_read(subject, limits, n);
         }
@@ -1205,8 +1289,12 @@ fn limit_bucket(bucket: &str, requests: Option<u32>, limits: rate::Limits, op: &
     Ok(())
 }
 
-async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error> {
+async fn route_limited<B>(st: &State, req: Request<B>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error>
+where
+    B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
+{
     let (parts, body) = req.into_parts();
+    let box_body = |b: B| b.map_err(Into::into).boxed_unsync();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
     let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), source: notify::Source::Client };
     let (method, uri, mut h) = (parts.method, parts.uri, parts.headers);
@@ -1216,16 +1304,16 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     if method == Method::POST && raw_query.is_empty() && is_form {
         let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
         if !bucket.is_empty() && !bucket.contains('/') {
-            return post_object(st, bucket.into_owned(), &h, body, ip, origin(None)).await;
+            return post_object(st, bucket.into_owned(), &h, box_body(body), ip, origin(None)).await;
         }
     }
     let mut users = st.users();
     if oidc::is_sts(&method, uri.path(), &h) {
-        let form = Payload::new(body, auth::Mode::Unsigned, &h)?.read_all(64 << 10).await?;
+        let form = Payload::new(box_body(body), auth::Mode::Unsigned, &h)?.read_all(64 << 10).await?;
         return oidc::sts(&form, &users, request_id).await;
     }
     if uri.path().starts_with(iceberg::PREFIX) {
-        let payload = Payload::new(body, auth::Mode::Unsigned, &h)?;
+        let payload = Payload::new(box_body(body), auth::Mode::Unsigned, &h)?;
         return Ok(iceberg::handle(st, &method, uri.path(), raw_query, &h, payload, ip, request_id).await);
     }
     if let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)? {
@@ -1245,7 +1333,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     if !h.contains_key(header::AUTHORIZATION) {
         query_headers(&mut h, raw_query)?;
     }
-    let mut payload = Payload::new(body, mode, &h)?;
+    let make_payload = |b: B, mode: auth::Mode, h: &HeaderMap| Payload::new(box_body(b), mode, h);
     let q = Query::parse(raw_query);
     let path = percent_decode_str(uri.path())
         .decode_utf8()
@@ -1254,6 +1342,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     let (bucket, key) = (bucket.to_owned(), key.to_owned());
     if bucket == admin::PREFIX {
+        let payload = make_payload(body, mode, &h)?;
         return admin::handle(st, &method, &key, payload, user).await;
     }
     let op = rate::Op {
@@ -1350,7 +1439,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     }
     if key.is_empty() {
         return match method {
-            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, payload, user.expect("anonymous callers may not create buckets"), meta.as_deref()).await,
+            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, make_payload(body, mode, &h)?, user.expect("anonymous callers may not create buckets"), meta.as_deref()).await,
             Method::DELETE if q.0.is_empty() => st.store.delete_bucket(&bucket).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::HEAD if q.0.is_empty() => st.store.bucket(&bucket).and_then(|_| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
@@ -1360,7 +1449,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}<LocationConstraint{XMLNS}>{}</LocationConstraint>", esc(&region)))
             }
             Method::GET if q.has("versioning") => get_versioning(st, bucket).await,
-            Method::PUT if q.has("versioning") => put_versioning(st, bucket, payload).await,
+            Method::PUT if q.has("versioning") => put_versioning(st, bucket, make_payload(body, mode, &h)?).await,
             Method::GET if q.has("tagging") => {
                 let b = st.store.bucket(&bucket)?;
                 if b.tags.is_empty() {
@@ -1369,7 +1458,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(tagging_xml(&b.tags))
             }
             Method::PUT if q.has("tagging") => {
-                let tags = read_tagging(payload, 50).await?;
+                let tags = read_tagging(make_payload(body, mode, &h)?, 50).await?;
                 st.store.update_bucket(&bucket, BucketChange::Tags(tags)).await?;
                 status(StatusCode::NO_CONTENT)
             }
@@ -1391,7 +1480,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 let allowed = |action: &'static str, key: &str, tags: Option<&[(String, String)]>| {
                     verdict(Some(&meta), &policy::Request { tags, ..request(action, &bucket, key) }, identity.as_deref(), &users) == Verdict::Allow
                 };
-                delete_objects(st, &bucket, &meta, &h, payload, allowed, uses_tags, &origin).await
+                delete_objects(st, &bucket, &meta, &h, make_payload(body, mode, &h)?, allowed, uses_tags, &origin).await
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
             Method::GET if q.has("lifecycle") => {
@@ -1402,7 +1491,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}{}", lifecycle::render(&b.lifecycle)))
             }
             Method::PUT if q.has("lifecycle") => {
-                let body = String::from_utf8(payload.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
                 let rules = lifecycle::parse(&body, || uuid::Uuid::new_v4().simple().to_string(), &st.remotes().tiers)?;
                 st.store.update_bucket(&bucket, BucketChange::Lifecycle(rules)).await?;
                 status(StatusCode::OK)
@@ -1411,7 +1500,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 st.store.update_bucket(&bucket, BucketChange::Lifecycle(Vec::new())).await?;
                 status(StatusCode::NO_CONTENT)
             }
-            Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, payload).await,
+            Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, make_payload(body, mode, &h)?).await,
             Method::GET if q.has("encryption") => {
                 let b = st.store.bucket(&bucket)?;
                 let mode = b.encryption.as_ref().ok_or_else(|| {
@@ -1420,7 +1509,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(encryption_xml(mode))
             }
             Method::PUT if q.has("encryption") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let mode = parse_encryption(&body)?;
                 st.keys.require_kms()?;
                 st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
@@ -1428,7 +1517,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(st.store.bucket(&bucket)?.acl.as_ref(), &owner))),
             Method::PUT if q.has("acl") => {
-                let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, &owner).await?;
+                let acl = read_acl(st, &bucket, &h, make_payload(body, mode, &h)?, block.block_public_acls, &owner).await?;
                 st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
                 status(StatusCode::OK)
             }
@@ -1438,7 +1527,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(p.raw.clone()))?)
             }
             Method::PUT if q.has("policy") => {
-                let raw = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "MalformedPolicy", "Policies must be valid JSON"))?;
+                let raw = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "MalformedPolicy", "Policies must be valid JSON"))?;
                 let p = policy::parse(&raw, &bucket)?;
                 if block.block_public_policy && p.is_public() {
                     return Err(S3Error::access_denied());
@@ -1458,7 +1547,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}<OwnershipControls{XMLNS}><Rule><ObjectOwnership>{}</ObjectOwnership></Rule></OwnershipControls>", o.name()))
             }
             Method::PUT if q.has("ownershipControls") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let [rule] = xml_tags(&body, "Rule")[..] else { return Err(S3Error::malformed_xml()) };
                 let o = xml_tags(rule, "ObjectOwnership").first().ok_or_else(S3Error::malformed_xml)?.trim().to_owned();
                 st.store.update_bucket(&bucket, BucketChange::Ownership(Some(store::Ownership::parse(&o)?))).await?;
@@ -1474,7 +1563,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 };
                 Ok(res.body(full(crate::logging::render(config.as_ref())))?)
             }
-            Method::PUT if q.has("logging") => put_logging(st, &bucket, payload, who, &users).await,
+            Method::PUT if q.has("logging") => put_logging(st, &bucket, make_payload(body, mode, &h)?, who, &users).await,
             Method::GET if q.has("inventory") => {
                 let b = st.store.bucket(&bucket)?;
                 match q.get("id") {
@@ -1484,7 +1573,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::PUT if q.has("inventory") => {
                 let id = q.get("id").filter(|i| !i.is_empty()).ok_or_else(|| S3Error::invalid_argument("An inventory configuration needs an id"))?.to_owned();
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let config = crate::inventory::parse(&body, &id)?;
                 let dest = st.store.bucket(&config.destination).map_err(|e| if e.code == "NoSuchBucket" { S3Error::invalid_argument("The inventory's destination bucket does not exist") } else { e })?;
                 if users.account(&dest.owner) != users.account(&meta.as_ref().ok_or_else(S3Error::access_denied)?.owner) {
@@ -1502,14 +1591,14 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}{}", b.render()))
             }
             Method::PUT if q.has("publicAccessBlock") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let b = policy::PublicBlock::parse(&body)?;
                 st.store.update_bucket(&bucket, BucketChange::PublicBlock(Some(b))).await.and_then(|()| status(StatusCode::OK))
             }
             Method::DELETE if q.has("publicAccessBlock") => st.store.update_bucket(&bucket, BucketChange::PublicBlock(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&st.store.bucket(&bucket)?.notification))),
             Method::PUT if q.has("notification") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let rules = notify::parse(&body, &st.targets(), || uuid::Uuid::new_v4().simple().to_string())?;
                 st.store.update_bucket(&bucket, BucketChange::Notification(rules)).await?;
                 status(StatusCode::OK)
@@ -1522,7 +1611,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}{}", replicate::render(&b.replication)))
             }
             Method::PUT if q.has("replication") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let rules = replicate::parse(&body, &st.remotes())?;
                 let old = st.store.bucket(&bucket)?.replication.clone();
                 st.store.update_bucket(&bucket, BucketChange::Replication(rules.clone())).await?;
@@ -1538,7 +1627,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}{}", cors::render(&b.cors)))
             }
             Method::PUT if q.has("cors") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 st.store.update_bucket(&bucket, BucketChange::Cors(cors::parse(&body)?)).await?;
                 status(StatusCode::OK)
             }
@@ -1552,7 +1641,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 xml(format!("{XML_DECL}{}", website::render(&site)))
             }
             Method::PUT if q.has("website") => {
-                let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+                let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 st.store.update_bucket(&bucket, BucketChange::Website(Some(website::parse(&body)?))).await?;
                 status(StatusCode::OK)
             }
@@ -1576,7 +1665,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     match method {
         Method::PUT if h.contains_key(&H_AMZ_COPY_SOURCE) && q.0.is_empty() => copy_object(st, bucket, key, &h, &origin).await,
         Method::PUT if h.contains_key(&H_AMZ_COPY_SOURCE) && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
-        Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
+        Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, make_payload(body, mode, &h)?).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q, &owner).await,
         Method::GET if q.has("torrent") => Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchKey", "Torrents are not supported")),
         Method::GET if q.has("attributes") && q.only(&["attributes", "versionId"]) => object_attributes(st, bucket, key, &q, &h).await,
@@ -1588,8 +1677,8 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         Method::PUT if q.has("acl") && q.only(&["acl", "versionId"]) => {
             let version = version_param(&q)?;
             let (b, k) = (bucket.clone(), key.clone());
-            let object_owner = db(st, move |s| s.get(&b, &k, version, false)).await?.0.owner;
-            let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, object_owner.as_deref().unwrap_or(&owner)).await?;
+            let object_owner = db(st, move |s| s.get(&b, &k, version, false)).await?.0.owner.clone();
+            let acl = read_acl(st, &bucket, &h, make_payload(body, mode, &h)?, block.block_public_acls, object_owner.as_deref().unwrap_or(&owner)).await?;
             st.store.update_version(&bucket, &key, version, VersionChange::Acl(Some(acl))).await?;
             status(StatusCode::OK)
         }
@@ -1602,7 +1691,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         Method::GET if q.has("retention") && q.only(&["retention", "versionId"]) => {
             let version = version_param(&q)?;
             let (meta, _, _) = db(st, move |s| lock_enabled(s, &bucket).and_then(|()| s.get(&bucket, &key, version, false))).await?;
-            let r = meta.retention.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchObjectLockConfiguration", "The specified object does not have a ObjectLock configuration"))?;
+            let r = meta.retention.as_ref().ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchObjectLockConfiguration", "The specified object does not have a ObjectLock configuration"))?;
             xml(format!("{XML_DECL}<Retention{XMLNS}><Mode>{}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>", lock_mode_name(r.mode), iso8601(r.until)))
         }
         Method::GET if q.has("legal-hold") && q.only(&["legal-hold", "versionId"]) => {
@@ -1612,7 +1701,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         }
         Method::PUT if (q.has("retention") || q.has("legal-hold")) && q.0.iter().all(|(k, _)| ["retention", "legal-hold", "versionId"].contains(&k.as_str())) => {
             let version = version_param(&q)?;
-            let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
+            let body = String::from_utf8(make_payload(body, mode, &h)?.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
             let field = |name| xml_tags(&body, name).first().map(|v| v.trim().to_owned());
             let change = if q.has("retention") {
                 let mode = field("Mode").and_then(|m| parse_lock_mode(&m)).ok_or_else(S3Error::malformed_xml)?;
@@ -1631,13 +1720,13 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         Method::PUT | Method::DELETE if q.has("tagging") && q.only(&["tagging", "versionId"]) => {
             let version = version_param(&q)?;
             let (tags, code) = match method {
-                Method::PUT => (read_tagging(payload, 10).await?, StatusCode::OK),
+                Method::PUT => (read_tagging(make_payload(body, mode, &h)?, 10).await?, StatusCode::OK),
                 _ => (Vec::new(), StatusCode::NO_CONTENT),
             };
             let id = st.store.update_version(&bucket, &key, version, VersionChange::Tags(tags)).await?;
             Ok(Response::builder().status(code).header("x-amz-version-id", id).body(empty())?)
         }
-        Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, payload, "s3:ObjectCreated:Put", &origin).await,
+        Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, make_payload(body, mode, &h)?, "s3:ObjectCreated:Put", &origin).await,
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
             if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
                 return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
@@ -1666,8 +1755,8 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             Ok(res.body(empty())?)
         }
         Method::POST if q.has("uploads") => create_upload(st, bucket, key, &h, &origin).await,
-        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, payload, &origin).await,
-        Method::POST if q.has("select") => select_object(st, bucket, key, &h, payload).await,
+        Method::POST if q.has("uploadId") => complete_upload(st, bucket, key, &q, &h, make_payload(body, mode, &h)?, &origin).await,
+        Method::POST if q.has("select") => select_object(st, bucket, key, &h, make_payload(body, mode, &h)?).await,
         _ => Err(S3Error::not_implemented()),
     }
 }
@@ -1964,7 +2053,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
     let (tags, with_tags);
     let r = if uses_tags && !key.is_empty() {
         let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
-        tags = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags))).await?;
+        tags = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags.clone()))).await?;
         with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref(), source: None };
         &with_tags
     } else {
@@ -1978,7 +2067,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
     };
     let public = !meta.as_ref().and_then(|m| m.public_block).unwrap_or_default().ignore_public_acls;
     let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
-    let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl))).await?;
+    let object_acl = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.acl.clone()))).await?;
     let allowed = match object_acl {
         // Under BucketOwnerEnforced, object ACLs grant nothing.
         Some(acl) => {
@@ -2145,7 +2234,7 @@ async fn delete_objects(
         let tags = match uses_tags {
             true => {
                 let (b, k) = (bucket.to_owned(), key.clone());
-                db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags))).await?
+                db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags.clone()))).await?
             }
             false => None,
         };
@@ -2658,9 +2747,9 @@ fn seal(key: Option<&DataKey>, plain: Vec<u8>) -> Vec<u8> {
     }
 }
 
-pub(crate) fn unseal(key: Option<&DataKey>, stored: Vec<u8>) -> Result<Vec<u8>, S3Error> {
+pub(crate) fn unseal(key: Option<&DataKey>, stored: Bytes) -> Result<Bytes, S3Error> {
     match key {
-        Some(k) => Ok(k.open_all(0, &stored)?),
+        Some(k) => Ok(Bytes::from(k.open_all(0, &stored)?)),
         None => Ok(stored),
     }
 }
@@ -2700,6 +2789,52 @@ impl<'a> Encoding<'a> {
     }
 }
 
+static BLOCKS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const MAX_POOLED_BLOCKS: usize = 32;
+
+/// Pooled 1 MiB staging block for streaming blob uploads. Wrapped in `Bytes::from_owner` so the
+/// underlying `Vec<u8>` returns to `BLOCKS` only once every slice (including remote shard uploads)
+/// has dropped.
+struct PooledBlock(Vec<u8>);
+
+impl PooledBlock {
+    fn take() -> Self {
+        let v = BLOCKS
+            .lock()
+            .expect("block pool")
+            .pop()
+            .map(|mut v| {
+                v.clear();
+                v
+            })
+            .unwrap_or_else(|| Vec::with_capacity(erasure::BLOCK));
+        PooledBlock(v)
+    }
+
+    fn into_bytes(mut self) -> Bytes {
+        let v = std::mem::take(&mut self.0);
+        Bytes::from_owner(PooledBlock(v))
+    }
+}
+
+impl AsRef<[u8]> for PooledBlock {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for PooledBlock {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() >= erasure::BLOCK && v.capacity() <= erasure::BLOCK + (256 << 10) {
+            let mut pool = BLOCKS.lock().expect("block pool");
+            if pool.len() < MAX_POOLED_BLOCKS {
+                pool.push(v);
+            }
+        }
+    }
+}
+
 /// Writes `head` and the chunks of `rest` to a new blob, stored as `enc` says, and makes it
 /// durable. Removes the blob on failure. `md5` must already cover `head`. Also computes the
 /// `extra` checksum, if given. Checksums cover the plaintext.
@@ -2724,25 +2859,29 @@ async fn spill(
         };
         let mut packer = matches!(enc, Encoding::Compressed).then(Compressor::default);
         let (mut len, mut stored) = (0, 0);
-        let mut block = Vec::with_capacity(erasure::BLOCK);
-        async fn write_each_whole_block_once(pipe: &mut Pipeline, block: &mut Vec<u8>) -> io::Result<()> {
-            let whole = block.len() / erasure::BLOCK * erasure::BLOCK;
-            for b in block[..whole].chunks(erasure::BLOCK) {
-                pipe.write(b.to_vec()).await?;
+        let mut block = PooledBlock::take();
+        async fn write_each_whole_block_once(pipe: &mut Pipeline, block: &mut PooledBlock) -> io::Result<()> {
+            let whole = block.0.len() / erasure::BLOCK * erasure::BLOCK;
+            for b in block.0[..whole].chunks(erasure::BLOCK) {
+                let mut pooled = PooledBlock::take();
+                pooled.0.extend_from_slice(b);
+                pipe.write(pooled.into_bytes()).await?;
             }
-            block.drain(..whole);
+            block.0.drain(..whole);
             Ok(())
         }
-        async fn flush(pipe: &mut Pipeline, block: &mut Vec<u8>, all: bool) -> io::Result<()> {
-            if block.len() >= 2 * erasure::BLOCK {
+        async fn flush(pipe: &mut Pipeline, block: &mut PooledBlock, all: bool) -> io::Result<()> {
+            if block.0.len() >= 2 * erasure::BLOCK {
                 write_each_whole_block_once(pipe, block).await?;
             }
-            while block.len() >= erasure::BLOCK || (all && !block.is_empty()) {
-                // Not reused: uploads to remote disks may still hold slices of the last block.
-                let mut next = Vec::with_capacity(erasure::BLOCK);
-                next.extend_from_slice(block.get(erasure::BLOCK..).unwrap_or_default());
-                block.truncate(erasure::BLOCK);
-                pipe.write(std::mem::replace(block, next)).await?;
+            while block.0.len() >= erasure::BLOCK || (all && !block.0.is_empty()) {
+                let mut next = PooledBlock::take();
+                if block.0.len() > erasure::BLOCK {
+                    next.0.extend_from_slice(&block.0[erasure::BLOCK..]);
+                    block.0.truncate(erasure::BLOCK);
+                }
+                let ready = std::mem::replace(block, next);
+                pipe.write(ready.into_bytes()).await?;
             }
             Ok(())
         }
@@ -2752,15 +2891,15 @@ async fn spill(
                 h.update(&chunk);
             }
             len += chunk.len() as u64;
-            let before = block.len();
+            let before = block.0.len();
             if let Some(s) = &mut sealer {
-                s.push(&chunk).into_iter().for_each(|sealed| block.extend_from_slice(&sealed));
+                s.push(&chunk).into_iter().for_each(|sealed| block.0.extend_from_slice(&sealed));
             } else if let Some(c) = &mut packer {
-                c.push(&chunk, &mut block);
+                c.push(&chunk, &mut block.0);
             } else {
-                block.extend_from_slice(&chunk);
+                block.0.extend_from_slice(&chunk);
             }
-            stored += (block.len() - before) as u64;
+            stored += (block.0.len() - before) as u64;
             flush(&mut pipe, &mut block, false).await?;
             match rest.next().await? {
                 Some(next) => {
@@ -2772,13 +2911,13 @@ async fn spill(
         }
         if let Some(last) = sealer.and_then(sse::Sealer::finish) {
             stored += last.len() as u64;
-            block.extend_from_slice(&last);
+            block.0.extend_from_slice(&last);
         }
         let compressed = packer.is_some();
         if let Some(c) = packer {
-            let before = block.len();
-            c.finish(&mut block);
-            stored += (block.len() - before) as u64;
+            let before = block.0.len();
+            c.finish(&mut block.0);
+            stored += (block.0.len() - before) as u64;
         }
         flush(&mut pipe, &mut block, true).await?;
         let w = pipe.writer().await?;
@@ -2814,9 +2953,9 @@ impl Pipeline {
         }
     }
 
-    async fn write(&mut self, block: Vec<u8>) -> io::Result<()> {
+    async fn write(&mut self, block: Bytes) -> io::Result<()> {
         let mut w = self.writer().await?;
-        self.busy = Some(tokio::task::spawn_blocking(move || w.write_block(block.into()).map(|()| w)));
+        self.busy = Some(tokio::task::spawn_blocking(move || w.write_block(block).map(|()| w)));
         Ok(())
     }
 }
@@ -3251,7 +3390,7 @@ async fn copy_object(st: &State, bucket: String, key: String, h: &HeaderMap, ori
     let mtime = meta.mtime;
     let (old, version_id) = match body {
         Some(body) => {
-            let body = seal(data_key.as_ref(), unseal(src_data_key.as_ref(), body)?);
+            let body = seal(data_key.as_ref(), unseal(src_data_key.as_ref(), body)?.to_vec());
             st.store.put_checking_sse(&bucket, &key, meta, Some(&body), expect.clone(), false, notice(&dest_b, origin, Some("s3:ObjectCreated:Copy"))).await?
         }
         None => {
@@ -3307,8 +3446,15 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let version = version_param(q)?;
     let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
     let sse_req = sse::supplied(h)?;
-    let (k, bk) = (key.clone(), bucket.clone());
-    let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?;
+    let (meta, small, b) = if version.is_none()
+        && let Some((meta, b)) = st.store.get_cached_head(&bucket, &key)?
+        && (head || !matches!(meta.data, store::Data::Segment(_)))
+    {
+        (meta, None, b)
+    } else {
+        let (k, bk) = (key.clone(), bucket.clone());
+        lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?
+    };
     preconditions(h, "", &meta)?;
     // Multipart objects keep one blob per part, so a part is a range of the object.
     let multipart = meta.etag.contains('-');
@@ -3406,7 +3552,7 @@ async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, m
     let (meta, small, _) = db(st, move |s| s.get(&bucket, &key, None, true)).await?;
     let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
     if req.parquet() {
-        let small = small.map(|data| unseal(data_key.as_ref(), data).map(Bytes::from)).transpose()?;
+        let small = small.map(|data| unseal(data_key.as_ref(), data)).transpose()?;
         let object = Object { store: st.store.clone(), remotes: st.remotes(), meta, small, key: data_key };
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
@@ -3425,7 +3571,7 @@ async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, m
 struct Object {
     store: Store,
     remotes: replicate::Remotes,
-    meta: ObjectMeta,
+    meta: Arc<ObjectMeta>,
     small: Option<Bytes>,
     key: Option<DataKey>,
 }
@@ -3475,16 +3621,16 @@ async fn parquet_groups(object: &Object, tx: &mpsc::Sender<Result<select::Rows, 
 }
 
 /// Bytes `start..end` of a version's body; `small` is its body if it is stored inline.
-pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Vec<u8>>, start: u64, end: u64, data_key: Option<DataKey>) -> Result<Body, S3Error> {
+pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Bytes>, start: u64, end: u64, data_key: Option<DataKey>) -> Result<Body, S3Error> {
     Ok(match (small, &meta.data) {
         _ if start == end => empty(),
-        (Some(data), _) => full(Bytes::from(unseal(data_key.as_ref(), data)?).slice(start as usize..end as usize)),
+        (Some(data), _) => full(unseal(data_key.as_ref(), data)?.slice(start as usize..end as usize)),
         (None, store::Data::Remote(t)) => tier::read(&st.remotes(), t, start, end).await?,
         (None, _) => {
             let mut rx = blob_chunks(st.store.clone(), meta.blobs().to_vec(), start, end, data_key);
             // The first chunk decides the status: a 200 cannot be taken back.
             let first = rx.recv().await.transpose()?;
-            BodyExt::boxed_unsync(ChannelBody { first, rx })
+            Body { inner: BodyInner::Channel { first, rx }, report: None }
         }
     })
 }
@@ -3500,26 +3646,9 @@ fn invalid_part_number() -> S3Error {
     S3Error::new(StatusCode::BAD_REQUEST, "InvalidPart", "The requested part number does not exist")
 }
 
-struct ChannelBody {
-    /// A chunk taken off `rx` already.
-    first: Option<Bytes>,
-    rx: mpsc::Receiver<io::Result<Bytes>>,
-}
-
-impl hyper::body::Body for ChannelBody {
-    type Data = Bytes;
-    type Error = io::Error;
-    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        if let Some(chunk) = self.first.take() {
-            return Poll::Ready(Some(Ok(Frame::data(chunk))));
-        }
-        self.rx.poll_recv(cx).map(|o| o.map(|r| r.map(Frame::data)))
-    }
-}
-
 /// A body of the chunks sent on `rx`, ending when every sender is gone.
 pub(crate) fn channel_body(rx: mpsc::Receiver<io::Result<Bytes>>) -> Body {
-    BodyExt::boxed_unsync(ChannelBody { first: None, rx })
+    Body { inner: BodyInner::Channel { first: None, rx }, report: None }
 }
 
 pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Body {
@@ -4149,6 +4278,11 @@ mod tests {
             assert_eq!(days_from_civil(y, m, dd), d);
         }
         assert_eq!(iso8601(1_369_353_600_123), "2013-05-24T00:00:00.123Z");
+        for ms in [0, 86_400_000, 951_782_400_000, 1_369_353_600_123, 1_709_164_799_999, 1_735_689_600_000, 4_102_444_800_000] {
+            let expected = httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms as u64));
+            assert_eq!(http_date(ms), expected, "ms={ms}");
+            assert_eq!(http_date_header(ms).to_str().unwrap(), expected, "ms={ms}");
+        }
     }
 
     #[test]

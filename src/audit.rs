@@ -129,7 +129,7 @@ pub fn follow(past: Vec<Arc<serde_json::Value>>, mut records: broadcast::Receive
 
 /// A body of the chunks `rx` receives, until its senders are gone.
 pub fn lines(rx: mpsc::Receiver<Bytes>) -> Body {
-    Lines(rx).boxed_unsync()
+    Body::boxed(Lines(rx).boxed_unsync())
 }
 
 struct Lines(mpsc::Receiver<Bytes>);

@@ -272,15 +272,24 @@ pub struct ChunkSigner {
 
 impl ChunkSigner {
     fn verify(&mut self, sig: Option<&str>, data: &[u8]) -> Result<(), S3Error> {
-        let sts = format!(
-            "AWS4-HMAC-SHA256-PAYLOAD\n{}\n{}\n{}\n{EMPTY_SHA256}\n{}",
-            self.amz_date,
-            self.scope,
-            self.prev,
-            sha256_hex(data, &mut [0; 64])
-        );
         let sig = sig.ok_or_else(mismatch)?;
-        check_mac(&self.key, &sts, sig)?;
+        let mut sig_bytes = [0u8; 32];
+        if !crate::hex::decode_to_slice(sig, &mut sig_bytes) {
+            return Err(mismatch());
+        }
+        let mut data_hex = [0u8; 64];
+        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts keys of any length");
+        mac.update(b"AWS4-HMAC-SHA256-PAYLOAD\n");
+        mac.update(self.amz_date.as_bytes());
+        mac.update(b"\n");
+        mac.update(self.scope.as_bytes());
+        mac.update(b"\n");
+        mac.update(self.prev.as_bytes());
+        mac.update(b"\n");
+        mac.update(EMPTY_SHA256.as_bytes());
+        mac.update(b"\n");
+        mac.update(sha256_hex(data, &mut data_hex).as_bytes());
+        mac.verify_slice(&sig_bytes).map_err(|_| mismatch())?;
         self.prev.clear();
         self.prev.push_str(sig);
         Ok(())
