@@ -14,9 +14,11 @@
 //! place.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
+    os::fd::AsRawFd,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -28,6 +30,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use reed_solomon_simd::ReedSolomonEncoder;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -136,24 +139,46 @@ impl Pool {
     /// that need no padding are slices of `block`, so a remote disk's upload holds no copy.
     fn encode(&self, block: &Bytes) -> io::Result<Vec<Bytes>> {
         let s = self.shard_len(block.len());
-        let mut shards: Vec<Bytes> = (0..self.data)
-            .map(|i| {
-                let part = block.slice((i * s).min(block.len())..((i + 1) * s).min(block.len()));
-                if part.len() == s {
-                    part
-                } else {
-                    let mut padded = part.to_vec();
-                    padded.resize(s, 0);
-                    padded.into()
-                }
-            })
-            .collect();
+        let mut shards: Vec<Bytes> = Vec::with_capacity(self.len);
+        for i in 0..self.data {
+            let part = block.slice((i * s).min(block.len())..((i + 1) * s).min(block.len()));
+            if part.len() == s {
+                shards.push(part);
+            } else {
+                let mut padded = Vec::with_capacity(s);
+                padded.extend_from_slice(&part);
+                padded.resize(s, 0);
+                shards.push(padded.into());
+            }
+        }
         if self.parity > 0 {
-            let parity = reed_solomon_simd::encode(self.data, self.parity, &shards).map_err(io::Error::other)?;
-            shards.extend(parity.into_iter().map(Bytes::from));
+            ENCODER
+                .with_borrow_mut(|enc| {
+                    let enc = match enc {
+                        Some(e) => {
+                            e.reset(self.data, self.parity, s)?;
+                            e
+                        }
+                        None => enc.insert(ReedSolomonEncoder::new(self.data, self.parity, s)?),
+                    };
+                    for shard in &shards {
+                        enc.add_original_shard(shard)?;
+                    }
+                    let result = enc.encode()?;
+                    for parity in result.recovery_iter() {
+                        shards.push(Bytes::copy_from_slice(parity));
+                    }
+                    Ok::<_, reed_solomon_simd::Error>(())
+                })
+                .map_err(io::Error::other)?;
         }
         Ok(shards)
     }
+}
+
+thread_local! {
+    /// Reused for every block: a fresh encoder allocates and page-faults work memory each time.
+    static ENCODER: RefCell<Option<ReedSolomonEncoder>> = const { RefCell::new(None) };
 }
 
 pub struct Disks {
@@ -602,6 +627,45 @@ impl Direct {
         Ok(())
     }
 
+    /// Writes `a` followed by `b`, issuing a single `pwritev` when writing through the page cache.
+    pub fn write_pair(&mut self, a: &[u8], b: &[u8]) -> io::Result<()> {
+        if self.stage.is_some() {
+            self.write(a)?;
+            return self.write(b);
+        }
+        let fd = self.file.as_raw_fd();
+        let (mut s0, mut s1) = (a, b);
+        while !s0.is_empty() || !s1.is_empty() {
+            let iovs = [
+                libc::iovec { iov_base: s0.as_ptr().cast_mut().cast(), iov_len: s0.len() },
+                libc::iovec { iov_base: s1.as_ptr().cast_mut().cast(), iov_len: s1.len() },
+            ];
+            let (ptr, cnt) = if s0.is_empty() { (&iovs[1] as *const _, 1) } else if s1.is_empty() { (&iovs[0] as *const _, 1) } else { (iovs.as_ptr(), 2) };
+            // SAFETY: both slices stay valid for the duration of the syscall.
+            let n = unsafe { libc::pwritev(fd, ptr, cnt, self.pos as libc::off_t) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::WriteZero, "pwritev wrote 0 bytes"));
+            }
+            let written = n as usize;
+            self.pos += written as u64;
+            if written >= s0.len() {
+                let rest = written - s0.len();
+                s0 = &[];
+                s1 = &s1[rest..];
+            } else {
+                s0 = &s0[written..];
+            }
+        }
+        Ok(())
+    }
+
     fn write_through(&mut self, data: &[u8]) -> io::Result<()> {
         self.file.write_all_at(data, self.pos)?;
         self.pos += data.len() as u64;
@@ -708,9 +772,9 @@ fn recycle(buf: Vec<u8>) {
         return;
     }
     let mut pool = POOL.lock().expect("no panics under the lock");
-    // At most 32 idle buffers (32 MiB) kept, shared by shard writes and block reads;
+    // At most 64 idle buffers (64 MiB) kept, shared by shard writes and block reads;
     // more at once allocate and free their own.
-    if pool.len() < 32 {
+    if pool.len() < 64 {
         pool.push(buf);
     }
 }
@@ -1196,12 +1260,24 @@ impl Disks {
 
     fn write_chunk(&self, d: usize, sink: &mut Sink, shard: &Bytes) -> io::Result<()> {
         if let Some(dir) = self.local(d) {
-            room_on(dir)?;
+            // Skip per-block statvfs when watch_free reports ample headroom; sink() always checks
+            // room_on(dir) before opening any shard file, and low/unknown space checks every block.
+            let free = self.free[d].load(Ordering::Relaxed);
+            let total = self.total[d].load(Ordering::Relaxed);
+            if free == u64::MAX || total == u64::MAX || free <= metadata_reserve(total).saturating_add(512 << 20) {
+                room_on(dir)?;
+            }
         }
         let mut crc = Crc32c::new();
         crc.update(shard);
-        self.write(sink, shard.clone())?;
-        self.write(sink, Bytes::copy_from_slice(&crc.value().to_le_bytes()))
+        let crc_bytes = crc.value().to_le_bytes();
+        match sink {
+            Sink::Local(l) => l.dio.write_pair(shard, &crc_bytes),
+            Sink::Remote { .. } => {
+                self.write(sink, shard.clone())?;
+                self.write(sink, Bytes::copy_from_slice(&crc_bytes))
+            }
+        }
     }
 
     /// Disks that fail go offline here, so the caller only counts those that did not.
@@ -1704,6 +1780,14 @@ impl ShardReader {
             return Err(io::Error::new(ErrorKind::UnexpectedEof, format!("blob {:032x} is shorter than requested", self.id)));
         }
         let (b, from) = (at / BLOCK as u64, (at % BLOCK as u64) as usize);
+        if from == 0 && n == (self.len - b * BLOCK as u64).min(BLOCK as u64) as usize {
+            if let Some((cached, data)) = self.cache.take()
+                && cached == b
+            {
+                return Ok(data);
+            }
+            return self.read_block(b);
+        }
         if from + n <= BLOCK {
             return Ok(self.block(b)?.slice(from..from + n));
         }
@@ -1783,51 +1867,90 @@ impl ShardReader {
         }
     }
 
+    fn read_block(&mut self, b: u64) -> io::Result<Bytes> {
+        let start = b * BLOCK as u64;
+        if start >= self.len {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, format!("blob {:032x} has no block {b}", self.id)));
+        }
+        let block_len = (self.len - start).min(BLOCK as u64) as usize;
+        let all = self.disks.clone();
+        let pool = all.pool(self.id)?;
+        let (k, s, total) = (pool.data, pool.shard_len(block_len), pool.data + pool.parity);
+        // The data shards, in order, are the block: read each into its place. A shard's CRC
+        // lands where the next shard then goes. Remote ones are fetched while the local ones
+        // are read.
+        let mut block = read_buf(k * s + 4);
+        let mut disks_stack = [0usize; 32];
+        let mut disks_heap = Vec::new();
+        let disks: &[usize] = if total <= disks_stack.len() {
+            for (i, slot) in disks_stack[..total].iter_mut().enumerate() {
+                *slot = pool.disk_of(self.id, i);
+            }
+            &disks_stack[..total]
+        } else {
+            disks_heap.extend((0..total).map(|i| pool.disk_of(self.id, i)));
+            &disks_heap
+        };
+        let mut fetches_stack: [Option<Fetch>; 32] = std::array::from_fn(|_| None);
+        let mut fetches_heap = Vec::new();
+        let fetches: &mut [Option<Fetch>] = if k <= fetches_stack.len() {
+            for i in 0..k {
+                fetches_stack[i] = self.fetch(disks[i], b, s + 4);
+            }
+            &mut fetches_stack[..k]
+        } else {
+            fetches_heap.extend((0..k).map(|i| self.fetch(disks[i], b, s + 4)));
+            &mut fetches_heap
+        };
+        let mut intact_stack = [false; 32];
+        let mut intact_heap = Vec::new();
+        let intact: &mut [bool] = if k <= intact_stack.len() {
+            &mut intact_stack[..k]
+        } else {
+            intact_heap.resize(k, false);
+            &mut intact_heap
+        };
+        let mut missing = 0usize;
+        for i in 0..k {
+            let ok = self.shard_into(disks[i], b, &mut block.as_mut()[i * s..(i + 1) * s + 4], fetches[i].take());
+            intact[i] = ok;
+            if !ok {
+                missing += 1;
+            }
+        }
+        if missing > 0 {
+            let mut parity = Vec::new();
+            for p in 0..pool.parity {
+                if parity.len() == missing {
+                    break;
+                }
+                if let Some(shard) = self.shard(disks[k + p], b, s) {
+                    parity.push((p, shard));
+                }
+            }
+            if parity.len() < missing {
+                let up = pool.disks().filter(|&d| self.disks.is_online(d)).count();
+                if up < k {
+                    return Err(no_quorum(format!("only {up} of {} disks are online; reads need {k}", pool.len)));
+                }
+                let (intact, offline) = (k - missing + parity.len(), pool.len - up);
+                let what = format!("blob {:032x}: block {b} has only {intact} of the {k} intact shards it needs", self.id);
+                return Err(if intact + offline >= k { no_quorum(format!("{what}; others may be on the {offline} offline disks")) } else { io::Error::new(ErrorKind::InvalidData, what) });
+            }
+            let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block.as_ref()[d * s..(d + 1) * s]));
+            let restored = reed_solomon_simd::decode(k, pool.parity, present, parity.iter().map(|(p, x)| (*p, x))).map_err(io::Error::other)?;
+            for (d, shard) in restored {
+                block.as_mut()[d * s..(d + 1) * s].copy_from_slice(&shard);
+            }
+        }
+        block.truncate(block_len);
+        Ok(Bytes::from_owner(block))
+    }
+
     fn block(&mut self, b: u64) -> io::Result<Bytes> {
         if self.cache.as_ref().is_none_or(|(cached, _)| *cached != b) {
-            let start = b * BLOCK as u64;
-            if start >= self.len {
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, format!("blob {:032x} has no block {b}", self.id)));
-            }
-            let block_len = (self.len - start).min(BLOCK as u64) as usize;
-            let all = self.disks.clone();
-            let pool = all.pool(self.id)?;
-            let (k, s) = (pool.data, pool.shard_len(block_len));
-            // The data shards, in order, are the block: read each into its place. A shard's CRC
-            // lands where the next shard then goes. Remote ones are fetched while the local ones
-            // are read.
-            let mut block = read_buf(k * s + 4);
-            let disks: Vec<usize> = (0..k + pool.parity).map(|i| pool.disk_of(self.id, i)).collect();
-            let mut fetches: Vec<Option<Fetch>> = (0..k).map(|i| self.fetch(disks[i], b, s + 4)).collect();
-            let intact: Vec<bool> = (0..k).map(|i| self.shard_into(disks[i], b, &mut block.as_mut()[i * s..(i + 1) * s + 4], fetches[i].take())).collect();
-            let missing = intact.iter().filter(|ok| !**ok).count();
-            if missing > 0 {
-                let mut parity = Vec::new();
-                for p in 0..pool.parity {
-                    if parity.len() == missing {
-                        break;
-                    }
-                    if let Some(shard) = self.shard(disks[k + p], b, s) {
-                        parity.push((p, shard));
-                    }
-                }
-                if parity.len() < missing {
-                    let up = pool.disks().filter(|&d| self.disks.is_online(d)).count();
-                    if up < k {
-                        return Err(no_quorum(format!("only {up} of {} disks are online; reads need {k}", pool.len)));
-                    }
-                    let (intact, offline) = (k - missing + parity.len(), pool.len - up);
-                    let what = format!("blob {:032x}: block {b} has only {intact} of the {k} intact shards it needs", self.id);
-                    return Err(if intact + offline >= k { no_quorum(format!("{what}; others may be on the {offline} offline disks")) } else { io::Error::new(ErrorKind::InvalidData, what) });
-                }
-                let present = (0..k).filter(|d| intact[*d]).map(|d| (d, &block.as_ref()[d * s..(d + 1) * s]));
-                let restored = reed_solomon_simd::decode(k, pool.parity, present, parity.iter().map(|(p, x)| (*p, x))).map_err(io::Error::other)?;
-                for (d, shard) in restored {
-                    block.as_mut()[d * s..(d + 1) * s].copy_from_slice(&shard);
-                }
-            }
-            block.truncate(block_len);
-            self.cache = Some((b, Bytes::from_owner(block)));
+            let data = self.read_block(b)?;
+            self.cache = Some((b, data));
         }
         Ok(self.cache.as_ref().expect("cached above").1.clone())
     }
@@ -2298,5 +2421,23 @@ mod tests {
         assert_eq!(ShardReader::new(disks.clone(), old, body.len() as u64).read_at(0, 10).unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(ShardReader::new(disks.clone(), new, body.len() as u64).read_at(0, body.len()).unwrap(), body);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reused_rs_encoder_matches_fresh_encoder() {
+        for (data, parity, len) in [(2usize, 2usize, 1024usize), (4, 2, 65_537), (2, 2, 1_048_576), (3, 1, 13)] {
+            let pool = Pool { tag: 0, start: 0, len: data + parity, data, parity };
+            let block: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let got = pool.encode(&Bytes::from(block.clone())).unwrap();
+            let shard_len = got[0].len();
+            let mut enc = ReedSolomonEncoder::new(data, parity, shard_len).unwrap();
+            for shard in got.iter().take(data) {
+                enc.add_original_shard(shard).unwrap();
+            }
+            let expected: Vec<Vec<u8>> = enc.encode().unwrap().recovery_iter().map(|s| s.to_vec()).collect();
+            for p in 0..parity {
+                assert_eq!(got[data + p].as_ref(), expected[p].as_slice(), "({data}+{parity}) len={len} p={p}");
+            }
+        }
     }
 }

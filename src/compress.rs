@@ -24,24 +24,37 @@ pub fn wanted(content_type: Option<&str>, key: &str) -> bool {
 pub struct Compressor {
     frame: Vec<u8>,
     table: Vec<u32>,
+    scratch: Vec<u8>,
 }
 
 impl Compressor {
     /// Appends to `out` the frames `data` completes.
     pub fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         while !data.is_empty() {
+            if self.frame.is_empty() && data.len() >= FRAME {
+                self.emit_slice(&data[..FRAME], out);
+                data = &data[FRAME..];
+                continue;
+            }
+            if self.frame.capacity() < FRAME && data.len() >= FRAME / 2 {
+                self.frame.reserve(FRAME - self.frame.len());
+            }
             let take = (FRAME - self.frame.len()).min(data.len());
             self.frame.extend_from_slice(&data[..take]);
             data = &data[take..];
             if self.frame.len() == FRAME {
-                self.emit(out);
+                let frame = std::mem::take(&mut self.frame);
+                self.emit_slice(&frame, out);
+                self.frame = frame;
+                self.frame.clear();
             }
         }
     }
 
     pub fn finish(mut self, out: &mut Vec<u8>) {
         if !self.frame.is_empty() {
-            self.emit(out);
+            let frame = std::mem::take(&mut self.frame);
+            self.emit_slice(&frame, out);
         }
         for len in &self.table {
             out.extend_from_slice(&len.to_le_bytes());
@@ -49,16 +62,21 @@ impl Compressor {
         out.extend_from_slice(&(self.table.len() as u32).to_le_bytes());
     }
 
-    fn emit(&mut self, out: &mut Vec<u8>) {
-        let packed = lz4_flex::block::compress(&self.frame);
-        if packed.len() < self.frame.len() {
-            self.table.push(packed.len() as u32);
-            out.extend_from_slice(&packed);
-        } else {
-            self.table.push(self.frame.len() as u32 | RAW);
-            out.extend_from_slice(&self.frame);
+    fn emit_slice(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        let max = lz4_flex::block::get_maximum_output_size(input.len());
+        if self.scratch.len() < max {
+            self.scratch.resize(max, 0);
         }
-        self.frame.clear();
+        match lz4_flex::block::compress_into(input, &mut self.scratch) {
+            Ok(n) if n < input.len() => {
+                self.table.push(n as u32);
+                out.extend_from_slice(&self.scratch[..n]);
+            }
+            _ => {
+                self.table.push(input.len() as u32 | RAW);
+                out.extend_from_slice(input);
+            }
+        }
     }
 }
 

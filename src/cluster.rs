@@ -19,7 +19,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::BodyExt;
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Frame, Incoming},
@@ -464,7 +464,7 @@ impl Peer {
     }
 
     pub async fn post_stream(&self, uri: &str, rx: mpsc::Receiver<Chunk>) -> io::Result<()> {
-        let res = self.request(Method::POST, uri, HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await?;
+        let res = self.request(Method::POST, uri, HeaderMap::new(), Body::boxed(ChannelBody(rx).boxed_unsync())).await?;
         if !res.status().is_success() {
             return Err(status_error(&self.base, res).await);
         }
@@ -472,7 +472,7 @@ impl Peer {
     }
 
     pub async fn post(&self, uri: &str, headers: HeaderMap, body: Vec<u8>) -> io::Result<Response<Incoming>> {
-        let res = self.request(Method::POST, uri, headers, Full::new(Bytes::from(body)).map_err(|e| match e {}).boxed_unsync()).await?;
+        let res = self.request(Method::POST, uri, headers, crate::s3::full(body)).await?;
         if !res.status().is_success() {
             return Err(status_error(&self.base, res).await);
         }
@@ -488,7 +488,7 @@ impl Peer {
 
     /// Writes a whole shard file from the chunks `rx` delivers, replacing any old one, durably.
     pub async fn put(&self, path: &str, id: u128, rx: mpsc::Receiver<Chunk>) -> io::Result<()> {
-        self.send(Method::PUT, path, id, "", HeaderMap::new(), ChannelBody(rx).boxed_unsync()).await.map(drop)
+        self.send(Method::PUT, path, id, "", HeaderMap::new(), Body::boxed(ChannelBody(rx).boxed_unsync())).await.map(drop)
     }
 
     pub async fn read(&self, path: &str, id: u128, at: u64, n: usize) -> io::Result<Option<Bytes>> {
@@ -650,11 +650,11 @@ async fn status_error(base: &str, res: Response<Incoming>) -> io::Error {
 }
 
 fn empty() -> Body {
-    Empty::new().map_err(|e| match e {}).boxed_unsync()
+    crate::s3::empty()
 }
 
 pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
-    let mut res = Response::new(Full::new(body.into()).map_err(|e| match e {}).boxed_unsync());
+    let mut res = Response::new(crate::s3::full(body));
     *res.status_mut() = status;
     res
 }
@@ -1007,7 +1007,7 @@ mod tests {
         let io = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(Stall::new(io, limit))).await.unwrap();
         tokio::spawn(conn);
-        let req = Request::builder().method(Method::PUT).uri("/x").header(header::HOST, "x").body(Full::new(Bytes::from_static(b"shard")).map_err(|e| match e {}).boxed_unsync()).unwrap();
+        let req = Request::builder().method(Method::PUT).uri("/x").header(header::HOST, "x").body(crate::s3::full(Bytes::from_static(b"shard"))).unwrap();
         let sent = std::time::Instant::now();
         assert!(sender.send_request(req).await.is_err());
         let took = sent.elapsed();

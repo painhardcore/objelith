@@ -339,7 +339,7 @@ async fn inspect(st: &State, version: &str, bucket: &str, key: &str) -> Result<R
         Data::Remote(_) => "remote tier",
     };
     // Blob ids are 128 bits, more than a JSON number holds: the record names them in hex.
-    let mut record = meta.clone();
+    let mut record = (*meta).clone();
     if let Data::Blobs(b) = &mut record.data {
         b.clear();
     }

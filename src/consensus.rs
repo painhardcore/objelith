@@ -599,10 +599,8 @@ impl Driver {
                 }
             }
             if !local.is_empty() {
-                let records: Vec<&[u8]> = local.iter().map(|j| j.record.as_slice()).collect();
-                let ops: Vec<&[u8]> = local.iter().map(Pending::op).collect();
                 // Not in the Raft log, so durable before the reply.
-                let outcome = self.ap.apply(&records, &ops, local.iter().any(|j| j.retire), true);
+                let outcome = self.ap.apply_batch(&local, local.iter().any(|j| j.retire), true);
                 if let Some(e) = store::deliver(local, outcome) {
                     return warn!("write failed, writes stop until restart: {}", e.message);
                 }
@@ -706,7 +704,7 @@ impl Driver {
             let batch: Vec<Pending> = jobs.drain(..n).collect();
             let id = self.next_batch;
             self.next_batch = self.next_batch.wrapping_add(1);
-            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, ByteBuf::from(j.record.clone()))).collect() };
+            let data = Batch { origin: self.node.id as u32, id, records: batch.iter().map(|j| (j.op_len as u32, ByteBuf::from((*j.record).clone()))).collect() };
             let data = codec::encode(&data);
             match self.raft.leader {
                 Some(l) if l == self.node.id => {

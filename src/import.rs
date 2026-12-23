@@ -175,7 +175,7 @@ pub(crate) fn summed(body: Body) -> (Body, SentMd5) {
         }
         f
     });
-    (body.boxed_unsync(), SentMd5(sum))
+    (Body::boxed(body.boxed_unsync()), SentMd5(sum))
 }
 
 impl SentMd5 {
@@ -432,7 +432,7 @@ impl Worker {
             _ => {
                 let len = first.headers().get(header::CONTENT_LENGTH).cloned().ok_or("GET response without Content-Length")?;
                 headers.insert(header::CONTENT_LENGTH, len.clone());
-                self.dst.send(Method::PUT, bucket, key, &[], headers, first.into_body().map_err(std::io::Error::other).boxed_unsync()).await?;
+                self.dst.send(Method::PUT, bucket, key, &[], headers, Body::boxed(first.into_body().map_err(std::io::Error::other).boxed_unsync())).await?;
                 len.to_str()?.parse()?
             }
         };
@@ -469,7 +469,7 @@ impl Worker {
             size += len.to_str()?.parse::<u64>()?;
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_LENGTH, len);
-            let up = self.dst.send(Method::PUT, bucket, key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, part.into_body().map_err(std::io::Error::other).boxed_unsync()).await?;
+            let up = self.dst.send(Method::PUT, bucket, key, &[("partNumber", n.to_string()), ("uploadId", id.to_owned())], h, Body::boxed(part.into_body().map_err(std::io::Error::other).boxed_unsync())).await?;
             let etag = up.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).ok_or("UploadPart returned no ETag")?.to_owned();
             done += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
         }

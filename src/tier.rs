@@ -82,7 +82,7 @@ pub async fn read(remotes: &crate::replicate::Remotes, t: &Tiered, start: u64, e
     if !exact || len != Some(end - start) {
         return Err(unavailable(format!("the tier answered {} with {len:?} bytes for bytes {start}-{}", res.status(), end - 1)));
     }
-    Ok(res.into_body().map_err(std::io::Error::other).boxed_unsync())
+    Ok(crate::s3::Body::boxed(res.into_body().map_err(std::io::Error::other).boxed_unsync()))
 }
 
 #[cfg(test)]
