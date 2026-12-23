@@ -18,7 +18,7 @@ use http_body_util::{BodyExt, Empty, Full, combinators::UnsyncBoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::Frame,
-    header,
+    header::{self, HeaderName, HeaderValue},
 };
 use crate::md5::Md5;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -48,6 +48,28 @@ use crate::{
 
 pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 
+const H_AMZ_REQUEST_ID: HeaderName = HeaderName::from_static("x-amz-request-id");
+const H_AMZ_VERSION_ID: HeaderName = HeaderName::from_static("x-amz-version-id");
+const H_AMZ_COPY_SOURCE: HeaderName = HeaderName::from_static("x-amz-copy-source");
+const H_AMZ_EXPECTED_BUCKET_OWNER: HeaderName = HeaderName::from_static("x-amz-expected-bucket-owner");
+const H_AMZ_DECODED_CONTENT_LENGTH: HeaderName = HeaderName::from_static("x-amz-decoded-content-length");
+const H_AMZ_BYPASS_GOVERNANCE: HeaderName = HeaderName::from_static("x-amz-bypass-governance-retention");
+const H_AMZ_LOCK_MODE: HeaderName = HeaderName::from_static("x-amz-object-lock-mode");
+const H_AMZ_LOCK_UNTIL: HeaderName = HeaderName::from_static("x-amz-object-lock-retain-until-date");
+const H_AMZ_LOCK_LEGAL_HOLD: HeaderName = HeaderName::from_static("x-amz-object-lock-legal-hold");
+const H_AMZ_CHECKSUM_MODE: HeaderName = HeaderName::from_static("x-amz-checksum-mode");
+const H_AMZ_CHECKSUM_TYPE: HeaderName = HeaderName::from_static("x-amz-checksum-type");
+const H_AMZ_CHECKSUM_ALGO: HeaderName = HeaderName::from_static("x-amz-checksum-algorithm");
+const H_AMZ_TAGGING: HeaderName = HeaderName::from_static("x-amz-tagging");
+const H_AMZ_TAGGING_COUNT: HeaderName = HeaderName::from_static("x-amz-tagging-count");
+const H_AMZ_EXPIRATION: HeaderName = HeaderName::from_static("x-amz-expiration");
+const H_AMZ_STORAGE_CLASS: HeaderName = HeaderName::from_static("x-amz-storage-class");
+const H_AMZ_MP_PARTS_COUNT: HeaderName = HeaderName::from_static("x-amz-mp-parts-count");
+const H_AMZ_IF_MATCH_MTIME: HeaderName = HeaderName::from_static("x-amz-if-match-last-modified-time");
+const H_AMZ_IF_MATCH_SIZE: HeaderName = HeaderName::from_static("x-amz-if-match-size");
+const H_AMZ_ACL: HeaderName = HeaderName::from_static("x-amz-acl");
+const H_CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
+
 pub struct State {
     pub store: Store,
     /// Swapped whole when the admin API changes users or policies.
@@ -57,10 +79,20 @@ pub struct State {
     /// Remotes, tiers, event targets and general settings, swapped whole when the admin API changes them.
     /// With the IAM generation they were loaded at.
     pub connections: std::sync::RwLock<(u64, Arc<settings::Connections>)>,
+    /// Fast-path atomic mirror of `connections.0`, so `refresh_connections` takes no lock on hits.
+    pub connections_gen: AtomicU64,
     pub pools_whose_removal_changes_voters: Vec<u16>,
 }
 
 impl State {
+    /// Ensures stored settings changes have been applied without locking when nothing changed.
+    #[inline]
+    pub fn refresh_connections(&self) {
+        if self.connections_gen.load(Ordering::Acquire) != self.store.iam_generation() {
+            let _ = self.connections();
+        }
+    }
+
     /// The users, reloaded first if an admin change applied since, on this node or another.
     /// If they can't be reloaded, only those from startup: users stored through the admin API
     /// then get nothing rather than what an older set gave them, such as a deleted user's keys.
@@ -84,6 +116,7 @@ impl State {
         let (generation, current) = self.connections.read().expect("connections lock poisoned").clone();
         let now = self.store.iam_generation();
         if generation == now {
+            self.connections_gen.store(now, Ordering::Release);
             return current;
         }
         let next = match self.store.settings().map_err(|e| e.message).and_then(settings::Connections::parse) {
@@ -95,6 +128,7 @@ impl State {
         };
         next.apply();
         *self.connections.write().expect("connections lock poisoned") = (now, next.clone());
+        self.connections_gen.store(now, Ordering::Release);
         next
     }
 
@@ -409,7 +443,89 @@ fn parse_time(s: &str) -> Option<i64> {
 }
 
 pub(crate) fn http_date(ms: i64) -> String {
+    let mut buf = [0u8; 29];
+    if let Some(s) = fmt_http_date_buf(ms, &mut buf) {
+        return s.to_owned();
+    }
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
+}
+
+fn fmt_http_date_buf(ms: i64, out: &mut [u8; 29]) -> Option<&str> {
+    const DAYS: [&[u8; 3]; 7] = [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"];
+    const MONTHS: [&[u8; 3]; 12] = [b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec"];
+    let secs = (ms.max(0) as u64) / 1000;
+    let days = (secs / 86_400) as i64;
+    let (y, m, d) = civil_from_days(days);
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
+    let wday = (days + 4).rem_euclid(7) as usize;
+    let t = (secs % 86_400) as u32;
+    let (hh, mm, ss) = (t / 3600, t / 60 % 60, t % 60);
+    let (y, m, d) = (y as u32, m as usize, d as u32);
+    out[0..3].copy_from_slice(DAYS[wday]);
+    out[3] = b',';
+    out[4] = b' ';
+    out[5] = b'0' + (d / 10) as u8;
+    out[6] = b'0' + (d % 10) as u8;
+    out[7] = b' ';
+    out[8..11].copy_from_slice(MONTHS[m - 1]);
+    out[11] = b' ';
+    out[12] = b'0' + (y / 1000) as u8;
+    out[13] = b'0' + (y / 100 % 10) as u8;
+    out[14] = b'0' + (y / 10 % 10) as u8;
+    out[15] = b'0' + (y % 10) as u8;
+    out[16] = b' ';
+    out[17] = b'0' + (hh / 10) as u8;
+    out[18] = b'0' + (hh % 10) as u8;
+    out[19] = b':';
+    out[20] = b'0' + (mm / 10) as u8;
+    out[21] = b'0' + (mm % 10) as u8;
+    out[22] = b':';
+    out[23] = b'0' + (ss / 10) as u8;
+    out[24] = b'0' + (ss % 10) as u8;
+    out[25..29].copy_from_slice(b" GMT");
+    Some(std::str::from_utf8(out).expect("HTTP date is ASCII"))
+}
+
+fn http_date_header(ms: i64) -> HeaderValue {
+    let mut buf = [0u8; 29];
+    if let Some(s) = fmt_http_date_buf(ms, &mut buf) {
+        return HeaderValue::from_bytes(s.as_bytes()).expect("HTTP date is valid header");
+    }
+    HeaderValue::from_str(&http_date(ms)).expect("HTTP date is valid header")
+}
+
+fn etag_header(etag: &str) -> Result<HeaderValue, header::InvalidHeaderValue> {
+    if etag.len() <= 62 {
+        let mut buf = [b'"'; 64];
+        buf[1..1 + etag.len()].copy_from_slice(etag.as_bytes());
+        buf[1 + etag.len()] = b'"';
+        HeaderValue::from_bytes(&buf[..etag.len() + 2])
+    } else {
+        HeaderValue::from_str(&format!("\"{etag}\""))
+    }
+}
+
+#[inline]
+fn fmt_request_id(run: u32, seq: u64, out: &mut [u8; 24]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for i in 0..8 {
+        out[i] = HEX[((run >> (28 - 4 * i)) & 0xf) as usize];
+    }
+    // 8..16 for seq <= u32::MAX, else up to 24 matching `{:08X}{:08X}`.
+    if seq <= u32::MAX as u64 {
+        let s = seq as u32;
+        for i in 0..8 {
+            out[8 + i] = HEX[((s >> (28 - 4 * i)) & 0xf) as usize];
+        }
+        std::str::from_utf8(&out[..16]).expect("hex is ASCII")
+    } else {
+        let mut w = &mut out[8..];
+        std::io::Write::write_fmt(&mut w, format_args!("{seq:08X}")).expect("16 bytes hold u64 hex");
+        let n = 24 - w.len();
+        std::str::from_utf8(&out[..n]).expect("hex is ASCII")
+    }
 }
 
 pub(crate) fn push_esc(out: &mut String, s: &str) {
@@ -556,13 +672,13 @@ fn discard(st: &State, blobs: Vec<Blob>) {
 }
 
 fn expect(h: &HeaderMap) -> Result<Expect, S3Error> {
-    let get = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
+    let get = |name: &HeaderName| h.get(name).and_then(|v| v.to_str().ok());
     let bad = |name: &str| S3Error::invalid_argument(&format!("Invalid {name} header"));
     Ok(Expect {
-        if_match: get("if-match").map(str::to_owned),
-        if_none_match: get("if-none-match").map(str::to_owned),
-        mtime: get("x-amz-if-match-last-modified-time").map(|t| parse_time(t).ok_or_else(|| bad("x-amz-if-match-last-modified-time"))).transpose()?,
-        size: get("x-amz-if-match-size").map(|n| n.parse().map_err(|_| bad("x-amz-if-match-size"))).transpose()?,
+        if_match: get(&header::IF_MATCH).map(str::to_owned),
+        if_none_match: get(&header::IF_NONE_MATCH).map(str::to_owned),
+        mtime: get(&H_AMZ_IF_MATCH_MTIME).map(|t| parse_time(t).ok_or_else(|| bad("x-amz-if-match-last-modified-time"))).transpose()?,
+        size: get(&H_AMZ_IF_MATCH_SIZE).map(|n| n.parse().map_err(|_| bad("x-amz-if-match-size"))).transpose()?,
     })
 }
 
@@ -607,6 +723,9 @@ struct Query(Vec<(String, String)>);
 
 impl Query {
     fn parse(raw: &str) -> Self {
+        if raw.is_empty() {
+            return Query(Vec::new());
+        }
         // x-id is a hint some SDKs append (`?x-id=PutObject`); it carries no meaning for the server.
         const IGNORED: &[&str] = &["x-id", "AWSAccessKeyId", "Signature", "Expires"];
         Query(auth::decode_query(raw).into_iter().filter(|(k, _)| !IGNORED.contains(&k.as_str()) && !is_amz(k)).collect())
@@ -660,7 +779,7 @@ pub fn limit_from_env() -> Result<(), String> {
 type InBody = UnsyncBoxBody<Bytes, auth::BodyError>;
 
 fn website_domain() -> Option<String> {
-    settings::var("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty())
+    settings::website_domain()
 }
 
 /// Serves one S3 request: from a connection, or made in-process, as SFTP makes them.
@@ -669,7 +788,7 @@ where
     B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
 {
     // Settings changed through the admin API, here or on another node, apply from the next request.
-    st.connections();
+    st.refresh_connections();
     // A request to a site: rewritten to its bucket's path, query and credentials dropped.
     let site = website_domain().and_then(|d| website::bucket_of(req.headers().get(header::HOST)?.to_str().ok()?, &d));
     if let Some(bucket) = &site {
@@ -691,30 +810,30 @@ where
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Unique per process, across nodes too: a random part drawn at start, and a counter.
     static RUN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u32);
-    let mut id = [0; 24];
-    let request_id = {
-        let mut w = &mut id[..];
-        std::io::Write::write_fmt(&mut w, format_args!("{:08X}{:08X}", *RUN, REQUESTS.fetch_add(1, Ordering::Relaxed))).expect("24 bytes hold a u32 and a u64 in hex");
-        let n = 24 - w.len();
-        std::str::from_utf8(&id[..n]).expect("hex digits are ASCII")
-    };
+    let mut id = [0u8; 24];
+    let request_id = fmt_request_id(*RUN, REQUESTS.fetch_add(1, Ordering::Relaxed), &mut id);
     let head = req.method() == Method::HEAD;
     let uri = req.uri().clone();
     let target = uri.path();
     // What an operator reads to find out why the cluster is stuck needs no leader to answer.
     let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace", "/_admin/v1/diagnostics"].contains(&target);
-    let header = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok()).map(str::to_owned);
-    let (origin, asked_method, asked_headers) = (header(header::ORIGIN), header(header::ACCESS_CONTROL_REQUEST_METHOD), header(header::ACCESS_CONTROL_REQUEST_HEADERS));
+    let header = |name: &HeaderName| req.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok()).map(str::to_owned);
+    let origin = header(&header::ORIGIN);
+    let (asked_method, asked_headers) = if origin.is_some() || req.method() == Method::OPTIONS {
+        (header(&header::ACCESS_CONTROL_REQUEST_METHOD), header(&header::ACCESS_CONTROL_REQUEST_HEADERS))
+    } else {
+        (None, None)
+    };
     let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().filter(|b| !b.is_empty());
     let audit = crate::audit::wanted().then(|| {
         let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
         let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
-        let access_key = crate::audit::access_key(header(header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
-        (bucket.as_deref().unwrap_or_default().to_owned(), key, ip, access_key, header(header::USER_AGENT), request_id.to_owned())
+        let access_key = crate::audit::access_key(header(&header::AUTHORIZATION).as_deref(), req.uri().query().unwrap_or(""));
+        (bucket.as_deref().unwrap_or_default().to_owned(), key, ip, access_key, header(&header::USER_AGENT), request_id.to_owned())
     });
     let mut access_log = bucket.as_deref().and_then(|b| {
         let config = st.store.logging_of(b)?;
-        let owner = st.store.bucket(b).ok()?.owner;
+        let owner = st.store.bucket(b).ok()?.owner.clone();
         Some((config, crate::logging::Record::begin(&req, b, owner, site.is_some(), request_id)))
     });
     let permit = match LIMIT.get().and_then(Option::as_ref) {
@@ -735,7 +854,8 @@ where
     // to a bucket it knows need not (see `skips_barrier`).
     let unbarriered = st.store.clustered() && skips_barrier(req.method(), target, req.uri().query().unwrap_or(""), req.headers()) && bucket.as_deref().is_some_and(|b| st.store.bucket(b).is_ok());
     let skip_barrier = diagnostic || unbarriered;
-    let (res, code, caller) = CALLER.scope(std::cell::RefCell::new(Caller { unbarriered, ..Caller::default() }), async {
+    let track_principal = access_log.is_some() || audit.is_some();
+    let (res, code, caller) = CALLER.scope(std::cell::RefCell::new(Caller { unbarriered, track_principal, ..Caller::default() }), async {
         let res = if let Err(e) = &permit {
             THROTTLED.fetch_add(1, Ordering::Relaxed);
             Err(e.clone())
@@ -747,11 +867,15 @@ where
             preflight(&st, bucket.map(|b| b.into_owned()), origin.as_deref(), asked_method.as_deref(), asked_headers.as_deref()).await
         } else {
             // A cross-origin request gets the headers of the rule allowing its method, errors included.
-            let method = asked_method.unwrap_or_else(|| req.method().as_str().to_owned());
+            let cors_method = if origin.is_some() {
+                Some(asked_method.unwrap_or_else(|| req.method().as_str().to_owned()))
+            } else {
+                None
+            };
             let mut res = route(&st, req.map(|b| b.map_err(Into::into).boxed_unsync()), request_id).await;
-            if let Some(origin) = origin
+            if let (Some(origin), Some(method)) = (origin, cors_method)
                 && let Some(bucket) = bucket.map(|b| b.into_owned())
-                && let Ok(b) = db(&st, move |s| s.bucket(&bucket)).await
+                && let Ok(b) = st.store.bucket(&bucket)
                 && let Some(headers) = cors::response_headers(&b.cors, &origin, &method, &[])
             {
                 match &mut res {
@@ -767,8 +891,8 @@ where
     })
     .await;
     let mut res = res;
-    if let Ok(v) = header::HeaderValue::from_str(request_id) {
-        res.headers_mut().insert("x-amz-request-id", v);
+    if let Ok(v) = HeaderValue::from_bytes(request_id.as_bytes()) {
+        res.headers_mut().insert(H_AMZ_REQUEST_ID, v);
     }
     let permit = permit.ok().flatten();
     let (status, declared) = (res.status().as_u16(), res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()));
@@ -776,7 +900,7 @@ where
     if let Some((_, r)) = &mut access_log {
         (r.status, r.error, r.turnaround_ms) = (status, code, to_head.as_millis());
         (r.requester, r.acl_required) = (caller.principal.clone(), caller.acl_required);
-        r.version_id = res.headers().get("x-amz-version-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        r.version_id = res.headers().get(&H_AMZ_VERSION_ID).and_then(|v| v.to_str().ok()).map(str::to_owned);
         if r.key.is_some() && matches!(method, "GET" | "HEAD") {
             r.object_size = declared;
         }
@@ -837,6 +961,7 @@ struct Caller {
     /// Whether an ACL grant let it through.
     acl_required: bool,
     unbarriered: bool,
+    track_principal: bool,
 }
 
 tokio::task_local! {
@@ -845,7 +970,12 @@ tokio::task_local! {
 
 /// Records who a request's signature proved. Outside a request (tests) there is no record.
 fn proved(user: Option<&str>) {
-    let _ = CALLER.try_with(|c| c.borrow_mut().principal = user.map(str::to_owned));
+    let _ = CALLER.try_with(|c| {
+        let mut c = c.borrow_mut();
+        if c.track_principal {
+            c.principal = user.map(str::to_owned);
+        }
+    });
 }
 
 fn unbarriered() -> bool {
@@ -975,9 +1105,10 @@ async fn preflight(st: &State, bucket: Option<String>, origin: Option<&str>, met
     let (Some(bucket), Some(origin), Some(method)) = (bucket, origin, method) else {
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "BadRequest", "Insufficient information. Origin request header and Access-Control-Request-Method are needed."));
     };
-    let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
+    let b = st.store.bucket(&bucket)?;
+    let rules = &b.cors;
     let headers: Vec<&str> = headers.map(|h| h.split(',').map(str::trim).filter(|h| !h.is_empty()).collect()).unwrap_or_default();
-    let allowed = cors::response_headers(&rules, origin, method, &headers)
+    let allowed = cors::response_headers(rules, origin, method, &headers)
         .ok_or_else(|| S3Error::new(StatusCode::FORBIDDEN, "AccessForbidden", "CORSResponse: This CORS request is not allowed. This is usually because the evalution of Origin, request method / Access-Control-Request-Method or Access-Control-Request-Headers are not whitelisted by the resource's CORS spec."))?;
     let mut res = Response::new(empty());
     add_headers(res.headers_mut(), allowed);
@@ -1157,25 +1288,39 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     }
     let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None, source: None };
     // DeleteObjects authorizes each key.
-    let mut meta = None;
+    let mut meta: Option<Arc<BucketMeta>> = None;
     if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
         // Only owners may make requests objelith has no action name for; the handlers refuse most.
         let a = action(&method, !key.is_empty(), &q).unwrap_or("s3:Unknown");
-        meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
-        authorize_side_actions(meta.as_ref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
-        if h.contains_key(replicate::REPLICA)
-            && matches!(verdict(meta.as_ref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow)
-        {
-            origin.source = replicate::written(&h).filter(|_| st.store.past_1_0_2()).map_or(notify::Source::UndatedReplica, notify::Source::ReplicaOf);
-        }
-        if method == Method::PUT && h.contains_key("x-amz-copy-source") {
-            if anonymous {
-                return Err(S3Error::access_denied());
+        // Fast path for root on an existing bucket without a bucket policy: skips ARN allocation
+        // and policy evaluation while preserving exact semantics (root takes no IAM policies and
+        // bypasses writer_owned).
+        let fast_root = who == Some(auth::ROOT) && a != "s3:CreateBucket" && !h.contains_key(&H_AMZ_COPY_SOURCE) && !h.contains_key(replicate::REPLICA);
+        if fast_root {
+            let b = st.store.bucket(&bucket)?;
+            if b.policy.is_none() {
+                meta = Some(b);
+            } else {
+                meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
+                authorize_side_actions(meta.as_deref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
             }
-            let (b, k, v) = copy_source(&h)?;
-            // The version the copy reads, whose ACL and tags decide.
-            let source = Query(v.map(|v| ("versionId".to_owned(), version_ref_id(v))).into_iter().collect());
-            authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
+        } else {
+            meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
+            authorize_side_actions(meta.as_deref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
+            if h.contains_key(replicate::REPLICA)
+                && matches!(verdict(meta.as_deref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow)
+            {
+                origin.source = replicate::written(&h).filter(|_| st.store.past_1_0_2()).map_or(notify::Source::UndatedReplica, notify::Source::ReplicaOf);
+            }
+            if method == Method::PUT && h.contains_key(&H_AMZ_COPY_SOURCE) {
+                if anonymous {
+                    return Err(S3Error::access_denied());
+                }
+                let (b, k, v) = copy_source(&h)?;
+                // The version the copy reads, whose ACL and tags decide.
+                let source = Query(v.map(|v| ("versionId".to_owned(), version_ref_id(v))).into_iter().collect());
+                authorize(st, &users, &request(if v.is_some() { "s3:GetObjectVersion" } else { "s3:GetObject" }, &b, &k), &b, &k, &source).await?;
+            }
         }
     }
     let limits = match &meta {
@@ -1186,7 +1331,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     if let Some((r, l)) = limits {
         limit_bucket(&bucket, r, l, &op, reads)?;
     }
-    if let (Some(want), Some(m)) = (h.get("x-amz-expected-bucket-owner"), &meta)
+    if let (Some(want), Some(m)) = (h.get(&H_AMZ_EXPECTED_BUCKET_OWNER), &meta)
         && want.as_bytes() != m.owner.as_bytes()
     {
         return Err(S3Error::access_denied());
@@ -1205,11 +1350,11 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
     }
     if key.is_empty() {
         return match method {
-            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, payload, user.expect("anonymous callers may not create buckets"), meta.as_ref()).await,
+            Method::PUT if q.0.is_empty() => create_bucket(st, bucket, &h, payload, user.expect("anonymous callers may not create buckets"), meta.as_deref()).await,
             Method::DELETE if q.0.is_empty() => st.store.delete_bucket(&bucket).await.and_then(|()| status(StatusCode::NO_CONTENT)),
-            Method::HEAD if q.0.is_empty() => db(st, move |s| s.bucket(&bucket)).await.and_then(|_| status(StatusCode::OK)),
+            Method::HEAD if q.0.is_empty() => st.store.bucket(&bucket).and_then(|_| status(StatusCode::OK)),
             Method::GET if q.has("location") => {
-                db(st, move |s| s.bucket(&bucket)).await?;
+                st.store.bucket(&bucket)?;
                 // us-east-1 is named by an empty constraint, as AWS does.
                 let region = region().filter(|r| r != "us-east-1").unwrap_or_default();
                 xml(format!("{XML_DECL}<LocationConstraint{XMLNS}>{}</LocationConstraint>", esc(&region)))
@@ -1217,11 +1362,11 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             Method::GET if q.has("versioning") => get_versioning(st, bucket).await,
             Method::PUT if q.has("versioning") => put_versioning(st, bucket, payload).await,
             Method::GET if q.has("tagging") => {
-                let tags = db(st, move |s| s.bucket(&bucket)).await?.tags;
-                if tags.is_empty() {
+                let b = st.store.bucket(&bucket)?;
+                if b.tags.is_empty() {
                     return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchTagSet", "The TagSet does not exist"));
                 }
-                xml(tagging_xml(&tags))
+                xml(tagging_xml(&b.tags))
             }
             Method::PUT if q.has("tagging") => {
                 let tags = read_tagging(payload, 50).await?;
@@ -1237,7 +1382,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             Method::GET if q.only(LIST_PARAMS) => list_objects(st, bucket, &q, &owner).await,
             Method::POST if q.has("delete") => {
                 let meta = st.store.bucket(&bucket)?;
-                if h.get("x-amz-expected-bucket-owner").is_some_and(|want| want.as_bytes() != meta.owner.as_bytes()) {
+                if h.get(&H_AMZ_EXPECTED_BUCKET_OWNER).is_some_and(|want| want.as_bytes() != meta.owner.as_bytes()) {
                     return Err(S3Error::access_denied());
                 }
                 let identity = who.and_then(|u| users.identity(u));
@@ -1250,11 +1395,11 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::GET if q.has("object-lock") => get_object_lock(st, bucket).await,
             Method::GET if q.has("lifecycle") => {
-                let rules = db(st, move |s| s.bucket(&bucket)).await?.lifecycle;
-                if rules.is_empty() {
+                let b = st.store.bucket(&bucket)?;
+                if b.lifecycle.is_empty() {
                     return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchLifecycleConfiguration", "The lifecycle configuration does not exist"));
                 }
-                xml(format!("{XML_DECL}{}", lifecycle::render(&rules)))
+                xml(format!("{XML_DECL}{}", lifecycle::render(&b.lifecycle)))
             }
             Method::PUT if q.has("lifecycle") => {
                 let body = String::from_utf8(payload.read_all(1 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
@@ -1268,10 +1413,11 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::PUT if q.has("object-lock") => put_object_lock(st, bucket, payload).await,
             Method::GET if q.has("encryption") => {
-                let mode = db(st, move |s| s.bucket(&bucket)).await?.encryption.ok_or_else(|| {
+                let b = st.store.bucket(&bucket)?;
+                let mode = b.encryption.as_ref().ok_or_else(|| {
                     S3Error::new(StatusCode::NOT_FOUND, "ServerSideEncryptionConfigurationNotFoundError", "The server side encryption configuration was not found")
                 })?;
-                xml(encryption_xml(&mode))
+                xml(encryption_xml(mode))
             }
             Method::PUT if q.has("encryption") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
@@ -1280,15 +1426,16 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 st.store.update_bucket(&bucket, BucketChange::Encryption(Some(mode))).await?;
                 status(StatusCode::OK)
             }
-            Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(db(st, move |s| s.bucket(&bucket)).await?.acl.as_ref(), &owner))),
+            Method::GET if q.has("acl") => xml(format!("{XML_DECL}{}", access::render(st.store.bucket(&bucket)?.acl.as_ref(), &owner))),
             Method::PUT if q.has("acl") => {
                 let acl = read_acl(st, &bucket, &h, payload, block.block_public_acls, &owner).await?;
                 st.store.update_bucket(&bucket, BucketChange::Acl(Some(acl))).await?;
                 status(StatusCode::OK)
             }
             Method::GET if q.has("policy") => {
-                let p = db(st, move |s| s.bucket(&bucket)).await?.policy.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchBucketPolicy", "The bucket policy does not exist"))?;
-                Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(p.raw))?)
+                let b = st.store.bucket(&bucket)?;
+                let p = b.policy.as_ref().ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchBucketPolicy", "The bucket policy does not exist"))?;
+                Ok(Response::builder().header(header::CONTENT_TYPE, "application/json").body(full(p.raw.clone()))?)
             }
             Method::PUT if q.has("policy") => {
                 let raw = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "MalformedPolicy", "Policies must be valid JSON"))?;
@@ -1301,12 +1448,12 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::DELETE if q.has("policy") => st.store.update_bucket(&bucket, BucketChange::Policy(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("policyStatus") => {
-                let b = db(st, move |s| s.bucket(&bucket)).await?;
-                let public = b.policy.is_some_and(|p| p.is_public()) || access::is_public(b.acl.as_ref());
+                let b = st.store.bucket(&bucket)?;
+                let public = b.policy.as_ref().is_some_and(|p| p.is_public()) || access::is_public(b.acl.as_ref());
                 xml(format!("{XML_DECL}<PolicyStatus{XMLNS}><IsPublic>{public}</IsPublic></PolicyStatus>"))
             }
             Method::GET if q.has("ownershipControls") => {
-                let o = db(st, move |s| s.ownership(&bucket)).await?;
+                let o = st.store.ownership(&bucket)?;
                 let o = o.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "OwnershipControlsNotFoundError", "The bucket ownership controls were not found"))?;
                 xml(format!("{XML_DECL}<OwnershipControls{XMLNS}><Rule><ObjectOwnership>{}</ObjectOwnership></Rule></OwnershipControls>", o.name()))
             }
@@ -1329,17 +1476,17 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
             }
             Method::PUT if q.has("logging") => put_logging(st, &bucket, payload, who, &users).await,
             Method::GET if q.has("inventory") => {
-                let configs = db(st, move |s| s.bucket(&bucket)).await?.inventory;
+                let b = st.store.bucket(&bucket)?;
                 match q.get("id") {
-                    None => xml(crate::inventory::render_list(&configs)),
-                    Some(id) => xml(crate::inventory::render(configs.iter().find(|c| c.id == id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", "The specified configuration does not exist."))?)),
+                    None => xml(crate::inventory::render_list(&b.inventory)),
+                    Some(id) => xml(crate::inventory::render(b.inventory.iter().find(|c| c.id == id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", "The specified configuration does not exist."))?)),
                 }
             }
             Method::PUT if q.has("inventory") => {
                 let id = q.get("id").filter(|i| !i.is_empty()).ok_or_else(|| S3Error::invalid_argument("An inventory configuration needs an id"))?.to_owned();
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let config = crate::inventory::parse(&body, &id)?;
-                let dest = db(st, { let d = config.destination.clone(); move |s| s.bucket(&d) }).await.map_err(|e| if e.code == "NoSuchBucket" { S3Error::invalid_argument("The inventory's destination bucket does not exist") } else { e })?;
+                let dest = st.store.bucket(&config.destination).map_err(|e| if e.code == "NoSuchBucket" { S3Error::invalid_argument("The inventory's destination bucket does not exist") } else { e })?;
                 if users.account(&dest.owner) != users.account(&meta.as_ref().ok_or_else(S3Error::access_denied)?.owner) {
                     return Err(S3Error::invalid_argument("The inventory's destination bucket must belong to the same account"));
                 }
@@ -1350,7 +1497,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 st.store.update_bucket(&bucket, BucketChange::DeleteInventory(id)).await.and_then(|()| status(StatusCode::NO_CONTENT))
             }
             Method::GET if q.has("publicAccessBlock") => {
-                let b = db(st, move |s| s.bucket(&bucket)).await?.public_block;
+                let b = st.store.bucket(&bucket)?.public_block;
                 let b = b.ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found"))?;
                 xml(format!("{XML_DECL}{}", b.render()))
             }
@@ -1360,7 +1507,7 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 st.store.update_bucket(&bucket, BucketChange::PublicBlock(Some(b))).await.and_then(|()| status(StatusCode::OK))
             }
             Method::DELETE if q.has("publicAccessBlock") => st.store.update_bucket(&bucket, BucketChange::PublicBlock(None)).await.and_then(|()| status(StatusCode::NO_CONTENT)),
-            Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&db(st, move |s| s.bucket(&bucket)).await?.notification))),
+            Method::GET if q.has("notification") => xml(format!("{XML_DECL}{}", notify::render(&st.store.bucket(&bucket)?.notification))),
             Method::PUT if q.has("notification") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let rules = notify::parse(&body, &st.targets(), || uuid::Uuid::new_v4().simple().to_string())?;
@@ -1368,27 +1515,27 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
                 status(StatusCode::OK)
             }
             Method::GET if q.has("replication") => {
-                let rules = db(st, move |s| s.bucket(&bucket)).await?.replication;
-                if rules.is_empty() {
+                let b = st.store.bucket(&bucket)?;
+                if b.replication.is_empty() {
                     return Err(S3Error::new(StatusCode::NOT_FOUND, "ReplicationConfigurationNotFoundError", "The replication configuration was not found"));
                 }
-                xml(format!("{XML_DECL}{}", replicate::render(&rules)))
+                xml(format!("{XML_DECL}{}", replicate::render(&b.replication)))
             }
             Method::PUT if q.has("replication") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
                 let rules = replicate::parse(&body, &st.remotes())?;
-                let old = st.store.bucket(&bucket)?.replication;
+                let old = st.store.bucket(&bucket)?.replication.clone();
                 st.store.update_bucket(&bucket, BucketChange::Replication(rules.clone())).await?;
                 replicate::backfill(st, &bucket, &old, &rules).await?;
                 status(StatusCode::OK)
             }
             Method::DELETE if q.has("replication") => st.store.update_bucket(&bucket, BucketChange::Replication(Vec::new())).await.and_then(|()| status(StatusCode::NO_CONTENT)),
             Method::GET if q.has("cors") => {
-                let rules = db(st, move |s| s.bucket(&bucket)).await?.cors;
-                if rules.is_empty() {
+                let b = st.store.bucket(&bucket)?;
+                if b.cors.is_empty() {
                     return Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchCORSConfiguration", "The CORS configuration does not exist"));
                 }
-                xml(format!("{XML_DECL}{}", cors::render(&rules)))
+                xml(format!("{XML_DECL}{}", cors::render(&b.cors)))
             }
             Method::PUT if q.has("cors") => {
                 let body = String::from_utf8(payload.read_all(64 << 10).await?).map_err(|_| S3Error::malformed_xml())?;
@@ -1427,8 +1574,8 @@ async fn route_limited(st: &State, req: Request<InBody>, request_id: &str, reads
         return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
     }
     match method {
-        Method::PUT if h.contains_key("x-amz-copy-source") && q.0.is_empty() => copy_object(st, bucket, key, &h, &origin).await,
-        Method::PUT if h.contains_key("x-amz-copy-source") && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
+        Method::PUT if h.contains_key(&H_AMZ_COPY_SOURCE) && q.0.is_empty() => copy_object(st, bucket, key, &h, &origin).await,
+        Method::PUT if h.contains_key(&H_AMZ_COPY_SOURCE) && q.has("uploadId") => upload_part_copy(st, bucket, key, &q, &h).await,
         Method::PUT if q.has("uploadId") && q.has("partNumber") => upload_part(st, bucket, key, &q, &h, payload).await,
         Method::GET if q.has("uploadId") => list_parts(st, bucket, key, &q, &owner).await,
         Method::GET if q.has("torrent") => Err(S3Error::new(StatusCode::NOT_FOUND, "NoSuchKey", "Torrents are not supported")),
@@ -1604,16 +1751,20 @@ async fn create_bucket(st: &State, bucket: String, h: &HeaderMap, mut payload: P
 /// owner: under ObjectWriter, an account other than the bucket owner's owns what it writes, and
 /// its ACL starts from that account's full control.
 fn header_acl(st: &State, bucket: &str, h: &HeaderMap, writer: &str) -> Result<(Option<access::Acl>, Option<String>), S3Error> {
-    let asks = h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-"));
-    let bucket_owner = st.store.bucket(bucket)?.owner;
+    let asks = h.contains_key(&H_AMZ_ACL) || h.keys().any(|k| k.as_str().starts_with("x-amz-grant-"));
+    let bm = st.store.bucket(bucket)?;
+    let bucket_owner = bm.owner.as_str();
+    if !asks && (writer.is_empty() || writer == bucket_owner) {
+        return Ok((None, None));
+    }
     let users = st.users();
-    let writes_own = !writer.is_empty() && users.account(writer) != users.account(&bucket_owner) && st.store.ownership(bucket)? == Some(store::Ownership::ObjectWriter);
+    let writes_own = !writer.is_empty() && users.account(writer) != users.account(bucket_owner) && st.store.ownership(bucket)? == Some(store::Ownership::ObjectWriter);
     if writes_own {
         let owner = users.account(writer).to_owned();
         let mut acl = access::from_headers(h, &owner)?.unwrap_or_else(|| access::default_acl(&owner));
-        match h.get("x-amz-acl").map(|v| v.as_bytes()) {
-            Some(b"bucket-owner-full-control") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner), perm: Perm::FullControl }),
-            Some(b"bucket-owner-read") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner), perm: Perm::Read }),
+        match h.get(&H_AMZ_ACL).map(|v| v.as_bytes()) {
+            Some(b"bucket-owner-full-control") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner.to_owned()), perm: Perm::FullControl }),
+            Some(b"bucket-owner-read") => acl.push(access::Grant { grantee: access::Grantee::User(bucket_owner.to_owned()), perm: Perm::Read }),
             _ => {}
         }
         return Ok((Some(access::resolve(acl, &users)?), Some(owner)));
@@ -1621,8 +1772,8 @@ fn header_acl(st: &State, bucket: &str, h: &HeaderMap, writer: &str) -> Result<(
     if !asks {
         return Ok((None, None));
     }
-    let Some(acl) = access::from_headers(h, &bucket_owner)? else { return Ok((None, None)) };
-    acls_allowed(st, bucket, h, &acl, &bucket_owner)?;
+    let Some(acl) = access::from_headers(h, bucket_owner)? else { return Ok((None, None)) };
+    acls_allowed(st, bucket, h, &acl, bucket_owner)?;
     Ok((Some(access::resolve(acl, &users)?), None))
 }
 
@@ -1801,8 +1952,8 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
 }
 
 /// `users` are the request's: with the holder of its temporary keys, if any.
-async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<BucketMeta>, S3Error> {
-    // The bucket table is small and stays cached, so this read skips the blocking pool.
+async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<Arc<BucketMeta>>, S3Error> {
+    // The bucket table is cached in Store, so this skips the blocking pool and redb.
     let meta = match st.store.bucket(bucket) {
         Ok(m) => Some(m),
         Err(e) if e.code == "NoSuchBucket" && r.action == "s3:CreateBucket" => None,
@@ -1819,7 +1970,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
     } else {
         r
     };
-    let perm = match verdict(meta.as_ref(), r, identity.as_deref(), users) {
+    let perm = match verdict(meta.as_deref(), r, identity.as_deref(), users) {
         Verdict::Allow if !writer_owned(st, r, bucket, key, q).await? => return Ok(meta),
         Verdict::Deny => return Err(S3Error::access_denied()),
         Verdict::Allow => acl_permission(r.action).expect("writer_owned checks an object permission").0,
@@ -1841,7 +1992,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
             let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None, source: None };
-            verdict(meta.as_ref(), &list, identity.as_deref(), users) == Verdict::Allow
+            verdict(meta.as_deref(), &list, identity.as_deref(), users) == Verdict::Allow
         }
     };
     if allowed { Ok(meta) } else { Err(S3Error::access_denied()) }
@@ -2121,17 +2272,16 @@ fn side_actions(method: &Method, object: bool, q: &Query, h: &HeaderMap) -> Vec<
         out.push("s3:BypassGovernanceRetention");
     }
     if method == Method::PUT && q.0.is_empty() || method == Method::POST && q.has("uploads") {
-        let has = |name: &str| h.contains_key(name);
-        if h.keys().any(|k| k == "x-amz-acl" || k.as_str().starts_with("x-amz-grant-")) {
+        if h.contains_key(&H_AMZ_ACL) || h.keys().any(|k| k.as_str().starts_with("x-amz-grant-")) {
             out.push("s3:PutObjectAcl");
         }
-        if has("x-amz-tagging") {
+        if h.contains_key(&H_AMZ_TAGGING) {
             out.push("s3:PutObjectTagging");
         }
-        if has("x-amz-object-lock-mode") || has("x-amz-object-lock-retain-until-date") {
+        if h.contains_key(&H_AMZ_LOCK_MODE) || h.contains_key(&H_AMZ_LOCK_UNTIL) {
             out.push("s3:PutObjectRetention");
         }
-        if has("x-amz-object-lock-legal-hold") {
+        if h.contains_key(&H_AMZ_LOCK_LEGAL_HOLD) {
             out.push("s3:PutObjectLegalHold");
         }
     }
@@ -2156,7 +2306,7 @@ fn authorize_side_actions(meta: Option<&BucketMeta>, mut r: policy::Request, act
 }
 
 fn bypass_governance(h: &HeaderMap) -> bool {
-    h.get("x-amz-bypass-governance-retention").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
+    h.get(&H_AMZ_BYPASS_GOVERNANCE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
 }
 
 fn lock_enabled(s: &Store, bucket: &str) -> Result<(), S3Error> {
@@ -2171,8 +2321,8 @@ fn in_future(until: i64) -> Result<i64, S3Error> {
 }
 
 fn lock_headers(h: &HeaderMap) -> Result<(Option<Retention>, bool), S3Error> {
-    let get = |name| h.get(name).map(|v| v.to_str().map_err(|_| S3Error::invalid_argument("Invalid object lock header")));
-    let retention = match (get("x-amz-object-lock-mode").transpose()?, get("x-amz-object-lock-retain-until-date").transpose()?) {
+    let get = |name: &HeaderName| h.get(name).map(|v| v.to_str().map_err(|_| S3Error::invalid_argument("Invalid object lock header")));
+    let retention = match (get(&H_AMZ_LOCK_MODE).transpose()?, get(&H_AMZ_LOCK_UNTIL).transpose()?) {
         (None, None) => None,
         (Some(mode), Some(until)) => Some(Retention {
             mode: parse_lock_mode(mode).ok_or_else(|| S3Error::invalid_argument("Unknown wormMode directive."))?,
@@ -2180,7 +2330,7 @@ fn lock_headers(h: &HeaderMap) -> Result<(Option<Retention>, bool), S3Error> {
         }),
         _ => return Err(S3Error::invalid_argument("x-amz-object-lock-retain-until-date and x-amz-object-lock-mode must both be supplied")),
     };
-    let legal_hold = match get("x-amz-object-lock-legal-hold").transpose()? {
+    let legal_hold = match get(&H_AMZ_LOCK_LEGAL_HOLD).transpose()? {
         None | Some("OFF") => false,
         Some("ON") => true,
         Some(_) => return Err(S3Error::invalid_argument("Legal Hold must be either of 'ON' or 'OFF'")),
@@ -2194,7 +2344,7 @@ async fn get_object_lock(st: &State, bucket: String) -> Result<Response<Body>, S
         return Err(S3Error::new(StatusCode::NOT_FOUND, "ObjectLockConfigurationNotFoundError", "Object Lock configuration does not exist for this bucket"));
     }
     let mut x = format!("{XML_DECL}<ObjectLockConfiguration{XMLNS}><ObjectLockEnabled>Enabled</ObjectLockEnabled>");
-    if let Some(d) = meta.default_retention {
+    if let Some(d) = &meta.default_retention {
         let period = match d.period {
             Period::Days(n) => format!("<Days>{n}</Days>"),
             Period::Years(n) => format!("<Years>{n}</Years>"),
@@ -2354,7 +2504,7 @@ fn valid_tags(mut tags: Tags, max: usize) -> Result<Tags, S3Error> {
 
 /// Tags from the `x-amz-tagging` header, which is URL-query encoded: `k1=v1&k2`.
 fn header_tags(h: &HeaderMap) -> Result<Tags, S3Error> {
-    let Some(v) = h.get("x-amz-tagging") else { return Ok(Vec::new()) };
+    let Some(v) = h.get(&H_AMZ_TAGGING) else { return Ok(Vec::new()) };
     let raw = v.to_str().map_err(|_| invalid_tag("Invalid x-amz-tagging header"))?;
     valid_tags(auth::decode_query(&raw.replace('+', "%20")), 10)
 }
@@ -2458,7 +2608,7 @@ pub(crate) fn stored_header_value(name: &str, value: &str) -> Result<header::Hea
 }
 
 fn content_md5(h: &HeaderMap) -> Result<Option<[u8; 16]>, S3Error> {
-    let Some(v) = h.get("content-md5") else { return Ok(None) };
+    let Some(v) = h.get(&H_CONTENT_MD5) else { return Ok(None) };
     base64::engine::general_purpose::STANDARD
         .decode(v.as_bytes())
         .ok()
@@ -2672,7 +2822,7 @@ impl Pipeline {
 }
 
 fn declared_len(h: &HeaderMap) -> u64 {
-    h.get("x-amz-decoded-content-length").or_else(|| h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0)
+    h.get(&H_AMZ_DECODED_CONTENT_LENGTH).or_else(|| h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0)
 }
 
 /// Refuses early a write of `size` more bytes that would take the bucket past its quota, before
@@ -2790,7 +2940,7 @@ pub(crate) async fn list_small(st: &State, bucket: &str, prefix: &str, delimiter
 pub(crate) fn notice(bm: &BucketMeta, origin: &Origin, event: Option<&str>) -> Option<store::Notice> {
     // ponytail: a node that has not yet applied the change turning site replication on does not
     // queue its writes for it; resync the site to cover such a write.
-    (bm.queues_events() || matches!(origin.source, notify::Source::ReplicaOf(_)) || settings::var(store::SITE).is_some()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
+    (bm.queues_events() || matches!(origin.source, notify::Source::ReplicaOf(_)) || settings::has_site()).then(|| store::Notice { event: event.map(str::to_owned), origin: origin.clone(), at: unix_ms() })
 }
 
 /// `/_health` (`write`) and `/_health/read`: 200 if this node can serve writes (or reads),
@@ -2867,7 +3017,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
     }
     let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
     let meta = authorize(st, &users, &r, &bucket, &key, &Query(Vec::new())).await?;
-    authorize_side_actions(meta.as_ref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
+    authorize_side_actions(meta.as_deref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
     if let Some(m) = &meta {
         limit_bucket(&bucket, m.rate, m.limits, &op, &mut Vec::new())?;
     }
@@ -2909,9 +3059,21 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
 /// matching If-None-Match or unmet If-Modified-Since means 304, and "x-amz-copy-source-" for
 /// copies, where every unmet condition is a 412.
 fn preconditions(h: &HeaderMap, prefix: &str, meta: &ObjectMeta) -> Result<(), S3Error> {
-    let get = |name: &str| h.get(format!("{prefix}{name}")).and_then(|v| v.to_str().ok());
+    const H_COPY_IF_MATCH: HeaderName = HeaderName::from_static("x-amz-copy-source-if-match");
+    const H_COPY_IF_UNMODIFIED: HeaderName = HeaderName::from_static("x-amz-copy-source-if-unmodified-since");
+    const H_COPY_IF_NONE_MATCH: HeaderName = HeaderName::from_static("x-amz-copy-source-if-none-match");
+    const H_COPY_IF_MODIFIED: HeaderName = HeaderName::from_static("x-amz-copy-source-if-modified-since");
+    let (h_im, h_ius, h_inm, h_ims) = if prefix.is_empty() {
+        (&header::IF_MATCH, &header::IF_UNMODIFIED_SINCE, &header::IF_NONE_MATCH, &header::IF_MODIFIED_SINCE)
+    } else {
+        (&H_COPY_IF_MATCH, &H_COPY_IF_UNMODIFIED, &H_COPY_IF_NONE_MATCH, &H_COPY_IF_MODIFIED)
+    };
+    let get = |name: &HeaderName| h.get(name).and_then(|v| v.to_str().ok());
+    let (im, ius, inm, ims) = (get(h_im), get(h_ius), get(h_inm), get(h_ims));
+    if im.is_none() && ius.is_none() && inm.is_none() && ims.is_none() {
+        return Ok(());
+    }
     let etag_in = |list: &str| list.split(',').map(str::trim).any(|t| t == "*" || t.trim_matches('"') == meta.etag);
-    let date = |name: &str| get(name).and_then(|d| httpdate::parse_http_date(d).ok());
     // HTTP dates have second precision.
     let mtime = UNIX_EPOCH + Duration::from_secs(meta.mtime.max(0) as u64 / 1000);
     let failed = S3Error::precondition_failed;
@@ -2922,16 +3084,16 @@ fn preconditions(h: &HeaderMap, prefix: &str, meta: &ObjectMeta) -> Result<(), S
             failed()
         }
     };
-    match get("if-match") {
+    match im {
         Some(m) if !etag_in(m) => return Err(failed()),
         Some(_) => {}
-        None if date("if-unmodified-since").is_some_and(|d| mtime > d) => return Err(failed()),
+        None if ius.and_then(|d| httpdate::parse_http_date(d).ok()).is_some_and(|d| mtime > d) => return Err(failed()),
         None => {}
     }
-    match get("if-none-match") {
+    match inm {
         Some(m) if etag_in(m) => return Err(not_modified()),
         Some(_) => {}
-        None if date("if-modified-since").is_some_and(|d| mtime <= d) => return Err(not_modified()),
+        None if ims.and_then(|d| httpdate::parse_http_date(d).ok()).is_some_and(|d| mtime <= d) => return Err(not_modified()),
         None => {}
     }
     Ok(())
@@ -3169,49 +3331,49 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
     let mut res = Response::builder()
         .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
-        .header(header::ETAG, format!("\"{}\"", meta.etag))
-        .header(header::LAST_MODIFIED, http_date(meta.mtime))
-        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag_header(&meta.etag).map_err(|_| S3Error::internal("stored ETag is not a valid header"))?)
+        .header(header::LAST_MODIFIED, http_date_header(meta.mtime))
+        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
         .header(header::CONTENT_LENGTH, end - start);
     if partial {
         res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{}/{}", end - 1, meta.size));
     }
     if let Some(n) = part.filter(|_| multipart) {
-        res = res.header("x-amz-mp-parts-count", meta.part_lens().len());
+        res = res.header(&H_AMZ_MP_PARTS_COUNT, meta.part_lens().len());
         // The part's own checksum, labeled with the object's checksum type.
         if let (Some(sum), Some(value)) = (&meta.checksum, meta.part_checksums.get(n as usize - 1)) {
             let part_sum = Checksum { value: value.to_vec(), parts: None, ..sum.clone() };
-            res = res.header(sum.algo.header(), part_sum.encoded()).header("x-amz-checksum-type", sum.kind());
+            res = res.header(sum.algo.header_name(), part_sum.encoded()).header(&H_AMZ_CHECKSUM_TYPE, sum.kind());
         }
     }
-    if range.is_none() && h.get("x-amz-checksum-mode").is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(b"ENABLED")) {
+    if range.is_none() && h.get(&H_AMZ_CHECKSUM_MODE).is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(b"ENABLED")) {
         res = with_checksum(res, meta.checksum.as_ref());
     }
     if !meta.headers.iter().any(|(k, _)| k == "content-type") {
-        res = res.header(header::CONTENT_TYPE, "binary/octet-stream");
+        res = res.header(header::CONTENT_TYPE, HeaderValue::from_static("binary/octet-stream"));
     }
     for (k, v) in &meta.headers {
         res = res.header(k, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
     }
     if b.versioned() {
-        res = res.header("x-amz-version-id", meta.version_id());
+        res = res.header(&H_AMZ_VERSION_ID, meta.version_id());
     }
     if version.is_none()
         && let Some(e) = lifecycle::expiration_header(&b.lifecycle, &key, &meta)
     {
-        res = res.header("x-amz-expiration", e);
+        res = res.header(&H_AMZ_EXPIRATION, e);
     }
     if !meta.tags.is_empty() {
-        res = res.header("x-amz-tagging-count", meta.tags.len());
+        res = res.header(&H_AMZ_TAGGING_COUNT, meta.tags.len());
     }
     if let store::Data::Remote(t) = &meta.data {
-        res = res.header("x-amz-storage-class", &t.class);
+        res = res.header(&H_AMZ_STORAGE_CLASS, &t.class);
     }
     if let Some(r) = &meta.retention {
-        res = res.header("x-amz-object-lock-mode", lock_mode_name(r.mode)).header("x-amz-object-lock-retain-until-date", iso8601(r.until));
+        res = res.header(&H_AMZ_LOCK_MODE, lock_mode_name(r.mode)).header(&H_AMZ_LOCK_UNTIL, iso8601(r.until));
     }
     if meta.legal_hold {
-        res = res.header("x-amz-object-lock-legal-hold", "ON");
+        res = res.header(&H_AMZ_LOCK_LEGAL_HOLD, HeaderValue::from_static("ON"));
     }
     res = with_sse(res, meta.sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     // `headers_mut` is None if a stored header was invalid; `body` below reports that.
@@ -3329,7 +3491,7 @@ pub(crate) async fn object_body(st: &State, meta: &ObjectMeta, small: Option<Vec
 
 fn with_checksum(res: hyper::http::response::Builder, sum: Option<&Checksum>) -> hyper::http::response::Builder {
     match sum {
-        Some(c) => res.header(c.algo.header(), c.encoded()).header("x-amz-checksum-type", c.kind()),
+        Some(c) => res.header(c.algo.header_name(), c.encoded()).header(&H_AMZ_CHECKSUM_TYPE, c.kind()),
         None => res,
     }
 }
@@ -3449,7 +3611,7 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
 
 fn checksum_algorithm(h: &HeaderMap) -> Result<Option<Algo>, S3Error> {
     let unsupported = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Unsupported checksum algorithm");
-    h.get("x-amz-checksum-algorithm").map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(unsupported)).transpose()
+    h.get(&H_AMZ_CHECKSUM_ALGO).map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(unsupported)).transpose()
 }
 
 async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
@@ -3472,7 +3634,7 @@ async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, o
     let (b, k) = (bucket.clone(), key.clone());
     let (retention, legal_hold) = lock_headers(h)?;
     let want_sse = sse::for_write(h)?;
-    let default = db(st, move |s| s.bucket(&b)).await?.encryption;
+    let default = st.store.bucket(&b)?.encryption.clone();
     let (sse, _, sse_req) = new_key(st, want_sse, default.as_ref()).await?;
     let mode = sse.as_ref().map(|s| s.mode.clone());
     let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
@@ -3498,7 +3660,8 @@ async fn upload_part(st: &State, bucket: String, key: String, q: &Query, h: &Hea
     let id = q.get("uploadId").unwrap_or_default().to_owned();
     let n = part_number(q)?;
     let up = upload_known(st, &id, &bucket, &key).await?; // fail before receiving the body
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, Some(&key), declared_len(h))?;
+    let bm = st.store.bucket(&bucket)?;
+    check_quota(st, &bucket, &bm, Some(&key), declared_len(h))?;
     if let Some((algo, _)) = up.checksum {
         payload.require(algo)?;
     }
@@ -3572,8 +3735,8 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
         }
     }
     let want = Algo::ALL.iter().find_map(|a| h.get(a.header()).and_then(|v| v.to_str().ok()).map(str::to_owned));
-    let b = bucket.clone();
-    let notice = notice(&db(st, move |s| s.bucket(&b)).await?, origin, Some("s3:ObjectCreated:CompleteMultipartUpload"));
+    let bm = st.store.bucket(&bucket)?;
+    let notice = notice(&bm, origin, Some("s3:ObjectCreated:CompleteMultipartUpload"));
     let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect, notice).await?;
     let (etag, version_id) = (done.etag, done.version_id);
     discard(st, done.garbage);
@@ -3696,7 +3859,8 @@ async fn upload_part_copy(st: &State, bucket: String, key: String, q: &Query, h:
             (a, b + 1)
         }
     };
-    check_quota(st, &bucket, &st.store.bucket(&bucket)?, Some(&key), end - start)?;
+    let bm = st.store.bucket(&bucket)?;
+    check_quota(st, &bucket, &bm, Some(&key), end - start)?;
     let algo = up.checksum.map(|(a, _)| a);
     let compress = upload_compressible(&up.headers, &key);
     let (blob, md5, checksum) = match body {

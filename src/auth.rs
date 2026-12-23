@@ -4,11 +4,11 @@ use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
-use hyper::{HeaderMap, StatusCode};
+use hyper::{HeaderMap, StatusCode, header::{self, HeaderName}};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
 use crate::{
     checksum::{Algo, Checksum, Hasher},
@@ -22,6 +22,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// RFC 3986 unreserved characters stay as-is; everything else is %XX.
 pub const STRICT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub const PATH: &AsciiSet = &STRICT.remove(b'/');
+
+const H_AMZ_DATE: HeaderName = HeaderName::from_static("x-amz-date");
+const H_AMZ_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-amz-content-sha256");
+const H_AMZ_DECODED_CONTENT_LENGTH: HeaderName = HeaderName::from_static("x-amz-decoded-content-length");
+const H_AMZ_TRAILER: HeaderName = HeaderName::from_static("x-amz-trailer");
+const H_AMZ_SDK_CHECKSUM_ALGO: HeaderName = HeaderName::from_static("x-amz-sdk-checksum-algorithm");
 
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const MAX_SKEW_SECS: i64 = 15 * 60;
@@ -83,6 +89,10 @@ pub struct Users {
     users: Arc<Vec<User>>,
     /// Users' extra access keys, each as a copy of its user with that key's credentials.
     keys: Arc<Vec<User>>,
+    /// Index from access_key -> (is_extra_key, index) for O(1) lookup.
+    by_access_key: Arc<HashMap<String, (bool, usize)>>,
+    /// Index from user id -> index in `users` for O(1) lookup.
+    by_user_id: Arc<HashMap<String, usize>>,
     groups: Arc<Vec<IamGroup>>,
     policies: Arc<BTreeMap<String, Policy>>,
     /// The holder of temporary keys making this request, known to this copy only.
@@ -153,7 +163,24 @@ impl Users {
                 return Err(format!("group {} has an unknown policy {p}", g.name));
             }
         }
-        Ok(Users { users: Arc::new(users), keys: Arc::new(keys), groups: Arc::new(stored.groups), policies: Arc::new(policies), session: None })
+        let mut by_access_key = HashMap::with_capacity(users.len() + keys.len());
+        let mut by_user_id = HashMap::with_capacity(users.len());
+        for (i, u) in users.iter().enumerate() {
+            by_access_key.insert(u.creds.access_key.clone(), (false, i));
+            by_user_id.insert(u.id.clone(), i);
+        }
+        for (i, u) in keys.iter().enumerate() {
+            by_access_key.insert(u.creds.access_key.clone(), (true, i));
+        }
+        Ok(Users {
+            users: Arc::new(users),
+            keys: Arc::new(keys),
+            by_access_key: Arc::new(by_access_key),
+            by_user_id: Arc::new(by_user_id),
+            groups: Arc::new(stored.groups),
+            policies: Arc::new(policies),
+            session: None,
+        })
     }
 
     /// The names of the policies that decide what user `id` may do: its own and its groups'.
@@ -202,12 +229,24 @@ impl Users {
 
     /// The user whose keys these are, unless turned off or expired.
     pub fn get(&self, access_key: &str) -> Option<&User> {
-        let user = self.session.iter().chain(self.users.iter()).chain(self.keys.iter()).find(|u| u.creds.access_key == access_key)?;
+        let user = if let Some(s) = &self.session
+            && s.creds.access_key == access_key
+        {
+            s
+        } else {
+            let &(extra, idx) = self.by_access_key.get(access_key)?;
+            if extra { &self.keys[idx] } else { &self.users[idx] }
+        };
         (!user.disabled && user.expires.is_none_or(|t| t > crate::s3::unix_ms())).then_some(user)
     }
 
     pub fn by_id(&self, id: &str) -> Option<&User> {
-        self.session.iter().chain(self.users.iter()).find(|u| u.id == id)
+        if let Some(s) = &self.session
+            && s.id == id
+        {
+            return Some(s);
+        }
+        self.by_user_id.get(id).map(|&i| &self.users[i])
     }
 
     pub fn by_email(&self, email: &str) -> Option<&User> {
@@ -355,6 +394,19 @@ pub fn decode_query(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Fast path for canonical URI: true when `path` has no `%` escapes and every byte is already
+/// unreserved in [`PATH`] (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`, `/`).
+#[inline]
+fn is_canonical_path(path: &str) -> bool {
+    path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~'))
+}
+
+/// Fast path for canonical header value: printable ASCII with no whitespace at all.
+#[inline]
+fn is_plain_header_value(v: &[u8]) -> bool {
+    v.iter().all(|&b| b > b' ' && b < 0x7f)
+}
+
 /// Authenticates a request (header or presigned-URL form) and returns how its body must be read.
 /// `None` for an anonymous request, one that carries no signature at all.
 pub fn verify<'a>(
@@ -365,81 +417,89 @@ pub fn verify<'a>(
     headers: &HeaderMap,
     now: i64,
 ) -> Result<Option<(Mode, &'a User)>, S3Error> {
-    let pairs = decode_query(query);
+    let pairs = if query.is_empty() { Vec::new() } else { decode_query(query) };
     let q = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+    let h_name = |k: &HeaderName| headers.get(k).and_then(|v| v.to_str().ok());
 
     let (credential, signed_headers, signature, amz_date, payload_hash);
-    if let Some(auth) = h("authorization").and_then(|a| a.strip_prefix("AWS ")) {
-        let (key, sig) = auth.split_once(':').ok_or_else(|| malformed_auth("Authorization must be AWS <key>:<signature>"))?;
-        // RFC 1123 dates; some clients write the zone as +0000.
-        let parse = |d: &str| httpdate::parse_http_date(&d.replace("+0000", "GMT")).ok();
-        let date = h("x-amz-date").or(h("date")).and_then(parse).ok_or_else(|| denied("Missing or invalid Date header"))?;
-        let t = date.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        if (now - t).abs() > MAX_SKEW_SECS {
-            return Err(S3Error::new(StatusCode::FORBIDDEN, "RequestTimeTooSkewed", "The difference between the request time and the server's time is too large."));
-        }
-        // With x-amz-date, the Date line is empty: x-amz-date is signed among the x-amz-* headers.
-        let date_line = if h("x-amz-date").is_some() { "" } else { h("date").unwrap_or_default() };
-        return verify_v2(users, method, path, &pairs, headers, key, sig, date_line).map(Some);
-    } else if let (Some(key), Some(sig), Some(expires)) = (q("AWSAccessKeyId"), q("Signature"), q("Expires")) {
-        let at: i64 = expires.parse().map_err(|_| denied("Invalid Expires"))?;
-        if now > at {
-            return Err(denied("Request has expired"));
-        }
-        return verify_v2(users, method, path, &pairs, headers, key, sig, expires).map(Some);
-    } else if let Some(auth) = h("authorization") {
-        let rest = auth
-            .strip_prefix("AWS4-HMAC-SHA256 ")
-            .ok_or_else(|| denied("Only AWS4-HMAC-SHA256 authorization is supported"))?;
-        let (mut c, mut s, mut g) = (None, None, None);
-        for part in rest.split(',') {
-            match part.trim().split_once('=') {
-                Some(("Credential", v)) => c = Some(v),
-                Some(("SignedHeaders", v)) => s = Some(v),
-                Some(("Signature", v)) => g = Some(v),
-                _ => {}
+    if let Some(auth) = h_name(&header::AUTHORIZATION) {
+        if let Some(rest) = auth.strip_prefix("AWS4-HMAC-SHA256 ") {
+            let (mut c, mut s, mut g) = (None, None, None);
+            for part in rest.split(',') {
+                match part.trim().split_once('=') {
+                    Some(("Credential", v)) => c = Some(v),
+                    Some(("SignedHeaders", v)) => s = Some(v),
+                    Some(("Signature", v)) => g = Some(v),
+                    _ => {}
+                }
             }
+            let missing = || malformed_auth("Authorization header is missing a field");
+            (credential, signed_headers, signature) = (c.ok_or_else(missing)?, s.ok_or_else(missing)?, g.ok_or_else(missing)?);
+            amz_date = h_name(&H_AMZ_DATE).ok_or_else(|| denied("Missing x-amz-date header"))?;
+            payload_hash = h_name(&H_AMZ_CONTENT_SHA256).ok_or_else(|| {
+                S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Missing x-amz-content-sha256 header")
+            })?;
+            let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid x-amz-date"))?;
+            if (now - t).abs() > MAX_SKEW_SECS {
+                return Err(S3Error::new(
+                    StatusCode::FORBIDDEN,
+                    "RequestTimeTooSkewed",
+                    "The difference between the request time and the server's time is too large.",
+                ));
+            }
+        } else if let Some(v2) = auth.strip_prefix("AWS ") {
+            let (key, sig) = v2.split_once(':').ok_or_else(|| malformed_auth("Authorization must be AWS <key>:<signature>"))?;
+            // RFC 1123 dates; some clients write the zone as +0000.
+            let parse = |d: &str| httpdate::parse_http_date(&d.replace("+0000", "GMT")).ok();
+            let date = h_name(&H_AMZ_DATE).or(h_name(&header::DATE)).and_then(parse).ok_or_else(|| denied("Missing or invalid Date header"))?;
+            let t = date.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            if (now - t).abs() > MAX_SKEW_SECS {
+                return Err(S3Error::new(StatusCode::FORBIDDEN, "RequestTimeTooSkewed", "The difference between the request time and the server's time is too large."));
+            }
+            // With x-amz-date, the Date line is empty: x-amz-date is signed among the x-amz-* headers.
+            let date_line = if h_name(&H_AMZ_DATE).is_some() { "" } else { h_name(&header::DATE).unwrap_or_default() };
+            return verify_v2(users, method, path, &pairs, headers, key, sig, date_line).map(Some);
+        } else {
+            return Err(denied("Only AWS4-HMAC-SHA256 authorization is supported"));
         }
-        let missing = || malformed_auth("Authorization header is missing a field");
-        (credential, signed_headers, signature) = (c.ok_or_else(missing)?, s.ok_or_else(missing)?, g.ok_or_else(missing)?);
-        amz_date = h("x-amz-date").ok_or_else(|| denied("Missing x-amz-date header"))?;
-        payload_hash = h("x-amz-content-sha256").ok_or_else(|| {
-            S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Missing x-amz-content-sha256 header")
-        })?;
-        let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid x-amz-date"))?;
-        if (now - t).abs() > MAX_SKEW_SECS {
-            return Err(S3Error::new(
-                StatusCode::FORBIDDEN,
-                "RequestTimeTooSkewed",
-                "The difference between the request time and the server's time is too large.",
-            ));
+    } else if !pairs.is_empty() {
+        if let (Some(key), Some(sig), Some(expires)) = (q("AWSAccessKeyId"), q("Signature"), q("Expires")) {
+            let at: i64 = expires.parse().map_err(|_| denied("Invalid Expires"))?;
+            if now > at {
+                return Err(denied("Request has expired"));
+            }
+            return verify_v2(users, method, path, &pairs, headers, key, sig, expires).map(Some);
+        } else if let Some(sig) = q("X-Amz-Signature") {
+            if q("X-Amz-Algorithm") != Some("AWS4-HMAC-SHA256") {
+                return Err(denied("Only AWS4-HMAC-SHA256 presigned URLs are supported"));
+            }
+            let missing = || denied("Presigned URL is missing a parameter");
+            credential = q("X-Amz-Credential").ok_or_else(missing)?;
+            signed_headers = q("X-Amz-SignedHeaders").ok_or_else(missing)?;
+            amz_date = q("X-Amz-Date").ok_or_else(missing)?;
+            signature = sig;
+            payload_hash = "UNSIGNED-PAYLOAD";
+            let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid X-Amz-Date"))?;
+            let expires: i64 = q("X-Amz-Expires").and_then(|e| e.parse().ok()).ok_or_else(missing)?;
+            if !(0..=MAX_PRESIGN_SECS).contains(&expires) {
+                return Err(denied("X-Amz-Expires must be between 0 and 604800 seconds"));
+            }
+            if now >= t + expires || t > now + MAX_SKEW_SECS {
+                return Err(denied("Request has expired"));
+            }
+        } else if q("Signature").is_some() || q("AWSAccessKeyId").is_some() {
+            return Err(denied("Presigned URL is missing a parameter"));
+        } else {
+            return Ok(None);
         }
-    } else if let Some(sig) = q("X-Amz-Signature") {
-        if q("X-Amz-Algorithm") != Some("AWS4-HMAC-SHA256") {
-            return Err(denied("Only AWS4-HMAC-SHA256 presigned URLs are supported"));
-        }
-        let missing = || denied("Presigned URL is missing a parameter");
-        credential = q("X-Amz-Credential").ok_or_else(missing)?;
-        signed_headers = q("X-Amz-SignedHeaders").ok_or_else(missing)?;
-        amz_date = q("X-Amz-Date").ok_or_else(missing)?;
-        signature = sig;
-        payload_hash = "UNSIGNED-PAYLOAD";
-        let t = parse_amz_date(amz_date).ok_or_else(|| denied("Invalid X-Amz-Date"))?;
-        let expires: i64 = q("X-Amz-Expires").and_then(|e| e.parse().ok()).ok_or_else(missing)?;
-        if !(0..=MAX_PRESIGN_SECS).contains(&expires) {
-            return Err(denied("X-Amz-Expires must be between 0 and 604800 seconds"));
-        }
-        if now >= t + expires || t > now + MAX_SKEW_SECS {
-            return Err(denied("Request has expired"));
-        }
-    } else if q("Signature").is_some() || q("AWSAccessKeyId").is_some() {
-        return Err(denied("Presigned URL is missing a parameter"));
     } else {
         return Ok(None);
     }
 
-    let [access_key, date, region, service, term] = credential.split('/').collect::<Vec<_>>()[..] else {
+    let mut cred = credential.split('/');
+    let (Some(access_key), Some(date), Some(region), Some(service), Some(term), None) =
+        (cred.next(), cred.next(), cred.next(), cred.next(), cred.next(), cred.next())
+    else {
         return Err(malformed_auth("Credential must be <key>/<date>/<region>/s3/aws4_request"));
     };
     let user = users.get(access_key).ok_or_else(|| {
@@ -449,8 +509,26 @@ pub fn verify<'a>(
     if service != "s3" || term != "aws4_request" || !amz_date.starts_with(date) || date.len() != 8 {
         return Err(malformed_auth("Credential scope does not match the request"));
     }
-    let signed: Vec<&str> = signed_headers.split(';').collect();
-    if !signed.contains(&"host") {
+    let mut signed_stack = [""; 16];
+    let mut signed_len = 0usize;
+    let mut signed_heap: Vec<&str> = Vec::new();
+    let mut has_host = false;
+    for name in signed_headers.split(';') {
+        if name == "host" {
+            has_host = true;
+        }
+        if signed_heap.is_empty() && signed_len < signed_stack.len() {
+            signed_stack[signed_len] = name;
+            signed_len += 1;
+        } else {
+            if signed_heap.is_empty() {
+                signed_heap.extend_from_slice(&signed_stack[..signed_len]);
+            }
+            signed_heap.push(name);
+        }
+    }
+    let signed: &[&str] = if signed_heap.is_empty() { &signed_stack[..signed_len] } else { &signed_heap };
+    if !has_host {
         return Err(denied("The host header must be signed"));
     }
     // As on AWS: whoever holds a presigned URL could otherwise add side effects under its
@@ -459,49 +537,97 @@ pub fn verify<'a>(
         return Err(denied(&format!("There were headers present in the request which were not signed: {name}")));
     }
 
-    // Canonical request, see https://docs.aws.amazon.com/IAM/latest/UserGuide/create-signed-request.html
-    let raw_path: Vec<u8> = percent_decode_str(path).collect();
-    let mut query: Vec<(String, String)> = pairs
-        .iter()
-        .filter(|(k, _)| k != "X-Amz-Signature")
-        .map(|(k, v)| (percent_encode(k.as_bytes(), STRICT).to_string(), percent_encode(v.as_bytes(), STRICT).to_string()))
-        .collect();
-    query.sort();
-    let query: Vec<String> = query.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let mut canonical = format!("{method}\n{}\n{}\n", percent_encode(&raw_path, PATH), query.join("&"));
-    // `name:values`, values joined by commas, runs of whitespace in each as one space; written in
-    // place, as this runs for every signed header of every request.
-    for name in &signed {
-        canonical.push_str(name);
-        canonical.push(':');
-        for (i, v) in headers.get_all(*name).iter().enumerate() {
+    // Stream canonical request directly into SHA-256 without allocating a full canonical string.
+    let mut sha = Sha256::new();
+    sha.update(method.as_bytes());
+    sha.update(b"\n");
+    if is_canonical_path(path) {
+        sha.update(path.as_bytes());
+    } else {
+        let raw_path: Vec<u8> = percent_decode_str(path).collect();
+        for piece in percent_encode(&raw_path, PATH) {
+            sha.update(piece.as_bytes());
+        }
+    }
+    sha.update(b"\n");
+    if !pairs.is_empty() {
+        let mut query_pairs: Vec<(String, String)> = pairs
+            .iter()
+            .filter(|(k, _)| k != "X-Amz-Signature")
+            .map(|(k, v)| (percent_encode(k.as_bytes(), STRICT).to_string(), percent_encode(v.as_bytes(), STRICT).to_string()))
+            .collect();
+        query_pairs.sort();
+        for (i, (k, v)) in query_pairs.iter().enumerate() {
             if i > 0 {
-                canonical.push(',');
+                sha.update(b"&");
             }
-            for (j, word) in String::from_utf8_lossy(v.as_bytes()).split_whitespace().enumerate() {
-                if j > 0 {
-                    canonical.push(' ');
+            sha.update(k.as_bytes());
+            sha.update(b"=");
+            sha.update(v.as_bytes());
+        }
+    }
+    sha.update(b"\n");
+    // `name:values`, values joined by commas, runs of whitespace in each as one space.
+    for &name in signed {
+        sha.update(name.as_bytes());
+        sha.update(b":");
+        let vals = match name {
+            "host" => headers.get_all(&header::HOST),
+            "x-amz-date" => headers.get_all(&H_AMZ_DATE),
+            "x-amz-content-sha256" => headers.get_all(&H_AMZ_CONTENT_SHA256),
+            "content-type" => headers.get_all(&header::CONTENT_TYPE),
+            "content-length" => headers.get_all(&header::CONTENT_LENGTH),
+            "x-amz-decoded-content-length" => headers.get_all(&H_AMZ_DECODED_CONTENT_LENGTH),
+            other => headers.get_all(other),
+        };
+        for (i, v) in vals.iter().enumerate() {
+            if i > 0 {
+                sha.update(b",");
+            }
+            let raw = v.as_bytes();
+            if is_plain_header_value(raw) {
+                sha.update(raw);
+            } else {
+                for (j, word) in String::from_utf8_lossy(raw).split_whitespace().enumerate() {
+                    if j > 0 {
+                        sha.update(b" ");
+                    }
+                    sha.update(word.as_bytes());
                 }
-                canonical.push_str(word);
             }
         }
-        canonical.push('\n');
+        sha.update(b"\n");
     }
-    for part in ["\n", signed_headers, "\n", payload_hash] {
-        canonical.push_str(part);
-    }
+    sha.update(b"\n");
+    sha.update(signed_headers.as_bytes());
+    sha.update(b"\n");
+    sha.update(payload_hash.as_bytes());
 
-    let scope = format!("{date}/{region}/s3/aws4_request");
-    let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", sha256_hex(canonical, &mut [0; 64]));
+    let mut canon_hex = [0u8; 64];
+    crate::hex::encode_to_slice(&sha.finalize(), &mut canon_hex);
+
     let key = signing_key(&creds.secret_key, date, region);
-    check_mac(&key, &sts, signature)?;
+    let mut sig_bytes = [0u8; 32];
+    if !crate::hex::decode_to_slice(signature, &mut sig_bytes) {
+        return Err(mismatch());
+    }
+    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts keys of any length");
+    mac.update(b"AWS4-HMAC-SHA256\n");
+    mac.update(amz_date.as_bytes());
+    mac.update(b"\n");
+    mac.update(date.as_bytes());
+    mac.update(b"/");
+    mac.update(region.as_bytes());
+    mac.update(b"/s3/aws4_request\n");
+    mac.update(&canon_hex);
+    mac.verify_slice(&sig_bytes).map_err(|_| mismatch())?;
 
     let mode = match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Mode::Chunked(ChunkSigner {
             key,
             amz_date: amz_date.to_owned(),
-            scope,
+            scope: format!("{date}/{region}/s3/aws4_request"),
             prev: signature.to_ascii_lowercase(),
             trailer: payload_hash.ends_with("-TRAILER"),
         }),
@@ -607,19 +733,20 @@ fn bad_chunk() -> S3Error {
 impl Payload {
     pub fn new(body: UnsyncBoxBody<Bytes, BodyError>, mode: Mode, headers: &HeaderMap) -> Result<Self, S3Error> {
         let decoded_len = headers
-            .get("x-amz-decoded-content-length")
+            .get(&H_AMZ_DECODED_CONTENT_LENGTH)
             .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(bad_chunk))
             .transpose()?;
-        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        let header = |name: &HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
-        let mut values = Algo::ALL.into_iter().filter_map(|a| Some((a, header(a.header())?.trim().to_owned())));
-        let (algo, want) = match (values.next(), header("x-amz-trailer")) {
+        let mut values = Algo::ALL.into_iter().filter_map(|a| Some((a, header(a.header_name())?.trim().to_owned())));
+        let trailer_hdr = header(&H_AMZ_TRAILER);
+        let (algo, want) = match (values.next(), trailer_hdr) {
             (Some(_), _) if values.next().is_some() => return Err(invalid("Expecting a single x-amz-checksum- header")),
             (Some((a, v)), _) => (Some(a), Some(v)),
             (None, Some(t)) => (Some(Algo::ALL.into_iter().find(|a| a.header() == t).ok_or_else(|| invalid("Unsupported x-amz-trailer"))?), None),
-            (None, None) => (header("x-amz-sdk-checksum-algorithm").map(|a| Algo::parse(a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
+            (None, None) => (header(&H_AMZ_SDK_CHECKSUM_ALGO).map(|a| Algo::parse(a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
         };
-        let trailer = header("x-amz-trailer").is_some();
+        let trailer = trailer_hdr.is_some();
         if trailer && !matches!(mode, Mode::Chunked(_) | Mode::UnsignedTrailer) {
             return Err(invalid("x-amz-trailer needs an aws-chunked body"));
         }

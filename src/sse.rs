@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use hyper::HeaderMap;
+use hyper::{HeaderMap, header::HeaderName};
 use crate::md5::Md5;
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +78,16 @@ pub fn headers(mode: &Mode, req: Option<&Request>) -> Vec<(&'static str, String)
     }
 }
 
-fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+const H_SSE: HeaderName = HeaderName::from_static("x-amz-server-side-encryption");
+const H_SSE_KMS_ID: HeaderName = HeaderName::from_static("x-amz-server-side-encryption-aws-kms-key-id");
+const H_SSE_C_ALGO: HeaderName = HeaderName::from_static("x-amz-server-side-encryption-customer-algorithm");
+const H_SSE_C_KEY: HeaderName = HeaderName::from_static("x-amz-server-side-encryption-customer-key");
+const H_SSE_C_MD5: HeaderName = HeaderName::from_static("x-amz-server-side-encryption-customer-key-md5");
+const H_COPY_SSE_C_ALGO: HeaderName = HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-algorithm");
+const H_COPY_SSE_C_KEY: HeaderName = HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key");
+const H_COPY_SSE_C_MD5: HeaderName = HeaderName::from_static("x-amz-copy-source-server-side-encryption-customer-key-md5");
+
+fn header<'a>(h: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> {
     h.get(name).map(|v| v.to_str().unwrap_or(""))
 }
 
@@ -86,9 +95,9 @@ fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// and completions follow their upload and only supply SSE-C keys (`customer`).
 pub fn for_write(h: &HeaderMap) -> Result<Option<Request>, S3Error> {
     let customer = customer(h, CUSTOMER)?;
-    let kms_id = header(h, "x-amz-server-side-encryption-aws-kms-key-id");
+    let kms_id = header(h, &H_SSE_KMS_ID);
     let invalid = S3Error::invalid_argument;
-    match (header(h, "x-amz-server-side-encryption"), kms_id) {
+    match (header(h, &H_SSE), kms_id) {
         (Some(_), _) if customer.is_some() => Err(invalid("Server side encryption and customer-provided keys cannot be combined")),
         (Some("AES256"), None) => Ok(Some(Request::S3)),
         // No default KMS key; a key id is required, as on Ceph RGW.
@@ -101,15 +110,21 @@ pub fn for_write(h: &HeaderMap) -> Result<Option<Request>, S3Error> {
 }
 
 pub fn supplied(h: &HeaderMap) -> Result<Option<Request>, S3Error> {
-    if h.contains_key("x-amz-server-side-encryption") || h.contains_key("x-amz-server-side-encryption-aws-kms-key-id") {
+    if h.contains_key(&H_SSE) || h.contains_key(&H_SSE_KMS_ID) {
         return Err(S3Error::invalid_argument("Server side encryption headers are only allowed when an object or upload is created"));
     }
     customer(h, CUSTOMER)
 }
 
 pub fn customer(h: &HeaderMap, prefix: &str) -> Result<Option<Request>, S3Error> {
-    let get = |name: &str| header(h, &format!("{prefix}{name}"));
-    let (algo, key, md5) = (get("algorithm"), get("key"), get("key-md5"));
+    let (algo, key, md5) = if prefix == CUSTOMER {
+        (header(h, &H_SSE_C_ALGO), header(h, &H_SSE_C_KEY), header(h, &H_SSE_C_MD5))
+    } else if prefix == COPY_SOURCE_CUSTOMER {
+        (header(h, &H_COPY_SSE_C_ALGO), header(h, &H_COPY_SSE_C_KEY), header(h, &H_COPY_SSE_C_MD5))
+    } else {
+        let get = |name: &str| h.get(format!("{prefix}{name}")).map(|v| v.to_str().unwrap_or(""));
+        (get("algorithm"), get("key"), get("key-md5"))
+    };
     if (algo, key, md5) == (None, None, None) {
         return Ok(None);
     }

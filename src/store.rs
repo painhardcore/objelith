@@ -174,6 +174,21 @@ pub struct Logging {
     pub changed: i64,
 }
 
+/// Every bucket's configuration and ownership, cached for requests and reloaded when any bucket
+/// is created, updated or deleted.
+#[derive(Default)]
+struct BucketCache {
+    applied: AtomicU64,
+    loaded: AtomicU64,
+    data: std::sync::RwLock<BucketSnapshot>,
+}
+
+#[derive(Default)]
+struct BucketSnapshot {
+    buckets: HashMap<String, Arc<BucketMeta>>,
+    ownership: HashMap<String, Ownership>,
+}
+
 /// Every bucket's logging configuration, cached for requests and reloaded when one changes.
 #[derive(Default)]
 struct LogConfigs {
@@ -998,6 +1013,7 @@ pub struct Store {
     seq: Arc<AtomicU64>,
     /// Counts applied changes to users and policies, so every node reloads them.
     iam: Arc<AtomicU64>,
+    buckets: Arc<BucketCache>,
     logs: Arc<LogConfigs>,
     /// (this node's place, the node count): version sequence numbers are unique per node.
     node: (u64, u64),
@@ -1264,10 +1280,11 @@ impl Store {
         let seq = Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
         let (jobs, queue) = mpsc::channel();
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
+        let buckets = Arc::new(BucketCache::default());
         let logs = Arc::new(LogConfigs::default());
         // Before Raft starts: its state stays off pools being emptied.
         disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
-        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), logs: logs.clone(), seq: seq.clone() };
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), buckets: buckets.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let raft_last_ran = Arc::new(Mutex::new(Instant::now()));
         let node = match cluster {
@@ -1309,7 +1326,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, buckets, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
         store.remove_blobs(&garbage);
         Ok(Opened { store, missed_writes: !behind.is_empty() })
     }
@@ -2064,6 +2081,7 @@ impl Store {
             return Ok(());
         }
         let mut map = logs.map.write().expect("logging lock poisoned");
+        let applied = logs.applied.load(Ordering::Acquire);
         if logs.loaded.load(Ordering::Acquire) == applied + 1 {
             return Ok(()); // another request reloaded it meanwhile
         }
@@ -2074,11 +2092,41 @@ impl Store {
         Ok(())
     }
 
+    fn reload_buckets(&self) -> Result<(), S3Error> {
+        let cache = &self.buckets;
+        let applied = cache.applied.load(Ordering::Acquire);
+        if cache.loaded.load(Ordering::Acquire) == applied + 1 {
+            return Ok(());
+        }
+        let mut data = cache.data.write().expect("buckets lock poisoned");
+        let applied = cache.applied.load(Ordering::Acquire);
+        if cache.loaded.load(Ordering::Acquire) == applied + 1 {
+            return Ok(());
+        }
+        let tx = self.primary().db.begin_read()?;
+        let buckets = tx
+            .open_table(BUCKETS)?
+            .iter()?
+            .map(|e| e.map_err(S3Error::from).and_then(|(k, v)| Ok((k.value().to_owned(), Arc::new(decode::<BucketMeta>(v.value())?)))))
+            .collect::<Result<HashMap<_, _>, S3Error>>()?;
+        let ownership = tx
+            .open_table(OWNERSHIP)?
+            .iter()?
+            .map(|e| e.map_err(S3Error::from).and_then(|(k, v)| Ok((k.value().to_owned(), decode::<Ownership>(v.value())?))))
+            .collect::<Result<HashMap<_, _>, S3Error>>()?;
+        *data = BucketSnapshot { buckets, ownership };
+        cache.loaded.store(applied + 1, Ordering::Release);
+        Ok(())
+    }
+
     /// A bucket's ownership controls; NoSuchBucket if there is no bucket.
     pub fn ownership(&self, bucket: &str) -> Result<Option<Ownership>, S3Error> {
-        let tx = self.primary().db.begin_read()?;
-        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
-        tx.open_table(OWNERSHIP)?.get(bucket)?.map(|g| decode(g.value())).transpose()
+        self.reload_buckets()?;
+        let data = self.buckets.data.read().expect("buckets lock poisoned");
+        if !data.buckets.contains_key(bucket) {
+            return Err(S3Error::no_such_bucket());
+        }
+        Ok(data.ownership.get(bucket).copied())
     }
 
     /// A bucket's website configuration; NoSuchBucket if there is no bucket.
@@ -2175,9 +2223,9 @@ impl Store {
         Ok(out)
     }
 
-    pub fn bucket(&self, bucket: &str) -> Result<BucketMeta, S3Error> {
-        let tx = self.primary().db.begin_read()?;
-        bucket_meta(&tx.open_table(BUCKETS)?, bucket)
+    pub fn bucket(&self, bucket: &str) -> Result<Arc<BucketMeta>, S3Error> {
+        self.reload_buckets()?;
+        self.buckets.data.read().expect("buckets lock poisoned").buckets.get(bucket).cloned().ok_or_else(S3Error::no_such_bucket)
     }
 
     pub fn version_by_seq(&self, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
@@ -2188,12 +2236,13 @@ impl Store {
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
     /// segment-stored object, checked against its CRC, and the bucket's configuration. Delete
     /// markers come back as errors, as S3 reports them.
-    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, BucketMeta), S3Error> {
+    #[allow(clippy::type_complexity)]
+    pub fn get(&self, bucket: &str, key: &str, version: Option<VersionRef>, with_data: bool) -> Result<(ObjectMeta, Option<Vec<u8>>, Arc<BucketMeta>), S3Error> {
         // Compaction can move the body and delete its segment between our metadata read and body
         // read; a fresh snapshot then has the new location.
         for _ in 0..3 {
+            let b = self.bucket(bucket)?;
             let tx = self.primary().db.begin_read()?;
-            let b = bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
             let objs = tx.open_table(OBJECTS)?;
             let meta = match version {
                 None => latest_in(&objs, bucket, key)?.ok_or_else(S3Error::no_such_key)?,
@@ -2230,8 +2279,8 @@ impl Store {
     /// Keys after `marker` starting with `prefix` whose newest version is not a delete marker,
     /// with keys sharing a `delimiter`-terminated prefix rolled up. Returns at most `max` entries.
     pub fn list(&self, bucket: &str, prefix: &str, delimiter: Option<&str>, marker: &str, max: usize) -> Result<Listing, S3Error> {
+        self.bucket(bucket)?;
         let tx = self.primary().db.begin_read()?;
-        bucket_meta(&tx.open_table(BUCKETS)?, bucket)?;
         let mut out = Listing::default();
         if max == 0 {
             return Ok(out); // S3 reports an empty, untruncated page
@@ -3957,6 +4006,7 @@ pub(crate) struct Applier {
     last_checkpoint: Instant,
     dirty: bool,
     iam: Arc<AtomicU64>,
+    buckets: Arc<BucketCache>,
     logs: Arc<LogConfigs>,
     seq: Arc<AtomicU64>,
 }
@@ -4009,11 +4059,14 @@ impl Applier {
         }
         // The disks' own errors are logged; what the client needs is that writes stopped.
         let quorum = self.check_quorum(&mut writers).map_err(S3Error::unknown_outcome);
-        let Some(DiskApply { results: outcomes, iam_changed, logs_changed, lifecycle_changed, seq }) = outcomes else {
+        let Some(DiskApply { results: outcomes, iam_changed, buckets_changed, logs_changed, lifecycle_changed, seq }) = outcomes else {
             return Err(quorum.expect_err("a quorum of disks applied the batch"));
         };
         if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
+        }
+        if buckets_changed {
+            self.buckets.applied.fetch_add(1, Ordering::Release);
         }
         if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
@@ -4152,6 +4205,7 @@ pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
 struct DiskApply {
     results: Results,
     iam_changed: bool,
+    buckets_changed: bool,
     logs_changed: bool,
     lifecycle_changed: bool,
     seq: u64,
@@ -4171,11 +4225,12 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
     let mut out = Vec::with_capacity(ops.len());
-    let (mut iam, mut logs, mut lifecycle) = (false, false, false);
+    let (mut iam, mut buckets, mut logs, mut lifecycle) = (false, false, false, false);
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         // The IAM generation counts every admin change State reloads: IAM and settings.
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. } | Op::PutGroup { .. } | Op::DeleteGroup { .. } | Op::PutSettings { .. } | Op::ReplaceIam { .. });
+        buckets |= matches!(op, Op::CreateBucket { .. } | Op::CreateBucketOwned { .. } | Op::DeleteBucket { .. } | Op::UpdateBucket { .. });
         logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
         lifecycle |= matches!(op, Op::UpdateBucket { change: BucketChange::Lifecycle(_), .. });
         // An op that fails with a client error keeps what it wrote before failing, as the batch
@@ -4195,7 +4250,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok(DiskApply { results: out, iam_changed: iam, logs_changed: logs, lifecycle_changed: lifecycle, seq })
+    Ok(DiskApply { results: out, iam_changed: iam, buckets_changed: buckets, logs_changed: logs, lifecycle_changed: lifecycle, seq })
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {

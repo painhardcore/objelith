@@ -261,7 +261,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
         tokio::spawn(erasure::watch_nodes(disks.clone()));
     }
     let pools_whose_removal_changes_voters = node.pools_whose_removal_changes_voters(&disks, voters);
-    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, connections: std::sync::RwLock::new((u64::MAX, Arc::new(env_only))), pools_whose_removal_changes_voters });
+    let state = Arc::new(s3::State { store: store::Store::open_in(disks.clone(), cache_mib << 20, cluster, std::time::Duration::from_secs(grace))?, users: std::sync::RwLock::new((u64::MAX, Arc::new(users))), keys, connections: std::sync::RwLock::new((u64::MAX, Arc::new(env_only))), connections_gen: std::sync::atomic::AtomicU64::new(u64::MAX), pools_whose_removal_changes_voters });
     state.reload_users().map_err(|e| format!("users stored through the admin API: {}", e.message))?;
     tokio::spawn(lifecycle::run(state.clone()));
     tokio::spawn(replicate::note_upgrade(state.clone()));

@@ -750,6 +750,7 @@ pub(crate) mod harness {
             users: RwLock::new((u64::MAX, Arc::new(auth::Users::load(root(), None).expect("a user")))),
             keys: crate::sse::Keys::from_env().expect("no keys"),
             connections: RwLock::new((u64::MAX, Arc::new(crate::settings::Connections::parse(Default::default()).expect("no connections")))),
+            connections_gen: std::sync::atomic::AtomicU64::new(u64::MAX),
             pools_whose_removal_changes_voters: Vec::new(),
         };
         Arc::new(st)

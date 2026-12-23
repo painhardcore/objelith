@@ -5,6 +5,7 @@
 //! settings as `GENERAL` says. The admin API can't change a setting the environment sets.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -140,6 +141,56 @@ pub fn changeable(name: &str) -> bool {
 /// The settings last loaded: the environment's and the stored ones.
 static CURRENT: RwLock<Vars> = RwLock::new(BTreeMap::new());
 
+/// Hot-path settings cached as atomics/parsed values, updated in `Connections::apply`.
+/// Until `apply` has run (e.g. in unit tests), callers fall back to `var`.
+static APPLIED: AtomicBool = AtomicBool::new(false);
+static HAS_WEBSITE_DOMAIN: AtomicBool = AtomicBool::new(false);
+static WEBSITE_DOMAIN: RwLock<Option<String>> = RwLock::new(None);
+static HAS_SITE: AtomicBool = AtomicBool::new(false);
+/// Stored as `rate as u64 + 1`, with `0` meaning unset.
+static RATE_BUCKET: AtomicU64 = AtomicU64::new(0);
+static RATE_KEY: AtomicU64 = AtomicU64::new(0);
+static RATE_ANON: AtomicU64 = AtomicU64::new(0);
+
+fn parse_rate_opt(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.parse::<f64>().ok()).map_or(0, |n| (n.ceil() as u32) as u64 + 1)
+}
+
+/// Cached `OBJELITH_WEBSITE_DOMAIN` (trimmed & lowercased), without touching env or `CURRENT`
+/// locks on the common path where no website domain is set.
+pub fn website_domain() -> Option<String> {
+    if APPLIED.load(Ordering::Acquire) {
+        if !HAS_WEBSITE_DOMAIN.load(Ordering::Relaxed) {
+            return None;
+        }
+        return WEBSITE_DOMAIN.read().expect("website domain lock poisoned").clone();
+    }
+    var("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty())
+}
+
+/// Whether `OBJELITH_SITE` is set.
+pub fn has_site() -> bool {
+    if APPLIED.load(Ordering::Acquire) {
+        return HAS_SITE.load(Ordering::Relaxed);
+    }
+    var(crate::store::SITE).is_some()
+}
+
+/// Cached default request rate for `OBJELITH_RATE_{BUCKET,KEY,ANONYMOUS}`.
+pub fn cached_rate(name: &str) -> Option<Option<u32>> {
+    if !APPLIED.load(Ordering::Acquire) {
+        return None;
+    }
+    let slot = match name {
+        "OBJELITH_RATE_BUCKET" => &RATE_BUCKET,
+        "OBJELITH_RATE_KEY" => &RATE_KEY,
+        "OBJELITH_RATE_ANONYMOUS" => &RATE_ANON,
+        _ => return None,
+    };
+    let v = slot.load(Ordering::Relaxed);
+    Some((v > 0).then(|| (v - 1) as u32))
+}
+
 /// A setting the admin API can change, from the environment or as last stored; any other
 /// setting from the environment.
 pub fn var(name: &str) -> Option<String> {
@@ -187,6 +238,14 @@ impl Connections {
     /// Makes these the settings `var` reads.
     pub fn apply(&self) {
         *CURRENT.write().expect("settings lock poisoned") = self.vars.clone();
+        let domain = self.vars.get("OBJELITH_WEBSITE_DOMAIN").map(|d| d.trim_matches('.').to_ascii_lowercase()).filter(|d| !d.is_empty());
+        HAS_WEBSITE_DOMAIN.store(domain.is_some(), Ordering::Relaxed);
+        *WEBSITE_DOMAIN.write().expect("website domain lock poisoned") = domain;
+        HAS_SITE.store(self.vars.contains_key(crate::store::SITE), Ordering::Relaxed);
+        RATE_BUCKET.store(parse_rate_opt(self.vars.get("OBJELITH_RATE_BUCKET").map(String::as_str)), Ordering::Relaxed);
+        RATE_KEY.store(parse_rate_opt(self.vars.get("OBJELITH_RATE_KEY").map(String::as_str)), Ordering::Relaxed);
+        RATE_ANON.store(parse_rate_opt(self.vars.get("OBJELITH_RATE_ANONYMOUS").map(String::as_str)), Ordering::Relaxed);
+        APPLIED.store(true, Ordering::Release);
         crate::oidc::reload();
     }
 }
