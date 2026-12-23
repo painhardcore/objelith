@@ -119,11 +119,17 @@ impl State {
 pub(crate) const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
 pub(crate) const XMLNS: &str = r#" xmlns="http://s3.amazonaws.com/doc/2006-03-01/""#;
 const STORED_HEADERS: &[&str] = &["content-type", "content-encoding", "content-disposition", "content-language", "cache-control", "expires"];
+fn push_owner_xml(out: &mut String, id: &str) {
+    out.push_str("<Owner>");
+    tag(out, "ID", id);
+    tag(out, "DisplayName", id);
+    out.push_str("</Owner>");
+}
+
 fn owner_xml(id: &str) -> String {
-    let mut x = String::from("<Owner>");
-    tag(&mut x, "ID", id);
-    tag(&mut x, "DisplayName", id);
-    x + "</Owner>"
+    let mut x = String::with_capacity(44 + id.len() * 2);
+    push_owner_xml(&mut x, id);
+    x
 }
 
 fn initiator_xml(id: &str) -> String {
@@ -307,10 +313,67 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-pub(crate) fn iso8601(ms: i64) -> String {
+pub(crate) fn push_iso8601(out: &mut String, ms: i64) {
     let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
-    let t = ms.rem_euclid(86_400_000);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
+    let t = ms.rem_euclid(86_400_000) as u32;
+    if (0..=9999).contains(&y) {
+        let (y, m, d) = (y as u32, m as u32, d as u32);
+        let hh = t / 3_600_000;
+        let mm = t / 60_000 % 60;
+        let ss = t / 1000 % 60;
+        let f = t % 1000;
+        let buf = [
+            b'0' + (y / 1000) as u8,
+            b'0' + (y / 100 % 10) as u8,
+            b'0' + (y / 10 % 10) as u8,
+            b'0' + (y % 10) as u8,
+            b'-',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b'-',
+            b'0' + (d / 10) as u8,
+            b'0' + (d % 10) as u8,
+            b'T',
+            b'0' + (hh / 10) as u8,
+            b'0' + (hh % 10) as u8,
+            b':',
+            b'0' + (mm / 10) as u8,
+            b'0' + (mm % 10) as u8,
+            b':',
+            b'0' + (ss / 10) as u8,
+            b'0' + (ss % 10) as u8,
+            b'.',
+            b'0' + (f / 100) as u8,
+            b'0' + (f / 10 % 10) as u8,
+            b'0' + (f % 10) as u8,
+            b'Z',
+        ];
+        out.push_str(std::str::from_utf8(&buf).expect("ISO 8601 digits are ASCII"));
+    } else {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000);
+    }
+}
+
+pub(crate) fn iso8601(ms: i64) -> String {
+    let mut out = String::with_capacity(24);
+    push_iso8601(&mut out, ms);
+    out
+}
+
+#[inline]
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[i..]).expect("ASCII digits"));
 }
 
 pub(crate) fn parse_iso8601_ms(s: &str) -> Option<i64> {
@@ -349,23 +412,43 @@ pub(crate) fn http_date(ms: i64) -> String {
     httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64))
 }
 
+pub(crate) fn push_esc(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
 pub(crate) fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
+    push_esc(&mut out, s);
     out
 }
 
 pub(crate) fn tag(out: &mut String, name: &str, value: &str) {
-    out.push_str(&format!("<{name}>{}</{name}>", esc(value)));
+    out.push('<');
+    out.push_str(name);
+    out.push('>');
+    push_esc(out, value);
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
 }
 
 /// Inner text of every `<name>...</name>` element, in document order (no nesting of the same name).
@@ -1775,6 +1858,10 @@ async fn writer_owned(st: &State, r: &policy::Request<'_>, bucket: &str, key: &s
     db(st, move |s| Ok(s.get(&b, &k, version, false).is_ok_and(|(m, _, _)| m.owner.is_some()))).await
 }
 
+fn enc_key(url: bool, s: &str) -> std::borrow::Cow<'_, str> {
+    if url { std::borrow::Cow::Owned(utf8_percent_encode(s, PATH).to_string()) } else { std::borrow::Cow::Borrowed(s) }
+}
+
 async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Result<Response<Body>, S3Error> {
     let v2 = q.get("list-type") == Some("2");
     let prefix = q.get("prefix").unwrap_or("").to_owned();
@@ -1801,55 +1888,68 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     let (b, p, d, m) = (bucket.clone(), prefix.clone(), delimiter.clone(), marker.clone());
     let listing = db(st, move |s| s.list(&b, &p, d.as_deref(), &m, max)).await?;
 
-    let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
-    let mut x = format!("{XML_DECL}<ListBucketResult{XMLNS}>");
+    let fetch_owner = !v2 || q.get("fetch-owner") == Some("true");
+    let mut x = String::with_capacity(512 + listing.objects.len() * (if fetch_owner { 280 } else { 220 }) + listing.prefixes.len() * 64);
+    x.push_str(XML_DECL);
+    x.push_str("<ListBucketResult");
+    x.push_str(XMLNS);
+    x.push('>');
     tag(&mut x, "Name", &bucket);
     // V1 returns the prefix as sent; clients only decode it in V2.
-    tag(&mut x, "Prefix", &if v2 { enc(&prefix) } else { prefix.clone() });
+    tag(&mut x, "Prefix", &enc_key(v2 && url, &prefix));
     if let Some(d) = &delimiter {
-        tag(&mut x, "Delimiter", &enc(d));
+        tag(&mut x, "Delimiter", &enc_key(url, d));
     }
-    tag(&mut x, "MaxKeys", &max.to_string());
+    x.push_str("<MaxKeys>");
+    push_u64(&mut x, max as u64);
+    x.push_str("</MaxKeys>");
     tag(&mut x, "IsTruncated", if listing.truncated { "true" } else { "false" });
     if url {
         tag(&mut x, "EncodingType", "url");
     }
     let next = listing.last.as_deref().filter(|_| listing.truncated);
     if v2 {
-        tag(&mut x, "KeyCount", &(listing.objects.len() + listing.prefixes.len()).to_string());
+        x.push_str("<KeyCount>");
+        push_u64(&mut x, (listing.objects.len() + listing.prefixes.len()) as u64);
+        x.push_str("</KeyCount>");
         if let Some(t) = token {
             tag(&mut x, "ContinuationToken", t);
         }
         if let Some(sa) = q.get("start-after") {
-            tag(&mut x, "StartAfter", &enc(sa));
+            tag(&mut x, "StartAfter", &enc_key(url, sa));
         }
         if let Some(n) = next {
             tag(&mut x, "NextContinuationToken", &crate::hex::encode(n));
         }
     } else {
-        tag(&mut x, "Marker", &enc(&marker));
+        tag(&mut x, "Marker", &enc_key(url, &marker));
         if let Some(n) = next {
-            tag(&mut x, "NextMarker", &enc(n));
+            tag(&mut x, "NextMarker", &enc_key(url, n));
         }
     }
     for (key, meta) in &listing.objects {
-        x += "<Contents>";
-        tag(&mut x, "Key", &enc(key));
-        tag(&mut x, "LastModified", &iso8601(meta.mtime));
-        tag(&mut x, "ETag", &format!("\"{}\"", meta.etag));
-        tag(&mut x, "Size", &meta.size.to_string());
-        if !v2 || q.get("fetch-owner") == Some("true") {
-            x += &owner_xml(meta.owner.as_deref().unwrap_or(owner));
+        x.push_str("<Contents><Key>");
+        push_esc(&mut x, &enc_key(url, key));
+        x.push_str("</Key><LastModified>");
+        push_iso8601(&mut x, meta.mtime);
+        x.push_str("</LastModified><ETag>&quot;");
+        push_esc(&mut x, &meta.etag);
+        x.push_str("&quot;</ETag><Size>");
+        push_u64(&mut x, meta.size);
+        x.push_str("</Size>");
+        if fetch_owner {
+            push_owner_xml(&mut x, meta.owner.as_deref().unwrap_or(owner));
         }
-        tag(&mut x, "StorageClass", meta.storage_class());
-        x += "</Contents>";
+        x.push_str("<StorageClass>");
+        push_esc(&mut x, meta.storage_class());
+        x.push_str("</StorageClass></Contents>");
     }
     for cp in &listing.prefixes {
-        x += "<CommonPrefixes>";
-        tag(&mut x, "Prefix", &enc(cp));
-        x += "</CommonPrefixes>";
+        x.push_str("<CommonPrefixes><Prefix>");
+        push_esc(&mut x, &enc_key(url, cp));
+        x.push_str("</Prefix></CommonPrefixes>");
     }
-    x += "</ListBucketResult>";
+    x.push_str("</ListBucketResult>");
     xml(x)
 }
 
@@ -2166,15 +2266,20 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query, owner: &str
     let (b, p, d, m) = (bucket.clone(), prefix.clone(), delimiter.clone(), key_marker.clone());
     let listing = db(st, move |s| s.list_versions(&b, &p, d.as_deref(), &m, version_marker, max)).await?;
 
-    let enc = |s: &str| if url { utf8_percent_encode(s, PATH).to_string() } else { s.to_owned() };
-    let mut x = format!("{XML_DECL}<ListVersionsResult{XMLNS}>");
+    let mut x = String::with_capacity(512 + listing.entries.len() * 320);
+    x.push_str(XML_DECL);
+    x.push_str("<ListVersionsResult");
+    x.push_str(XMLNS);
+    x.push('>');
     tag(&mut x, "Name", &bucket);
-    tag(&mut x, "Prefix", &enc(&prefix));
-    tag(&mut x, "KeyMarker", &enc(&key_marker));
+    tag(&mut x, "Prefix", &enc_key(url, &prefix));
+    tag(&mut x, "KeyMarker", &enc_key(url, &key_marker));
     tag(&mut x, "VersionIdMarker", q.get("version-id-marker").unwrap_or(""));
-    tag(&mut x, "MaxKeys", &max.to_string());
+    x.push_str("<MaxKeys>");
+    push_u64(&mut x, max as u64);
+    x.push_str("</MaxKeys>");
     if let Some(d) = &delimiter {
-        tag(&mut x, "Delimiter", &enc(d));
+        tag(&mut x, "Delimiter", &enc_key(url, d));
     }
     if url {
         tag(&mut x, "EncodingType", "url");
@@ -2183,10 +2288,10 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query, owner: &str
     if listing.truncated {
         match listing.entries.last() {
             Some(VersionEntry::Version { key, meta, .. }) => {
-                tag(&mut x, "NextKeyMarker", &enc(key));
+                tag(&mut x, "NextKeyMarker", &enc_key(url, key));
                 tag(&mut x, "NextVersionIdMarker", &meta.version_id());
             }
-            Some(VersionEntry::Prefix(p)) => tag(&mut x, "NextKeyMarker", &enc(p)),
+            Some(VersionEntry::Prefix(p)) => tag(&mut x, "NextKeyMarker", &enc_key(url, p)),
             None => {}
         }
     }
@@ -2194,27 +2299,38 @@ async fn list_object_versions(st: &State, bucket: String, q: &Query, owner: &str
         match entry {
             VersionEntry::Version { key, meta, latest } => {
                 let element = if meta.delete_marker { "DeleteMarker" } else { "Version" };
-                x += &format!("<{element}>");
-                tag(&mut x, "Key", &enc(key));
+                x.push('<');
+                x.push_str(element);
+                x.push_str("><Key>");
+                push_esc(&mut x, &enc_key(url, key));
+                x.push_str("</Key>");
                 tag(&mut x, "VersionId", &meta.version_id());
                 tag(&mut x, "IsLatest", if *latest { "true" } else { "false" });
-                tag(&mut x, "LastModified", &iso8601(meta.mtime));
+                x.push_str("<LastModified>");
+                push_iso8601(&mut x, meta.mtime);
+                x.push_str("</LastModified>");
                 if !meta.delete_marker {
-                    tag(&mut x, "ETag", &format!("\"{}\"", meta.etag));
-                    tag(&mut x, "Size", &meta.size.to_string());
-                    tag(&mut x, "StorageClass", meta.storage_class());
+                    x.push_str("<ETag>&quot;");
+                    push_esc(&mut x, &meta.etag);
+                    x.push_str("&quot;</ETag><Size>");
+                    push_u64(&mut x, meta.size);
+                    x.push_str("</Size><StorageClass>");
+                    push_esc(&mut x, meta.storage_class());
+                    x.push_str("</StorageClass>");
                 }
-                x += &owner_xml(meta.owner.as_deref().unwrap_or(owner));
-                x += &format!("</{element}>");
+                push_owner_xml(&mut x, meta.owner.as_deref().unwrap_or(owner));
+                x.push_str("</");
+                x.push_str(element);
+                x.push('>');
             }
             VersionEntry::Prefix(p) => {
-                x += "<CommonPrefixes>";
-                tag(&mut x, "Prefix", &enc(p));
-                x += "</CommonPrefixes>";
+                x.push_str("<CommonPrefixes><Prefix>");
+                push_esc(&mut x, &enc_key(url, p));
+                x.push_str("</Prefix></CommonPrefixes>");
             }
         }
     }
-    x += "</ListVersionsResult>";
+    x.push_str("</ListVersionsResult>");
     xml(x)
 }
 
