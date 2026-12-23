@@ -146,6 +146,9 @@ pub fn customer(h: &HeaderMap, prefix: &str) -> Result<Option<Request>, S3Error>
 /// either way unwrap, and a rotation batch job moves the others to Vault.
 pub struct Keys {
     secret: Option<[u8; 32]>,
+    /// Precomputed KEK for SSE-S3 when backed by `OBJELITH_KMS_SECRET`, avoiding HMAC + AES key
+    /// schedule setup on every encrypted request.
+    s3_kek: Option<LessSafeKey>,
     vault: Option<crate::kms::Vault>,
 }
 
@@ -160,16 +163,18 @@ fn transit(wrapped: &[u8]) -> Option<(&str, &[u8])> {
 
 impl Keys {
     pub fn from_env() -> Result<Keys, String> {
-        let secret = match std::env::var("OBJELITH_KMS_SECRET") {
+        let secret: Option<[u8; 32]> = match std::env::var("OBJELITH_KMS_SECRET") {
             Err(_) => None,
             Ok(s) => Some(B64.decode(s.trim()).ok().and_then(|k| k.try_into().ok()).ok_or("OBJELITH_KMS_SECRET must be 32 bytes in base64")?),
         };
-        Ok(Keys { secret, vault: crate::kms::Vault::from_env()? })
+        let s3_kek = secret.as_ref().map(|s| aes256(&crate::auth::hmac(s, b"sse-s3")));
+        Ok(Keys { secret, s3_kek, vault: crate::kms::Vault::from_env()? })
     }
 
     #[cfg(test)]
     pub fn new(secret: Option<[u8; 32]>) -> Keys {
-        Keys { secret, vault: None }
+        let s3_kek = secret.as_ref().map(|s| aes256(&crate::auth::hmac(s, b"sse-s3")));
+        Keys { secret, s3_kek, vault: None }
     }
 
     pub fn configured(&self) -> bool {
@@ -193,14 +198,19 @@ impl Keys {
         }
     }
 
-    fn local_kek(&self, req: &Request) -> Result<LessSafeKey, S3Error> {
-        let label = match req {
-            Request::Customer { key, .. } => return Ok(aes256(key)),
-            Request::S3 => "sse-s3".to_owned(),
-            Request::Kms(id) => format!("sse-kms:{id}"),
-        };
-        let secret = self.secret.ok_or_else(|| S3Error::internal("the data key was wrapped with OBJELITH_KMS_SECRET, which is not set"))?;
-        Ok(aes256(&crate::auth::hmac(&secret, label.as_bytes())))
+    fn with_local_kek<T>(&self, req: &Request, f: impl FnOnce(&LessSafeKey) -> T) -> Result<T, S3Error> {
+        match req {
+            Request::S3 => {
+                let kek = self.s3_kek.as_ref().ok_or_else(|| S3Error::internal("the data key was wrapped with OBJELITH_KMS_SECRET, which is not set"))?;
+                Ok(f(kek))
+            }
+            Request::Customer { key, .. } => Ok(f(&aes256(key))),
+            Request::Kms(id) => {
+                let secret = self.secret.ok_or_else(|| S3Error::internal("the data key was wrapped with OBJELITH_KMS_SECRET, which is not set"))?;
+                let kek = aes256(&crate::auth::hmac(&secret, format!("sse-kms:{id}").as_bytes()));
+                Ok(f(&kek))
+            }
+        }
     }
 
     pub async fn create(&self, req: &Request) -> Result<(Sse, DataKey), S3Error> {
@@ -221,9 +231,14 @@ impl Keys {
                     self.require_kms()?;
                 }
                 let nonce = random::<12>();
-                let mut sealed = key.to_vec();
-                self.local_kek(req)?.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut sealed).map_err(|_| S3Error::internal("cannot wrap a data key"))?;
-                [&nonce[..], &sealed].concat()
+                let mut sealed = Vec::with_capacity(12 + key.len() + TAG);
+                sealed.extend_from_slice(&nonce);
+                sealed.extend_from_slice(key);
+                let tag = self
+                    .with_local_kek(req, |kek| kek.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut sealed[12..]))?
+                    .map_err(|_| S3Error::internal("cannot wrap a data key"))?;
+                sealed.extend_from_slice(tag.as_ref());
+                sealed
             }
         };
         Ok(Sse { mode: req.mode(), wrapped })
@@ -300,9 +315,10 @@ impl Keys {
             return Err(S3Error::internal("stored data key has the wrong length"));
         }
         let (nonce, sealed) = sse.wrapped.split_at(12);
-        let mut key = sealed.to_vec();
+        let mut key = [0u8; 32 + TAG];
+        key.copy_from_slice(sealed);
         let nonce = Nonce::try_assume_unique_for_key(nonce).expect("12 bytes");
-        match self.local_kek(req)?.open_in_place(nonce, Aad::empty(), &mut key) {
+        match self.with_local_kek(req, |kek| kek.open_in_place(nonce, Aad::empty(), &mut key))? {
             Ok(plain) => Ok(plain.to_vec()),
             Err(_) if matches!(req, Request::Customer { .. }) => Err(S3Error::invalid_argument("The provided encryption key does not match the object's key")),
             Err(_) => Err(S3Error::internal("cannot unwrap a data key: was OBJELITH_KMS_SECRET changed?")),
@@ -360,8 +376,11 @@ impl DataKey {
         Nonce::assume_unique_for_key(n)
     }
 
-    fn seal(&self, blob: u128, chunk: u64, buf: &mut Vec<u8>) {
-        self.0.seal_in_place_append_tag(Self::nonce(blob, chunk), Aad::empty(), buf).expect("chunks are far below the GCM length limit");
+    fn seal_into(&self, blob: u128, chunk: u64, plain: &[u8], out: &mut Vec<u8>) {
+        let at = out.len();
+        out.extend_from_slice(plain);
+        let tag = self.0.seal_in_place_separate_tag(Self::nonce(blob, chunk), Aad::empty(), &mut out[at..]).expect("chunks are far below the GCM length limit");
+        out.extend_from_slice(tag.as_ref());
     }
 
     pub fn open(&self, blob: u128, chunk: u64, buf: &mut Vec<u8>) -> io::Result<()> {
@@ -416,28 +435,53 @@ impl<'a> Sealer<'a> {
         Sealer { key, blob, next: 0, buf: Vec::new() }
     }
 
-    pub fn push(&mut self, mut data: &[u8]) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        while !data.is_empty() {
+    /// Seals complete chunks directly into `out`, avoiding per-chunk heap allocations and copies.
+    pub fn push_into(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
+        if !self.buf.is_empty() {
             let n = (CHUNK - self.buf.len()).min(data.len());
             self.buf.extend_from_slice(&data[..n]);
             data = &data[n..];
             if self.buf.len() == CHUNK {
-                let mut chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(CHUNK + TAG));
-                self.key.seal(self.blob, self.next, &mut chunk);
+                self.key.seal_into(self.blob, self.next, &self.buf, out);
                 self.next += 1;
-                out.push(chunk);
+                self.buf.clear();
             }
         }
-        out
+        while data.len() >= CHUNK {
+            let (chunk, rest) = data.split_at(CHUNK);
+            self.key.seal_into(self.blob, self.next, chunk, out);
+            self.next += 1;
+            data = rest;
+        }
+        if !data.is_empty() {
+            if self.buf.capacity() < CHUNK {
+                self.buf.reserve(CHUNK - self.buf.len());
+            }
+            self.buf.extend_from_slice(data);
+        }
     }
 
-    pub fn finish(mut self) -> Option<Vec<u8>> {
+    pub fn finish_into(self, out: &mut Vec<u8>) {
+        if !self.buf.is_empty() {
+            self.key.seal_into(self.blob, self.next, &self.buf, out);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut flat = Vec::new();
+        self.push_into(data, &mut flat);
+        flat.chunks(CHUNK + TAG).map(|c| c.to_vec()).collect()
+    }
+
+    #[cfg(test)]
+    pub fn finish(self) -> Option<Vec<u8>> {
         if self.buf.is_empty() {
             return None;
         }
-        self.key.seal(self.blob, self.next, &mut self.buf);
-        Some(self.buf)
+        let mut out = Vec::with_capacity(self.buf.len() + TAG);
+        self.finish_into(&mut out);
+        Some(out)
     }
 }
 

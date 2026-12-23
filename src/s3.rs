@@ -618,7 +618,7 @@ fn fmt_http_date_buf(ms: i64, out: &mut [u8; 29]) -> Option<&str> {
     Some(std::str::from_utf8(out).expect("HTTP date is ASCII"))
 }
 
-fn http_date_header(ms: i64) -> HeaderValue {
+pub(crate) fn http_date_header(ms: i64) -> HeaderValue {
     let mut buf = [0u8; 29];
     if let Some(s) = fmt_http_date_buf(ms, &mut buf) {
         return HeaderValue::from_bytes(s.as_bytes()).expect("HTTP date is valid header");
@@ -626,7 +626,7 @@ fn http_date_header(ms: i64) -> HeaderValue {
     HeaderValue::from_str(&http_date(ms)).expect("HTTP date is valid header")
 }
 
-fn etag_header(etag: &str) -> Result<HeaderValue, header::InvalidHeaderValue> {
+pub(crate) fn etag_header(etag: &str) -> Result<HeaderValue, header::InvalidHeaderValue> {
     if etag.len() <= 62 {
         let mut buf = [b'"'; 64];
         buf[1..1 + etag.len()].copy_from_slice(etag.as_bytes());
@@ -658,8 +658,79 @@ fn fmt_request_id(run: u32, seq: u64, out: &mut [u8; 24]) -> &str {
     }
 }
 
+struct Iso8601Cache {
+    sec: i64,
+    prefix: [u8; 20],
+}
+
+impl Iso8601Cache {
+    fn new() -> Self {
+        Iso8601Cache { sec: i64::MIN, prefix: [0; 20] }
+    }
+
+    #[inline]
+    fn push(&mut self, out: &mut String, ms: i64) {
+        let sec = ms.div_euclid(1000);
+        let f = ms.rem_euclid(1000) as u32;
+        if sec == self.sec {
+            let mut buf = [0u8; 24];
+            buf[..20].copy_from_slice(&self.prefix);
+            buf[20] = b'0' + (f / 100) as u8;
+            buf[21] = b'0' + (f / 10 % 10) as u8;
+            buf[22] = b'0' + (f % 10) as u8;
+            buf[23] = b'Z';
+            out.push_str(std::str::from_utf8(&buf).expect("ISO 8601 digits are ASCII"));
+            return;
+        }
+        let (y, m, d) = civil_from_days(sec.div_euclid(86_400));
+        if (0..=9999).contains(&y) {
+            let t = sec.rem_euclid(86_400) as u32;
+            let (y, m, d) = (y as u32, m as u32, d as u32);
+            let hh = t / 3600;
+            let mm = t / 60 % 60;
+            let ss = t % 60;
+            self.sec = sec;
+            self.prefix = [
+                b'0' + (y / 1000) as u8,
+                b'0' + (y / 100 % 10) as u8,
+                b'0' + (y / 10 % 10) as u8,
+                b'0' + (y % 10) as u8,
+                b'-',
+                b'0' + (m / 10) as u8,
+                b'0' + (m % 10) as u8,
+                b'-',
+                b'0' + (d / 10) as u8,
+                b'0' + (d % 10) as u8,
+                b'T',
+                b'0' + (hh / 10) as u8,
+                b'0' + (hh % 10) as u8,
+                b':',
+                b'0' + (mm / 10) as u8,
+                b'0' + (mm % 10) as u8,
+                b':',
+                b'0' + (ss / 10) as u8,
+                b'0' + (ss % 10) as u8,
+                b'.',
+            ];
+            let mut buf = [0u8; 24];
+            buf[..20].copy_from_slice(&self.prefix);
+            buf[20] = b'0' + (f / 100) as u8;
+            buf[21] = b'0' + (f / 10 % 10) as u8;
+            buf[22] = b'0' + (f % 10) as u8;
+            buf[23] = b'Z';
+            out.push_str(std::str::from_utf8(&buf).expect("ISO 8601 digits are ASCII"));
+        } else {
+            push_iso8601(out, ms);
+        }
+    }
+}
+
 pub(crate) fn push_esc(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')) {
+        out.push_str(s);
+        return;
+    }
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
         let rep = match b {
@@ -910,6 +981,64 @@ pub fn limit_from_env() -> Result<(), String> {
     LIMIT.set(limit).map_err(|_| "the request limit is set once".into())
 }
 
+/// Single-pass bitmask of optional request headers so hot GET/HEAD paths avoid ~15 separate
+/// `HeaderMap::get` hash-table lookups on a 5-header request.
+#[derive(Clone, Copy, Default)]
+struct HeaderFlags(u16);
+
+impl HeaderFlags {
+    const ORIGIN: u16 = 1 << 0;
+    const SECURITY_TOKEN: u16 = 1 << 1;
+    const EXPECTED_OWNER: u16 = 1 << 2;
+    const ACL_OR_GRANT: u16 = 1 << 3;
+    const COPY_SOURCE: u16 = 1 << 4;
+    const REPLICA: u16 = 1 << 5;
+    const SSE: u16 = 1 << 6;
+    const PRECOND: u16 = 1 << 7;
+    const RANGE: u16 = 1 << 8;
+    const CHECKSUM_MODE: u16 = 1 << 9;
+    const AUTH: u16 = 1 << 10;
+
+    #[inline]
+    fn scan(h: &HeaderMap) -> Self {
+        let mut bits = 0u16;
+        for k in h.keys() {
+            if *k == header::AUTHORIZATION {
+                bits |= Self::AUTH;
+            } else if *k == header::ORIGIN {
+                bits |= Self::ORIGIN;
+            } else if *k == header::RANGE {
+                bits |= Self::RANGE;
+            } else if *k == header::IF_MATCH || *k == header::IF_UNMODIFIED_SINCE || *k == header::IF_NONE_MATCH || *k == header::IF_MODIFIED_SINCE {
+                bits |= Self::PRECOND;
+            } else if k.as_str().starts_with("x-amz-") {
+                let s = k.as_str();
+                if s == "x-amz-security-token" {
+                    bits |= Self::SECURITY_TOKEN;
+                } else if *k == H_AMZ_EXPECTED_BUCKET_OWNER {
+                    bits |= Self::EXPECTED_OWNER;
+                } else if *k == H_AMZ_ACL || s.starts_with("x-amz-grant-") {
+                    bits |= Self::ACL_OR_GRANT;
+                } else if *k == H_AMZ_COPY_SOURCE {
+                    bits |= Self::COPY_SOURCE;
+                } else if s == replicate::REPLICA {
+                    bits |= Self::REPLICA;
+                } else if s == "x-amz-server-side-encryption" || s.starts_with("x-amz-server-side-encryption-") {
+                    bits |= Self::SSE;
+                } else if *k == H_AMZ_CHECKSUM_MODE {
+                    bits |= Self::CHECKSUM_MODE;
+                }
+            }
+        }
+        HeaderFlags(bits)
+    }
+
+    #[inline]
+    fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+}
+
 /// A request body: boxed, so requests can also be made up inside, as for websites.
 type InBody = UnsyncBoxBody<Bytes, auth::BodyError>;
 
@@ -941,7 +1070,12 @@ where
         _ => {}
     }
     let (began, api, method) = (Instant::now(), if site.is_some() { "Website" } else { api_name(&req) }, method_name(req.method()));
-    let received = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0);
+    let flags = HeaderFlags::scan(req.headers());
+    let received = if matches!(*req.method(), Method::GET | Method::HEAD) {
+        0
+    } else {
+        req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(0)
+    };
     static REQUESTS: AtomicU64 = AtomicU64::new(0);
     // Unique per process, across nodes too: a random part drawn at start, and a counter.
     static RUN: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| uuid::Uuid::new_v4().as_u128() as u32);
@@ -953,7 +1087,7 @@ where
     // What an operator reads to find out why the cluster is stuck needs no leader to answer.
     let diagnostic = req.method() == Method::GET && ["/_admin/v1/cluster", "/_admin/v1/pools", "/_admin/v1/metrics", "/_admin/v1/trace", "/_admin/v1/diagnostics"].contains(&target);
     let header = |name: &HeaderName| req.headers().get(name).and_then(|v: &HeaderValue| v.to_str().ok()).map(str::to_owned);
-    let origin = header(&header::ORIGIN);
+    let origin = if flags.has(HeaderFlags::ORIGIN) { header(&header::ORIGIN) } else { None };
     let (asked_method, asked_headers) = if origin.is_some() || req.method() == Method::OPTIONS {
         (header(&header::ACCESS_CONTROL_REQUEST_METHOD), header(&header::ACCESS_CONTROL_REQUEST_HEADERS))
     } else {
@@ -1007,7 +1141,7 @@ where
             } else {
                 None
             };
-            let mut res = route(&st, req, request_id).await;
+            let mut res = route(&st, req, request_id, flags).await;
             if let (Some(origin), Some(method)) = (origin, cors_method)
                 && let Some(bucket) = bucket.map(|b| b.into_owned())
                 && let Ok(b) = st.store.bucket(&bucket)
@@ -1030,7 +1164,12 @@ where
         res.headers_mut().insert(H_AMZ_REQUEST_ID, v);
     }
     let permit = permit.ok().flatten();
-    let (status, declared) = (res.status().as_u16(), res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()));
+    let status = res.status().as_u16();
+    let declared = if access_log.is_some() || audit.is_some() {
+        res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+    } else {
+        None
+    };
     let to_head = began.elapsed();
     if let Some((_, r)) = &mut access_log {
         (r.status, r.error, r.turnaround_ms) = (status, code, to_head.as_millis());
@@ -1226,18 +1365,18 @@ async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<R
     };
     let index = utf8_percent_encode(&index, NON_ALPHANUMERIC).to_string();
     let page = if raw_key.is_empty() || raw_key.ends_with('/') { format!("{raw_key}{index}") } else { raw_key.to_owned() };
-    let e = match Box::pin(route(st, get(parts.method.clone(), &page, Some(&parts.headers))?, request_id)).await {
+    let e = match Box::pin(route(st, get(parts.method.clone(), &page, Some(&parts.headers))?, request_id, HeaderFlags::scan(&parts.headers))).await {
         Ok(res) => return Ok(res),
         Err(e) => e,
     };
     let missing = e.status == StatusCode::NOT_FOUND || e.status == StatusCode::FORBIDDEN;
     // A folder named without its `/`: send the browser into it, so relative links work.
-    if missing && page == raw_key && Box::pin(route(st, get(Method::HEAD, &format!("{raw_key}/{index}"), None)?, request_id)).await.is_ok() {
+    if missing && page == raw_key && Box::pin(route(st, get(Method::HEAD, &format!("{raw_key}/{index}"), None)?, request_id, HeaderFlags::default())).await.is_ok() {
         return Ok(Response::builder().status(StatusCode::FOUND).header(header::LOCATION, format!("/{raw_key}/")).body(empty())?);
     }
     if e.status.is_client_error()
         && let Some(doc) = error
-        && let Ok(mut res) = Box::pin(route(st, get(parts.method.clone(), &utf8_percent_encode(&doc, NON_ALPHANUMERIC).to_string(), None)?, request_id)).await
+        && let Ok(mut res) = Box::pin(route(st, get(parts.method.clone(), &utf8_percent_encode(&doc, NON_ALPHANUMERIC).to_string(), None)?, request_id, HeaderFlags::default())).await
     {
         *res.status_mut() = e.status;
         return Ok(res);
@@ -1245,12 +1384,12 @@ async fn website(st: &State, req: Request<InBody>, request_id: &str) -> Result<R
     Err(e)
 }
 
-async fn route<B>(st: &State, req: Request<B>, request_id: &str) -> Result<Response<Body>, S3Error>
+async fn route<B>(st: &State, req: Request<B>, request_id: &str, flags: HeaderFlags) -> Result<Response<Body>, S3Error>
 where
     B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
 {
     let mut reads = Vec::new();
-    let res = route_limited(st, req, request_id, &mut reads).await?;
+    let res = route_limited(st, req, request_id, flags, &mut reads).await?;
     if !reads.is_empty()
         && let Some(n) = res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok())
     {
@@ -1289,26 +1428,25 @@ fn limit_bucket(bucket: &str, requests: Option<u32>, limits: rate::Limits, op: &
     Ok(())
 }
 
-async fn route_limited<B>(st: &State, req: Request<B>, request_id: &str, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error>
+async fn route_limited<B>(st: &State, req: Request<B>, request_id: &str, mut flags: HeaderFlags, reads: &mut Vec<(String, rate::Limits)>) -> Result<Response<Body>, S3Error>
 where
     B: hyper::body::Body<Data = Bytes, Error: Into<auth::BodyError>> + Send + 'static,
 {
     let (parts, body) = req.into_parts();
     let box_body = |b: B| b.map_err(Into::into).boxed_unsync();
     let ip = parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip());
-    let origin = |principal: Option<&str>| Origin { request_id: request_id.to_owned(), ip, principal: principal.unwrap_or_default().to_owned(), source: notify::Source::Client };
     let (method, uri, mut h) = (parts.method, parts.uri, parts.headers);
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
-    let is_form = h.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data"));
-    if method == Method::POST && raw_query.is_empty() && is_form {
+    if method == Method::POST && raw_query.is_empty() && h.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data")) {
         let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
         if !bucket.is_empty() && !bucket.contains('/') {
-            return post_object(st, bucket.into_owned(), &h, box_body(body), ip, origin(None)).await;
+            let origin = Origin { request_id: request_id.to_owned(), ip, principal: String::new(), source: notify::Source::Client };
+            return post_object(st, bucket.into_owned(), &h, box_body(body), ip, origin).await;
         }
     }
     let mut users = st.users();
-    if oidc::is_sts(&method, uri.path(), &h) {
+    if method == Method::POST && oidc::is_sts(&method, uri.path(), &h) {
         let form = Payload::new(box_body(body), auth::Mode::Unsigned, &h)?.read_all(64 << 10).await?;
         return oidc::sts(&form, &users, request_id).await;
     }
@@ -1316,7 +1454,9 @@ where
         let payload = Payload::new(box_body(body), auth::Mode::Unsigned, &h)?;
         return Ok(iceberg::handle(st, &method, uri.path(), raw_query, &h, payload, ip, request_id).await);
     }
-    if let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)? {
+    if (flags.has(HeaderFlags::SECURITY_TOKEN) || !raw_query.is_empty())
+        && let Some(session) = oidc::session_user(&h, raw_query, unix_ms() / 1000)?
+    {
         users = Arc::new(users.with_session(session));
     }
     let (mode, mut user) = match auth::verify(&users, method.as_str(), uri.path(), raw_query, &h, unix_ms() / 1000)? {
@@ -1329,9 +1469,10 @@ where
     }
     let (who, anonymous) = (user.map(|u| u.id.as_str()), user.is_none());
     proved(who);
-    let mut origin = origin(who);
-    if !h.contains_key(header::AUTHORIZATION) {
+    let mut origin_source = notify::Source::Client;
+    if !flags.has(HeaderFlags::AUTH) && !raw_query.is_empty() {
         query_headers(&mut h, raw_query)?;
+        flags = HeaderFlags::scan(&h);
     }
     let make_payload = |b: B, mode: auth::Mode, h: &HeaderMap| Payload::new(box_body(b), mode, h);
     let q = Query::parse(raw_query);
@@ -1340,16 +1481,16 @@ where
         .map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "InvalidURI", "Couldn't parse the specified URI."))?;
     let path = path.strip_prefix('/').unwrap_or(&path);
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
-    let (bucket, key) = (bucket.to_owned(), key.to_owned());
     if bucket == admin::PREFIX {
         let payload = make_payload(body, mode, &h)?;
-        return admin::handle(st, &method, &key, payload, user).await;
+        return admin::handle(st, &method, key, payload, user).await;
     }
+    let is_read = matches!(method, Method::GET | Method::HEAD);
     let op = rate::Op {
-        read: matches!(method, Method::GET | Method::HEAD),
+        read: is_read,
         list: method == Method::GET && !bucket.is_empty() && key.is_empty() && (q.only(LIST_PARAMS) || q.has("versions") || q.has("uploads")),
         delete: method == Method::DELETE || (method == Method::POST && q.has("delete")),
-        bytes_in: h.get("x-amz-decoded-content-length").or(h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0),
+        bytes_in: if is_read { 0 } else { h.get(&H_AMZ_DECODED_CONTENT_LENGTH).or(h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0) },
     };
     limit_caller(user, ip, &op, reads)?;
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
@@ -1366,7 +1507,7 @@ where
         "policy", "policyStatus", "publicAccessBlock", "replication", "restore", "retention", "select", "tagging", "torrent", "uploadId", "uploads",
         "versioning", "versions", "website",
     ];
-    if q.0.iter().filter(|(k, _)| SUBRESOURCES.contains(&k.as_str()) || UNSERVED.contains(&k.as_str())).count() > 1 {
+    if q.0.len() > 1 && q.0.iter().filter(|(k, _)| SUBRESOURCES.contains(&k.as_str()) || UNSERVED.contains(&k.as_str())).count() > 1 {
         return Err(S3Error::invalid_argument("a request takes at most one subresource"));
     }
     if anonymous && bucket.is_empty() {
@@ -1384,24 +1525,24 @@ where
         // Fast path for root on an existing bucket without a bucket policy: skips ARN allocation
         // and policy evaluation while preserving exact semantics (root takes no IAM policies and
         // bypasses writer_owned).
-        let fast_root = who == Some(auth::ROOT) && a != "s3:CreateBucket" && !h.contains_key(&H_AMZ_COPY_SOURCE) && !h.contains_key(replicate::REPLICA);
+        let fast_root = who == Some(auth::ROOT) && a != "s3:CreateBucket" && !flags.has(HeaderFlags::COPY_SOURCE) && !flags.has(HeaderFlags::REPLICA);
         if fast_root {
-            let b = st.store.bucket(&bucket)?;
+            let b = st.store.bucket(bucket)?;
             if b.policy.is_none() {
                 meta = Some(b);
             } else {
-                meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
-                authorize_side_actions(meta.as_deref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
+                meta = authorize(st, &users, &request(a, bucket, key), bucket, key, &q).await?;
+                authorize_side_actions(meta.as_deref(), request(a, bucket, key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
             }
         } else {
-            meta = authorize(st, &users, &request(a, &bucket, &key), &bucket, &key, &q).await?;
-            authorize_side_actions(meta.as_deref(), request(a, &bucket, &key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
-            if h.contains_key(replicate::REPLICA)
-                && matches!(verdict(meta.as_deref(), &request("s3:ReplicateObject", &bucket, &key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow)
+            meta = authorize(st, &users, &request(a, bucket, key), bucket, key, &q).await?;
+            authorize_side_actions(meta.as_deref(), request(a, bucket, key), side_actions(&method, !key.is_empty(), &q, &h), &users)?;
+            if flags.has(HeaderFlags::REPLICA)
+                && matches!(verdict(meta.as_deref(), &request("s3:ReplicateObject", bucket, key), who.and_then(|u| users.identity(u)).as_deref(), &users), Verdict::Allow)
             {
-                origin.source = replicate::written(&h).filter(|_| st.store.past_1_0_2()).map_or(notify::Source::UndatedReplica, notify::Source::ReplicaOf);
+                origin_source = replicate::written(&h).filter(|_| st.store.past_1_0_2()).map_or(notify::Source::UndatedReplica, notify::Source::ReplicaOf);
             }
-            if method == Method::PUT && h.contains_key(&H_AMZ_COPY_SOURCE) {
+            if method == Method::PUT && flags.has(HeaderFlags::COPY_SOURCE) {
                 if anonymous {
                     return Err(S3Error::access_denied());
                 }
@@ -1414,22 +1555,39 @@ where
     }
     let limits = match &meta {
         Some(m) => Some((m.rate, m.limits)),
-        None if method == Method::POST && q.has("delete") => st.store.bucket(&bucket).ok().map(|m| (m.rate, m.limits)),
+        None if method == Method::POST && q.has("delete") => st.store.bucket(bucket).ok().map(|m| (m.rate, m.limits)),
         None => None,
     };
     if let Some((r, l)) = limits {
-        limit_bucket(&bucket, r, l, &op, reads)?;
+        limit_bucket(bucket, r, l, &op, reads)?;
     }
-    if let (Some(want), Some(m)) = (h.get(&H_AMZ_EXPECTED_BUCKET_OWNER), &meta)
+    if flags.has(HeaderFlags::EXPECTED_OWNER)
+        && let (Some(want), Some(m)) = (h.get(&H_AMZ_EXPECTED_BUCKET_OWNER), &meta)
         && want.as_bytes() != m.owner.as_bytes()
     {
         return Err(S3Error::access_denied());
     }
     let block = meta.as_ref().and_then(|m| m.public_block).unwrap_or_default();
-    let owner = meta.as_ref().map_or(auth::ROOT, |m| m.owner.as_str()).to_owned();
-    if block.block_public_acls && access::from_headers(&h, "")?.is_some_and(|a| access::is_public(Some(&a))) {
+    if block.block_public_acls && flags.has(HeaderFlags::ACL_OR_GRANT) && access::from_headers(&h, "")?.is_some_and(|a| access::is_public(Some(&a))) {
         return Err(S3Error::access_denied());
     }
+    let owner = meta.as_ref().map_or(auth::ROOT, |m| m.owner.as_str());
+    let make_origin = || Origin { request_id: request_id.to_owned(), ip, principal: who.unwrap_or_default().to_owned(), source: origin_source.clone() };
+
+    // Hot path for object GET/HEAD: avoids allocating owned `bucket`, `key`, `owner`, or `Origin`.
+    if !bucket.is_empty() && !key.is_empty() && is_read && q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") {
+        if key.len() > 1024 {
+            return Err(S3Error::new(StatusCode::BAD_REQUEST, "KeyTooLongError", "Your key is too long"));
+        }
+        if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
+            return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
+        }
+        return get_object(st, bucket, key, &h, &q, flags, method == Method::HEAD, Some(make_origin)).await;
+    }
+
+    let (bucket, key) = (bucket.to_owned(), key.to_owned());
+    let owner = owner.to_owned();
+    let origin = make_origin();
 
     if bucket.is_empty() {
         return match method {
@@ -1731,7 +1889,7 @@ where
             if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
                 return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
             }
-            get_object(st, bucket, key, &h, &q, method == Method::HEAD, Some(&origin)).await
+            get_object(st, &bucket, &key, &h, &q, flags, method == Method::HEAD, Some(|| origin.clone())).await
         }
         Method::DELETE if q.has("uploadId") => {
             let id = q.get("uploadId").unwrap_or_default().to_owned();
@@ -2125,71 +2283,87 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
         (false, _) => q.get("marker").unwrap_or("").to_owned(),
     };
 
-    let (b, p, d, m) = (bucket.clone(), prefix.clone(), delimiter.clone(), marker.clone());
-    let listing = db(st, move |s| s.list(&b, &p, d.as_deref(), &m, max)).await?;
-
     let fetch_owner = !v2 || q.get("fetch-owner") == Some("true");
-    let mut x = String::with_capacity(512 + listing.objects.len() * (if fetch_owner { 280 } else { 220 }) + listing.prefixes.len() * 64);
-    x.push_str(XML_DECL);
-    x.push_str("<ListBucketResult");
-    x.push_str(XMLNS);
-    x.push('>');
-    tag(&mut x, "Name", &bucket);
-    // V1 returns the prefix as sent; clients only decode it in V2.
-    tag(&mut x, "Prefix", &enc_key(v2 && url, &prefix));
-    if let Some(d) = &delimiter {
-        tag(&mut x, "Delimiter", &enc_key(url, d));
-    }
-    x.push_str("<MaxKeys>");
-    push_u64(&mut x, max as u64);
-    x.push_str("</MaxKeys>");
-    tag(&mut x, "IsTruncated", if listing.truncated { "true" } else { "false" });
-    if url {
-        tag(&mut x, "EncodingType", "url");
-    }
-    let next = listing.last.as_deref().filter(|_| listing.truncated);
-    if v2 {
-        x.push_str("<KeyCount>");
-        push_u64(&mut x, (listing.objects.len() + listing.prefixes.len()) as u64);
-        x.push_str("</KeyCount>");
-        if let Some(t) = token {
-            tag(&mut x, "ContinuationToken", t);
+    let token_owned = token.map(str::to_owned);
+    let start_after_owned = q.get("start-after").map(str::to_owned);
+    let owner_owned = owner.to_owned();
+    let x = db(st, move |s| {
+        let mut contents = String::with_capacity(max.min(1000) * (if fetch_owner { 260 } else { 200 }));
+        let mut prefixes = String::new();
+        let mut key_count = 0u64;
+        let mut ts = Iso8601Cache::new();
+        let (truncated, last) = s.list_each(&bucket, &prefix, delimiter.as_deref(), &marker, max, fetch_owner, |item| {
+            key_count += 1;
+            match item {
+                store::ListItem::Key(key, meta) => {
+                    contents.push_str("<Contents><Key>");
+                    push_esc(&mut contents, &enc_key(url, key));
+                    contents.push_str("</Key><LastModified>");
+                    ts.push(&mut contents, meta.mtime);
+                    contents.push_str("</LastModified><ETag>&quot;");
+                    push_esc(&mut contents, meta.etag);
+                    contents.push_str("&quot;</ETag><Size>");
+                    push_u64(&mut contents, meta.size);
+                    contents.push_str("</Size>");
+                    if fetch_owner {
+                        push_owner_xml(&mut contents, meta.owner.unwrap_or(&owner_owned));
+                    }
+                    contents.push_str("<StorageClass>");
+                    push_esc(&mut contents, meta.storage_class);
+                    contents.push_str("</StorageClass></Contents>");
+                }
+                store::ListItem::Prefix(cp) => {
+                    prefixes.push_str("<CommonPrefixes><Prefix>");
+                    push_esc(&mut prefixes, &enc_key(url, cp));
+                    prefixes.push_str("</Prefix></CommonPrefixes>");
+                }
+            }
+            Ok(())
+        })?;
+        let mut x = String::with_capacity(512 + contents.len() + prefixes.len());
+        x.push_str(XML_DECL);
+        x.push_str("<ListBucketResult");
+        x.push_str(XMLNS);
+        x.push('>');
+        tag(&mut x, "Name", &bucket);
+        // V1 returns the prefix as sent; clients only decode it in V2.
+        tag(&mut x, "Prefix", &enc_key(v2 && url, &prefix));
+        if let Some(d) = &delimiter {
+            tag(&mut x, "Delimiter", &enc_key(url, d));
         }
-        if let Some(sa) = q.get("start-after") {
-            tag(&mut x, "StartAfter", &enc_key(url, sa));
+        x.push_str("<MaxKeys>");
+        push_u64(&mut x, max as u64);
+        x.push_str("</MaxKeys>");
+        tag(&mut x, "IsTruncated", if truncated { "true" } else { "false" });
+        if url {
+            tag(&mut x, "EncodingType", "url");
         }
-        if let Some(n) = next {
-            tag(&mut x, "NextContinuationToken", &crate::hex::encode(n));
+        let next = last.as_deref().filter(|_| truncated);
+        if v2 {
+            x.push_str("<KeyCount>");
+            push_u64(&mut x, key_count);
+            x.push_str("</KeyCount>");
+            if let Some(t) = &token_owned {
+                tag(&mut x, "ContinuationToken", t);
+            }
+            if let Some(sa) = &start_after_owned {
+                tag(&mut x, "StartAfter", &enc_key(url, sa));
+            }
+            if let Some(n) = next {
+                tag(&mut x, "NextContinuationToken", &crate::hex::encode(n));
+            }
+        } else {
+            tag(&mut x, "Marker", &enc_key(url, &marker));
+            if let Some(n) = next {
+                tag(&mut x, "NextMarker", &enc_key(url, n));
+            }
         }
-    } else {
-        tag(&mut x, "Marker", &enc_key(url, &marker));
-        if let Some(n) = next {
-            tag(&mut x, "NextMarker", &enc_key(url, n));
-        }
-    }
-    for (key, meta) in &listing.objects {
-        x.push_str("<Contents><Key>");
-        push_esc(&mut x, &enc_key(url, key));
-        x.push_str("</Key><LastModified>");
-        push_iso8601(&mut x, meta.mtime);
-        x.push_str("</LastModified><ETag>&quot;");
-        push_esc(&mut x, &meta.etag);
-        x.push_str("&quot;</ETag><Size>");
-        push_u64(&mut x, meta.size);
-        x.push_str("</Size>");
-        if fetch_owner {
-            push_owner_xml(&mut x, meta.owner.as_deref().unwrap_or(owner));
-        }
-        x.push_str("<StorageClass>");
-        push_esc(&mut x, meta.storage_class());
-        x.push_str("</StorageClass></Contents>");
-    }
-    for cp in &listing.prefixes {
-        x.push_str("<CommonPrefixes><Prefix>");
-        push_esc(&mut x, &enc_key(url, cp));
-        x.push_str("</Prefix></CommonPrefixes>");
-    }
-    x.push_str("</ListBucketResult>");
+        x.push_str(&contents);
+        x.push_str(&prefixes);
+        x.push_str("</ListBucketResult>");
+        Ok(x)
+    })
+    .await?;
     xml(x)
 }
 
@@ -2713,8 +2887,46 @@ fn check_md5(want: Option<[u8; 16]>, got: [u8; 16]) -> Result<(), S3Error> {
     }
 }
 
+static RECV_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const MAX_RECV_BUFS: usize = 32;
+
+struct RecvBuf(Vec<u8>);
+
+impl RecvBuf {
+    fn take(cap: usize) -> Self {
+        if (4096..=INLINE_MAX + 64).contains(&cap) {
+            let mut pool = RECV_POOL.lock().expect("recv pool");
+            if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
+                let mut v = pool.swap_remove(pos);
+                v.clear();
+                return RecvBuf(v);
+            }
+        }
+        RecvBuf(Vec::with_capacity(cap))
+    }
+}
+
+impl std::ops::Deref for RecvBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for RecvBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() >= 4096 && v.capacity() <= INLINE_MAX + (16 << 10) {
+            let mut pool = RECV_POOL.lock().expect("recv pool");
+            if pool.len() < MAX_RECV_BUFS {
+                pool.push(v);
+            }
+        }
+    }
+}
+
 enum Received {
-    Small(Vec<u8>),
+    Small(RecvBuf),
     Blob(Blob),
 }
 
@@ -2724,19 +2936,24 @@ enum Received {
 /// declares, for sizing the buffer up front; a client can't make it hold more than `inline_max`.
 async fn receive(store: &Store, payload: &mut Payload, declared: u64, inline_max: usize, want_md5: Option<[u8; 16]>, key: Option<&DataKey>, compress: bool) -> Result<(Received, [u8; 16], u64), S3Error> {
     let mut md5 = Md5::new();
-    let mut buf = Vec::with_capacity(declared.min(inline_max as u64 + 1) as usize);
+    let mut buf = RecvBuf::take(declared.min(inline_max as u64 + 1) as usize);
     while let Some(chunk) = payload.next().await? {
         md5.update(&chunk);
-        buf.extend_from_slice(&chunk);
-        if buf.len() > inline_max {
-            let (blob, digest, _) = spill(store, md5, buf, Source::Payload(payload), want_md5, None, Encoding::new(key, compress)).await?;
+        buf.0.extend_from_slice(&chunk);
+        if buf.0.len() > inline_max {
+            let head = std::mem::take(&mut buf.0);
+            let (blob, digest, _) = spill(store, md5, head, Source::Payload(payload), want_md5, None, Encoding::new(key, compress)).await?;
             return Ok((Received::Blob(blob), digest, blob.len));
         }
     }
     let digest = md5.finalize();
     check_md5(want_md5, digest)?;
-    let size = buf.len() as u64;
-    Ok((Received::Small(seal(key, buf)), digest, size))
+    let size = buf.0.len() as u64;
+    let stored = match key {
+        Some(k) => RecvBuf(k.seal_all(0, &buf.0)),
+        None => buf,
+    };
+    Ok((Received::Small(stored), digest, size))
 }
 
 /// An inline body as stored: sealed as blob 0, the only body under its data key.
@@ -2893,7 +3110,7 @@ async fn spill(
             len += chunk.len() as u64;
             let before = block.0.len();
             if let Some(s) = &mut sealer {
-                s.push(&chunk).into_iter().for_each(|sealed| block.0.extend_from_slice(&sealed));
+                s.push_into(&chunk, &mut block.0);
             } else if let Some(c) = &mut packer {
                 c.push(&chunk, &mut block.0);
             } else {
@@ -2909,9 +3126,10 @@ async fn spill(
                 None => break,
             }
         }
-        if let Some(last) = sealer.and_then(sse::Sealer::finish) {
-            stored += last.len() as u64;
-            block.0.extend_from_slice(&last);
+        if let Some(s) = sealer {
+            let before = block.0.len();
+            s.finish_into(&mut block.0);
+            stored += (block.0.len() - before) as u64;
         }
         let compressed = packer.is_some();
         if let Some(c) = packer {
@@ -3032,7 +3250,7 @@ pub(crate) async fn allowed(st: &State, users: &auth::Users, user: &str, action:
 /// A whole object of at most `limit` bytes and its ETag, decrypted as a GET would; None if
 /// there is no such object.
 pub(crate) async fn read_small(st: &State, bucket: &str, key: &str, limit: usize) -> Result<Option<(Vec<u8>, String)>, S3Error> {
-    let res = match get_object(st, bucket.to_owned(), key.to_owned(), &HeaderMap::new(), &Query(Vec::new()), false, None).await {
+    let res = match get_object(st, bucket, key, &HeaderMap::new(), &Query(Vec::new()), HeaderFlags::default(), false, None::<fn() -> Origin>).await {
         Ok(res) => res,
         Err(e) if e.code == "NoSuchKey" => return Ok(None),
         Err(e) => return Err(e),
@@ -3442,23 +3660,27 @@ pub(crate) fn parse_range(v: &str, size: u64) -> Result<Option<(u64, u64)>, S3Er
     Ok(Some(range))
 }
 
-async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &Query, head: bool, origin: Option<&Origin>) -> Result<Response<Body>, S3Error> {
-    let version = version_param(q)?;
-    let part = q.get("partNumber").map(|_| part_number(q)).transpose()?;
-    let sse_req = sse::supplied(h)?;
-    let (meta, small, b) = if version.is_none()
-        && let Some((meta, b)) = st.store.get_cached_head(&bucket, &key)?
-        && (head || !matches!(meta.data, store::Data::Segment(_)))
+#[allow(clippy::too_many_arguments)]
+async fn get_object<F: FnOnce() -> Origin>(st: &State, bucket: &str, key: &str, h: &HeaderMap, q: &Query, flags: HeaderFlags, head: bool, make_origin: Option<F>) -> Result<Response<Body>, S3Error> {
+    let version = if q.0.is_empty() { None } else { version_param(q)? };
+    let part = if q.0.is_empty() { None } else { q.get("partNumber").map(|_| part_number(q)).transpose()? };
+    let sse_req = if flags.has(HeaderFlags::SSE) { sse::supplied(h)? } else { None };
+    let (meta, small, b, cached_etag, cached_lm) = if version.is_none()
+        && let Some((cached, b)) = st.store.get_cached_head(bucket, key)?
+        && (head || !matches!(cached.meta.data, store::Data::Segment(_)))
     {
-        (meta, None, b)
+        (cached.meta, None, b, cached.etag, Some(cached.last_modified))
     } else {
-        let (k, bk) = (key.clone(), bucket.clone());
-        lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?
+        let (k, bk) = (key.to_owned(), bucket.to_owned());
+        let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?;
+        (meta, small, b, None, None)
     };
-    preconditions(h, "", &meta)?;
+    if flags.has(HeaderFlags::PRECOND) {
+        preconditions(h, "", &meta)?;
+    }
     // Multipart objects keep one blob per part, so a part is a range of the object.
     let multipart = meta.etag.contains('-');
-    let range = match (part, h.get(header::RANGE).map(|v| v.to_str())) {
+    let range = match (part, if flags.has(HeaderFlags::RANGE) { h.get(header::RANGE).map(|v| v.to_str()) } else { None }) {
         (Some(n), _) if multipart => {
             let lens = meta.part_lens();
             let i = n as usize - 1;
@@ -3474,56 +3696,80 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
     let (start, end) = range.unwrap_or((0, meta.size));
     // An empty part has no byte range to name: it is answered whole, as an empty object is.
     let partial = range.is_some() && end > start;
-    let data_key = st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await?;
-    let mut res = Response::builder()
-        .status(if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
-        .header(header::ETAG, etag_header(&meta.etag).map_err(|_| S3Error::internal("stored ETag is not a valid header"))?)
-        .header(header::LAST_MODIFIED, http_date_header(meta.mtime))
-        .header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"))
-        .header(header::CONTENT_LENGTH, end - start);
+    let data_key = if meta.sse.is_none() && sse_req.is_none() { None } else { st.keys.open(meta.sse.as_ref(), sse_req.as_ref()).await? };
+    let body = if head { empty() } else { object_body(st, &meta, small, start, end, data_key).await? };
+    let mut res = Response::new(body);
     if partial {
-        res = res.header(header::CONTENT_RANGE, format!("bytes {start}-{}/{}", end - 1, meta.size));
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    let headers = res.headers_mut();
+    headers.reserve(8 + meta.headers.len());
+    let etag_val = match cached_etag {
+        Some(v) => v,
+        None => etag_header(&meta.etag).map_err(|_| S3Error::internal("stored ETag is not a valid header"))?,
+    };
+    headers.insert(header::ETAG, etag_val);
+    headers.insert(header::LAST_MODIFIED, cached_lm.unwrap_or_else(|| http_date_header(meta.mtime)));
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start));
+    if partial {
+        headers.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{}/{}", end - 1, meta.size)).map_err(|_| S3Error::internal("invalid content-range"))?);
     }
     if let Some(n) = part.filter(|_| multipart) {
-        res = res.header(&H_AMZ_MP_PARTS_COUNT, meta.part_lens().len());
+        headers.insert(H_AMZ_MP_PARTS_COUNT, HeaderValue::from(meta.part_lens().len()));
         // The part's own checksum, labeled with the object's checksum type.
         if let (Some(sum), Some(value)) = (&meta.checksum, meta.part_checksums.get(n as usize - 1)) {
             let part_sum = Checksum { value: value.to_vec(), parts: None, ..sum.clone() };
-            res = res.header(sum.algo.header_name(), part_sum.encoded()).header(&H_AMZ_CHECKSUM_TYPE, sum.kind());
+            headers.insert(sum.algo.header_name().clone(), HeaderValue::from_str(&part_sum.encoded()).map_err(|_| S3Error::internal("invalid checksum"))?);
+            headers.insert(H_AMZ_CHECKSUM_TYPE, HeaderValue::from_static(sum.kind()));
         }
     }
-    if range.is_none() && h.get(&H_AMZ_CHECKSUM_MODE).is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(b"ENABLED")) {
-        res = with_checksum(res, meta.checksum.as_ref());
+    if range.is_none() && flags.has(HeaderFlags::CHECKSUM_MODE) && h.get(&H_AMZ_CHECKSUM_MODE).is_some_and(|m| m.as_bytes().eq_ignore_ascii_case(b"ENABLED"))
+        && let Some(c) = &meta.checksum
+    {
+        headers.insert(c.algo.header_name().clone(), HeaderValue::from_str(&c.encoded()).map_err(|_| S3Error::internal("invalid checksum"))?);
+        headers.insert(H_AMZ_CHECKSUM_TYPE, HeaderValue::from_static(c.kind()));
     }
-    if !meta.headers.iter().any(|(k, _)| k == "content-type") {
-        res = res.header(header::CONTENT_TYPE, HeaderValue::from_static("binary/octet-stream"));
-    }
+    let mut has_ct = false;
     for (k, v) in &meta.headers {
-        res = res.header(k, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+        if k == "content-type" {
+            has_ct = true;
+            headers.insert(header::CONTENT_TYPE, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+        } else {
+            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid name")))?;
+            headers.insert(name, stored_header_value(k, v).map_err(|_| S3Error::internal(format!("stored header {k} is not a valid value")))?);
+        }
+    }
+    if !has_ct {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("binary/octet-stream"));
     }
     if b.versioned() {
-        res = res.header(&H_AMZ_VERSION_ID, meta.version_id());
+        headers.insert(H_AMZ_VERSION_ID, HeaderValue::from_str(&meta.version_id()).map_err(|_| S3Error::internal("invalid version id"))?);
     }
-    if version.is_none()
-        && let Some(e) = lifecycle::expiration_header(&b.lifecycle, &key, &meta)
+    if version.is_none() && !b.lifecycle.is_empty()
+        && let Some(e) = lifecycle::expiration_header(&b.lifecycle, key, &meta)
     {
-        res = res.header(&H_AMZ_EXPIRATION, e);
+        headers.insert(H_AMZ_EXPIRATION, HeaderValue::from_str(&e).map_err(|_| S3Error::internal("invalid expiration header"))?);
     }
     if !meta.tags.is_empty() {
-        res = res.header(&H_AMZ_TAGGING_COUNT, meta.tags.len());
+        headers.insert(H_AMZ_TAGGING_COUNT, HeaderValue::from(meta.tags.len()));
     }
     if let store::Data::Remote(t) = &meta.data {
-        res = res.header(&H_AMZ_STORAGE_CLASS, &t.class);
+        headers.insert(H_AMZ_STORAGE_CLASS, HeaderValue::from_str(&t.class).map_err(|_| S3Error::internal("invalid storage class"))?);
     }
     if let Some(r) = &meta.retention {
-        res = res.header(&H_AMZ_LOCK_MODE, lock_mode_name(r.mode)).header(&H_AMZ_LOCK_UNTIL, iso8601(r.until));
+        headers.insert(H_AMZ_LOCK_MODE, HeaderValue::from_static(lock_mode_name(r.mode)));
+        headers.insert(H_AMZ_LOCK_UNTIL, HeaderValue::from_str(&iso8601(r.until)).map_err(|_| S3Error::internal("invalid retention date"))?);
     }
     if meta.legal_hold {
-        res = res.header(&H_AMZ_LOCK_LEGAL_HOLD, HeaderValue::from_static("ON"));
+        headers.insert(H_AMZ_LOCK_LEGAL_HOLD, HeaderValue::from_static("ON"));
     }
-    res = with_sse(res, meta.sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
-    // `headers_mut` is None if a stored header was invalid; `body` below reports that.
-    if let Some(headers) = res.headers_mut() {
+    if let Some(s) = &meta.sse {
+        for (k, v) in sse::headers(&s.mode, sse_req.as_ref()) {
+            headers.insert(k, HeaderValue::from_str(&v).map_err(|_| S3Error::internal("invalid sse header"))?);
+        }
+    }
+    if !q.0.is_empty() {
         // The headers S3 lets a signed request override; other response-* parameters are ignored.
         const OVERRIDES: &[&str] = &["cache-control", "content-disposition", "content-encoding", "content-language", "content-type", "expires"];
         for (k, v) in &q.0 {
@@ -3533,16 +3779,17 @@ async fn get_object(st: &State, bucket: String, key: String, h: &HeaderMap, q: &
             headers.insert(name, value);
         }
     }
-    let body = if head { empty() } else { object_body(st, &meta, small, start, end, data_key).await? };
-    if let Some(origin) = origin
+    if !b.notification.is_empty()
+        && let Some(make_origin) = make_origin
         && notify::wants_reads(&b.notification)
     {
+        let origin = make_origin();
         let name = if head { "s3:ObjectAccessed:Head" } else { "s3:ObjectAccessed:Get" };
         let version_id = b.versioned().then(|| meta.version_id());
-        let event = notify::Event { name, key: &key, created: Some((meta.size, &meta.etag)), version_id: version_id.as_deref(), seq: meta.seq };
-        notify::gather_read(notify::records(&b.notification, &bucket, &b.owner, origin, &event, unix_ms()));
+        let event = notify::Event { name, key, created: Some((meta.size, &meta.etag)), version_id: version_id.as_deref(), seq: meta.seq };
+        notify::gather_read(notify::records(&b.notification, bucket, &b.owner, &origin, &event, unix_ms()));
     }
-    Ok(res.body(body)?)
+    Ok(res)
 }
 
 async fn select_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload) -> Result<Response<Body>, S3Error> {
@@ -3679,15 +3926,53 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 
     tokio::task::spawn_blocking(f).await.map_err(io::Error::other)?
 }
 
+static SSE_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const MAX_SSE_BUFS: usize = 32;
+
+struct SseBuf(Vec<u8>);
+
+impl SseBuf {
+    fn take(cap: usize) -> Vec<u8> {
+        let mut pool = SSE_POOL.lock().expect("sse pool");
+        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
+            let mut v = pool.swap_remove(pos);
+            v.clear();
+            return v;
+        }
+        drop(pool);
+        Vec::with_capacity(cap)
+    }
+}
+
+impl AsRef<[u8]> for SseBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SseBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() >= 4096 && v.capacity() <= sse::CHUNK + 64 {
+            let mut pool = SSE_POOL.lock().expect("sse pool");
+            if pool.len() < MAX_SSE_BUFS {
+                pool.push(v);
+            }
+        }
+    }
+}
+
 /// The piece of blob `b` holding plaintext offset `pos`, and the offset it starts at: the rest of
 /// an erasure block, which the reader hands over without a copy, or a whole sealed chunk or
 /// compressed frame. `frames` caches a compressed blob's frame table.
 fn read_piece(reader: &mut ShardReader, frames: &mut Option<Frames>, b: &Blob, key: Option<&DataKey>, pos: u64) -> io::Result<(Bytes, u64)> {
     if let Some(k) = key {
         let (at, n, base, _) = sse::chunk_at(b.len, pos / sse::CHUNK as u64);
-        let mut sealed = reader.read_at(at, n)?.to_vec();
+        let raw = reader.read_at(at, n)?;
+        let mut sealed = SseBuf::take(n);
+        sealed.extend_from_slice(&raw);
         k.open(b.id, base / sse::CHUNK as u64, &mut sealed)?;
-        return Ok((sealed.into(), base));
+        return Ok((Bytes::from_owner(SseBuf(sealed)), base));
     }
     if b.compressed {
         let frames = match frames {

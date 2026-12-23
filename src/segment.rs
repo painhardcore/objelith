@@ -143,23 +143,85 @@ pub fn record_len(bucket: &str, key: &str, body_len: u64) -> u64 {
     HEADER + bucket.len() as u64 + key.len() as u64 + body_len
 }
 
+static SEG_WRITE_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+const MAX_SEG_WRITE_BUFS: usize = 64;
+const SEG_WRITE_CAP_LIMIT: usize = 144 << 10;
+
+/// Pooled buffer holding an encoded segment record until the commit batch drops it.
+pub struct RecordBuf(Vec<u8>);
+
+impl RecordBuf {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for RecordBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for RecordBuf {
+    fn from(v: Vec<u8>) -> Self {
+        RecordBuf(v)
+    }
+}
+
+impl Drop for RecordBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() >= 4096 && v.capacity() <= SEG_WRITE_CAP_LIMIT {
+            let mut pool = SEG_WRITE_POOL.lock().expect("segment write pool");
+            if pool.len() < MAX_SEG_WRITE_BUFS {
+                pool.push(v);
+            }
+        }
+    }
+}
+
+/// Encodes a record into a pooled [`RecordBuf`] to avoid 64 KiB alloc/free churn per small PUT.
+pub fn encode_pooled(bucket: &str, key: &str, version: u64, body: &[u8], op: &[u8]) -> RecordBuf {
+    let need = (record_len(bucket, key, body.len() as u64) as usize) + op.len();
+    let mut r = if (4096..=SEG_WRITE_CAP_LIMIT).contains(&need) {
+        let mut pool = SEG_WRITE_POOL.lock().expect("segment write pool");
+        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= need) {
+            let mut v = pool.swap_remove(pos);
+            v.clear();
+            v
+        } else {
+            drop(pool);
+            Vec::with_capacity(need)
+        }
+    } else {
+        Vec::with_capacity(need)
+    };
+    encode_into(&mut r, bucket, key, version, body, op);
+    RecordBuf(r)
+}
+
 pub fn encode(bucket: &str, key: &str, version: u64, body: &[u8], op: &[u8]) -> Vec<u8> {
     let mut r = Vec::with_capacity((record_len(bucket, key, body.len() as u64) as usize) + op.len());
-    r.extend(MAGIC.to_le_bytes());
-    r.extend([0; 4]);
-    r.extend(version.to_le_bytes());
-    r.extend((body.len() as u32).to_le_bytes());
-    r.extend((op.len() as u32).to_le_bytes());
-    r.extend((bucket.len() as u16).to_le_bytes());
-    r.extend((key.len() as u16).to_le_bytes());
-    r.extend(bucket.as_bytes());
-    r.extend(key.as_bytes());
-    r.extend(body);
-    r.extend(op);
+    encode_into(&mut r, bucket, key, version, body, op);
+    r
+}
+
+fn encode_into(r: &mut Vec<u8>, bucket: &str, key: &str, version: u64, body: &[u8], op: &[u8]) {
+    r.extend_from_slice(&MAGIC.to_le_bytes());
+    r.extend_from_slice(&[0; 4]);
+    r.extend_from_slice(&version.to_le_bytes());
+    r.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    r.extend_from_slice(&(op.len() as u32).to_le_bytes());
+    r.extend_from_slice(&(bucket.len() as u16).to_le_bytes());
+    r.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    r.extend_from_slice(bucket.as_bytes());
+    r.extend_from_slice(key.as_bytes());
+    r.extend_from_slice(body);
+    r.extend_from_slice(op);
     let mut crc = Crc32c::new();
     crc.update(&r[8..]);
     r[4..8].copy_from_slice(&crc.value().to_le_bytes());
-    r
 }
 
 pub struct Record {

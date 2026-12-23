@@ -124,7 +124,47 @@ impl Pool {
         let (full, rest) = (len / BLOCK as u64, (len % BLOCK as u64) as usize);
         self.shard_offset(full) + if rest > 0 { (self.shard_len(rest) + 4) as u64 } else { 0 }
     }
+}
 
+static PARITY_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+const MAX_PARITY_BUFS: usize = 32;
+
+/// Pooled shard buffer for RS parity / padded data shards. Wrapped in `Bytes::from_owner` so it
+/// returns to `PARITY_POOL` only after all slices (including remote shard uploads) drop.
+struct ParityBuf(Vec<u8>);
+
+impl ParityBuf {
+    fn take(cap: usize) -> Vec<u8> {
+        let mut pool = PARITY_POOL.lock().expect("parity pool");
+        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
+            let mut v = pool.swap_remove(pos);
+            v.clear();
+            return v;
+        }
+        drop(pool);
+        Vec::with_capacity(cap)
+    }
+}
+
+impl AsRef<[u8]> for ParityBuf {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ParityBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.0);
+        if v.capacity() >= 4096 && v.capacity() <= BLOCK + 4096 {
+            let mut pool = PARITY_POOL.lock().expect("parity pool");
+            if pool.len() < MAX_PARITY_BUFS {
+                pool.push(v);
+            }
+        }
+    }
+}
+
+impl Pool {
     /// The disk holding shard `i` of blob `id`. Placement rotates with the id, so every disk
     /// holds data shards and serves reads, not only the first K.
     pub fn disk_of(&self, id: u128, i: usize) -> usize {
@@ -145,10 +185,10 @@ impl Pool {
             if part.len() == s {
                 shards.push(part);
             } else {
-                let mut padded = Vec::with_capacity(s);
+                let mut padded = ParityBuf::take(s);
                 padded.extend_from_slice(&part);
                 padded.resize(s, 0);
-                shards.push(padded.into());
+                shards.push(Bytes::from_owner(ParityBuf(padded)));
             }
         }
         if self.parity > 0 {
@@ -166,7 +206,9 @@ impl Pool {
                     }
                     let result = enc.encode()?;
                     for parity in result.recovery_iter() {
-                        shards.push(Bytes::copy_from_slice(parity));
+                        let mut buf = ParityBuf::take(parity.len());
+                        buf.extend_from_slice(parity);
+                        shards.push(Bytes::from_owner(ParityBuf(buf)));
                     }
                     Ok::<_, reed_solomon_simd::Error>(())
                 })

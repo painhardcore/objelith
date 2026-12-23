@@ -178,9 +178,26 @@ pub struct Logging {
 const OBJ_SHARDS: usize = 16;
 const OBJ_SHARD_MAX: usize = 256;
 
+/// Cached latest object metadata with pre-formatted response header values for ETag and
+/// Last-Modified, avoiding repeated date/ETag formatting on hot HEAD and GET requests.
+#[derive(Clone)]
+pub struct CachedObject {
+    pub meta: Arc<ObjectMeta>,
+    pub etag: Option<hyper::header::HeaderValue>,
+    pub last_modified: hyper::header::HeaderValue,
+}
+
+impl CachedObject {
+    fn from_meta(meta: Arc<ObjectMeta>) -> Self {
+        let etag = crate::s3::etag_header(&meta.etag).ok();
+        let last_modified = crate::s3::http_date_header(meta.mtime);
+        CachedObject { meta, etag, last_modified }
+    }
+}
+
 struct ObjectShard {
     epoch: AtomicU64,
-    map: std::sync::RwLock<HashMap<String, HashMap<String, Arc<ObjectMeta>>>>,
+    map: std::sync::RwLock<HashMap<String, HashMap<String, CachedObject>>>,
     count: AtomicU64,
 }
 
@@ -246,12 +263,13 @@ impl ObjectCache {
     }
 
     #[inline]
-    fn get(&self, bucket: &str, key: &str) -> Option<Arc<ObjectMeta>> {
+    fn get(&self, bucket: &str, key: &str) -> Option<CachedObject> {
         let shard = &self.shards[Self::shard_idx(bucket, key)];
         shard.map.read().expect("object cache lock").get(bucket)?.get(key).cloned()
     }
 
     fn insert(&self, bucket: &str, key: &str, meta: Arc<ObjectMeta>, epoch: u64) {
+        let cached = CachedObject::from_meta(meta);
         let shard = &self.shards[Self::shard_idx(bucket, key)];
         let mut map = shard.map.write().expect("object cache lock");
         if shard.epoch.load(Ordering::Acquire) != epoch {
@@ -265,7 +283,7 @@ impl ObjectCache {
             Some(m) => m,
             None => map.entry(bucket.to_owned()).or_default(),
         };
-        if bucket_map.insert(key.to_owned(), meta).is_none() {
+        if bucket_map.insert(key.to_owned(), cached).is_none() {
             shard.count.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -776,6 +794,269 @@ pub struct Part {
     pub md5: [u8; 16],
     pub mtime: i64,
     pub checksum: Option<Checksum>,
+}
+
+/// Zero-copy borrowed view of an [`ObjectMeta`] entry for streaming S3 object listings directly
+/// into XML without intermediate allocations.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ListRef<'a> {
+    pub delete_marker: bool,
+    pub size: u64,
+    pub etag: &'a str,
+    pub mtime: i64,
+    pub owner: Option<&'a str>,
+    pub storage_class: &'a str,
+}
+
+/// One entry yielded by [`Store::list_each`].
+pub enum ListItem<'a> {
+    Key(&'a str, ListRef<'a>),
+    Prefix(&'a str),
+}
+
+struct Mp<'a>(&'a [u8]);
+
+impl<'a> Mp<'a> {
+    #[inline]
+    fn byte(&mut self) -> Option<u8> {
+        let (&b, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some(b)
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+
+    #[inline]
+    fn u16_be(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    #[inline]
+    fn u32_be(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    #[inline]
+    fn u64_be(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    #[inline]
+    fn read_array_len(&mut self) -> Option<usize> {
+        match self.byte()? {
+            b @ 0x90..=0x9f => Some((b & 0x0f) as usize),
+            0xdc => Some(self.u16_be()? as usize),
+            0xdd => Some(self.u32_be()? as usize),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn read_bool(&mut self) -> Option<bool> {
+        match self.byte()? {
+            0xc2 => Some(false),
+            0xc3 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Option<u64> {
+        match self.byte()? {
+            b @ 0x00..=0x7f => Some(u64::from(b)),
+            0xcc => Some(u64::from(self.byte()?)),
+            0xcd => Some(u64::from(self.u16_be()?)),
+            0xce => Some(u64::from(self.u32_be()?)),
+            0xcf => self.u64_be(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn read_i64(&mut self) -> Option<i64> {
+        match self.byte()? {
+            b @ 0x00..=0x7f => Some(i64::from(b)),
+            b @ 0xe0..=0xff => Some(i64::from(b as i8)),
+            0xcc => Some(i64::from(self.byte()?)),
+            0xcd => Some(i64::from(self.u16_be()?)),
+            0xce => Some(i64::from(self.u32_be()?)),
+            0xcf => i64::try_from(self.u64_be()?).ok(),
+            0xd0 => Some(i64::from(self.byte()? as i8)),
+            0xd1 => Some(i64::from(self.u16_be()? as i16)),
+            0xd2 => Some(i64::from(self.u32_be()? as i32)),
+            0xd3 => Some(self.u64_be()? as i64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn read_str(&mut self) -> Option<&'a str> {
+        let len = match self.byte()? {
+            b @ 0xa0..=0xbf => (b & 0x1f) as usize,
+            0xd9 => self.byte()? as usize,
+            0xda => self.u16_be()? as usize,
+            0xdb => self.u32_be()? as usize,
+            _ => return None,
+        };
+        std::str::from_utf8(self.take(len)?).ok()
+    }
+
+    #[inline]
+    fn read_opt_str(&mut self) -> Option<Option<&'a str>> {
+        if *self.0.first()? == 0xc0 {
+            self.0 = &self.0[1..];
+            return Some(None);
+        }
+        Some(Some(self.read_str()?))
+    }
+
+    fn skip(&mut self, depth: u8) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        match self.byte()? {
+            0x00..=0x7f | 0xc0 | 0xc2 | 0xc3 | 0xe0..=0xff => Some(()),
+            b @ 0xa0..=0xbf => self.take((b & 0x1f) as usize).map(|_| ()),
+            b @ 0x90..=0x9f => {
+                for _ in 0..(b & 0x0f) {
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            b @ 0x80..=0x8f => {
+                for _ in 0..(b & 0x0f) {
+                    self.skip(depth + 1)?;
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            0xcc | 0xd0 => self.take(1).map(|_| ()),
+            0xcd | 0xd1 | 0xd4 => self.take(2).map(|_| ()),
+            0xd5 => self.take(3).map(|_| ()),
+            0xca | 0xce | 0xd2 => self.take(4).map(|_| ()),
+            0xd6 => self.take(5).map(|_| ()),
+            0xcb | 0xcf | 0xd3 => self.take(8).map(|_| ()),
+            0xd7 => self.take(9).map(|_| ()),
+            0xd8 => self.take(17).map(|_| ()),
+            0xc4 | 0xd9 => {
+                let n = self.byte()? as usize;
+                self.take(n).map(|_| ())
+            }
+            0xc5 | 0xda => {
+                let n = self.u16_be()? as usize;
+                self.take(n).map(|_| ())
+            }
+            0xc6 | 0xdb => {
+                let n = self.u32_be()? as usize;
+                self.take(n).map(|_| ())
+            }
+            0xc7 => {
+                let n = self.byte()? as usize;
+                self.take(n + 1).map(|_| ())
+            }
+            0xc8 => {
+                let n = self.u16_be()? as usize;
+                self.take(n + 1).map(|_| ())
+            }
+            0xc9 => {
+                let n = self.u32_be()? as usize;
+                self.take(n + 1).map(|_| ())
+            }
+            0xdc => {
+                let n = self.u16_be()?;
+                for _ in 0..n {
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            0xdd => {
+                let n = self.u32_be()?;
+                for _ in 0..n {
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            0xde => {
+                let n = self.u16_be()?;
+                for _ in 0..n {
+                    self.skip(depth + 1)?;
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            0xdf => {
+                let n = self.u32_be()?;
+                for _ in 0..n {
+                    self.skip(depth + 1)?;
+                    self.skip(depth + 1)?;
+                }
+                Some(())
+            }
+            0xc1 => None,
+        }
+    }
+}
+
+/// Fast zero-copy decoder for [`ObjectMeta`] MessagePack arrays used by `LIST`. Returns `None` on
+/// any unexpected wire shape so the caller falls back to `rmp_serde`.
+fn decode_list_ref<'a>(bytes: &'a [u8], need_owner: bool) -> Option<ListRef<'a>> {
+    let mut mp = Mp(bytes);
+    let len = mp.read_array_len()?;
+    if len < 11 {
+        return None;
+    }
+    mp.skip(0)?; // 0: seq
+    mp.skip(0)?; // 1: null_version
+    let delete_marker = mp.read_bool()?; // 2: delete_marker
+    if delete_marker {
+        return Some(ListRef { delete_marker: true, size: 0, etag: "", mtime: 0, owner: None, storage_class: "STANDARD" });
+    }
+    let size = mp.read_u64()?; // 3: size
+    let etag = mp.read_str()?; // 4: etag
+    let mtime = mp.read_i64()?; // 5: mtime
+    mp.skip(0)?; // 6: headers
+    mp.skip(0)?; // 7: tags
+    mp.skip(0)?; // 8: retention
+    mp.skip(0)?; // 9: legal_hold
+    // 10: data (Data enum encoded as 1-entry map: {"Segment": ...} | {"Blobs": ...} | {"Remote": Tiered})
+    let storage_class = match mp.byte()? {
+        0x81 => {
+            let variant = mp.read_str()?;
+            if variant == "Remote" {
+                let tlen = mp.read_array_len()?;
+                if tlen < 1 {
+                    return None;
+                }
+                let class = mp.read_str()?;
+                for _ in 1..tlen {
+                    mp.skip(1)?;
+                }
+                class
+            } else {
+                mp.skip(1)?;
+                "STANDARD"
+            }
+        }
+        _ => return None,
+    };
+    let owner = if need_owner && len > 15 {
+        mp.skip(0)?; // 11: checksum
+        mp.skip(0)?; // 12: part_checksums
+        mp.skip(0)?; // 13: sse
+        mp.skip(0)?; // 14: acl
+        mp.read_opt_str()? // 15: owner
+    } else {
+        None
+    };
+    Some(ListRef { delete_marker: false, size, etag, mtime, owner, storage_class })
 }
 
 /// The fields of [`ObjectMeta`] that S3 object listings return, decoded directly from the
@@ -1915,7 +2196,7 @@ impl Store {
     fn submit(&self, op: Op, body: Option<(&str, &str, u64, &[u8])>) -> Result<oneshot::Receiver<Result<Outcome, S3Error>>, S3Error> {
         let (bucket, key, version, body) = body.unwrap_or(("", "", 0, &[]));
         let op_bytes = encode(&op)?;
-        let record = segment::encode(bucket, key, version, body, &op_bytes);
+        let record = segment::encode_pooled(bucket, key, version, body, &op_bytes);
         let (reply, result) = oneshot::channel();
         let pending = Pending { record: Arc::new(record), op_len: op_bytes.len(), retire: matches!(op, Op::Retire { .. }), local: matches!(op, Op::Retire { .. } | Op::Relocate { .. }), reply };
         self.jobs.send(Input::Job(pending)).map_err(|_| stopped())?;
@@ -2357,16 +2638,16 @@ impl Store {
         find_seq(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, seq)
     }
 
-    /// Fast path for HEAD of the latest version when both bucket and object metadata are cached:
-    /// touches neither redb nor disk. Returns `Ok(None)` on cache miss.
+    /// Fast path for HEAD and cached large-blob GET of the latest version when both bucket and
+    /// object metadata are cached: touches neither redb nor disk. Returns `Ok(None)` on cache miss.
     #[allow(clippy::type_complexity)]
-    pub fn get_cached_head(&self, bucket: &str, key: &str) -> Result<Option<(Arc<ObjectMeta>, Arc<BucketMeta>)>, S3Error> {
+    pub fn get_cached_head(&self, bucket: &str, key: &str) -> Result<Option<(CachedObject, Arc<BucketMeta>)>, S3Error> {
         let b = self.bucket(bucket)?;
-        let Some(meta) = self.objects.get(bucket, key) else { return Ok(None) };
-        if meta.delete_marker {
-            return Err(S3Error::no_such_key().with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", meta.version_id()));
+        let Some(cached) = self.objects.get(bucket, key) else { return Ok(None) };
+        if cached.meta.delete_marker {
+            return Err(S3Error::no_such_key().with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", cached.meta.version_id()));
         }
-        Ok(Some((meta, b)))
+        Ok(Some((cached, b)))
     }
 
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
@@ -2383,7 +2664,7 @@ impl Store {
                     if attempt == 0
                         && let Some(cached) = self.objects.get(bucket, key)
                     {
-                        cached
+                        cached.meta
                     } else {
                         let epoch = self.objects.epoch(bucket, key);
                         let tx = self.primary().db.begin_read()?;
@@ -2425,6 +2706,83 @@ impl Store {
             }
         }
         Err(S3Error::internal(format!("{bucket}/{key}: segment kept moving during the read")))
+    }
+
+    /// Zero-copy streaming listing over `OBJECTS`: visits each live key or rolled-up common
+    /// prefix directly while borrowing strings from the redb pages. Returns `(truncated, last)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_each(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        delimiter: Option<&str>,
+        marker: &str,
+        max: usize,
+        need_owner: bool,
+        mut visit: impl FnMut(ListItem<'_>) -> Result<(), S3Error>,
+    ) -> Result<(bool, Option<String>), S3Error> {
+        self.bucket(bucket)?;
+        if max == 0 {
+            return Ok((false, None));
+        }
+        let tx = self.primary().db.begin_read()?;
+        let objs = tx.open_table(OBJECTS)?;
+        fn rollup<'a>(prefix: &str, delimiter: Option<&str>, key: &'a str) -> Option<&'a str> {
+            let d = delimiter?;
+            let i = key.get(prefix.len()..)?.find(d)?;
+            Some(&key[..prefix.len() + i + d.len()])
+        }
+        let mut skip = if marker.starts_with(prefix) { rollup(prefix, delimiter, marker).map(str::to_owned) } else { None };
+        let mut start = marker.max(prefix).to_owned();
+        let mut count = 0usize;
+        let mut last: Option<String> = None;
+        loop {
+            let mut reseek = None;
+            for e in objs.range((bucket, start.as_str())..)? {
+                let (k, v) = e?;
+                let (b, key) = k.value();
+                if b != bucket || !key.starts_with(prefix) {
+                    return Ok((false, last));
+                }
+                if key <= marker || skip.as_deref().is_some_and(|s| key.starts_with(s)) {
+                    continue;
+                }
+                let raw = v.value();
+                let fallback;
+                let item_ref = match decode_list_ref(raw, need_owner) {
+                    Some(r) => r,
+                    None => {
+                        fallback = ListObject::from(decode::<ListMeta>(raw)?);
+                        let dm = decode::<ListMeta>(raw)?.delete_marker;
+                        ListRef { delete_marker: dm, size: fallback.size, etag: &fallback.etag, mtime: fallback.mtime, owner: fallback.owner.as_deref(), storage_class: fallback.storage_class() }
+                    }
+                };
+                if item_ref.delete_marker {
+                    continue;
+                }
+                if count == max {
+                    return Ok((true, last));
+                }
+                if let Some(cp) = rollup(prefix, delimiter, key) {
+                    count += 1;
+                    last = Some(cp.to_owned());
+                    visit(ListItem::Prefix(cp))?;
+                    reseek = Some(format!("{cp}\u{10FFFF}"));
+                    skip = Some(cp.to_owned());
+                    break;
+                }
+                count += 1;
+                if count == max {
+                    // Only allocate `last` when it could become the truncation marker.
+                    last = Some(key.to_owned());
+                }
+                visit(ListItem::Key(key, item_ref))?;
+            }
+            match reseek {
+                Some(s) => start = s,
+                None => return Ok((false, last)),
+            }
+        }
     }
 
     /// Keys after `marker` starting with `prefix` whose newest version is not a delete marker,
@@ -4109,7 +4467,7 @@ fn abort_upload(tx: &WriteTransaction, id: &str, bucket: &str, key: &str) -> Res
 
 /// An op queued for the committer, with its encoded record, which ends with the op.
 pub(crate) struct Pending {
-    pub(crate) record: Arc<Vec<u8>>,
+    pub(crate) record: Arc<segment::RecordBuf>,
     pub(crate) op_len: usize,
     /// Must be durable before the reply: a retired segment's file is deleted next.
     pub(crate) retire: bool,
@@ -4173,7 +4531,7 @@ impl Applier {
         let durable = durable || self.last_checkpoint.elapsed() >= CHECKPOINT_EVERY;
         let waits_on_fsync = sync || durable;
         let results: Vec<(usize, Result<DiskApply, S3Error>)> = if writers.len() > 1 && waits_on_fsync {
-            let shared: Arc<Vec<(Arc<Vec<u8>>, usize)>> = Arc::new(batch.iter().map(|j| (j.record.clone(), j.op_len)).collect());
+            let shared: Arc<Vec<(Arc<segment::RecordBuf>, usize)>> = Arc::new(batch.iter().map(|j| (j.record.clone(), j.op_len)).collect());
             let jobs: Vec<_> = std::mem::take(&mut *writers)
                 .into_iter()
                 .map(|mut w| {
@@ -5512,6 +5870,17 @@ mod tests {
             assert_eq!(list.mtime, meta.mtime);
             assert_eq!(list.owner, meta.owner);
             assert_eq!(list.storage_class(), meta.storage_class());
+            for need_owner in [false, true] {
+                let fast = decode_list_ref(&bytes, need_owner).expect("fast decode");
+                assert_eq!(fast.delete_marker, meta.delete_marker);
+                assert_eq!(fast.size, meta.size);
+                assert_eq!(fast.etag, meta.etag);
+                assert_eq!(fast.mtime, meta.mtime);
+                assert_eq!(fast.storage_class, meta.storage_class());
+                if need_owner {
+                    assert_eq!(fast.owner, meta.owner.as_deref());
+                }
+            }
         }
     }
 
@@ -5524,7 +5893,7 @@ mod tests {
         assert!(store.get_cached_head("b", "k").unwrap().is_none());
         let (m1, b1, _) = store.get("b", "k", None, true).unwrap();
         assert_eq!(b1.unwrap().as_ref(), b"v1");
-        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.etag, m1.etag);
+        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.meta.etag, m1.etag);
 
         // Overwrite invalidates cached metadata.
         put_small(&store, "b", "k".into(), b"v2-longer".to_vec()).await.unwrap();
@@ -5532,7 +5901,7 @@ mod tests {
         let (m2, b2, _) = store.get("b", "k", None, true).unwrap();
         assert_eq!(b2.unwrap().as_ref(), b"v2-longer");
         assert_eq!(m2.size, 9);
-        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.size, 9);
+        assert_eq!(store.get_cached_head("b", "k").unwrap().unwrap().0.meta.size, 9);
 
         // Tag update invalidates cached metadata.
         store.update_version("b", "k", None, VersionChange::Tags(vec![("env".into(), "prod".into())])).await.unwrap();
