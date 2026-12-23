@@ -26,7 +26,6 @@ httpdate = "1.0.3"
 hyper = { version = "1.13.0", features = ["server", "client", "http1"] }
 libc = "0.2.191"
 hyper-util = { version = "0.1.21", features = ["tokio"] }
-lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 percent-encoding = "2.3.2"
 redb = "5.0.1"
 reed-solomon-simd = "3"
@@ -42,6 +41,10 @@ serde_bytes = "0.11"
 rustc-demangle = "0.1"
 flate2 = "1.1.11"
 russh = { version = "0.66", default-features = false, features = ["aws-lc-rs", "kex-mlkem"] }
+
+[dev-dependencies]
+# Cross-checked in compress::tests to verify standard LZ4 block wire compatibility.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [profile.release]
 lto = true
