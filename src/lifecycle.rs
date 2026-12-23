@@ -404,7 +404,7 @@ struct Due {
 
 // Lists the whole bucket each scan; keep a per-bucket due index if buckets get huge.
 fn due(store: &Store, bucket: &str, now: i64, day: i64) -> Result<Due, S3Error> {
-    let rules = store.bucket(bucket)?.lifecycle;
+    let rules = store.bucket(bucket)?.lifecycle.clone();
     let (mut out, mut next) = (Vec::new(), None);
     if rules.is_empty() {
         return Ok(Due { rules, actions: out, next });

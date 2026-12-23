@@ -108,6 +108,9 @@ fn slots<'a>(left: &'a mut HashMap<String, Slots>, subject: &str, now: Instant) 
 
 /// A default request rate, from the general setting `name`.
 pub fn default(name: &str) -> Option<u32> {
+    if let Some(cached) = crate::settings::cached_rate(name) {
+        return cached;
+    }
     crate::settings::var(name)?.parse::<f64>().ok().map(|n| n.ceil() as u32)
 }
 

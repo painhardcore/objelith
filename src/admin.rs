@@ -250,7 +250,7 @@ pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payloa
             Ok(Response::new(full("")))
         }
         (Method::POST, ["buckets", bucket, "inventory", id, "run"]) => {
-            let config = st.store.bucket(bucket)?.inventory.into_iter().find(|c| c.id == *id).ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", format!("Bucket {bucket} has no inventory configuration {id}")))?;
+            let config = st.store.bucket(bucket)?.inventory.iter().find(|c| c.id == *id).cloned().ok_or_else(|| S3Error::new(StatusCode::NOT_FOUND, "NoSuchConfiguration", format!("Bucket {bucket} has no inventory configuration {id}")))?;
             json(json!({"manifest": crate::inventory::deliver(st, bucket, &config).await?, "bucket": config.destination}))
         }
         (Method::PUT, ["buckets", bucket, "rate"]) => {

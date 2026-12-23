@@ -4,6 +4,7 @@
 use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use crc_fast::CrcAlgorithm;
+use hyper::header::HeaderName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -41,6 +42,21 @@ impl Algo {
             Algo::Crc64Nvme => "x-amz-checksum-crc64nvme",
             Algo::Sha1 => "x-amz-checksum-sha1",
             Algo::Sha256 => "x-amz-checksum-sha256",
+        }
+    }
+
+    pub fn header_name(self) -> &'static HeaderName {
+        static CRC32: HeaderName = HeaderName::from_static("x-amz-checksum-crc32");
+        static CRC32C: HeaderName = HeaderName::from_static("x-amz-checksum-crc32c");
+        static CRC64NVME: HeaderName = HeaderName::from_static("x-amz-checksum-crc64nvme");
+        static SHA1: HeaderName = HeaderName::from_static("x-amz-checksum-sha1");
+        static SHA256: HeaderName = HeaderName::from_static("x-amz-checksum-sha256");
+        match self {
+            Algo::Crc32 => &CRC32,
+            Algo::Crc32c => &CRC32C,
+            Algo::Crc64Nvme => &CRC64NVME,
+            Algo::Sha1 => &SHA1,
+            Algo::Sha256 => &SHA256,
         }
     }
 

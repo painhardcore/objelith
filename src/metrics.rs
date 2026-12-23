@@ -15,8 +15,132 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Upper bounds of the request latency histogram, in seconds.
+/// Upper bounds of the request latency histogram, in seconds and nanoseconds.
 const BOUNDS: [f64; 12] = [0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+const BOUNDS_NS: [u64; 12] = [
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    10_000_000_000,
+];
+
+/// Hot (API, method) pairs kept in a lock-free atomic table so request recording takes no mutex.
+const FAST_SLOTS: &[(&str, &str)] = &[
+    ("GetObject", "GET"),
+    ("GetObject", "HEAD"),
+    ("PutObject", "PUT"),
+    ("PutObject", "POST"),
+    ("DeleteObject", "DELETE"),
+    ("ListBucket", "GET"),
+    ("ListBucketVersions", "GET"),
+    ("ListBuckets", "GET"),
+    ("CreateBucket", "PUT"),
+    ("DeleteBucket", "DELETE"),
+    ("Website", "GET"),
+    ("Website", "HEAD"),
+    ("Admin", "GET"),
+    ("Admin", "POST"),
+];
+
+const FAST_CODES: [u16; 10] = [200, 204, 206, 304, 400, 403, 404, 409, 412, 503];
+
+fn fast_slot(api: &str, method: &str) -> Option<usize> {
+    match (api, method) {
+        ("GetObject", "GET") => Some(0),
+        ("GetObject", "HEAD") => Some(1),
+        ("PutObject", "PUT") => Some(2),
+        ("PutObject", "POST") => Some(3),
+        ("DeleteObject", "DELETE") => Some(4),
+        ("ListBucket", "GET") => Some(5),
+        ("ListBucketVersions", "GET") => Some(6),
+        ("ListBuckets", "GET") => Some(7),
+        ("CreateBucket", "PUT") => Some(8),
+        ("DeleteBucket", "DELETE") => Some(9),
+        ("Website", "GET") => Some(10),
+        ("Website", "HEAD") => Some(11),
+        ("Admin", "GET") => Some(12),
+        ("Admin", "POST") => Some(13),
+        _ => None,
+    }
+}
+
+fn fast_code(code: u16) -> Option<usize> {
+    match code {
+        200 => Some(0),
+        204 => Some(1),
+        206 => Some(2),
+        304 => Some(3),
+        400 => Some(4),
+        403 => Some(5),
+        404 => Some(6),
+        409 => Some(7),
+        412 => Some(8),
+        503 => Some(9),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct AtomicLatency {
+    codes: [AtomicU64; FAST_CODES.len()],
+    other_codes: Mutex<BTreeMap<u16, u64>>,
+    sum_ns: AtomicU64,
+    /// Non-cumulative per-bucket counts (bucket i holds requests in (BOUNDS[i-1], BOUNDS[i]]);
+    /// summed into cumulative Prometheus buckets when read.
+    buckets: [AtomicU64; BOUNDS.len()],
+}
+
+impl AtomicLatency {
+    fn record(&self, code: u16, took: Duration) {
+        if let Some(i) = fast_code(code) {
+            self.codes[i].fetch_add(1, Ordering::Relaxed);
+        } else {
+            *self.other_codes.lock().expect("metrics code lock").entry(code).or_default() += 1;
+        }
+        let ns = took.as_nanos().min(u64::MAX as u128) as u64;
+        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
+        // Binary/linear search for the first upper bound >= ns; only 1 atomic increment per request!
+        for (i, &b) in BOUNDS_NS.iter().enumerate() {
+            if ns <= b {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Option<Latency> {
+        let mut codes = BTreeMap::new();
+        for (&code, c) in FAST_CODES.iter().zip(&self.codes) {
+            let n = c.load(Ordering::Relaxed);
+            if n > 0 {
+                codes.insert(code, n);
+            }
+        }
+        for (&code, &n) in self.other_codes.lock().expect("metrics code lock").iter() {
+            if n > 0 {
+                *codes.entry(code).or_default() += n;
+            }
+        }
+        if codes.is_empty() {
+            return None;
+        }
+        let mut buckets = [0u64; BOUNDS.len()];
+        let mut running = 0u64;
+        for (dst, src) in buckets.iter_mut().zip(&self.buckets) {
+            running += src.load(Ordering::Relaxed);
+            *dst = running;
+        }
+        Some(Latency { codes, sum: self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, buckets })
+    }
+}
 
 pub static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::default);
 
@@ -60,7 +184,9 @@ struct Latency {
 
 #[derive(Default)]
 pub struct Metrics {
-    /// By (API, method).
+    /// Lock-free counters for hot (API, method) pairs.
+    fast: [AtomicLatency; FAST_SLOTS.len()],
+    /// Fallback for all other (API, method) pairs.
     requests: Mutex<BTreeMap<(&'static str, &'static str), Latency>>,
     pub received_bytes: AtomicU64,
     pub sent_bytes: AtomicU64,
@@ -74,6 +200,10 @@ pub struct Metrics {
 impl Metrics {
     /// Counts a request answered with `code` after `took` (to the response head).
     pub fn request(&self, api: &'static str, method: &'static str, code: u16, took: Duration) {
+        if let Some(slot) = fast_slot(api, method) {
+            self.fast[slot].record(code, took);
+            return;
+        }
         let secs = took.as_secs_f64();
         let mut all = self.requests.lock().expect("metrics lock");
         let l = all.entry((api, method)).or_default();
@@ -86,9 +216,29 @@ impl Metrics {
         }
     }
 
+    fn all_latencies(&self) -> BTreeMap<(&'static str, &'static str), Latency> {
+        let mut merged = BTreeMap::new();
+        for (&key, slot) in FAST_SLOTS.iter().zip(&self.fast) {
+            if let Some(l) = slot.snapshot() {
+                merged.insert(key, l);
+            }
+        }
+        for (&key, l) in self.requests.lock().expect("metrics lock").iter() {
+            let entry = merged.entry(key).or_default();
+            for (&code, &n) in &l.codes {
+                *entry.codes.entry(code).or_default() += n;
+            }
+            entry.sum += l.sum;
+            for (dst, src) in entry.buckets.iter_mut().zip(l.buckets) {
+                *dst += src;
+            }
+        }
+        merged
+    }
+
     fn totals(&self) -> Totals {
         let mut t = Totals { received: self.received_bytes.load(Ordering::Relaxed), sent: self.sent_bytes.load(Ordering::Relaxed), ..Totals::default() };
-        for (_, l) in self.requests.lock().expect("metrics lock").iter().filter(|((api, _), _)| *api != "Admin") {
+        for (_, l) in self.all_latencies().into_iter().filter(|((api, _), _)| *api != "Admin") {
             for (code, n) in &l.codes {
                 t.requests += n;
                 match code / 100 {
@@ -136,7 +286,7 @@ impl Metrics {
                 let _ = writeln!(out, "objelith_{family}{labels} {value}");
             }
         }
-        let all = self.requests.lock().expect("metrics lock");
+        let all = self.all_latencies();
         out += "# HELP objelith_requests_total S3 requests by API, method and status code.\n# TYPE objelith_requests_total counter\n";
         for ((api, method), l) in all.iter() {
             for (code, n) in &l.codes {
