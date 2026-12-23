@@ -641,9 +641,86 @@ pub struct Part {
     pub checksum: Option<Checksum>,
 }
 
+/// The fields of [`ObjectMeta`] that S3 object listings return, decoded directly from the
+/// stored MessagePack array while skipping headers, tags, checksums, ACLs and blob lists.
+pub struct ListObject {
+    pub size: u64,
+    pub etag: String,
+    pub mtime: i64,
+    pub owner: Option<String>,
+    storage_class: Option<String>,
+}
+
+impl ListObject {
+    pub fn storage_class(&self) -> &str {
+        self.storage_class.as_deref().unwrap_or("STANDARD")
+    }
+}
+
+#[derive(Deserialize)]
+struct ListTiered {
+    class: String,
+    #[allow(dead_code)]
+    remote: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    bucket: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    key: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    parts: serde::de::IgnoredAny,
+}
+
+#[derive(Deserialize)]
+enum ListData {
+    Segment(#[allow(dead_code)] serde::de::IgnoredAny),
+    Blobs(#[allow(dead_code)] serde::de::IgnoredAny),
+    Remote(ListTiered),
+}
+
+#[derive(Deserialize)]
+struct ListMeta {
+    #[allow(dead_code)]
+    seq: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    null_version: serde::de::IgnoredAny,
+    delete_marker: bool,
+    size: u64,
+    etag: String,
+    mtime: i64,
+    #[allow(dead_code)]
+    headers: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    tags: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    retention: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    legal_hold: serde::de::IgnoredAny,
+    data: ListData,
+    #[allow(dead_code)]
+    checksum: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    part_checksums: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    sse: serde::de::IgnoredAny,
+    #[allow(dead_code)]
+    acl: serde::de::IgnoredAny,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+impl From<ListMeta> for ListObject {
+    fn from(m: ListMeta) -> Self {
+        let storage_class = match m.data {
+            ListData::Remote(t) => Some(t.class),
+            ListData::Segment(_) | ListData::Blobs(_) => None,
+        };
+        ListObject { size: m.size, etag: m.etag, mtime: m.mtime, owner: m.owner, storage_class }
+    }
+}
+
 #[derive(Default)]
 pub struct Listing {
-    pub objects: Vec<(String, ObjectMeta)>,
+    pub objects: Vec<(String, ListObject)>,
     pub prefixes: Vec<String>,
     pub truncated: bool,
     /// Last key or common prefix returned; resume after it.
@@ -1015,8 +1092,8 @@ fn find_version(objs: &impl ReadableTable<(&'static str, &'static str), &'static
     }
 }
 
-enum Item {
-    Key(String, Box<ObjectMeta>),
+enum Item<M> {
+    Key(String, M),
     Prefix(String),
 }
 
@@ -1024,15 +1101,16 @@ enum Item {
 /// `inclusive`), in order, rolling keys that contain `delimiter` after the prefix up into common
 /// prefixes. Stops when `visit` returns false.
 #[allow(clippy::too_many_arguments)]
-fn walk(
+fn walk<M: DeserializeOwned>(
     objs: &impl ReadableTable<(&'static str, &'static str), &'static [u8]>,
     bucket: &str,
     prefix: &str,
     delimiter: Option<&str>,
     marker: &str,
     inclusive: bool,
+    is_delete_marker: impl Fn(&M) -> bool,
     skip_delete_markers: bool,
-    mut visit: impl FnMut(Item) -> Result<bool, S3Error>,
+    mut visit: impl FnMut(Item<M>) -> Result<bool, S3Error>,
 ) -> Result<(), S3Error> {
     let rollup = |key: &str| -> Option<String> {
         let d = delimiter?;
@@ -1053,8 +1131,8 @@ fn walk(
             if key < marker || (key == marker && !inclusive) || skip.as_deref().is_some_and(|s| key.starts_with(s)) {
                 continue;
             }
-            let meta: ObjectMeta = decode(v.value())?;
-            if skip_delete_markers && meta.delete_marker {
+            let meta: M = decode(v.value())?;
+            if skip_delete_markers && is_delete_marker(&meta) {
                 continue;
             }
             if let Some(cp) = rollup(key) {
@@ -1066,7 +1144,7 @@ fn walk(
                 skip = Some(cp);
                 break;
             }
-            if !visit(Item::Key(key.to_owned(), Box::new(meta)))? {
+            if !visit(Item::Key(key.to_owned(), meta))? {
                 return Ok(());
             }
         }
@@ -2158,7 +2236,7 @@ impl Store {
         if max == 0 {
             return Ok(out); // S3 reports an empty, untruncated page
         }
-        walk(&tx.open_table(OBJECTS)?, bucket, prefix, delimiter, marker, false, true, |item| {
+        walk::<ListMeta>(&tx.open_table(OBJECTS)?, bucket, prefix, delimiter, marker, false, |m| m.delete_marker, true, |item| {
             if out.objects.len() + out.prefixes.len() == max {
                 out.truncated = true;
                 return Ok(false);
@@ -2166,7 +2244,7 @@ impl Store {
             match item {
                 Item::Key(key, meta) => {
                     out.last = Some(key.clone());
-                    out.objects.push((key, *meta));
+                    out.objects.push((key, meta.into()));
                 }
                 Item::Prefix(cp) => {
                     out.last = Some(cp.clone());
@@ -2201,7 +2279,7 @@ impl Store {
         };
         let mut out = VersionListing::default();
         let mut count = 0;
-        walk(&objs, bucket, prefix, delimiter, key_marker, resume_below.is_some(), false, |item| {
+        walk::<Box<ObjectMeta>>(&objs, bucket, prefix, delimiter, key_marker, resume_below.is_some(), |m| m.delete_marker, false, |item| {
             let (key, latest) = match item {
                 Item::Prefix(cp) => {
                     if count == max {
