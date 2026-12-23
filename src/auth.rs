@@ -258,12 +258,14 @@ impl Users {
 pub enum Mode {
     Unsigned,
     Sha256([u8; 32]),
-    Chunked(ChunkSigner),
+    Chunked(Box<ChunkSigner>),
     UnsignedTrailer,
 }
 
 pub struct ChunkSigner {
     key: [u8; 32],
+    /// Pre-initialized HMAC-SHA256 state for `key` (ipad+opad already compressed), cloned per chunk.
+    base_mac: HmacSha256,
     amz_date: String,
     scope: String,
     prev: String,
@@ -278,7 +280,7 @@ impl ChunkSigner {
             return Err(mismatch());
         }
         let mut data_hex = [0u8; 64];
-        let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts keys of any length");
+        let mut mac = self.base_mac.clone();
         mac.update(b"AWS4-HMAC-SHA256-PAYLOAD\n");
         mac.update(self.amz_date.as_bytes());
         mac.update(b"\n");
@@ -367,29 +369,85 @@ fn sha256_hex(data: impl AsRef<[u8]>, out: &mut [u8; 64]) -> &str {
     std::str::from_utf8(out).expect("hex digits are ASCII")
 }
 
-pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+struct CachedSigningKey {
+    secret: String,
+    date: String,
+    region: String,
+    key: [u8; 32],
+    mac: HmacSha256,
+}
+
+/// Returns the daily SigV4 signing key and its pre-initialized `HmacSha256` state (ipad+opad
+/// already compressed), cached per thread to eliminate 2 SHA-256 compressions per request.
+fn signing_key_mac(secret: &str, date: &str, region: &str) -> ([u8; 32], HmacSha256) {
     thread_local! {
-        static LAST: std::cell::RefCell<(String, String, String, [u8; 32])> = std::cell::RefCell::default();
+        static LAST: std::cell::RefCell<Option<CachedSigningKey>> = const { std::cell::RefCell::new(None) };
     }
-    LAST.with_borrow_mut(|(s, d, r, key)| {
-        if s != secret || d != date || r != region {
-            let k = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-            let k = hmac(&k, region.as_bytes());
-            let k = hmac(&k, b"s3");
-            *key = hmac(&k, b"aws4_request");
-            (*s, *d, *r) = (secret.to_owned(), date.to_owned(), region.to_owned());
+    LAST.with_borrow_mut(|slot| {
+        if let Some(c) = slot
+            && c.secret == secret
+            && c.date == date
+            && c.region == region
+        {
+            return (c.key, c.mac.clone());
         }
-        *key
+        let mut k0 = [0u8; 132];
+        let k = if secret.len() <= 128 {
+            k0[..4].copy_from_slice(b"AWS4");
+            k0[4..4 + secret.len()].copy_from_slice(secret.as_bytes());
+            hmac(&k0[..4 + secret.len()], date.as_bytes())
+        } else {
+            hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes())
+        };
+        let k = hmac(&k, region.as_bytes());
+        let k = hmac(&k, b"s3");
+        let key = hmac(&k, b"aws4_request");
+        let mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts keys of any length");
+        *slot = Some(CachedSigningKey { secret: secret.to_owned(), date: date.to_owned(), region: region.to_owned(), key, mac: mac.clone() });
+        (key, mac)
     })
 }
 
+pub(crate) fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
+    signing_key_mac(secret, date, region).0
+}
+
+#[inline]
+fn parse_digits2(b: &[u8], i: usize) -> Option<i64> {
+    let d0 = b[i].wrapping_sub(b'0');
+    let d1 = b[i + 1].wrapping_sub(b'0');
+    if d0 <= 9 && d1 <= 9 { Some(i64::from(d0) * 10 + i64::from(d1)) } else { None }
+}
+
+#[inline]
+fn parse_digits4(b: &[u8], i: usize) -> Option<i64> {
+    Some(parse_digits2(b, i)? * 100 + parse_digits2(b, i + 2)?)
+}
+
 fn parse_amz_date(s: &str) -> Option<i64> {
-    if s.len() != 16 || s.as_bytes()[8] != b'T' || !s.ends_with('Z') {
+    let b = s.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
         return None;
     }
-    let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let days = days_from_civil(n(0, 4)?, n(4, 6)?, n(6, 8)?);
-    Some(days * 86400 + n(9, 11)? * 3600 + n(11, 13)? * 60 + n(13, 15)?)
+    let hh = parse_digits2(b, 9)?;
+    let mm = parse_digits2(b, 11)?;
+    let ss = parse_digits2(b, 13)?;
+    thread_local! {
+        static DAY_CACHE: std::cell::Cell<([u8; 8], i64)> = const { std::cell::Cell::new(([0; 8], 0)) };
+    }
+    let day_bytes: [u8; 8] = b[..8].try_into().ok()?;
+    let (cached_day, cached_epoch) = DAY_CACHE.get();
+    let day_secs = if day_bytes == cached_day && cached_day[0] != 0 {
+        cached_epoch
+    } else {
+        let y = parse_digits4(b, 0)?;
+        let m = parse_digits2(b, 4)?;
+        let d = parse_digits2(b, 6)?;
+        let secs = days_from_civil(y, m, d) * 86_400;
+        DAY_CACHE.set((day_bytes, secs));
+        secs
+    };
+    Some(day_secs + hh * 3600 + mm * 60 + ss)
 }
 
 pub fn decode_query(raw: &str) -> Vec<(String, String)> {
@@ -434,12 +492,24 @@ pub fn verify<'a>(
     if let Some(auth) = h_name(&header::AUTHORIZATION) {
         if let Some(rest) = auth.strip_prefix("AWS4-HMAC-SHA256 ") {
             let (mut c, mut s, mut g) = (None, None, None);
-            for part in rest.split(',') {
-                match part.trim().split_once('=') {
-                    Some(("Credential", v)) => c = Some(v),
-                    Some(("SignedHeaders", v)) => s = Some(v),
-                    Some(("Signature", v)) => g = Some(v),
-                    _ => {}
+            for part in rest.as_bytes().split(|&b| b == b',') {
+                let mut p = part;
+                while let Some(&b) = p.first() {
+                    if b.is_ascii_whitespace() { p = &p[1..]; } else { break; }
+                }
+                while let Some(&b) = p.last() {
+                    if b.is_ascii_whitespace() { p = &p[..p.len() - 1]; } else { break; }
+                }
+                if let Some(eq) = p.iter().position(|&b| b == b'=') {
+                    let k = &p[..eq];
+                    // SAFETY: `p` is a subslice of valid UTF-8 `rest` split on ASCII bytes.
+                    let v = std::str::from_utf8(&p[eq + 1..]).expect("ASCII split preserves UTF-8");
+                    match k {
+                        b"Credential" => c = Some(v),
+                        b"SignedHeaders" => s = Some(v),
+                        b"Signature" => g = Some(v),
+                        _ => {}
+                    }
                 }
             }
             let missing = || malformed_auth("Authorization header is missing a field");
@@ -505,9 +575,12 @@ pub fn verify<'a>(
         return Ok(None);
     }
 
-    let mut cred = credential.split('/');
+    let mut cred = credential.as_bytes().split(|&b| b == b'/');
+    fn next_str<'a>(it: &mut std::slice::Split<'a, u8, impl FnMut(&u8) -> bool>) -> Option<&'a str> {
+        it.next().map(|b| std::str::from_utf8(b).expect("ASCII split preserves UTF-8"))
+    }
     let (Some(access_key), Some(date), Some(region), Some(service), Some(term), None) =
-        (cred.next(), cred.next(), cred.next(), cred.next(), cred.next(), cred.next())
+        (next_str(&mut cred), next_str(&mut cred), next_str(&mut cred), next_str(&mut cred), next_str(&mut cred), cred.next())
     else {
         return Err(malformed_auth("Credential must be <key>/<date>/<region>/s3/aws4_request"));
     };
@@ -522,7 +595,8 @@ pub fn verify<'a>(
     let mut signed_len = 0usize;
     let mut signed_heap: Vec<&str> = Vec::new();
     let mut has_host = false;
-    for name in signed_headers.split(';') {
+    for raw_name in signed_headers.as_bytes().split(|&b| b == b';') {
+        let name = std::str::from_utf8(raw_name).expect("ASCII split preserves UTF-8");
         if name == "host" {
             has_host = true;
         }
@@ -615,12 +689,12 @@ pub fn verify<'a>(
     let mut canon_hex = [0u8; 64];
     crate::hex::encode_to_slice(&sha.finalize(), &mut canon_hex);
 
-    let key = signing_key(&creds.secret_key, date, region);
+    let (key, base_mac) = signing_key_mac(&creds.secret_key, date, region);
     let mut sig_bytes = [0u8; 32];
     if !crate::hex::decode_to_slice(signature, &mut sig_bytes) {
         return Err(mismatch());
     }
-    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts keys of any length");
+    let mut mac = base_mac.clone();
     mac.update(b"AWS4-HMAC-SHA256\n");
     mac.update(amz_date.as_bytes());
     mac.update(b"\n");
@@ -633,19 +707,22 @@ pub fn verify<'a>(
 
     let mode = match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
-        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Mode::Chunked(ChunkSigner {
+        "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" | "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Mode::Chunked(Box::new(ChunkSigner {
             key,
+            base_mac,
             amz_date: amz_date.to_owned(),
             scope: format!("{date}/{region}/s3/aws4_request"),
             prev: signature.to_ascii_lowercase(),
             trailer: payload_hash.ends_with("-TRAILER"),
-        }),
+        })),
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Mode::UnsignedTrailer,
-        h => Mode::Sha256(
-            crate::hex::decode(h)
-                .and_then(|b| b.try_into().ok())
-                .ok_or_else(|| S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"))?,
-        ),
+        h => {
+            let mut sha_want = [0u8; 32];
+            if !crate::hex::decode_to_slice(h, &mut sha_want) {
+                return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidArgument", "Invalid x-amz-content-sha256"));
+            }
+            Mode::Sha256(sha_want)
+        }
     };
     Ok(Some((mode, user)))
 }
@@ -740,6 +817,25 @@ fn bad_chunk() -> S3Error {
 }
 
 impl Payload {
+    /// Fast path when the caller already verified no `x-amz-decoded-content-length`,
+    /// `x-amz-checksum-*`, `x-amz-trailer`, or `x-amz-sdk-checksum-algorithm` headers are present.
+    pub fn new_plain(body: UnsyncBoxBody<Bytes, BodyError>, mode: Mode) -> Self {
+        Payload {
+            body,
+            sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
+            mode,
+            buf: BytesMut::new(),
+            chunk_left: None,
+            decoded: 0,
+            decoded_len: None,
+            done: false,
+            sum: None,
+            want: None,
+            trailer: false,
+            computed: None,
+        }
+    }
+
     pub fn new(body: UnsyncBoxBody<Bytes, BodyError>, mode: Mode, headers: &HeaderMap) -> Result<Self, S3Error> {
         let decoded_len = headers
             .get(&H_AMZ_DECODED_CONTENT_LENGTH)
@@ -1187,7 +1283,8 @@ mod tests {
     async fn streaming_put_with_trailers() {
         let key = signing_key("secret", "20130524", "us-east-1");
         let (amz_date, scope, seed) = ("20130524T000000Z", "20130524/us-east-1/s3/aws4_request", "aa".repeat(32));
-        let signer = || ChunkSigner { key, amz_date: amz_date.into(), scope: scope.into(), prev: seed.clone(), trailer: true };
+        let base_mac = HmacSha256::new_from_slice(&key).expect("HMAC takes any key length");
+        let signer = || Box::new(ChunkSigner { key, base_mac: base_mac.clone(), amz_date: amz_date.into(), scope: scope.into(), prev: seed.clone(), trailer: true });
         let data = b"hello trailers";
         let mut h = Algo::Crc32c.hasher();
         h.update(data);

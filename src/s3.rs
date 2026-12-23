@@ -725,9 +725,31 @@ impl Iso8601Cache {
     }
 }
 
+#[inline]
+fn has_xml_esc_word(w: u64) -> bool {
+    #[inline]
+    const fn has_byte(w: u64, b: u8) -> u64 {
+        let x = w ^ (b as u64 * 0x0101_0101_0101_0101);
+        x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+    }
+    (has_byte(w, b'&') | has_byte(w, b'<') | has_byte(w, b'>') | has_byte(w, b'"') | has_byte(w, b'\'')) != 0
+}
+
+#[inline]
+fn has_xml_esc(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        if has_xml_esc_word(w) {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+}
+
 pub(crate) fn push_esc(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
-    if !bytes.iter().any(|&b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')) {
+    if !has_xml_esc(bytes) {
         out.push_str(s);
         return;
     }
@@ -824,6 +846,21 @@ pub(crate) fn empty() -> Body {
 
 fn xml(body: String) -> Result<Response<Body>, S3Error> {
     Ok(Response::builder().header(header::CONTENT_TYPE, "application/xml").body(full(body))?)
+}
+
+fn xml_bytes(body: Bytes) -> Response<Body> {
+    let mut res = Response::new(full(body));
+    res.headers_mut().reserve(2);
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml"));
+    res
+}
+
+#[inline]
+fn percent_decode_fast(s: &str) -> Result<std::borrow::Cow<'_, str>, std::str::Utf8Error> {
+    if !s.as_bytes().contains(&b'%') {
+        return Ok(std::borrow::Cow::Borrowed(s));
+    }
+    percent_decode_str(s).decode_utf8()
 }
 
 fn status(s: StatusCode) -> Result<Response<Body>, S3Error> {
@@ -984,24 +1021,30 @@ pub fn limit_from_env() -> Result<(), String> {
 /// Single-pass bitmask of optional request headers so hot GET/HEAD paths avoid ~15 separate
 /// `HeaderMap::get` hash-table lookups on a 5-header request.
 #[derive(Clone, Copy, Default)]
-struct HeaderFlags(u16);
+struct HeaderFlags(u32);
 
 impl HeaderFlags {
-    const ORIGIN: u16 = 1 << 0;
-    const SECURITY_TOKEN: u16 = 1 << 1;
-    const EXPECTED_OWNER: u16 = 1 << 2;
-    const ACL_OR_GRANT: u16 = 1 << 3;
-    const COPY_SOURCE: u16 = 1 << 4;
-    const REPLICA: u16 = 1 << 5;
-    const SSE: u16 = 1 << 6;
-    const PRECOND: u16 = 1 << 7;
-    const RANGE: u16 = 1 << 8;
-    const CHECKSUM_MODE: u16 = 1 << 9;
-    const AUTH: u16 = 1 << 10;
+    const ORIGIN: u32 = 1 << 0;
+    const SECURITY_TOKEN: u32 = 1 << 1;
+    const EXPECTED_OWNER: u32 = 1 << 2;
+    const ACL_OR_GRANT: u32 = 1 << 3;
+    const COPY_SOURCE: u32 = 1 << 4;
+    const REPLICA: u32 = 1 << 5;
+    const SSE: u32 = 1 << 6;
+    const PRECOND: u32 = 1 << 7;
+    const RANGE: u32 = 1 << 8;
+    const CHECKSUM_MODE: u32 = 1 << 9;
+    const AUTH: u32 = 1 << 10;
+    const PAYLOAD_EXTRA: u32 = 1 << 11;
+    const CONTENT_MD5: u32 = 1 << 12;
+    const LOCK: u32 = 1 << 13;
+    const TAGGING: u32 = 1 << 14;
+    const IF_MATCH_EXTRA: u32 = 1 << 15;
+    const STORED_HDR: u32 = 1 << 16;
 
     #[inline]
     fn scan(h: &HeaderMap) -> Self {
-        let mut bits = 0u16;
+        let mut bits = 0u32;
         for k in h.keys() {
             if *k == header::AUTHORIZATION {
                 bits |= Self::AUTH;
@@ -1011,6 +1054,16 @@ impl HeaderFlags {
                 bits |= Self::RANGE;
             } else if *k == header::IF_MATCH || *k == header::IF_UNMODIFIED_SINCE || *k == header::IF_NONE_MATCH || *k == header::IF_MODIFIED_SINCE {
                 bits |= Self::PRECOND;
+            } else if *k == H_CONTENT_MD5 {
+                bits |= Self::CONTENT_MD5;
+            } else if *k == header::CONTENT_TYPE
+                || *k == header::CONTENT_ENCODING
+                || *k == header::CONTENT_DISPOSITION
+                || *k == header::CONTENT_LANGUAGE
+                || *k == header::CACHE_CONTROL
+                || *k == header::EXPIRES
+            {
+                bits |= Self::STORED_HDR;
             } else if k.as_str().starts_with("x-amz-") {
                 let s = k.as_str();
                 if s == "x-amz-security-token" {
@@ -1027,6 +1080,16 @@ impl HeaderFlags {
                     bits |= Self::SSE;
                 } else if *k == H_AMZ_CHECKSUM_MODE {
                     bits |= Self::CHECKSUM_MODE;
+                } else if *k == H_AMZ_DECODED_CONTENT_LENGTH || s == "x-amz-trailer" || s == "x-amz-sdk-checksum-algorithm" || s.starts_with("x-amz-checksum-") {
+                    bits |= Self::PAYLOAD_EXTRA;
+                } else if s.starts_with("x-amz-object-lock-") {
+                    bits |= Self::LOCK;
+                } else if *k == H_AMZ_TAGGING {
+                    bits |= Self::TAGGING;
+                } else if *k == H_AMZ_IF_MATCH_MTIME || *k == H_AMZ_IF_MATCH_SIZE {
+                    bits |= Self::IF_MATCH_EXTRA;
+                } else if s.starts_with("x-amz-meta-") {
+                    bits |= Self::STORED_HDR;
                 }
             }
         }
@@ -1034,7 +1097,7 @@ impl HeaderFlags {
     }
 
     #[inline]
-    fn has(self, bit: u16) -> bool {
+    fn has(self, bit: u32) -> bool {
         self.0 & bit != 0
     }
 }
@@ -1093,7 +1156,7 @@ where
     } else {
         (None, None)
     };
-    let bucket = percent_decode_str(target.trim_start_matches('/').split('/').next().unwrap_or("")).decode_utf8().ok().filter(|b| !b.is_empty());
+    let bucket = percent_decode_fast(target.trim_start_matches('/').split('/').next().unwrap_or("")).ok().filter(|b| !b.is_empty());
     let audit = crate::audit::wanted().then(|| {
         let key = target.trim_start_matches('/').split_once('/').map(|(_, k)| percent_decode_str(k).decode_utf8_lossy().into_owned()).unwrap_or_default();
         let ip = req.extensions().get::<std::net::SocketAddr>().map(|a| a.ip().to_string());
@@ -1224,7 +1287,15 @@ fn api_name<B>(req: &Request<B>) -> &'static str {
         _ if req.method() == Method::OPTIONS => "Preflight",
         _ if bucket.is_empty() => "ListBuckets",
         _ if bucket == admin::PREFIX => "Admin",
-        _ => action(req.method(), !key.is_empty(), &Query::parse(req.uri().query().unwrap_or(""))).map_or("Other", |a| a.trim_start_matches("s3:")),
+        _ => {
+            let raw_query = req.uri().query().unwrap_or("");
+            if raw_query.is_empty() {
+                const EMPTY: Query = Query(Vec::new());
+                action(req.method(), !key.is_empty(), &EMPTY).map_or("Other", |a| a.trim_start_matches("s3:"))
+            } else {
+                action(req.method(), !key.is_empty(), &Query::parse(raw_query)).map_or("Other", |a| a.trim_start_matches("s3:"))
+            }
+        }
     }
 }
 
@@ -1439,7 +1510,7 @@ where
     let raw_query = uri.query().unwrap_or("");
     // Browser uploads carry their authorization in the form.
     if method == Method::POST && raw_query.is_empty() && h.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"multipart/form-data")) {
-        let bucket = percent_decode_str(uri.path().trim_matches('/')).decode_utf8().map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
+        let bucket = percent_decode_fast(uri.path().trim_matches('/')).map_err(|_| S3Error::invalid_argument("Invalid bucket name"))?;
         if !bucket.is_empty() && !bucket.contains('/') {
             let origin = Origin { request_id: request_id.to_owned(), ip, principal: String::new(), source: notify::Source::Client };
             return post_object(st, bucket.into_owned(), &h, box_body(body), ip, origin).await;
@@ -1474,10 +1545,15 @@ where
         query_headers(&mut h, raw_query)?;
         flags = HeaderFlags::scan(&h);
     }
-    let make_payload = |b: B, mode: auth::Mode, h: &HeaderMap| Payload::new(box_body(b), mode, h);
+    let make_payload = |b: B, mode: auth::Mode, h: &HeaderMap| {
+        if !flags.has(HeaderFlags::PAYLOAD_EXTRA) {
+            Ok(Payload::new_plain(box_body(b), mode))
+        } else {
+            Payload::new(box_body(b), mode, h)
+        }
+    };
     let q = Query::parse(raw_query);
-    let path = percent_decode_str(uri.path())
-        .decode_utf8()
+    let path = percent_decode_fast(uri.path())
         .map_err(|_| S3Error::new(StatusCode::BAD_REQUEST, "InvalidURI", "Couldn't parse the specified URI."))?;
     let path = path.strip_prefix('/').unwrap_or(&path);
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
@@ -1490,7 +1566,14 @@ where
         read: is_read,
         list: method == Method::GET && !bucket.is_empty() && key.is_empty() && (q.only(LIST_PARAMS) || q.has("versions") || q.has("uploads")),
         delete: method == Method::DELETE || (method == Method::POST && q.has("delete")),
-        bytes_in: if is_read { 0 } else { h.get(&H_AMZ_DECODED_CONTENT_LENGTH).or(h.get(header::CONTENT_LENGTH)).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0) },
+        bytes_in: if is_read {
+            0
+        } else {
+            (if flags.has(HeaderFlags::PAYLOAD_EXTRA) { h.get(&H_AMZ_DECODED_CONTENT_LENGTH) } else { None })
+                .or_else(|| h.get(header::CONTENT_LENGTH))
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+                .unwrap_or(0)
+        },
     };
     limit_caller(user, ip, &op, reads)?;
     const LIST_PARAMS: &[&str] = &["list-type", "prefix", "delimiter", "max-keys", "continuation-token", "start-after", "encoding-type", "fetch-owner", "marker"];
@@ -1884,7 +1967,7 @@ where
             let id = st.store.update_version(&bucket, &key, version, VersionChange::Tags(tags)).await?;
             Ok(Response::builder().status(code).header("x-amz-version-id", id).body(empty())?)
         }
-        Method::PUT if q.0.is_empty() => put_object(st, bucket, key, &h, make_payload(body, mode, &h)?, "s3:ObjectCreated:Put", &origin).await,
+        Method::PUT if q.0.is_empty() => put_object_with_flags(st, bucket, key, &h, flags, make_payload(body, mode, &h)?, "s3:ObjectCreated:Put", &origin).await,
         Method::GET | Method::HEAD if q.0.iter().all(|(k, _)| k.starts_with("response-") || k == "versionId" || k == "partNumber") => {
             if anonymous && q.0.iter().any(|(k, _)| k.starts_with("response-")) {
                 return Err(S3Error::invalid_request("Request specific response headers cannot be used for anonymous GET requests."));
@@ -2284,87 +2367,110 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
     };
 
     let fetch_owner = !v2 || q.get("fetch-owner") == Some("true");
-    let token_owned = token.map(str::to_owned);
-    let start_after_owned = q.get("start-after").map(str::to_owned);
-    let owner_owned = owner.to_owned();
-    let x = db(st, move |s| {
-        let mut contents = String::with_capacity(max.min(1000) * (if fetch_owner { 260 } else { 200 }));
+    let cache_key = store::ListCacheKey {
+        bucket,
+        v2,
+        prefix,
+        delimiter,
+        marker,
+        max,
+        url,
+        fetch_owner,
+        token: token.map(str::to_owned),
+        start_after: q.get("start-after").map(str::to_owned),
+        owner: owner.to_owned(),
+    };
+    if let Some(body) = st.store.list_cache_get(&cache_key) {
+        return Ok(xml_bytes(body));
+    }
+    let epoch = st.store.list_cache_epoch(&cache_key.bucket);
+    let (cache_key, body) = lookup_inline_unless_cold(st, move |s| {
+        let mut contents = String::with_capacity(cache_key.max.min(1000) * (if cache_key.fetch_owner { 260 } else { 200 }));
         let mut prefixes = String::new();
         let mut key_count = 0u64;
         let mut ts = Iso8601Cache::new();
-        let (truncated, last) = s.list_each(&bucket, &prefix, delimiter.as_deref(), &marker, max, fetch_owner, |item| {
-            key_count += 1;
-            match item {
-                store::ListItem::Key(key, meta) => {
-                    contents.push_str("<Contents><Key>");
-                    push_esc(&mut contents, &enc_key(url, key));
-                    contents.push_str("</Key><LastModified>");
-                    ts.push(&mut contents, meta.mtime);
-                    contents.push_str("</LastModified><ETag>&quot;");
-                    push_esc(&mut contents, meta.etag);
-                    contents.push_str("&quot;</ETag><Size>");
-                    push_u64(&mut contents, meta.size);
-                    contents.push_str("</Size>");
-                    if fetch_owner {
-                        push_owner_xml(&mut contents, meta.owner.unwrap_or(&owner_owned));
+        let (truncated, last) = s.list_each(
+            &cache_key.bucket,
+            &cache_key.prefix,
+            cache_key.delimiter.as_deref(),
+            &cache_key.marker,
+            cache_key.max,
+            cache_key.fetch_owner,
+            |item| {
+                key_count += 1;
+                match item {
+                    store::ListItem::Key(key, meta) => {
+                        contents.push_str("<Contents><Key>");
+                        push_esc(&mut contents, &enc_key(cache_key.url, key));
+                        contents.push_str("</Key><LastModified>");
+                        ts.push(&mut contents, meta.mtime);
+                        contents.push_str("</LastModified><ETag>&quot;");
+                        push_esc(&mut contents, meta.etag);
+                        contents.push_str("&quot;</ETag><Size>");
+                        push_u64(&mut contents, meta.size);
+                        contents.push_str("</Size>");
+                        if cache_key.fetch_owner {
+                            push_owner_xml(&mut contents, meta.owner.unwrap_or(&cache_key.owner));
+                        }
+                        contents.push_str("<StorageClass>");
+                        push_esc(&mut contents, meta.storage_class);
+                        contents.push_str("</StorageClass></Contents>");
                     }
-                    contents.push_str("<StorageClass>");
-                    push_esc(&mut contents, meta.storage_class);
-                    contents.push_str("</StorageClass></Contents>");
+                    store::ListItem::Prefix(cp) => {
+                        prefixes.push_str("<CommonPrefixes><Prefix>");
+                        push_esc(&mut prefixes, &enc_key(cache_key.url, cp));
+                        prefixes.push_str("</Prefix></CommonPrefixes>");
+                    }
                 }
-                store::ListItem::Prefix(cp) => {
-                    prefixes.push_str("<CommonPrefixes><Prefix>");
-                    push_esc(&mut prefixes, &enc_key(url, cp));
-                    prefixes.push_str("</Prefix></CommonPrefixes>");
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         let mut x = String::with_capacity(512 + contents.len() + prefixes.len());
         x.push_str(XML_DECL);
         x.push_str("<ListBucketResult");
         x.push_str(XMLNS);
         x.push('>');
-        tag(&mut x, "Name", &bucket);
+        tag(&mut x, "Name", &cache_key.bucket);
         // V1 returns the prefix as sent; clients only decode it in V2.
-        tag(&mut x, "Prefix", &enc_key(v2 && url, &prefix));
-        if let Some(d) = &delimiter {
-            tag(&mut x, "Delimiter", &enc_key(url, d));
+        tag(&mut x, "Prefix", &enc_key(cache_key.v2 && cache_key.url, &cache_key.prefix));
+        if let Some(d) = &cache_key.delimiter {
+            tag(&mut x, "Delimiter", &enc_key(cache_key.url, d));
         }
         x.push_str("<MaxKeys>");
-        push_u64(&mut x, max as u64);
+        push_u64(&mut x, cache_key.max as u64);
         x.push_str("</MaxKeys>");
         tag(&mut x, "IsTruncated", if truncated { "true" } else { "false" });
-        if url {
+        if cache_key.url {
             tag(&mut x, "EncodingType", "url");
         }
         let next = last.as_deref().filter(|_| truncated);
-        if v2 {
+        if cache_key.v2 {
             x.push_str("<KeyCount>");
             push_u64(&mut x, key_count);
             x.push_str("</KeyCount>");
-            if let Some(t) = &token_owned {
+            if let Some(t) = &cache_key.token {
                 tag(&mut x, "ContinuationToken", t);
             }
-            if let Some(sa) = &start_after_owned {
-                tag(&mut x, "StartAfter", &enc_key(url, sa));
+            if let Some(sa) = &cache_key.start_after {
+                tag(&mut x, "StartAfter", &enc_key(cache_key.url, sa));
             }
             if let Some(n) = next {
                 tag(&mut x, "NextContinuationToken", &crate::hex::encode(n));
             }
         } else {
-            tag(&mut x, "Marker", &enc_key(url, &marker));
+            tag(&mut x, "Marker", &enc_key(cache_key.url, &cache_key.marker));
             if let Some(n) = next {
-                tag(&mut x, "NextMarker", &enc_key(url, n));
+                tag(&mut x, "NextMarker", &enc_key(cache_key.url, n));
             }
         }
         x.push_str(&contents);
         x.push_str(&prefixes);
         x.push_str("</ListBucketResult>");
-        Ok(x)
+        Ok((cache_key, Bytes::from(x)))
     })
     .await?;
-    xml(x)
+    st.store.list_cache_put(cache_key, body.clone(), epoch);
+    Ok(xml_bytes(body))
 }
 
 /// `allowed(action, key, tags)`: whether the caller may take the IAM action on the key, whose
@@ -2807,7 +2913,10 @@ fn stored_headers(h: &HeaderMap) -> Vec<(String, String)> {
         // Bytes that are not UTF-8 are read as ISO-8859-1, HTTP's old header charset, rather
         // than dropped. (S3 reads every value that way, so it returns UTF-8 metadata encoded
         // twice; objelith keeps UTF-8 as sent.)
-        let mut value = String::from_utf8(value.as_bytes().to_vec()).unwrap_or_else(|_| value.as_bytes().iter().map(|&b| char::from(b)).collect());
+        let mut value = match std::str::from_utf8(value.as_bytes()) {
+            Ok(s) => s.to_owned(),
+            Err(_) => value.as_bytes().iter().map(|&b| char::from(b)).collect(),
+        };
         if name.starts_with("x-amz-meta-") {
             value = decode_word(value);
         }
@@ -3199,24 +3308,55 @@ fn check_quota(st: &State, bucket: &str, meta: &BucketMeta, key: Option<&str>, s
     Ok(())
 }
 
-pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, mut payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
+pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &HeaderMap, payload: Payload, event: &'static str, origin: &Origin) -> Result<Response<Body>, S3Error> {
+    put_object_with_flags(st, bucket, key, h, HeaderFlags::scan(h), payload, event, origin).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn put_object_with_flags(
+    st: &State,
+    bucket: String,
+    key: String,
+    h: &HeaderMap,
+    flags: HeaderFlags,
+    mut payload: Payload,
+    event: &'static str,
+    origin: &Origin,
+) -> Result<Response<Body>, S3Error> {
     // Before the body comes; from the cached bucket table, so without the blocking pool.
     let bm = st.store.bucket(&bucket)?;
-    let declared = declared_len(h);
+    let declared = if flags.has(HeaderFlags::PAYLOAD_EXTRA) {
+        declared_len(h)
+    } else {
+        h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0)
+    };
     check_quota(st, &bucket, &bm, Some(&key), declared)?;
-    let expect = expect(h)?;
-    let (retention, legal_hold) = lock_headers(h)?;
-    let (sse, data_key, sse_req) = new_key(st, sse::for_write(h)?, bm.encryption.as_ref()).await?;
-    let compress = compress::wanted(h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), &key);
-    let (data, md5, size) = receive(&st.store, &mut payload, declared, INLINE_MAX, content_md5(h)?, data_key.as_ref(), compress).await?;
+    let expect = if flags.has(HeaderFlags::PRECOND | HeaderFlags::IF_MATCH_EXTRA) { expect(h)? } else { Expect::default() };
+    let (retention, legal_hold) = if flags.has(HeaderFlags::LOCK) { lock_headers(h)? } else { (None, false) };
+    let want_sse = if flags.has(HeaderFlags::SSE) { sse::for_write(h)? } else { None };
+    let (sse, data_key, sse_req) = if want_sse.is_none() && bm.encryption.is_none() {
+        (None, None, None)
+    } else {
+        new_key(st, want_sse, bm.encryption.as_ref()).await?
+    };
+    let ct = if flags.has(HeaderFlags::STORED_HDR) { h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) } else { None };
+    let compress = compress::wanted(ct, &key);
+    let want_md5 = if flags.has(HeaderFlags::CONTENT_MD5) { content_md5(h)? } else { None };
+    let (data, md5, size) = receive(&st.store, &mut payload, declared, INLINE_MAX, want_md5, data_key.as_ref(), compress).await?;
     // The ETag header, quoted; the stored ETag is the hex between the quotes.
     let mut quoted = [b'"'; 34];
     crate::hex::encode_to_slice(&md5, &mut quoted[1..33]);
     let etag = std::str::from_utf8(&quoted[1..33]).expect("hex digits are ASCII");
     let seq = st.store.next_seq();
     let checksum = payload.checksum().cloned();
-    let (acl, owner) = header_acl(st, &bucket, h, &origin.principal)?;
-    let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags: header_tags(h)?, retention, legal_hold, sse: sse.clone(), acl, owner, ..ObjectMeta::new(seq, stored_headers(h)) };
+    let (acl, owner) = if !flags.has(HeaderFlags::ACL_OR_GRANT) && (origin.principal.is_empty() || origin.principal == bm.owner) {
+        (None, None)
+    } else {
+        header_acl(st, &bucket, h, &origin.principal)?
+    };
+    let tags = if flags.has(HeaderFlags::TAGGING) { header_tags(h)? } else { Vec::new() };
+    let headers = if flags.has(HeaderFlags::STORED_HDR) { stored_headers(h) } else { Vec::new() };
+    let meta = ObjectMeta { etag: etag.to_owned(), size, checksum: checksum.clone(), tags, retention, legal_hold, sse: sse.clone(), acl, owner, ..ObjectMeta::new(seq, headers) };
     let expiration = lifecycle::expiration_header(&bm.lifecycle, &key, &meta);
     // Without the barrier, `bm` may predate the bucket's default encryption: apply checks again.
     let check_sse = sse.is_none() && unbarriered();
@@ -3228,6 +3368,12 @@ pub(crate) async fn put_object(st: &State, bucket: String, key: String, h: &Head
         }
     };
     discard(st, old);
+    if checksum.is_none() && sse.is_none() && version_id.is_none() && expiration.is_none() {
+        let mut res = Response::new(empty());
+        res.headers_mut().reserve(2);
+        res.headers_mut().insert(header::ETAG, HeaderValue::from_bytes(&quoted).expect("valid quoted hex ETag"));
+        return Ok(res);
+    }
     let res = with_checksum(Response::builder().header(header::ETAG, &quoted[..]), checksum.as_ref());
     let mut res = with_sse(res, sse.as_ref().map(|s| &s.mode), sse_req.as_ref());
     if let Some(v) = version_id {
@@ -3909,14 +4055,14 @@ pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64,
 fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
     let reading = crate::erasure::Reading::new(blobs.iter().map(|b| b.id).collect());
-    tokio::spawn(async move {
+    tokio::task::spawn_blocking(move || {
         let _reading = reading;
         let mut sent = false;
-        if let Err(e) = send_blobs(&store, &blobs, start, end, key.as_ref(), &tx, &mut sent).await {
+        if let Err(e) = send_blobs_blocking(&store, &blobs, start, end, key.as_ref(), &tx, &mut sent) {
             if sent {
                 warn!("read failed: {e}");
             }
-            let _ = tx.send(Err(e)).await;
+            let _ = tx.blocking_send(Err(e));
         }
     });
     rx
@@ -3987,7 +4133,7 @@ fn read_piece(reader: &mut ShardReader, frames: &mut Option<Frames>, b: &Blob, k
     Ok((reader.read_at(pos, n)?, pos))
 }
 
-async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>, sent: &mut bool) -> io::Result<()> {
+fn send_blobs_blocking(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>, sent: &mut bool) -> io::Result<()> {
     let mut offset = 0;
     for b in blobs {
         let (bs, be) = (offset, offset + b.len);
@@ -4001,17 +4147,11 @@ async fn send_blobs(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Op
         let (mut pos, stop) = (from, end.min(be) - bs);
         let mut frames = None;
         while pos < stop {
-            let (k, blob) = (key.cloned(), *b);
-            let (r, f, buf, base) = blocking(move || {
-                let (buf, base) = read_piece(&mut reader, &mut frames, &blob, k.as_ref(), pos)?;
-                Ok((reader, frames, buf, base))
-            })
-            .await?;
-            (reader, frames) = (r, f);
+            let (buf, base) = read_piece(&mut reader, &mut frames, b, key, pos)?;
             let next = (base + buf.len() as u64).min(stop);
             let buf = buf.slice((pos - base) as usize..(next - base) as usize);
             pos = next;
-            if tx.send(Ok(buf)).await.is_err() {
+            if tx.blocking_send(Ok(buf)).is_err() {
                 return Ok(()); // client went away
             }
             *sent = true;
@@ -4633,5 +4773,39 @@ mod tests {
         // Not in a row, it stays out of order for the store to refuse.
         let body = format!("<CompleteMultipartUpload>{}{}{}</CompleteMultipartUpload>", part(1, "a"), part(2, "b"), part(1, "c"));
         assert_eq!(chosen_parts(&body).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn push_esc_swar_matches_reference() {
+        let reference = |s: &str| -> String {
+            let mut out = String::new();
+            for ch in s.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    '\'' => out.push_str("&apos;"),
+                    _ => out.push(ch),
+                }
+            }
+            out
+        };
+        for b in 0u8..=127u8 {
+            let ch = b as char;
+            for offset in 0..16 {
+                let mut s = "a".repeat(offset);
+                s.push(ch);
+                s.push_str("zzzzzzzzzz");
+                let mut got = String::new();
+                push_esc(&mut got, &s);
+                assert_eq!(got, reference(&s), "byte {b:#x} at offset {offset}");
+            }
+        }
+        for s in ["", "plain", "01234567", "0123456789abcdef", "a&b<c>d\"e'f", "héllo/world/0123456789/key.json"] {
+            let mut got = String::new();
+            push_esc(&mut got, s);
+            assert_eq!(got, reference(s), "sample {s:?}");
+        }
     }
 }

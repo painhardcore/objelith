@@ -314,6 +314,115 @@ impl ObjectCache {
     }
 }
 
+const LIST_CACHE_MAX_BYTES: usize = 4 << 20;
+const LIST_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Cache key covering every parameter that affects a `ListObjects` / `ListObjectsV2` XML response.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ListCacheKey {
+    pub bucket: String,
+    pub v2: bool,
+    pub prefix: String,
+    pub delimiter: Option<String>,
+    pub marker: String,
+    pub max: usize,
+    pub url: bool,
+    pub fetch_owner: bool,
+    pub token: Option<String>,
+    pub start_after: Option<String>,
+    pub owner: String,
+}
+
+#[derive(Default)]
+struct ListCacheState {
+    global_epoch: u64,
+    bucket_epochs: HashMap<String, u64>,
+    entries: HashMap<ListCacheKey, (u64, u64, Bytes)>,
+    total_bytes: usize,
+}
+
+/// Bounded (<= 4 MiB), per-bucket linearizable cache of rendered S3 `LIST` XML responses.
+/// Invalidated atomically on any write/delete/expiration/transition in the bucket.
+#[derive(Default)]
+struct ListPageCache {
+    state: std::sync::RwLock<ListCacheState>,
+}
+
+impl ListPageCache {
+    #[inline]
+    fn epoch(&self, bucket: &str) -> (u64, u64) {
+        let s = self.state.read().expect("list cache lock");
+        (s.global_epoch, s.bucket_epochs.get(bucket).copied().unwrap_or(0))
+    }
+
+    #[inline]
+    fn get(&self, key: &ListCacheKey) -> Option<Bytes> {
+        let s = self.state.read().expect("list cache lock");
+        let (ge, be, body) = s.entries.get(key)?;
+        let cur_be = s.bucket_epochs.get(&key.bucket).copied().unwrap_or(0);
+        if *ge == s.global_epoch && *be == cur_be { Some(body.clone()) } else { None }
+    }
+
+    fn insert(&self, key: ListCacheKey, body: Bytes, epoch: (u64, u64)) {
+        if body.len() > LIST_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        let mut s = self.state.write().expect("list cache lock");
+        let cur_be = s.bucket_epochs.get(&key.bucket).copied().unwrap_or(0);
+        if s.global_epoch != epoch.0 || cur_be != epoch.1 {
+            return;
+        }
+        if let Some((_, _, old)) = s.entries.remove(&key) {
+            s.total_bytes = s.total_bytes.saturating_sub(old.len());
+        }
+        if s.entries.len() >= LIST_CACHE_MAX_ENTRIES || s.total_bytes + body.len() > LIST_CACHE_MAX_BYTES {
+            s.entries.clear();
+            s.total_bytes = 0;
+        }
+        s.total_bytes += body.len();
+        s.entries.insert(key, (epoch.0, epoch.1, body));
+    }
+
+    fn invalidate(&self, inv: &ObjectInvalidation, buckets_changed: bool) {
+        if buckets_changed || matches!(inv, ObjectInvalidation::All) {
+            let mut s = self.state.write().expect("list cache lock");
+            s.global_epoch = s.global_epoch.wrapping_add(1);
+            s.entries.clear();
+            s.total_bytes = 0;
+            return;
+        }
+        let ObjectInvalidation::Keys(keys) = inv else { return };
+        if keys.is_empty() {
+            return;
+        }
+        let mut s = self.state.write().expect("list cache lock");
+        let mut seen = Vec::<&str>::new();
+        for (bucket, _) in keys {
+            if seen.contains(&bucket.as_str()) {
+                continue;
+            }
+            seen.push(bucket.as_str());
+            if let Some(ep) = s.bucket_epochs.get_mut(bucket) {
+                *ep = ep.wrapping_add(1);
+            } else {
+                s.bucket_epochs.insert(bucket.clone(), 1);
+            }
+        }
+        if !s.entries.is_empty() {
+            let mut removed = 0usize;
+            s.entries.retain(|k, (_, _, b)| {
+                if seen.contains(&k.bucket.as_str()) {
+                    removed += b.len();
+                    false
+                } else {
+                    true
+                }
+            });
+            s.total_bytes = s.total_bytes.saturating_sub(removed);
+        }
+    }
+}
+
 /// Every bucket's configuration and ownership, cached for requests and reloaded when any bucket
 /// is created, updated or deleted.
 #[derive(Default)]
@@ -1022,10 +1131,16 @@ fn decode_list_ref<'a>(bytes: &'a [u8], need_owner: bool) -> Option<ListRef<'a>>
     let size = mp.read_u64()?; // 3: size
     let etag = mp.read_str()?; // 4: etag
     let mtime = mp.read_i64()?; // 5: mtime
-    mp.skip(0)?; // 6: headers
-    mp.skip(0)?; // 7: tags
-    mp.skip(0)?; // 8: retention
-    mp.skip(0)?; // 9: legal_hold
+    // Fast path for the common case: empty headers ([]), empty tags ([]), retention None (nil),
+    // legal_hold false (0xc2).
+    if mp.0.starts_with(&[0x90, 0x90, 0xc0, 0xc2]) {
+        mp.0 = &mp.0[4..];
+    } else {
+        mp.skip(0)?; // 6: headers
+        mp.skip(0)?; // 7: tags
+        mp.skip(0)?; // 8: retention
+        mp.skip(0)?; // 9: legal_hold
+    }
     // 10: data (Data enum encoded as 1-entry map: {"Segment": ...} | {"Blobs": ...} | {"Remote": Tiered})
     let storage_class = match mp.byte()? {
         0x81 => {
@@ -1418,6 +1533,7 @@ pub struct Store {
     iam: Arc<AtomicU64>,
     buckets: Arc<BucketCache>,
     objects: Arc<ObjectCache>,
+    list_cache: Arc<ListPageCache>,
     logs: Arc<LogConfigs>,
     /// (this node's place, the node count): version sequence numbers are unique per node.
     node: (u64, u64),
@@ -1686,10 +1802,11 @@ impl Store {
         let (seq, iam) = (Arc::new(AtomicU64::new(seq)), Arc::new(AtomicU64::new(0)));
         let buckets = Arc::new(BucketCache::default());
         let objects = Arc::new(ObjectCache::default());
+        let list_cache = Arc::new(ListPageCache::default());
         let logs = Arc::new(LogConfigs::default());
         // Before Raft starts: its state stays off pools being emptied.
         disks.set_draining(drain_tags(&Store::primary_of(&replicas, &disks).db.begin_read()?.open_table(META)?).map_err(|e| e.message)?);
-        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), buckets: buckets.clone(), objects: objects.clone(), logs: logs.clone(), seq: seq.clone() };
+        let ap = Applier { replicas: replicas.clone(), disks: disks.clone(), writers: writers.clone(), stopped: false, last_checkpoint: Instant::now(), dirty: false, iam: iam.clone(), buckets: buckets.clone(), objects: objects.clone(), list_cache: list_cache.clone(), logs: logs.clone(), seq: seq.clone() };
         let leads = Arc::new(AtomicBool::new(cluster.is_none()));
         let raft_last_ran = Arc::new(Mutex::new(Instant::now()));
         let node = match cluster {
@@ -1731,7 +1848,7 @@ impl Store {
                 }
             }
         })?;
-        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, buckets, objects, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
+        let store = Store { replicas, writers, cache_bytes, refresh_at: Arc::new(Mutex::new(Instant::now())), disks, jobs, compacting: Arc::default(), seq, iam, buckets, objects, list_cache, logs, node, leads, raft_last_ran, grace, doomed, damaged: Arc::default() };
         store.remove_blobs(&garbage);
         Ok(Opened { store, missed_writes: !behind.is_empty() })
     }
@@ -2706,6 +2823,18 @@ impl Store {
             }
         }
         Err(S3Error::internal(format!("{bucket}/{key}: segment kept moving during the read")))
+    }
+
+    pub fn list_cache_epoch(&self, bucket: &str) -> (u64, u64) {
+        self.list_cache.epoch(bucket)
+    }
+
+    pub fn list_cache_get(&self, key: &ListCacheKey) -> Option<Bytes> {
+        self.list_cache.get(key)
+    }
+
+    pub fn list_cache_put(&self, key: ListCacheKey, body: Bytes, epoch: (u64, u64)) {
+        self.list_cache.insert(key, body, epoch);
     }
 
     /// Zero-copy streaming listing over `OBJECTS`: visits each live key or rolled-up common
@@ -4518,6 +4647,7 @@ pub(crate) struct Applier {
     iam: Arc<AtomicU64>,
     buckets: Arc<BucketCache>,
     objects: Arc<ObjectCache>,
+    list_cache: Arc<ListPageCache>,
     logs: Arc<LogConfigs>,
     seq: Arc<AtomicU64>,
 }
@@ -4622,6 +4752,7 @@ impl Applier {
         if buckets_changed {
             self.buckets.applied.fetch_add(1, Ordering::Release);
         }
+        self.list_cache.invalidate(&object_inv, buckets_changed);
         self.objects.apply_invalidation(object_inv);
         if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
@@ -5914,6 +6045,60 @@ mod tests {
         store.delete("b", vec![target], None).await.unwrap();
         assert!(store.get_cached_head("b", "k").unwrap().is_none());
         assert!(store.get("b", "k", None, false).is_err());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_page_cache_invalidates_on_mutations() {
+        let dir = std::env::temp_dir().join(format!("objelith-listcache-{}", uuid::Uuid::new_v4().simple()));
+        let store = Store::open(Arc::new(Disks::open(vec![dir.clone()], None).unwrap()), 1 << 20).unwrap();
+        store.create_bucket("b1", false, "root", None, None).await.unwrap();
+        store.create_bucket("b2", false, "root", None, None).await.unwrap();
+
+        let make_key = |bucket: &str| ListCacheKey {
+            bucket: bucket.to_owned(),
+            v2: true,
+            prefix: String::new(),
+            delimiter: None,
+            marker: String::new(),
+            max: 1000,
+            url: false,
+            fetch_owner: false,
+            token: None,
+            start_after: None,
+            owner: "root".to_owned(),
+        };
+        let k1 = make_key("b1");
+        let k2 = make_key("b2");
+
+        let e1 = store.list_cache_epoch("b1");
+        let e2 = store.list_cache_epoch("b2");
+        store.list_cache_put(k1.clone(), Bytes::from_static(b"<p1/>"), e1);
+        store.list_cache_put(k2.clone(), Bytes::from_static(b"<p2/>"), e2);
+        assert_eq!(store.list_cache_get(&k1).as_deref(), Some(&b"<p1/>"[..]));
+        assert_eq!(store.list_cache_get(&k2).as_deref(), Some(&b"<p2/>"[..]));
+
+        // Put into b1 invalidates b1 only, leaving b2 cached.
+        put_small(&store, "b1", "a".into(), b"hi".to_vec()).await.unwrap();
+        assert!(store.list_cache_get(&k1).is_none());
+        assert_eq!(store.list_cache_get(&k2).as_deref(), Some(&b"<p2/>"[..]));
+
+        // Stale epoch insert is rejected.
+        store.list_cache_put(k1.clone(), Bytes::from_static(b"<stale/>"), e1);
+        assert!(store.list_cache_get(&k1).is_none());
+
+        // Fresh epoch insert succeeds, then Delete invalidates it.
+        let e1b = store.list_cache_epoch("b1");
+        store.list_cache_put(k1.clone(), Bytes::from_static(b"<fresh/>"), e1b);
+        assert_eq!(store.list_cache_get(&k1).as_deref(), Some(&b"<fresh/>"[..]));
+        let target = DeleteTarget { key: "a".into(), version: None, proposed_seq: store.next_seq(), expect: Expect::default(), bypass_governance: false };
+        store.delete("b1", vec![target], None).await.unwrap();
+        assert!(store.list_cache_get(&k1).is_none());
+
+        // Bucket deletion clears all cached pages.
+        store.delete_bucket("b1").await.unwrap();
+        assert!(store.list_cache_get(&k2).is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }
