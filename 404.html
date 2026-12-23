@@ -2,8 +2,8 @@
 <meta charset="utf-8">
 <title>Page not found</title>
 <script>
-  var known = ["v1.0.1","next","v1.0.2","v1.0.0"];
+  var known = ["v1.0.1","v1.1.0","next","v1.0.2","v1.0.0"];
   var m = location.pathname.match(/^(\/[^/]+\/)([^/]+)\//) || [null, '/' + location.pathname.split('/')[1] + '/'];
-  location.replace(m[1] + (known.indexOf(m[2]) >= 0 ? m[2] : 'v1.0.2') + '/');
+  location.replace(m[1] + (known.indexOf(m[2]) >= 0 ? m[2] : 'v1.1.0') + '/');
 </script>
 <p>This page does not exist.</p>
