@@ -177,6 +177,8 @@ pub struct Logging {
 
 const OBJ_SHARDS: usize = 16;
 const OBJ_SHARD_MAX: usize = 256;
+/// Objects of more parts are not cached: with up to 10,000 parts, metadata can take a megabyte.
+const OBJ_PARTS_MAX: usize = 64;
 
 /// Cached latest object metadata with pre-formatted response header values for ETag and
 /// Last-Modified, avoiding repeated date/ETag formatting on hot HEAD and GET requests.
@@ -269,6 +271,14 @@ impl ObjectCache {
     }
 
     fn insert(&self, bucket: &str, key: &str, meta: Arc<ObjectMeta>, epoch: u64) {
+        let parts = match &meta.data {
+            Data::Segment(_) => 1,
+            Data::Blobs(b) => b.len(),
+            Data::Remote(t) => t.parts.len(),
+        };
+        if parts > OBJ_PARTS_MAX {
+            return;
+        }
         let cached = CachedObject::from_meta(meta);
         let shard = &self.shards[Self::shard_idx(bucket, key)];
         let mut map = shard.map.write().expect("object cache lock");
@@ -423,19 +433,51 @@ impl ListPageCache {
     }
 }
 
-/// Every bucket's configuration and ownership, cached for requests and reloaded when any bucket
-/// is created, updated or deleted.
+/// The configuration and ownership of the buckets requests asked for, each until it changes.
 #[derive(Default)]
-struct BucketCache {
-    applied: AtomicU64,
-    loaded: AtomicU64,
-    data: std::sync::RwLock<BucketSnapshot>,
-}
+struct BucketCache(std::sync::RwLock<CachedBuckets>);
 
 #[derive(Default)]
-struct BucketSnapshot {
-    buckets: HashMap<String, Arc<BucketMeta>>,
-    ownership: HashMap<String, Ownership>,
+struct CachedBuckets {
+    /// Counts applied changes, so a read from before one is not cached after it.
+    epoch: u64,
+    map: HashMap<String, CachedBucket>,
+}
+
+type CachedBucket = (Arc<BucketMeta>, Option<Ownership>);
+
+#[derive(Default)]
+struct BucketInvalidation {
+    names: Vec<String>,
+    all: bool,
+}
+
+impl BucketInvalidation {
+    fn note(&mut self, op: &Op) {
+        match op {
+            Op::CreateBucket { bucket, .. } | Op::CreateBucketOwned { bucket, .. } | Op::DeleteBucket { bucket } | Op::UpdateBucket { bucket, .. } => self.names.push(bucket.clone()),
+            // Can set SITE, which turns versioning on in every bucket.
+            Op::PutSettings { .. } => self.all = true,
+            _ => {}
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.all || !self.names.is_empty()
+    }
+}
+
+impl BucketCache {
+    fn invalidate(&self, inv: &BucketInvalidation) {
+        let mut cached = self.0.write().expect("buckets lock poisoned");
+        cached.epoch += 1;
+        if inv.all {
+            cached.map.clear();
+        }
+        for name in &inv.names {
+            cached.map.remove(name);
+        }
+    }
 }
 
 /// Every bucket's logging configuration, cached for requests and reloaded when one changes.
@@ -2614,41 +2656,27 @@ impl Store {
         Ok(())
     }
 
-    fn reload_buckets(&self) -> Result<(), S3Error> {
-        let cache = &self.buckets;
-        let applied = cache.applied.load(Ordering::Acquire);
-        if cache.loaded.load(Ordering::Acquire) == applied + 1 {
-            return Ok(());
-        }
-        let mut data = cache.data.write().expect("buckets lock poisoned");
-        let applied = cache.applied.load(Ordering::Acquire);
-        if cache.loaded.load(Ordering::Acquire) == applied + 1 {
-            return Ok(());
-        }
+    fn cached_bucket(&self, bucket: &str) -> Result<CachedBucket, S3Error> {
+        let epoch = {
+            let cached = self.buckets.0.read().expect("buckets lock poisoned");
+            if let Some(b) = cached.map.get(bucket) {
+                return Ok(b.clone());
+            }
+            cached.epoch
+        };
         let tx = self.primary().db.begin_read()?;
-        let buckets = tx
-            .open_table(BUCKETS)?
-            .iter()?
-            .map(|e| e.map_err(S3Error::from).and_then(|(k, v)| Ok((k.value().to_owned(), Arc::new(decode::<BucketMeta>(v.value())?)))))
-            .collect::<Result<HashMap<_, _>, S3Error>>()?;
-        let ownership = tx
-            .open_table(OWNERSHIP)?
-            .iter()?
-            .map(|e| e.map_err(S3Error::from).and_then(|(k, v)| Ok((k.value().to_owned(), decode::<Ownership>(v.value())?))))
-            .collect::<Result<HashMap<_, _>, S3Error>>()?;
-        *data = BucketSnapshot { buckets, ownership };
-        cache.loaded.store(applied + 1, Ordering::Release);
-        Ok(())
+        let meta = Arc::new(bucket_meta(&tx.open_table(BUCKETS)?, bucket)?);
+        let ownership = tx.open_table(OWNERSHIP)?.get(bucket)?.map(|g| decode(g.value())).transpose()?;
+        let mut cached = self.buckets.0.write().expect("buckets lock poisoned");
+        if cached.epoch == epoch {
+            cached.map.insert(bucket.to_owned(), (meta.clone(), ownership));
+        }
+        Ok((meta, ownership))
     }
 
     /// A bucket's ownership controls; NoSuchBucket if there is no bucket.
     pub fn ownership(&self, bucket: &str) -> Result<Option<Ownership>, S3Error> {
-        self.reload_buckets()?;
-        let data = self.buckets.data.read().expect("buckets lock poisoned");
-        if !data.buckets.contains_key(bucket) {
-            return Err(S3Error::no_such_bucket());
-        }
-        Ok(data.ownership.get(bucket).copied())
+        Ok(self.cached_bucket(bucket)?.1)
     }
 
     /// A bucket's website configuration; NoSuchBucket if there is no bucket.
@@ -2746,8 +2774,7 @@ impl Store {
     }
 
     pub fn bucket(&self, bucket: &str) -> Result<Arc<BucketMeta>, S3Error> {
-        self.reload_buckets()?;
-        self.buckets.data.read().expect("buckets lock poisoned").buckets.get(bucket).cloned().ok_or_else(S3Error::no_such_bucket)
+        Ok(self.cached_bucket(bucket)?.0)
     }
 
     pub fn version_by_seq(&self, bucket: &str, key: &str, seq: u64) -> Result<Option<ObjectMeta>, S3Error> {
@@ -4743,16 +4770,16 @@ impl Applier {
         }
         // The disks' own errors are logged; what the client needs is that writes stopped.
         let quorum = self.check_quorum(writers).map_err(S3Error::unknown_outcome);
-        let Some(DiskApply { results: outcomes, iam_changed, buckets_changed, object_inv, logs_changed, lifecycle_changed, seq }) = outcomes else {
+        let Some(DiskApply { results: outcomes, iam_changed, bucket_inv, object_inv, logs_changed, lifecycle_changed, seq }) = outcomes else {
             return Err(quorum.expect_err("a quorum of disks applied the batch"));
         };
         if iam_changed {
             self.iam.fetch_add(1, Ordering::Release);
         }
-        if buckets_changed {
-            self.buckets.applied.fetch_add(1, Ordering::Release);
+        if bucket_inv.any() {
+            self.buckets.invalidate(&bucket_inv);
         }
-        self.list_cache.invalidate(&object_inv, buckets_changed);
+        self.list_cache.invalidate(&object_inv, bucket_inv.any());
         self.objects.apply_invalidation(object_inv);
         if logs_changed {
             self.logs.applied.fetch_add(1, Ordering::Release);
@@ -4889,7 +4916,7 @@ pub(crate) type Results = Vec<Result<Outcome, S3Error>>;
 struct DiskApply {
     results: Results,
     iam_changed: bool,
-    buckets_changed: bool,
+    bucket_inv: BucketInvalidation,
     object_inv: ObjectInvalidation,
     logs_changed: bool,
     lifecycle_changed: bool,
@@ -4966,16 +4993,16 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
         tx.set_durability(Durability::None).map_err(|e| S3Error::internal(e.to_string()))?;
     }
     let mut out = Vec::with_capacity(ops.len());
-    let (mut iam, mut buckets, mut logs, mut lifecycle) = (false, false, false, false);
+    let (mut iam, mut logs, mut lifecycle) = (false, false, false);
+    let mut bucket_inv = BucketInvalidation::default();
     let mut object_inv = ObjectInvalidation::Keys(Vec::new());
     for (op, loc) in ops.iter().zip(locs) {
         let op: Op = decode(op)?;
         // The IAM generation counts every admin change State reloads: IAM and settings.
         iam |= matches!(op, Op::PutUser { .. } | Op::DeleteUser { .. } | Op::PutPolicy { .. } | Op::DeletePolicy { .. } | Op::PutGroup { .. } | Op::DeleteGroup { .. } | Op::PutSettings { .. } | Op::ReplaceIam { .. });
-        // PutSettings can set SITE, which turns versioning on in every bucket.
-        buckets |= matches!(op, Op::CreateBucket { .. } | Op::CreateBucketOwned { .. } | Op::DeleteBucket { .. } | Op::UpdateBucket { .. } | Op::PutSettings { .. });
         logs |= matches!(op, Op::DeleteBucket { .. } | Op::UpdateBucket { change: BucketChange::Logging(_), .. });
         lifecycle |= matches!(op, Op::UpdateBucket { change: BucketChange::Lifecycle(_), .. });
+        bucket_inv.note(&op);
         note_object_invalidation(&op, &mut object_inv);
         // An op that fails with a client error keeps what it wrote before failing, as the batch
         // commits: ops check everything before they write. (redb has no savepoint to roll one
@@ -4994,7 +5021,7 @@ fn apply_on(db: &Database, writer: &mut Writer, records: &[&[u8]], ops: &[&[u8]]
     }
     let seq = tx.open_table(META)?.get("seq")?.map_or(0, |g| g.value());
     tx.commit()?;
-    Ok(DiskApply { results: out, iam_changed: iam, buckets_changed: buckets, object_inv, logs_changed: logs, lifecycle_changed: lifecycle, seq })
+    Ok(DiskApply { results: out, iam_changed: iam, bucket_inv, object_inv, logs_changed: logs, lifecycle_changed: lifecycle, seq })
 }
 
 fn count_ops(tx: &WriteTransaction, n: u64) -> Result<(), S3Error> {
@@ -6013,6 +6040,40 @@ mod tests {
                     assert_eq!(fast.owner, meta.owner.as_deref());
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_bucket_leaves_the_others_cached() {
+        let (dir, store) = temp_store();
+        for b in ["a", "b"] {
+            assert!(store.bucket(b).is_err());
+            store.create_bucket(b, false, "root", None, None).await.unwrap();
+        }
+        let (a, b) = (store.bucket("a").unwrap(), store.bucket("b").unwrap());
+        store.update_bucket("a", BucketChange::Ownership(Some(Ownership::ObjectWriter))).await.unwrap();
+        store.update_bucket("a", BucketChange::Versioning(Versioning::Enabled)).await.unwrap();
+        assert_eq!(store.bucket("a").unwrap().versioning, Versioning::Enabled);
+        assert_eq!(store.ownership("a").unwrap(), Some(Ownership::ObjectWriter));
+        assert_eq!(a.versioning, Versioning::Unversioned);
+        assert!(Arc::ptr_eq(&b, &store.bucket("b").unwrap()), "b was read again though only a changed");
+        // Mirroring a site turns versioning on in every bucket.
+        store.put_settings(vec![(SITE.into(), "PEER".into())], Vec::new()).await.unwrap();
+        assert_eq!(store.bucket("b").unwrap().versioning, Versioning::Enabled);
+        store.delete_bucket("a").await.unwrap();
+        assert!(store.bucket("a").is_err() && store.ownership("a").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn objects_of_many_parts_are_not_cached() {
+        let cache = ObjectCache::default();
+        let part = Blob { id: 1, len: 1, stored: 1, compressed: false };
+        for (parts, cached) in [(OBJ_PARTS_MAX, true), (OBJ_PARTS_MAX + 1, false)] {
+            let key = parts.to_string();
+            let meta = ObjectMeta { data: Data::Blobs(vec![part; parts]), ..ObjectMeta::new(1, vec![]) };
+            cache.insert("b", &key, Arc::new(meta), cache.epoch("b", &key));
+            assert_eq!(cache.get("b", &key).is_some(), cached, "{parts} parts");
         }
     }
 
