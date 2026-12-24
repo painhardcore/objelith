@@ -35,8 +35,11 @@ start() { # node
 same() { # node key file
   curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 -o "$WORK/got" "$(ep "$1")/bkt/$2" && cmp -s "$WORK/got" "$3"
 }
+finished() { # directories: their shard files, without the temporary ones of writes and rebuilds
+  fd -t f '^[0-9a-f]{32}$' "$@"
+}
 shards() { # node: shard files on its disks
-  fd -t f . "$WORK/n$1/d1/blobs" "$WORK/n$1/d2/blobs" | wc -l
+  finished "$WORK/n$1/d1/blobs" "$WORK/n$1/d2/blobs" | wc -l
 }
 leader() { # among the given nodes, the one whose /metrics says it leads
   for _ in $(seq 100); do
@@ -76,7 +79,7 @@ rg -q "disk $D is offline until it passes a probe" "$WORK/n2.log" || fail "node 
 mv "$D.away" "$D"
 for _ in $(seq 300); do rg -q "checked .* blobs, rebuilt [1-9][0-9]* shards" "$WORK/n2.log" && break; sleep 0.1; done
 rg -q "disk $D is back online" "$WORK/n2.log" || fail "node 2's disk did not come back"
-[ "$(fd -t f . "$D/blobs" | wc -l)" = "$(fd -t f . "$WORK/n1/d2/blobs" | wc -l)" ] || fail "node 2's disk holds $(fd -t f . "$D/blobs" | wc -l) shards, node 1's $(fd -t f . "$WORK/n1/d2/blobs" | wc -l)"
+[ "$(finished "$D/blobs" | wc -l)" = "$(finished "$WORK/n1/d2/blobs" | wc -l)" ] || fail "node 2's disk holds $(finished "$D/blobs" | wc -l) shards, node 1's $(finished "$WORK/n1/d2/blobs" | wc -l)"
 for n in 1 2 3; do same $n while-down "$WORK/big" || fail "node $n reads while-down wrong"; done
 echo "ok: node 2's disk came back without a restart and got the shard it missed"
 
@@ -101,16 +104,16 @@ for i in $(seq 12); do
   sleep 1
 done
 for d in n2/d2 n3/d2; do rm "$WORK/$d/blobs"; mv "$WORK/$d/gone" "$WORK/$d/blobs"; done
-want=$(fd -t f . "$WORK/n1/d1/blobs" | wc -l)
-for _ in $(seq 400); do [ "$(fd -t f . "$WORK/n2/d2/blobs" | wc -l) $(fd -t f . "$WORK/n3/d2/blobs" | wc -l)" = "$want $want" ] && break; sleep 0.1; done
-expect "$want $want" "$(fd -t f . "$WORK/n2/d2/blobs" | wc -l) $(fd -t f . "$WORK/n3/d2/blobs" | wc -l)" "shards on the repaired disks"
-online() { curl -s "$(ep 1)/_metrics" | rg -c '^objelith_disk_online\{.*\} 1'; }
-wait_all_online() {
-  for _ in $(seq 400); do [ "$(online)" = 6 ] && return; sleep 0.1; done
-  expect 6 "$(online)" "disks node 1 finds online"
+want=$(finished "$WORK/n1/d1/blobs" | wc -l)
+for _ in $(seq 400); do [ "$(finished "$WORK/n2/d2/blobs" | wc -l) $(finished "$WORK/n3/d2/blobs" | wc -l)" = "$want $want" ] && break; sleep 0.1; done
+expect "$want $want" "$(finished "$WORK/n2/d2/blobs" | wc -l) $(finished "$WORK/n3/d2/blobs" | wc -l)" "shards on the repaired disks"
+online() { curl -s "$(ep "$1")/_metrics" | rg -c '^objelith_disk_online\{.*\} 1'; }
+wait_all_online() { # node
+  for _ in $(seq 400); do [ "$(online "$1")" = 6 ] && return; sleep 0.1; done
+  expect 6 "$(online "$1")" "disks node $1 finds online"
 }
 # Shards deleted while node 1 takes a disk for offline stay until a scrub.
-wait_all_online
+wait_all_online 1
 for i in $(seq 12); do expect 204 "$(s3 -X DELETE "$(ep 1)/bkt/bad$i")" "DELETE bad$i"; done
 echo "ok: with a broken disk on two nodes, reads and writes went on for 12 s; both got their shards back"
 
@@ -139,8 +142,8 @@ read -r code first <<< "$(timed_put frozen1)"; expect 200 "$code" "PUT with node
 read -r code second <<< "$(timed_put frozen2)"; expect 200 "$code" "second PUT with node $Z frozen"
 awk -v a="$first" -v b="$second" 'BEGIN { exit !(a < 20 && b < 2) }' || fail "PUTs with node $Z frozen took ${first}s and ${second}s, want under 20 s and 2 s"
 kill -CONT "${PIDS[$Z]}"
-for _ in $(seq 200); do rg -q "n$Z/d2 is back online" "$WORK/n$W.log" && break; sleep 0.1; done
-rg -q "n$Z/d2 is back online" "$WORK/n$W.log" || fail "node $Z's disks did not come back after it resumed"
+# Both must find them all: with the leader killed next, they have just enough shards to read.
+wait_all_online "$Z"; wait_all_online "$W"
 same "$Z" frozen2 "$WORK/mid" || fail "node $Z reads back the write it missed"
 for k in frozen1 frozen2; do expect 204 "$(s3 -X DELETE "$(ep "$W")/bkt/$k")" "DELETE $k"; done
 echo "ok: with node $Z frozen, PUTs took ${first}s, then ${second}s; its disks came back once it resumed"
@@ -236,7 +239,7 @@ echo "ok: node $F caught up through a snapshot after missing 3 MB of writes; $(w
 # CopyObject across nodes: whole when it can copy every shard file, rebuilt when the source has
 # lost so many that a plain copy would not make a write quorum (3 of 6 here; it needs 4).
 expect 200 "$(s3 -T "$WORK/big" "$(ep 1)/bkt/src")" "PUT src"
-fd -t f . "$WORK"/n*/d*/blobs -0 | xargs -0 ls -t | head -n 6 > "$WORK/src-shards" # src's, the newest
+finished "$WORK"/n*/d*/blobs -0 | xargs -0 ls -t | head -n 6 > "$WORK/src-shards" # src's, the newest
 expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 2)/bkt/copy1")" "copy src through node 2"
 # Node 3 looks for a node that was away every 10 seconds, and leaves it out of copies until then.
 all_online() { curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep 3)/_admin/v1/cluster" | python3 -I -c 'import json, sys; sys.exit(not all(d["online"] for d in json.load(sys.stdin)["disks"]))'; }
@@ -244,7 +247,7 @@ for _ in $(seq 150); do all_online && break; sleep 0.2; done
 all_online || fail "node 3 does not find every disk"
 rg "/n2/" "$WORK/src-shards" | xargs rm -f
 rg -m1 "/n3/" "$WORK/src-shards" | xargs rm -f
-all_shards() { fd -t f . "$WORK"/n*/d*/blobs | wc -l; }
+all_shards() { finished "$WORK"/n*/d*/blobs | wc -l; }
 before=$(all_shards)
 expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 3)/bkt/copy2")" "copy src with 3 shards lost, through node 3"
 [ $(($(all_shards) - before)) = 6 ] || fail "copy2 has $(($(all_shards) - before)) shard files, want all 6"
