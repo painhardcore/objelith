@@ -5,8 +5,8 @@
 use std::{
     error::Error,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -191,14 +191,19 @@ fn percentile(sorted: &[u64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)] as f64 / 1000.0
 }
 
-async fn ensure_bucket(server: &Arc<Server>, bucket: &str) -> Res<()> {
+/// Creates `bucket` unless it exists; whether it did.
+async fn ensure_bucket(server: &Arc<Server>, bucket: &str) -> Res<bool> {
     let mut conn = Conn::new(server);
+    // Some servers answer 200 to creating a bucket the caller already owns.
+    if conn.send(Method::HEAD, bucket, "", &[], HeaderMap::new(), empty()).await.is_ok() {
+        return Ok(false);
+    }
     match conn.send(Method::PUT, bucket, "", &[], HeaderMap::new(), empty()).await {
         Ok(res) => {
-            let _ = res.into_body().collect().await;
-            Ok(())
+            res.into_body().collect().await?;
+            Ok(true)
         }
-        Err(e) if e.to_string().contains("409") || e.to_string().contains("BucketAlreadyOwnedByYou") => Ok(()),
+        Err(e) if e.to_string().contains("409") || e.to_string().contains("BucketAlreadyOwnedByYou") => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -229,7 +234,8 @@ async fn populate(server: &Arc<Server>, cfg: &Config, payload: &Bytes) -> Res<()
     Ok(())
 }
 
-async fn cleanup(server: &Arc<Server>, cfg: &Config) -> Res<()> {
+/// Deletes the benchmark's objects, and its bucket if this run created it.
+async fn cleanup(server: &Arc<Server>, cfg: &Config, created: bool) -> Res<()> {
     let next = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::with_capacity(cfg.concurrency);
     for _ in 0..cfg.concurrency.min(cfg.objects) {
@@ -239,38 +245,39 @@ async fn cleanup(server: &Arc<Server>, cfg: &Config) -> Res<()> {
             loop {
                 let i = next.fetch_add(1, Relaxed);
                 if i >= total {
-                    return;
+                    return Ok::<_, Box<dyn Error + Send + Sync>>(());
                 }
                 let key = format!("{prefix}{i:06}");
-                let _ = conn.send(Method::DELETE, &bucket, &key, &[], HeaderMap::new(), empty()).await;
+                conn.send(Method::DELETE, &bucket, &key, &[], HeaderMap::new(), empty()).await?.into_body().collect().await?;
             }
         }));
     }
     for t in tasks {
-        let _ = t.await;
+        t.await??;
     }
-    let mut conn = Conn::new(server);
-    let _ = conn.send(Method::DELETE, &cfg.bucket, "", &[], HeaderMap::new(), empty()).await;
+    if created {
+        Conn::new(server).send(Method::DELETE, &cfg.bucket, "", &[], HeaderMap::new(), empty()).await?;
+    }
     Ok(())
 }
 
 async fn run_one(server: &Arc<Server>, cfg: &Config, op: Op, payload: &Bytes) -> Res<u64> {
-    let recording = Arc::new(AtomicBool::new(cfg.warmup.is_zero()));
-    let stop = Arc::new(AtomicBool::new(false));
     let total_ops = Arc::new(AtomicU64::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
     let total_errs = Arc::new(AtomicU64::new(0));
+    let first_err = Arc::new(OnceLock::new());
     let keys: Arc<Vec<String>> = Arc::new((0..cfg.objects).map(|i| format!("{}{i:06}", cfg.prefix)).collect());
 
     let mut tasks = Vec::with_capacity(cfg.concurrency);
+    let from = Instant::now() + cfg.warmup;
+    let until = from + cfg.duration;
     for worker in 0..cfg.concurrency {
-        let (server, recording, stop, total_ops, total_bytes, total_errs, keys, bucket, prefix, payload) = (
+        let (server, total_ops, total_bytes, total_errs, first_err, keys, bucket, prefix, payload) = (
             server.clone(),
-            recording.clone(),
-            stop.clone(),
             total_ops.clone(),
             total_bytes.clone(),
             total_errs.clone(),
+            first_err.clone(),
             keys.clone(),
             cfg.bucket.clone(),
             cfg.prefix.clone(),
@@ -280,7 +287,7 @@ async fn run_one(server: &Arc<Server>, cfg: &Config, op: Op, payload: &Bytes) ->
             let mut conn = Conn::new(&server);
             let mut lats = Vec::<u64>::with_capacity(4096);
             let mut seq: u64 = worker as u64 * 1_000_003;
-            while !stop.load(Relaxed) {
+            while Instant::now() < until {
                 let idx = (seq as usize) % keys.len();
                 let key = &keys[idx];
                 let step = match op {
@@ -320,17 +327,21 @@ async fn run_one(server: &Arc<Server>, cfg: &Config, op: Op, payload: &Bytes) ->
                     }
                 }
                 .await;
-                if recording.load(Relaxed) {
+                let done = Instant::now();
+                if done >= from {
                     match res {
+                        // Still under way at the deadline, so not part of what was measured.
+                        Ok(_) if done > until => {}
                         Ok(bytes) => {
                             total_ops.fetch_add(1, Relaxed);
                             total_bytes.fetch_add(bytes, Relaxed);
                             if lats.len() < 100_000 {
-                                lats.push(t0.elapsed().as_micros() as u64);
+                                lats.push((done - t0).as_micros() as u64);
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
                             total_errs.fetch_add(1, Relaxed);
+                            first_err.get_or_init(|| e.to_string());
                         }
                     }
                 }
@@ -339,25 +350,15 @@ async fn run_one(server: &Arc<Server>, cfg: &Config, op: Op, payload: &Bytes) ->
         }));
     }
 
-    if !cfg.warmup.is_zero() {
-        tokio::time::sleep(cfg.warmup).await;
-        recording.store(true, Relaxed);
-    }
-    let start = Instant::now();
-    tokio::time::sleep(cfg.duration).await;
-    stop.store(true, Relaxed);
-    let elapsed = start.elapsed().as_secs_f64();
-
     let mut all_lats = Vec::new();
     for t in tasks {
-        if let Ok(v) = t.await {
-            all_lats.extend(v);
-        }
+        all_lats.extend(t.await?);
     }
     all_lats.sort_unstable();
     let ops = total_ops.load(Relaxed);
     let bytes = total_bytes.load(Relaxed);
     let errs = total_errs.load(Relaxed);
+    let elapsed = cfg.duration.as_secs_f64();
     let ops_sec = ops as f64 / elapsed;
     let mib_sec = (bytes as f64 / (1024.0 * 1024.0)) / elapsed;
     let reported_size = if op == Op::List { 0 } else { cfg.size };
@@ -374,6 +375,9 @@ async fn run_one(server: &Arc<Server>, cfg: &Config, op: Op, payload: &Bytes) ->
         percentile(&all_lats, 0.99),
         ops,
     );
+    if let Some(e) = first_err.get() {
+        eprintln!("op={}: the first of {errs} failed requests: {e}", op.name());
+    }
     Ok(errs)
 }
 
@@ -383,7 +387,7 @@ pub async fn run(args: &[String]) -> Res<()> {
     let server = Arc::new(Server::new(&cfg.endpoint, creds, &cfg.region)?);
     let payload = payload_bytes(cfg.size);
 
-    ensure_bucket(&server, &cfg.bucket).await?;
+    let created = ensure_bucket(&server, &cfg.bucket).await?;
     if !matches!(cfg.op, Op::Put) {
         populate(&server, &cfg, &payload).await?;
     }
@@ -398,7 +402,7 @@ pub async fn run(args: &[String]) -> Res<()> {
         errs += run_one(&server, &cfg, op, &payload).await?;
     }
     if cfg.cleanup {
-        cleanup(&server, &cfg).await?;
+        cleanup(&server, &cfg, created).await?;
     }
     if errs > 0 {
         return Err(format!("benchmark completed with {errs} failed requests").into());
