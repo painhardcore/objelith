@@ -45,6 +45,16 @@ jobs:
           DISKS: 4
       - run: scripts/cluster-test.sh
       - run: scripts/admin-test.sh
+      - run: scripts/replication-test.sh
+      - run: scripts/site-test.sh
+      # From the released binary of the version the script upgrades from by default.
+      - run: |
+          old=objelith-v1.0.2-linux-amd64
+          gh release download v1.0.2 -p "$old.tar.gz*" -D "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP" && sha256sum -c "$old.tar.gz.sha256" && tar -xzf "$old.tar.gz"
+          OLD_BIN=$RUNNER_TEMP/$old/objelith "$GITHUB_WORKSPACE/scripts/rolling-upgrade-test.sh"
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   console:
     runs-on: ubuntu-latest
