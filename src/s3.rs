@@ -1064,6 +1064,8 @@ impl HeaderFlags {
                 || *k == header::EXPIRES
             {
                 bits |= Self::STORED_HDR;
+            } else if k.as_str() == replicate::REPLICA {
+                bits |= Self::REPLICA;
             } else if k.as_str().starts_with("x-amz-") {
                 let s = k.as_str();
                 if s == "x-amz-security-token" {
@@ -1074,8 +1076,6 @@ impl HeaderFlags {
                     bits |= Self::ACL_OR_GRANT;
                 } else if *k == H_AMZ_COPY_SOURCE {
                     bits |= Self::COPY_SOURCE;
-                } else if s == replicate::REPLICA {
-                    bits |= Self::REPLICA;
                 } else if s == "x-amz-server-side-encryption" || s.starts_with("x-amz-server-side-encryption-") {
                     bits |= Self::SSE;
                 } else if *k == H_AMZ_CHECKSUM_MODE {
@@ -4673,6 +4673,48 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(cold > before, "a read the page cache misses reads blocks");
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
+    }
+
+    /// A header the scan misses is ignored without an error.
+    #[test]
+    fn header_flags_find_every_header_they_gate() {
+        type F = HeaderFlags;
+        let gated = [
+            (F::ORIGIN, "origin"),
+            (F::AUTH, "authorization"),
+            (F::RANGE, "range"),
+            (F::REPLICA, replicate::REPLICA),
+            (F::CONTENT_MD5, "content-md5"),
+            (F::SECURITY_TOKEN, "x-amz-security-token"),
+            (F::EXPECTED_OWNER, "x-amz-expected-bucket-owner"),
+            (F::ACL_OR_GRANT, "x-amz-acl"),
+            (F::ACL_OR_GRANT, "x-amz-grant-read"),
+            (F::COPY_SOURCE, "x-amz-copy-source"),
+            (F::SSE, "x-amz-server-side-encryption"),
+            (F::SSE, "x-amz-server-side-encryption-aws-kms-key-id"),
+            (F::SSE, "x-amz-server-side-encryption-customer-key"),
+            (F::PRECOND, "if-match"),
+            (F::PRECOND, "if-none-match"),
+            (F::PRECOND, "if-modified-since"),
+            (F::PRECOND, "if-unmodified-since"),
+            (F::IF_MATCH_EXTRA, "x-amz-if-match-last-modified-time"),
+            (F::IF_MATCH_EXTRA, "x-amz-if-match-size"),
+            (F::CHECKSUM_MODE, "x-amz-checksum-mode"),
+            (F::PAYLOAD_EXTRA, "x-amz-decoded-content-length"),
+            (F::PAYLOAD_EXTRA, "x-amz-trailer"),
+            (F::PAYLOAD_EXTRA, "x-amz-sdk-checksum-algorithm"),
+            (F::LOCK, "x-amz-object-lock-mode"),
+            (F::LOCK, "x-amz-object-lock-retain-until-date"),
+            (F::LOCK, "x-amz-object-lock-legal-hold"),
+            (F::TAGGING, "x-amz-tagging"),
+            (F::STORED_HDR, "x-amz-meta-a"),
+        ];
+        let checksums = Algo::ALL.iter().map(|a| (F::PAYLOAD_EXTRA, a.header_name().as_str().to_owned()));
+        let stored = STORED_HEADERS.iter().map(|h| (F::STORED_HDR, h.to_string()));
+        for (bit, name) in gated.map(|(bit, name)| (bit, name.to_owned())).into_iter().chain(checksums).chain(stored) {
+            let h = HeaderMap::from_iter([(header::HeaderName::from_bytes(name.as_bytes()).unwrap(), header::HeaderValue::from_static("v"))]);
+            assert_eq!(HeaderFlags::scan(&h).0, bit, "{name}");
+        }
     }
 
     #[test]
