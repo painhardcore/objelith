@@ -1302,13 +1302,7 @@ impl Disks {
 
     fn write_chunk(&self, d: usize, sink: &mut Sink, shard: &Bytes) -> io::Result<()> {
         if let Some(dir) = self.local(d) {
-            // Skip per-block statvfs when watch_free reports ample headroom; sink() always checks
-            // room_on(dir) before opening any shard file, and low/unknown space checks every block.
-            let free = self.free[d].load(Ordering::Relaxed);
-            let total = self.total[d].load(Ordering::Relaxed);
-            if free == u64::MAX || total == u64::MAX || free <= metadata_reserve(total).saturating_add(512 << 20) {
-                room_on(dir)?;
-            }
+            room_on(dir)?;
         }
         let mut crc = Crc32c::new();
         crc.update(shard);

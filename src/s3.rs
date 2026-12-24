@@ -2384,7 +2384,8 @@ async fn list_objects(st: &State, bucket: String, q: &Query, owner: &str) -> Res
         return Ok(xml_bytes(body));
     }
     let epoch = st.store.list_cache_epoch(&cache_key.bucket);
-    let (cache_key, body) = lookup_inline_unless_cold(st, move |s| {
+    // Never inline: a scan skips delete markers without counting them, so it has no bound.
+    let (cache_key, body) = db(st, move |s| {
         let mut contents = String::with_capacity(cache_key.max.min(1000) * (if cache_key.fetch_owner { 260 } else { 200 }));
         let mut prefixes = String::new();
         let mut key_count = 0u64;
@@ -4054,18 +4055,29 @@ pub(crate) fn stream_blobs(store: Store, blobs: Vec<Blob>, start: u64, end: u64,
 /// under way cannot report it.
 fn blob_chunks(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> mpsc::Receiver<io::Result<Bytes>> {
     let (tx, rx) = mpsc::channel(4);
-    let reading = crate::erasure::Reading::new(blobs.iter().map(|b| b.id).collect());
-    tokio::task::spawn_blocking(move || {
-        let _reading = reading;
-        let mut sent = false;
-        if let Err(e) = send_blobs_blocking(&store, &blobs, start, end, key.as_ref(), &tx, &mut sent) {
-            if sent {
-                warn!("read failed: {e}");
-            }
-            let _ = tx.blocking_send(Err(e));
-        }
-    });
+    let pieces = Pieces::new(store, blobs, start, end, key);
+    tokio::task::spawn_blocking(move || send_pieces(pieces, tx));
     rx
+}
+
+/// Reads on this blocking thread for as long as the receiver keeps up. Once it does not, a task
+/// waits for it instead and then goes on on another: a slow client must not hold a thread of the
+/// pool every other request needs.
+fn send_pieces(mut pieces: Pieces, tx: mpsc::Sender<io::Result<Bytes>>) {
+    while let Some(piece) = pieces.next() {
+        match tx.try_send(piece) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => return, // client went away
+            Err(mpsc::error::TrySendError::Full(piece)) => {
+                tokio::spawn(async move {
+                    if tx.send(piece).await.is_ok() {
+                        tokio::task::spawn_blocking(move || send_pieces(pieces, tx));
+                    }
+                });
+                return;
+            }
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
@@ -4133,34 +4145,77 @@ fn read_piece(reader: &mut ShardReader, frames: &mut Option<Frames>, b: &Blob, k
     Ok((reader.read_at(pos, n)?, pos))
 }
 
-fn send_blobs_blocking(store: &Store, blobs: &[Blob], start: u64, end: u64, key: Option<&DataKey>, tx: &mpsc::Sender<io::Result<Bytes>>, sent: &mut bool) -> io::Result<()> {
-    let mut offset = 0;
-    for b in blobs {
-        let (bs, be) = (offset, offset + b.len);
-        offset = be;
-        if be <= start || bs >= end {
-            continue;
-        }
-        let from = start.max(bs) - bs;
-        // Every block is checked against its shards' CRCs before it is sent.
-        let mut reader = ShardReader::new(store.disks.clone(), b.id, b.stored);
-        let (mut pos, stop) = (from, end.min(be) - bs);
-        let mut frames = None;
-        while pos < stop {
-            let (buf, base) = read_piece(&mut reader, &mut frames, b, key, pos)?;
-            let next = (base + buf.len() as u64).min(stop);
-            let buf = buf.slice((pos - base) as usize..(next - base) as usize);
-            pos = next;
-            if tx.blocking_send(Ok(buf)).is_err() {
-                return Ok(()); // client went away
+/// The blob being read, and where in it.
+struct OpenBlob {
+    blob: Blob,
+    reader: ShardReader,
+    frames: Option<Frames>,
+    pos: u64,
+    stop: u64,
+}
+
+/// The pieces of bytes [start, end) of the object made of `blobs`, in order. An error is the last.
+struct Pieces {
+    store: Store,
+    /// Each blob left to read, with the part of it to read.
+    todo: std::vec::IntoIter<(Blob, u64, u64)>,
+    open: Option<OpenBlob>,
+    key: Option<DataKey>,
+    started: bool,
+    /// Keeps the blobs' shards until the read ends.
+    _reading: crate::erasure::Reading,
+}
+
+impl Pieces {
+    fn new(store: Store, blobs: Vec<Blob>, start: u64, end: u64, key: Option<DataKey>) -> Self {
+        let _reading = crate::erasure::Reading::new(blobs.iter().map(|b| b.id).collect());
+        let mut offset = 0;
+        let mut todo = Vec::new();
+        for b in blobs {
+            let (bs, be) = (offset, offset + b.len);
+            offset = be;
+            if be > start && bs < end {
+                todo.push((b, start.max(bs) - bs, end.min(be) - bs));
             }
-            *sent = true;
         }
-        if !reader.bad.is_empty() {
-            store.disks.report_damage(b.id, b.stored);
+        Pieces { store, todo: todo.into_iter(), open: None, key, started: false, _reading }
+    }
+
+    fn read(&mut self) -> io::Result<Option<Bytes>> {
+        loop {
+            if let Some(o) = self.open.as_mut().filter(|o| o.pos < o.stop) {
+                // Every block is checked against its shards' CRCs before it is sent.
+                let (buf, base) = read_piece(&mut o.reader, &mut o.frames, &o.blob, self.key.as_ref(), o.pos)?;
+                let next = (base + buf.len() as u64).min(o.stop);
+                let buf = buf.slice((o.pos - base) as usize..(next - base) as usize);
+                o.pos = next;
+                return Ok(Some(buf));
+            }
+            if let Some(o) = self.open.take()
+                && !o.reader.bad.is_empty()
+            {
+                self.store.disks.report_damage(o.blob.id, o.blob.stored);
+            }
+            let Some((blob, pos, stop)) = self.todo.next() else { return Ok(None) };
+            self.open = Some(OpenBlob { blob, reader: ShardReader::new(self.store.disks.clone(), blob.id, blob.stored), frames: None, pos, stop });
         }
     }
-    Ok(())
+}
+
+impl Iterator for Pieces {
+    type Item = io::Result<Bytes>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let piece = self.read().transpose()?;
+        if let Err(e) = &piece {
+            if self.started {
+                warn!("read failed: {e}");
+            }
+            (self.open, self.todo) = (None, Vec::new().into_iter());
+        }
+        self.started = true;
+        Some(piece)
+    }
 }
 
 fn checksum_algorithm(h: &HeaderMap) -> Result<Option<Algo>, S3Error> {
@@ -4618,6 +4673,36 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(cold > before, "a read the page cache misses reads blocks");
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
+    }
+
+    #[test]
+    fn downloads_nobody_reads_hold_no_blocking_thread() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(2).enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("objelith-slow-{}", uuid::Uuid::new_v4().simple()));
+        rt.block_on(async {
+            let st = crate::sftp::harness::server(&dir);
+            let disks = st.store.disks.clone();
+            let data: Vec<u8> = (0..12 * erasure::BLOCK).map(|i| (i / 1000) as u8).collect();
+            let id = disks.new_id();
+            let mut w = erasure::ShardWriter::create(disks, id).unwrap();
+            for block in data.chunks(erasure::BLOCK) {
+                w.write_block(Bytes::copy_from_slice(block)).unwrap();
+            }
+            w.finish().unwrap();
+            let len = data.len() as u64;
+            let blob = Blob { id, len, stored: len, compressed: false };
+            // The object is the blob twice; the range starts in one and ends in the other.
+            let (start, end) = (100, len + 5000);
+            let mut stalled: Vec<_> = (0..8).map(|_| blob_chunks(st.store.clone(), vec![blob, blob], start, end, None)).collect();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::timeout(Duration::from_secs(5), tokio::task::spawn_blocking(|| ())).await.expect("a blocking thread is free").unwrap();
+            let mut got = Vec::new();
+            while let Some(piece) = stalled[0].recv().await {
+                got.extend_from_slice(&piece.unwrap());
+            }
+            assert!(got == [&data[start as usize..], &data[..5000]].concat(), "the range came back changed");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
