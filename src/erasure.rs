@@ -155,11 +155,12 @@ impl AsRef<[u8]> for ParityBuf {
 impl Drop for ParityBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096 && v.capacity() <= BLOCK + 4096 {
-            let mut pool = PARITY_POOL.lock().expect("parity pool");
-            if pool.len() < MAX_PARITY_BUFS {
-                pool.push(v);
-            }
+        if v.capacity() >= 4096
+            && v.capacity() <= BLOCK + 4096
+            && let Ok(mut pool) = PARITY_POOL.lock()
+            && pool.len() < MAX_PARITY_BUFS
+        {
+            pool.push(v);
         }
     }
 }
@@ -810,13 +811,12 @@ fn pooled() -> Vec<u8> {
 }
 
 fn recycle(buf: Vec<u8>) {
-    if buf.len() != POOLED {
-        return;
-    }
-    let mut pool = POOL.lock().expect("no panics under the lock");
     // At most 64 idle buffers (64 MiB) kept, shared by shard writes and block reads;
     // more at once allocate and free their own.
-    if pool.len() < 64 {
+    if buf.len() == POOLED
+        && let Ok(mut pool) = POOL.lock()
+        && pool.len() < 64
+    {
         pool.push(buf);
     }
 }
