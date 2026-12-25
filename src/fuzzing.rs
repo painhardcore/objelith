@@ -49,7 +49,7 @@ pub fn xml(data: &[u8], parser: Option<&str>) -> bool {
         ("encryption", &|| s3::parse_encryption(s).is_ok()),
         ("select", &|| crate::select::parse_request(s).is_ok()),
         ("ownership", &|| crate::store::Ownership::parse(s).is_ok()),
-        ("complete-multipart", &|| s3::chosen_parts(s).is_ok()),
+        ("complete-multipart", &|| s3::chosen_parts(s, |_| None).is_ok()),
         ("delete-objects", &deleted),
     ];
     let mut accepted = false;

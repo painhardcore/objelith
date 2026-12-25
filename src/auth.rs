@@ -4,7 +4,7 @@ use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
-use hyper::{HeaderMap, StatusCode, header::{self, HeaderName}};
+use hyper::{HeaderMap, StatusCode, header::{self, AsHeaderName, HeaderName, HeaderValue}};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
 use sha2::{Digest, Sha256};
 
@@ -816,6 +816,15 @@ fn bad_chunk() -> S3Error {
     S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Malformed aws-chunked payload")
 }
 
+/// A header that may be sent once only: of two, one would go unchecked.
+pub fn one_header(headers: &HeaderMap, name: impl AsHeaderName) -> Result<Option<&HeaderValue>, S3Error> {
+    let mut all = headers.get_all(name).iter();
+    match (all.next(), all.next()) {
+        (_, Some(_)) => Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "A checksum header was sent more than once")),
+        (v, None) => Ok(v),
+    }
+}
+
 impl Payload {
     /// Fast path when the caller already verified no `x-amz-decoded-content-length`,
     /// `x-amz-checksum-*`, `x-amz-trailer`, or `x-amz-sdk-checksum-algorithm` headers are present.
@@ -841,15 +850,24 @@ impl Payload {
             .get(&H_AMZ_DECODED_CONTENT_LENGTH)
             .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()).ok_or_else(bad_chunk))
             .transpose()?;
-        let header = |name: &HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
         let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
-        let mut values = Algo::ALL.into_iter().filter_map(|a| Some((a, header(a.header_name())?.trim().to_owned())));
-        let trailer_hdr = header(&H_AMZ_TRAILER);
-        let (algo, want) = match (values.next(), trailer_hdr) {
-            (Some(_), _) if values.next().is_some() => return Err(invalid("Expecting a single x-amz-checksum- header")),
-            (Some((a, v)), _) => (Some(a), Some(v)),
-            (None, Some(t)) => (Some(Algo::ALL.into_iter().find(|a| a.header() == t).ok_or_else(|| invalid("Unsupported x-amz-trailer"))?), None),
-            (None, None) => (header(&H_AMZ_SDK_CHECKSUM_ALGO).map(|a| Algo::parse(a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
+        // One that can't be read is refused: ignored, the body would go unchecked.
+        let read = |v: &HeaderValue| v.to_str().map(|v| v.trim().to_owned()).map_err(|_| invalid("Invalid checksum header"));
+        let header = |name: &HeaderName| one_header(headers, name)?.map(read).transpose();
+        let mut value = None;
+        for a in Algo::ALL {
+            if let Some(v) = header(a.header_name())?
+                && value.replace((a, v)).is_some()
+            {
+                return Err(invalid("Expecting a single x-amz-checksum- header"));
+            }
+        }
+        let trailer_hdr = header(&H_AMZ_TRAILER)?;
+        let (algo, want) = match (value, &trailer_hdr) {
+            (Some(_), Some(_)) => return Err(invalid("Expecting a checksum in a header or a trailer, not both")),
+            (Some((a, v)), None) => (Some(a), Some(v)),
+            (None, Some(t)) => (Some(Algo::ALL.into_iter().find(|a| a.header() == *t).ok_or_else(|| invalid("Unsupported x-amz-trailer"))?), None),
+            (None, None) => (header(&H_AMZ_SDK_CHECKSUM_ALGO)?.map(|a| Algo::parse(&a).ok_or_else(|| invalid("Unsupported checksum algorithm"))).transpose()?, None),
         };
         let trailer = trailer_hdr.is_some();
         if trailer && !matches!(mode, Mode::Chunked(_) | Mode::UnsignedTrailer) {
@@ -1071,6 +1089,24 @@ mod tests {
         Users::load(Credentials { access_key: "AKIAIOSFODNN7EXAMPLE".into(), secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into() }, None).unwrap()
     }
     const T: i64 = 1369353600;
+
+    #[test]
+    fn refuses_checksum_headers_it_cannot_use() {
+        let refused = |headers: &[(&'static str, &[u8])]| {
+            let h = headers.iter().map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_bytes(v).unwrap())).collect::<HeaderMap>();
+            let body = Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync();
+            Payload::new(body, Mode::UnsignedTrailer, &h).err().map(|e| e.code)
+        };
+        assert_eq!(refused(&[("x-amz-checksum-crc32c", b"AAAAAA==")]), None);
+        assert_eq!(refused(&[("x-amz-checksum-crc32c", b"\xff\xff")]).unwrap(), "InvalidRequest");
+        assert_eq!(refused(&[("x-amz-checksum-crc32c", b"AAAAAA=="), ("x-amz-checksum-crc32c", b"AAAAAQ==")]).unwrap(), "InvalidRequest");
+        assert_eq!(refused(&[("x-amz-checksum-crc32c", b"AAAAAA=="), ("x-amz-checksum-crc32", b"AAAAAA==")]).unwrap(), "InvalidRequest");
+        assert_eq!(refused(&[("x-amz-sdk-checksum-algorithm", b"\xff")]).unwrap(), "InvalidRequest");
+        assert_eq!(refused(&[("x-amz-sdk-checksum-algorithm", b"CRC32"), ("x-amz-sdk-checksum-algorithm", b"SHA256")]).unwrap(), "InvalidRequest");
+        // The trailer's checksum would take the place of the header's.
+        assert_eq!(refused(&[("x-amz-trailer", b"x-amz-checksum-crc32c")]), None);
+        assert_eq!(refused(&[("x-amz-checksum-crc32c", b"AAAAAQ=="), ("x-amz-trailer", b"x-amz-checksum-crc32c")]).unwrap(), "InvalidRequest");
+    }
 
     #[test]
     fn version_2_signature_of_the_documentation() {
