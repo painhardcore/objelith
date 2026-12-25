@@ -1,12 +1,11 @@
 //! Additional checksums (`x-amz-checksum-*`) that clients send with uploads and can ask for on
 //! reads. CRC32C also guards each blob file at rest.
 
-use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use crc_fast::CrcAlgorithm;
 use hyper::header::HeaderName;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum Algo {
@@ -75,9 +74,9 @@ impl Algo {
 
     pub fn hasher(self) -> Hasher {
         match self.crc() {
-            Some((crc, width)) => Hasher::Crc(crc_fast::Digest::new(crc), width),
-            None if self == Algo::Sha1 => Hasher::Sha1(Context::new(&SHA1_FOR_LEGACY_USE_ONLY)),
-            None => Hasher::Sha256(Sha256::new()),
+            Some((crc, width)) => Hasher::Crc(Box::new(crc_fast::Digest::new(crc)), width),
+            None if self == Algo::Sha1 => Hasher::Sha(Context::new(&SHA1_FOR_LEGACY_USE_ONLY)),
+            None => Hasher::Sha(Context::new(&SHA256)),
         }
     }
 
@@ -88,17 +87,15 @@ impl Algo {
 }
 
 pub enum Hasher {
-    Crc(crc_fast::Digest, usize),
-    Sha1(Context),
-    Sha256(Sha256),
+    Crc(Box<crc_fast::Digest>, usize),
+    Sha(Context),
 }
 
 impl Hasher {
     pub fn update(&mut self, data: &[u8]) {
         match self {
             Hasher::Crc(d, _) => d.update(data),
-            Hasher::Sha1(h) => h.update(data),
-            Hasher::Sha256(h) => h.update(data),
+            Hasher::Sha(h) => h.update(data),
         }
     }
 
@@ -106,8 +103,7 @@ impl Hasher {
     pub fn finalize(self) -> Vec<u8> {
         match self {
             Hasher::Crc(d, width) => d.finalize().to_be_bytes()[8 - width..].to_vec(),
-            Hasher::Sha1(h) => h.finish().as_ref().to_vec(),
-            Hasher::Sha256(h) => h.finalize().to_vec(),
+            Hasher::Sha(h) => h.finish().as_ref().to_vec(),
         }
     }
 }

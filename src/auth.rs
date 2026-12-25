@@ -1,12 +1,15 @@
 //! AWS Signature Version 4: request authentication and aws-chunked payload decoding.
 
+use aws_lc_rs::{
+    constant_time::verify_slices_are_equal,
+    digest::{Context, SHA256, digest},
+    hmac,
+};
 use base64::Engine;
 use bytes::{Buf, Bytes, BytesMut};
-use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, combinators::UnsyncBoxBody};
 use hyper::{HeaderMap, StatusCode, header::{self, AsHeaderName, HeaderName, HeaderValue}};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, percent_encode};
-use sha2::{Digest, Sha256};
 
 use std::{collections::{BTreeMap, HashMap}, sync::Arc};
 
@@ -16,8 +19,6 @@ use crate::{
     s3::{S3Error, days_from_civil},
     store::{Iam, IamGroup},
 };
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// RFC 3986 unreserved characters stay as-is; everything else is %XX.
 pub const STRICT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -265,7 +266,7 @@ pub enum Mode {
 pub struct ChunkSigner {
     key: [u8; 32],
     /// Pre-initialized HMAC-SHA256 state for `key` (ipad+opad already compressed), cloned per chunk.
-    base_mac: HmacSha256,
+    base_mac: hmac::Key,
     amz_date: String,
     scope: String,
     prev: String,
@@ -280,7 +281,7 @@ impl ChunkSigner {
             return Err(mismatch());
         }
         let mut data_hex = [0u8; 64];
-        let mut mac = self.base_mac.clone();
+        let mut mac = hmac::Context::with_key(&self.base_mac);
         mac.update(b"AWS4-HMAC-SHA256-PAYLOAD\n");
         mac.update(self.amz_date.as_bytes());
         mac.update(b"\n");
@@ -291,7 +292,7 @@ impl ChunkSigner {
         mac.update(EMPTY_SHA256.as_bytes());
         mac.update(b"\n");
         mac.update(sha256_hex(data, &mut data_hex).as_bytes());
-        mac.verify_slice(&sig_bytes).map_err(|_| mismatch())?;
+        verify_slices_are_equal(mac.sign().as_ref(), &sig_bytes).map_err(|_| mismatch())?;
         self.prev.clear();
         self.prev.push_str(sig);
         Ok(())
@@ -308,7 +309,7 @@ impl ChunkSigner {
                 _ => canonical += &format!("{name}:{}\n", value.trim()),
             }
         }
-        let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", self.amz_date, self.scope, self.prev, crate::hex::encode(Sha256::digest(canonical)));
+        let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{}\n{}\n{}\n{}", self.amz_date, self.scope, self.prev, crate::hex::encode(digest(&SHA256, canonical.as_bytes())));
         check_mac(&self.key, &sts, sig.ok_or_else(mismatch)?)
     }
 }
@@ -342,9 +343,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(crate) fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(msg);
-    mac.finalize().into_bytes().into()
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), msg).as_ref().try_into().expect("an HMAC-SHA256 is 32 bytes")
 }
 
 /// Constant-time comparison of a hex signature against HMAC(key, msg).
@@ -353,19 +352,17 @@ pub(crate) fn check_mac(key: &[u8], msg: &str, sig_hex: &str) -> Result<(), S3Er
     if !crate::hex::decode_to_slice(sig_hex, &mut sig) {
         return Err(mismatch());
     }
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
-    mac.update(msg.as_bytes());
-    mac.verify_slice(&sig).map_err(|_| mismatch())
+    hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, key), msg.as_bytes(), &sig).map_err(|_| mismatch())
 }
 
 /// For signature version 2. Compares in constant time.
 pub(crate) fn check_mac_sha1(secret: &str, msg: &str, sig: &[u8]) -> Result<(), S3Error> {
-    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
-    aws_lc_rs::hmac::verify(&key, msg.as_bytes(), sig).map_err(|_| mismatch())
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret.as_bytes());
+    hmac::verify(&key, msg.as_bytes(), sig).map_err(|_| mismatch())
 }
 
 fn sha256_hex(data: impl AsRef<[u8]>, out: &mut [u8; 64]) -> &str {
-    crate::hex::encode_to_slice(&Sha256::digest(data), out);
+    crate::hex::encode_to_slice(digest(&SHA256, data.as_ref()).as_ref(), out);
     std::str::from_utf8(out).expect("hex digits are ASCII")
 }
 
@@ -374,12 +371,12 @@ struct CachedSigningKey {
     date: String,
     region: String,
     key: [u8; 32],
-    mac: HmacSha256,
+    mac: hmac::Key,
 }
 
-/// Returns the daily SigV4 signing key and its pre-initialized `HmacSha256` state (ipad+opad
+/// Returns the daily SigV4 signing key and its pre-initialized HMAC-SHA256 state (ipad+opad
 /// already compressed), cached per thread to eliminate 2 SHA-256 compressions per request.
-fn signing_key_mac(secret: &str, date: &str, region: &str) -> ([u8; 32], HmacSha256) {
+fn signing_key_mac(secret: &str, date: &str, region: &str) -> ([u8; 32], hmac::Key) {
     thread_local! {
         static LAST: std::cell::RefCell<Option<CachedSigningKey>> = const { std::cell::RefCell::new(None) };
     }
@@ -402,7 +399,7 @@ fn signing_key_mac(secret: &str, date: &str, region: &str) -> ([u8; 32], HmacSha
         let k = hmac(&k, region.as_bytes());
         let k = hmac(&k, b"s3");
         let key = hmac(&k, b"aws4_request");
-        let mac = HmacSha256::new_from_slice(&key).expect("HMAC accepts keys of any length");
+        let mac = hmac::Key::new(hmac::HMAC_SHA256, &key);
         *slot = Some(CachedSigningKey { secret: secret.to_owned(), date: date.to_owned(), region: region.to_owned(), key, mac: mac.clone() });
         (key, mac)
     })
@@ -621,7 +618,7 @@ pub fn verify<'a>(
     }
 
     // Stream canonical request directly into SHA-256 without allocating a full canonical string.
-    let mut sha = Sha256::new();
+    let mut sha = Context::new(&SHA256);
     sha.update(method.as_bytes());
     sha.update(b"\n");
     if is_canonical_path(path) {
@@ -687,14 +684,14 @@ pub fn verify<'a>(
     sha.update(payload_hash.as_bytes());
 
     let mut canon_hex = [0u8; 64];
-    crate::hex::encode_to_slice(&sha.finalize(), &mut canon_hex);
+    crate::hex::encode_to_slice(sha.finish().as_ref(), &mut canon_hex);
 
     let (key, base_mac) = signing_key_mac(&creds.secret_key, date, region);
     let mut sig_bytes = [0u8; 32];
     if !crate::hex::decode_to_slice(signature, &mut sig_bytes) {
         return Err(mismatch());
     }
-    let mut mac = base_mac.clone();
+    let mut mac = hmac::Context::with_key(&base_mac);
     mac.update(b"AWS4-HMAC-SHA256\n");
     mac.update(amz_date.as_bytes());
     mac.update(b"\n");
@@ -703,7 +700,7 @@ pub fn verify<'a>(
     mac.update(region.as_bytes());
     mac.update(b"/s3/aws4_request\n");
     mac.update(&canon_hex);
-    mac.verify_slice(&sig_bytes).map_err(|_| mismatch())?;
+    verify_slices_are_equal(mac.sign().as_ref(), &sig_bytes).map_err(|_| mismatch())?;
 
     let mode = match payload_hash {
         "UNSIGNED-PAYLOAD" => Mode::Unsigned,
@@ -783,7 +780,7 @@ pub type BodyError = Box<dyn std::error::Error + Send + Sync>;
 pub struct Payload {
     body: UnsyncBoxBody<Bytes, BodyError>,
     mode: Mode,
-    sha: Option<Sha256>,
+    sha: Option<Context>,
     buf: BytesMut,
     chunk_left: Option<usize>,
     decoded: u64,
@@ -831,7 +828,7 @@ impl Payload {
     pub fn new_plain(body: UnsyncBoxBody<Bytes, BodyError>, mode: Mode) -> Self {
         Payload {
             body,
-            sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
+            sha: matches!(mode, Mode::Sha256(_)).then(|| Context::new(&SHA256)),
             mode,
             buf: BytesMut::new(),
             chunk_left: None,
@@ -875,7 +872,7 @@ impl Payload {
         }
         Ok(Payload {
             body,
-            sha: matches!(mode, Mode::Sha256(_)).then(Sha256::new),
+            sha: matches!(mode, Mode::Sha256(_)).then(|| Context::new(&SHA256)),
             mode,
             buf: BytesMut::new(),
             chunk_left: None,
@@ -956,7 +953,7 @@ impl Payload {
             }
             self.done = true;
             if let (Mode::Sha256(want), Some(sha)) = (&self.mode, self.sha.take())
-                && sha.finalize().as_slice() != want
+                && sha.finish().as_ref() != want
             {
                 return Err(S3Error::new(
                     StatusCode::BAD_REQUEST,
@@ -1249,8 +1246,8 @@ mod tests {
         assert!(verify(&creds(), "GET", "/johnsmith/photos/puppy.jpg", q, &HeaderMap::new(), 1175139621).is_err(), "expired");
 
         // As botocore signs it.
-        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, creds().all()[0].creds.secret_key.as_bytes());
-        let sig = base64::engine::general_purpose::STANDARD.encode(aws_lc_rs::hmac::sign(&key, b"GET\n\n\n1175139620\n/johnsmith/?replication"));
+        let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, creds().all()[0].creds.secret_key.as_bytes());
+        let sig = base64::engine::general_purpose::STANDARD.encode(hmac::sign(&key, b"GET\n\n\n1175139620\n/johnsmith/?replication"));
         let q = format!("replication&AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1175139620&Signature={}", percent_encode(sig.as_bytes(), STRICT));
         assert!(matches!(verify(&creds(), "GET", "/johnsmith", &q, &HeaderMap::new(), T), Ok(Some(_))));
     }
@@ -1319,7 +1316,7 @@ mod tests {
     async fn streaming_put_with_trailers() {
         let key = signing_key("secret", "20130524", "us-east-1");
         let (amz_date, scope, seed) = ("20130524T000000Z", "20130524/us-east-1/s3/aws4_request", "aa".repeat(32));
-        let base_mac = HmacSha256::new_from_slice(&key).expect("HMAC takes any key length");
+        let base_mac = hmac::Key::new(hmac::HMAC_SHA256, &key);
         let signer = || Box::new(ChunkSigner { key, base_mac: base_mac.clone(), amz_date: amz_date.into(), scope: scope.into(), prev: seed.clone(), trailer: true });
         let data = b"hello trailers";
         let mut h = Algo::Crc32c.hasher();
@@ -1329,7 +1326,7 @@ mod tests {
             let mut prev = seed.clone();
             let mut out = Vec::new();
             for chunk in [&data[..], b""] {
-                let sts = format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev}\n{EMPTY_SHA256}\n{}", crate::hex::encode(Sha256::digest(chunk)));
+                let sts = format!("AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{prev}\n{EMPTY_SHA256}\n{}", crate::hex::encode(digest(&SHA256, chunk)));
                 prev = crate::hex::encode(hmac(&key, sts.as_bytes()));
                 out.extend(format!("{:x};chunk-signature={prev}\r\n", chunk.len()).bytes());
                 out.extend(chunk);
@@ -1337,7 +1334,7 @@ mod tests {
                     out.extend(b"\r\n");
                 }
             }
-            let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{prev}\n{}", crate::hex::encode(Sha256::digest(signed)));
+            let sts = format!("AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{prev}\n{}", crate::hex::encode(digest(&SHA256, signed.as_bytes())));
             out.extend(format!("{trailers}\r\nx-amz-trailer-signature:{}\r\n\r\n", crate::hex::encode(hmac(&key, sts.as_bytes()))).bytes());
             out
         };
