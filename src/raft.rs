@@ -42,13 +42,23 @@ pub struct Entry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
-    Vote { term: u64, last_index: u64, last_term: u64 },
+    /// `handed`: the leader of the term before handed over to the sender. Left out when false, so
+    /// nodes of versions without it still read ordinary votes.
+    Vote {
+        term: u64,
+        last_index: u64,
+        last_term: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        handed: bool,
+    },
     VoteReply { term: u64, granted: bool },
     /// `seq` numbers the sender's appends; the reply echoes it.
     Append { term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, seq: u64 },
     /// With `ok`, the follower's log matches the leader's through `index`; without, `index`
     /// is where the leader should look for a match instead.
     AppendReply { term: u64, ok: bool, index: u64, seq: u64 },
+    /// The leader of `term` stepped down, and asks the receiver to take over without waiting.
+    HandOver { term: u64 },
 }
 
 impl Msg {
@@ -61,7 +71,7 @@ impl Msg {
 
     fn term(&self) -> u64 {
         match self {
-            Msg::Vote { term, .. } | Msg::VoteReply { term, .. } | Msg::Append { term, .. } | Msg::AppendReply { term, .. } => *term,
+            Msg::Vote { term, .. } | Msg::VoteReply { term, .. } | Msg::Append { term, .. } | Msg::AppendReply { term, .. } | Msg::HandOver { term } => *term,
         }
     }
 }
@@ -266,11 +276,26 @@ impl Raft {
                 }
             }
         } else if self.elapsed >= self.timeout && self.id < self.voters {
-            self.campaign();
+            self.campaign(false);
         }
     }
 
-    fn campaign(&mut self) {
+    /// On the leader: steps down, and has the voter that answered last take over at once rather
+    /// than after an election timeout. False if this node does not lead, or no voter has answered
+    /// it and been sent the whole log yet.
+    pub fn hand_over(&mut self) -> bool {
+        let Role::Leader { next, acked, .. } = &self.role else { return false };
+        let end = self.last_index() + 1;
+        let ready = self.peers().filter(|&p| p < self.voters && acked[p] > 0 && next[p] == end);
+        let Some(to) = ready.max_by_key(|&p| acked[p]) else { return false };
+        let term = self.hard.term;
+        // First: the others may now vote before the lease this node's reads rely on ends.
+        self.become_follower(term, None);
+        self.messages.push((to, Msg::HandOver { term }));
+        true
+    }
+
+    fn campaign(&mut self, handed: bool) {
         let term = self.hard.term + 1;
         self.set_hard(term, Some(self.id));
         self.leader = None;
@@ -284,7 +309,7 @@ impl Raft {
         }
         let (last_index, last_term) = (self.last_index(), self.last_term());
         for p in self.peers().filter(|&p| p < self.voters) {
-            self.messages.push((p, Msg::Vote { term, last_index, last_term }));
+            self.messages.push((p, Msg::Vote { term, last_index, last_term, handed }));
         }
     }
 
@@ -297,6 +322,11 @@ impl Raft {
         (self.heard, self.unanswered) = (0, 0);
         // Entries of earlier terms commit only with one of the leader's own term.
         self.append(Bytes::new());
+        // The window holds entries back until a follower says how far it matches: ask at once,
+        // not at the next heartbeat.
+        for p in self.peers() {
+            self.send_append(p, true);
+        }
     }
 
     /// Appends `data` to the log, if this node leads; returns its index.
@@ -374,15 +404,16 @@ impl Raft {
         let term = msg.term();
         if term > self.hard.term {
             // A follower that hears from its leader ignores candidates: a node that was cut
-            // off would otherwise depose a working leader when it returns.
-            if matches!(msg, Msg::Vote { .. }) && self.loyal && self.elapsed < ELECTION {
+            // off would otherwise depose a working leader when it returns. A leader that handed
+            // over no longer works.
+            if matches!(msg, Msg::Vote { handed: false, .. }) && self.loyal && self.elapsed < ELECTION {
                 return;
             }
             let leader = matches!(msg, Msg::Append { .. }).then_some(from);
             self.become_follower(term, leader);
         }
         match msg {
-            Msg::Vote { term, last_index, last_term } => {
+            Msg::Vote { term, last_index, last_term, .. } => {
                 let up_to_date = (last_term, last_index) >= (self.last_term(), self.last_index());
                 let free = self.hard.vote.is_none_or(|v| v == from);
                 let granted = term == self.hard.term && free && up_to_date;
@@ -447,6 +478,11 @@ impl Raft {
                 self.send_append(from, false);
                 if !ok && let Role::Leader { resent, .. } = &mut self.role {
                     resent[from] = self.seq;
+                }
+            }
+            Msg::HandOver { term } => {
+                if term == self.hard.term && self.leader == Some(from) && self.id < self.voters {
+                    self.campaign(true);
                 }
             }
         }
@@ -676,6 +712,13 @@ mod tests {
                     }
                 }
                 94 => s.side = vec![false; n],
+                95 if step < 15_000 => {
+                    for i in 0..n {
+                        if s.nodes[i].as_mut().is_some_and(Raft::hand_over) {
+                            s.drive(i);
+                        }
+                    }
+                }
                 _ => {}
             }
             if step % 50 == 0 {
@@ -852,7 +895,7 @@ mod tests {
     #[test]
     fn rejections_of_messages_on_their_way_resend_the_missing_entries_once() {
         let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
-        nodes[0].campaign();
+        nodes[0].campaign(false);
         nodes[0].step(1, Msg::VoteReply { term: 1, granted: true });
         pump(&mut nodes, &[true; 3]);
         assert!(nodes[0].is_leader());
@@ -896,7 +939,7 @@ mod tests {
     fn a_leader_is_settled_once_an_entry_of_its_term_commits() {
         let mut nodes: Vec<Raft> = (0..3).map(|i| Raft::new(i, 3, 3, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
         for term in 1..=2 {
-            nodes[0].campaign();
+            nodes[0].campaign(false);
             nodes[0].step(1, Msg::VoteReply { term, granted: true });
             assert!(nodes[0].is_leader());
             assert_eq!(nodes[0].settled_leader(), None);
@@ -907,6 +950,53 @@ mod tests {
             }
             pump(&mut nodes, &[true; 3]);
             assert!(nodes.iter().all(|r| r.settled_leader() == Some(0)), "term {term}");
+        }
+    }
+
+    #[test]
+    fn a_leader_that_hands_over_is_replaced_without_a_timeout() {
+        let mut nodes: Vec<Raft> = (0..5).map(|i| Raft::new(i, 5, 5, HardState::default(), 0, 0, Vec::new(), i as u64 + 1)).collect();
+        nodes[0].campaign(false);
+        assert!(!nodes[0].hand_over(), "a candidate has nothing to hand over");
+        for p in [1, 2] {
+            nodes[0].step(p, Msg::VoteReply { term: 1, granted: true });
+        }
+        let up = [true, true, true, true, false];
+        pump(&mut nodes, &up);
+        assert!(nodes[0].read_index().is_some());
+        for _ in 0..=WINDOW {
+            nodes[0].propose(Bytes::from_static(b"x")).unwrap();
+            pump(&mut nodes, &up);
+        }
+        let written = nodes[0].propose(Bytes::from_static(b"x")).unwrap();
+        assert!(nodes[0].hand_over());
+        assert!(nodes[0].read_index().is_none(), "its lease ends before another node can lead");
+        // No ticks from here on: nodes that heard from the old leader just now vote all the same.
+        pump(&mut nodes, &up);
+        let new = nodes[1..].iter().find(|r| r.is_leader()).expect("a new leader").id;
+        assert_ne!(new, 4, "a node that never answered is not asked");
+        for r in &nodes[..4] {
+            assert_eq!(r.settled_leader(), Some(new));
+            assert!(r.commit > written, "the write in flight commits under the new leader");
+        }
+        // The message arrives again, late.
+        let term = nodes[new].term();
+        nodes[new % 3 + 1].step(0, Msg::HandOver { term: term - 1 });
+        pump(&mut nodes, &up);
+        assert!(nodes[new].is_leader() && nodes[new].term() == term);
+    }
+
+    #[test]
+    fn older_nodes_read_ordinary_votes() {
+        #[derive(Deserialize)]
+        enum Before {
+            Vote { term: u64, last_index: u64, last_term: u64 },
+        }
+        let vote = |handed| crate::codec::encode(&Msg::Vote { term: 3, last_index: 2, last_term: 1, handed });
+        let Before::Vote { term, last_index, last_term } = crate::codec::decode(&vote(false)).unwrap();
+        assert_eq!((term, last_index, last_term), (3, 2, 1));
+        for handed in [false, true] {
+            assert!(matches!(crate::codec::decode(&vote(handed)).unwrap(), Msg::Vote { term: 3, last_index: 2, last_term: 1, handed: h } if h == handed));
         }
     }
 
@@ -938,7 +1028,7 @@ mod tests {
         assert_eq!(nodes[l].read_index().map(|r| r.1), Some(held));
         // A follower that heard from the leader lately votes for no one else...
         let term = nodes[a].term() + 1;
-        let vote = || Msg::Vote { term, last_index: u64::MAX, last_term: u64::MAX };
+        let vote = || Msg::Vote { term, last_index: u64::MAX, last_term: u64::MAX, handed: false };
         nodes[b].step(a, vote());
         assert!(nodes[b].term() < term && nodes[b].ready().messages.is_empty(), "the vote was ignored");
         // ...nor does one that just restarted, which may have answered the leader before.

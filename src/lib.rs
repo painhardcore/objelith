@@ -143,9 +143,9 @@ fn exec_self() -> std::io::Error {
 
 /// On SIGTERM or SIGINT, from `catch_stop` on: takes no new S3 requests and gives those in flight
 /// [`DRAIN`] to end; then tells the tasks `stopping`, gives them up to 5 s to write the audit
-/// records and access logs they gathered, and exits, or on `restart` starts again. Files and
-/// sockets close on exec, which frees the disks' locks and the ports.
-fn catch_stop(writers: Vec<tokio::task::JoinHandle<()>>) {
+/// records and access logs they gathered, hands leadership over, and exits, or on `restart` starts
+/// again. Files and sockets close on exec, which frees the disks' locks and the ports.
+fn catch_stop(writers: Vec<tokio::task::JoinHandle<()>>, node: Arc<cluster::Node>) {
     for sig in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
         unsafe { libc::signal(sig, on_stop as *const () as libc::sighandler_t) };
@@ -164,6 +164,8 @@ fn catch_stop(writers: Vec<tokio::task::JoinHandle<()>>) {
         if tokio::time::timeout(std::time::Duration::from_secs(5), wait_all(writers)).await.is_err() {
             warn!("stopping without writing all gathered records: they took over 5 s");
         }
+        // Last, as the requests and records above may still need a leader.
+        consensus::hand_over(&node).await;
         if RESTART.load(std::sync::atomic::Ordering::Relaxed) {
             info!("restarting");
             warn!("cannot restart: {}", exec_self());
@@ -285,7 +287,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     site::spawn(state.clone());
     let mut writers = audit::start(state.clone())?;
     writers.push(logging::start(state.clone())?);
-    catch_stop(writers);
+    catch_stop(writers, node.clone());
     s3::limit_from_env()?;
     let acme = acme::init((0..disks.len()).find_map(|d| disks.local(d)))?;
     let tls = tls::acceptor(acme)?;

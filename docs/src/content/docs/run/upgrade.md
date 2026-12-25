@@ -45,6 +45,10 @@ OBJELITH_ENDPOINT=http://node2:9000 objelith admin health
 
 The command exits with an error while the node is not ready.
 
+A node that leads the cluster hands leadership to another before it stops, so writes and reads go
+on without waiting for an election. Clients may see a few `503` answers at that moment, which S3
+SDKs retry. Up to 1.2.0-rc.2, stopping the leader interrupts them for 1 to 2 seconds.
+
 Until the last node of a cluster is upgraded from 1.0.2 or older, the cluster takes replicas from
 another server as 1.0.2 does: the one that arrives last wins, not the newest. `site-resync` leaves
 out delete markers until then, so run it after the upgrade.
