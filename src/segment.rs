@@ -52,11 +52,10 @@ fn seg_buf(min_len: usize) -> Vec<u8> {
 }
 
 fn recycle_seg_buf(buf: Vec<u8>) {
-    if buf.len() != SEG_BUF {
-        return;
-    }
-    let mut pool = SEG_POOL.lock().expect("segment buf pool lock");
-    if pool.len() < 64 {
+    if buf.len() == SEG_BUF
+        && let Ok(mut pool) = SEG_POOL.lock()
+        && pool.len() < 64
+    {
         pool.push(buf);
     }
 }
@@ -172,11 +171,12 @@ impl From<Vec<u8>> for RecordBuf {
 impl Drop for RecordBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096 && v.capacity() <= SEG_WRITE_CAP_LIMIT {
-            let mut pool = SEG_WRITE_POOL.lock().expect("segment write pool");
-            if pool.len() < MAX_SEG_WRITE_BUFS {
-                pool.push(v);
-            }
+        if v.capacity() >= 4096
+            && v.capacity() <= SEG_WRITE_CAP_LIMIT
+            && let Ok(mut pool) = SEG_WRITE_POOL.lock()
+            && pool.len() < MAX_SEG_WRITE_BUFS
+        {
+            pool.push(v);
         }
     }
 }

@@ -3026,11 +3026,12 @@ impl std::ops::Deref for RecvBuf {
 impl Drop for RecvBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096 && v.capacity() <= INLINE_MAX + (16 << 10) {
-            let mut pool = RECV_POOL.lock().expect("recv pool");
-            if pool.len() < MAX_RECV_BUFS {
-                pool.push(v);
-            }
+        if v.capacity() >= 4096
+            && v.capacity() <= INLINE_MAX + (16 << 10)
+            && let Ok(mut pool) = RECV_POOL.lock()
+            && pool.len() < MAX_RECV_BUFS
+        {
+            pool.push(v);
         }
     }
 }
@@ -3153,11 +3154,12 @@ impl AsRef<[u8]> for PooledBlock {
 impl Drop for PooledBlock {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= erasure::BLOCK && v.capacity() <= erasure::BLOCK + (256 << 10) {
-            let mut pool = BLOCKS.lock().expect("block pool");
-            if pool.len() < MAX_POOLED_BLOCKS {
-                pool.push(v);
-            }
+        if v.capacity() >= erasure::BLOCK
+            && v.capacity() <= erasure::BLOCK + (256 << 10)
+            && let Ok(mut pool) = BLOCKS.lock()
+            && pool.len() < MAX_POOLED_BLOCKS
+        {
+            pool.push(v);
         }
     }
 }
@@ -4111,11 +4113,12 @@ impl AsRef<[u8]> for SseBuf {
 impl Drop for SseBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096 && v.capacity() <= sse::CHUNK + 64 {
-            let mut pool = SSE_POOL.lock().expect("sse pool");
-            if pool.len() < MAX_SSE_BUFS {
-                pool.push(v);
-            }
+        if v.capacity() >= 4096
+            && v.capacity() <= sse::CHUNK + 64
+            && let Ok(mut pool) = SSE_POOL.lock()
+            && pool.len() < MAX_SSE_BUFS
+        {
+            pool.push(v);
         }
     }
 }
