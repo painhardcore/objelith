@@ -4223,14 +4223,14 @@ impl Iterator for Pieces {
 
 fn checksum_algorithm(h: &HeaderMap) -> Result<Option<Algo>, S3Error> {
     let unsupported = || S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Unsupported checksum algorithm");
-    h.get(&H_AMZ_CHECKSUM_ALGO).map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(unsupported)).transpose()
+    auth::one_header(h, &H_AMZ_CHECKSUM_ALGO)?.map(|v| v.to_str().ok().and_then(Algo::parse).ok_or_else(unsupported)).transpose()
 }
 
 async fn create_upload(st: &State, bucket: String, key: String, h: &HeaderMap, origin: &Origin) -> Result<Response<Body>, S3Error> {
     let headers = stored_headers(h);
     let invalid = |m: &str| S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", m.to_owned());
     let algo = checksum_algorithm(h)?;
-    let full_object = match h.get("x-amz-checksum-type").map(|v| v.as_bytes()) {
+    let full_object = match auth::one_header(h, "x-amz-checksum-type")?.map(|v| v.as_bytes()) {
         // CRC64NVME only comes as a whole-object checksum.
         None => algo == Some(Algo::Crc64Nvme),
         Some(b"FULL_OBJECT") => true,
@@ -4320,33 +4320,37 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     let open = match upload_known(st, &id, &bucket, &key).await {
         Ok(up) => {
             st.keys.open(up.sse.as_ref(), sse_req.as_ref()).await?;
-            if let Some(kind) = h.get("x-amz-checksum-type")
-                && let Some((_, full)) = up.checksum
+            // Without a checksum algorithm, S3 takes a whole object's checksum.
+            let full = up.checksum.is_none_or(|(_, full)| full);
+            if let Some(kind) = auth::one_header(h, "x-amz-checksum-type")?
                 && kind.as_bytes() != if full { &b"FULL_OBJECT"[..] } else { b"COMPOSITE" }
             {
                 return Err(invalid("The checksum type does not match the one the upload was created with"));
             }
-            true
+            Some(up.checksum)
         }
-        Err(e) if e.code == "NoSuchUpload" => false, // perhaps a retried completion, which the store answers
+        Err(e) if e.code == "NoSuchUpload" => None, // perhaps a retried completion, which the store answers
         Err(e) => return Err(e),
     };
     payload.ignore_checksum();
     let body = String::from_utf8(payload.read_all(4 << 20).await?).map_err(|_| S3Error::malformed_xml())?;
-    let chosen = chosen_parts(&body)?;
-    if let (Some(size), true) = (declared_size, open) {
+    let checksum = open.flatten();
+    let mut parts = std::collections::HashMap::new();
+    if open.is_some() && (declared_size.is_some() || (checksum.is_none() && body.contains("<Checksum"))) {
         // Checked before the commit, so a part replaced meanwhile goes unseen; the
-        // store would have to take the size to close that.
+        // store would have to take the size and the algorithms to close that.
         let (i, b, k) = (id.clone(), bucket.clone(), key.clone());
-        let (parts, _) = db(st, move |s| s.list_parts(&i, &b, &k, 0, 10_000)).await?;
-        let lens: std::collections::HashMap<u32, u64> = parts.iter().map(|(n, p)| (*n, p.blob.len)).collect();
-        if let Some(sum) = chosen.iter().map(|c| lens.get(&c.number)).sum::<Option<u64>>()
-            && sum != size
-        {
-            return Err(invalid("x-amz-mp-object-size does not match the size of the parts"));
-        }
+        parts.extend(db(st, move |s| s.list_parts(&i, &b, &k, 0, 10_000)).await?.0);
     }
-    let want = Algo::ALL.iter().find_map(|a| h.get(a.header()).and_then(|v| v.to_str().ok()).map(str::to_owned));
+    let chosen = chosen_parts(&body, |n| checksum.map(|(algo, _)| algo).or_else(|| Some(parts.get(&n)?.checksum.as_ref()?.algo)))?;
+    if let Some(size) = declared_size
+        && let Some(sum) = chosen.iter().map(|c| parts.get(&c.number).map(|p| p.blob.len)).sum::<Option<u64>>()
+        && open.is_some()
+        && sum != size
+    {
+        return Err(invalid("x-amz-mp-object-size does not match the size of the parts"));
+    }
+    let want = completed_checksum(h, checksum, chosen.len())?;
     let bm = st.store.bucket(&bucket)?;
     let notice = notice(&bm, origin, Some("s3:ObjectCreated:CompleteMultipartUpload"));
     let done = st.store.complete_upload(&id, &bucket, &key, chosen, want, expect, notice).await?;
@@ -4369,15 +4373,44 @@ async fn complete_upload(st: &State, bucket: String, key: String, q: &Query, h: 
     Ok(res.body(full(x))?)
 }
 
+fn wrong_algorithm(upload: Algo) -> S3Error {
+    S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", format!("Checksum algorithm must be {}", upload.name()))
+}
+
+/// The checksum a CompleteMultipartUpload of `parts` parts must match, as the store writes it: a
+/// COMPOSITE one ends in the part count, which some clients (minio-go 7.0.94) leave out. It is
+/// added here and not where the store compares, which nodes of different versions must do alike.
+/// `upload` is the algorithm the upload was created with, and whether for a FULL_OBJECT checksum.
+fn completed_checksum(h: &HeaderMap, upload: Option<(Algo, bool)>, parts: usize) -> Result<Option<String>, S3Error> {
+    let Some((algo, want)) = Algo::ALL.into_iter().find_map(|a| Some((a, h.get(a.header())?.to_str().ok()?.trim()))) else { return Ok(None) };
+    match upload {
+        Some((a, _)) if a != algo => Err(wrong_algorithm(a)),
+        Some((_, false)) if !want.contains('-') => Ok(Some(format!("{want}-{parts}"))),
+        _ => Ok(Some(want.to_owned())),
+    }
+}
+
 /// The parts a CompleteMultipartUpload body lists. A part number listed twice in a row, as by a
 /// client that sent the part again and kept both ETags, counts once, with the ETag listed last.
-pub(crate) fn chosen_parts(body: &str) -> Result<Vec<store::ChosenPart>, S3Error> {
+/// The store compares a part's checksum by value alone, so one of another algorithm than the
+/// part's, which `algo` gives by part number, is refused here.
+pub(crate) fn chosen_parts(body: &str, algo: impl Fn(u32) -> Option<Algo>) -> Result<Vec<store::ChosenPart>, S3Error> {
     let mut chosen: Vec<store::ChosenPart> = Vec::new();
     for p in xml_tags(body, "Part") {
         let n = xml_tags(p, "PartNumber").first().and_then(|n| n.trim().parse().ok());
         let etag = xml_tags(p, "ETag").first().map(|e| xml_unescape(e)).transpose()?;
         let (Some(number), Some(etag)) = (n, etag) else { return Err(S3Error::malformed_xml()) };
-        let checksum = Algo::ALL.iter().find_map(|a| xml_tags(p, &a.xml_tag()).first().map(|v| v.trim().to_owned()));
+        let mut checksum = None;
+        for a in Algo::ALL {
+            for v in xml_tags(p, &a.xml_tag()) {
+                if let Some(algo) = algo(number).filter(|algo| *algo != a) {
+                    return Err(wrong_algorithm(algo));
+                }
+                if checksum.replace(v.trim().to_owned()).is_some() {
+                    return Err(S3Error::new(StatusCode::BAD_REQUEST, "InvalidRequest", "Expecting a single checksum per part"));
+                }
+            }
+        }
         if chosen.last().is_some_and(|c| c.number == number) {
             chosen.pop();
         }
@@ -4678,6 +4711,30 @@ mod tests {
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
     }
 
+    #[test]
+    fn completed_checksums() {
+        let want = |algo: Algo, value: &'static str, upload| {
+            let h = HeaderMap::from_iter([(algo.header_name().clone(), HeaderValue::from_static(value))]);
+            completed_checksum(&h, upload, 2).map(Option::unwrap).map_err(|e| e.code)
+        };
+        let (composite, full) = (Some((Algo::Crc32c, false)), Some((Algo::Crc32c, true)));
+        assert_eq!(want(Algo::Crc32c, "+0NuKw==", composite).unwrap(), "+0NuKw==-2");
+        // A count the client did send is compared, and a whole object's checksum has none.
+        assert_eq!(want(Algo::Crc32c, "+0NuKw==-3", composite).unwrap(), "+0NuKw==-3");
+        assert_eq!(want(Algo::Crc32c, "+0NuKw==", full).unwrap(), "+0NuKw==");
+        assert_eq!(want(Algo::Crc32c, "+0NuKw==", None).unwrap(), "+0NuKw==");
+        assert_eq!(want(Algo::Crc32, "+0NuKw==", composite).unwrap_err(), "InvalidRequest");
+        assert!(completed_checksum(&HeaderMap::new(), composite, 2).unwrap().is_none());
+
+        // The checksum of an empty part is AAAAAA== in both algorithms.
+        let part = "<Part><PartNumber>1</PartNumber><ETag>e</ETag><ChecksumCRC32C>AAAAAA==</ChecksumCRC32C></Part>";
+        assert_eq!(chosen_parts(part, |_| Some(Algo::Crc32c)).unwrap()[0].checksum.as_deref(), Some("AAAAAA=="));
+        assert!(chosen_parts(part, |_| Some(Algo::Crc32)).is_err());
+        for more in ["<ChecksumCRC32C>AAAAAQ==</ChecksumCRC32C></Part>", "<ChecksumCRC32>AAAAAQ==</ChecksumCRC32></Part>"] {
+            assert!(chosen_parts(&part.replace("</Part>", more), |_| None).is_err());
+        }
+    }
+
     /// A header the scan misses is ignored without an error.
     #[test]
     fn header_flags_find_every_header_they_gate() {
@@ -4898,11 +4955,11 @@ mod tests {
     fn a_part_listed_again_counts_with_its_last_etag() {
         let part = |n: u32, e: &str| format!("<Part><PartNumber>{n}</PartNumber><ETag>\"{e}\"</ETag></Part>");
         let body = format!("<CompleteMultipartUpload>{}{}{}</CompleteMultipartUpload>", part(1, "old"), part(1, "new"), part(2, "two"));
-        let chosen: Vec<_> = chosen_parts(&body).unwrap().into_iter().map(|c| (c.number, c.etag)).collect();
+        let chosen: Vec<_> = chosen_parts(&body, |_| None).unwrap().into_iter().map(|c| (c.number, c.etag)).collect();
         assert_eq!(chosen, [(1, "new".to_owned()), (2, "two".to_owned())]);
         // Not in a row, it stays out of order for the store to refuse.
         let body = format!("<CompleteMultipartUpload>{}{}{}</CompleteMultipartUpload>", part(1, "a"), part(2, "b"), part(1, "c"));
-        assert_eq!(chosen_parts(&body).unwrap().len(), 3);
+        assert_eq!(chosen_parts(&body, |_| None).unwrap().len(), 3);
     }
 
     #[test]
