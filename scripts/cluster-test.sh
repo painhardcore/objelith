@@ -4,6 +4,7 @@
 # target added on one node works on the others. A node's disk that fails comes back without a restart, and the
 # node rebuilds the shards it missed. With the leader killed, the others elect a new one and go on
 # taking writes; the old leader catches up when it returns, and its missed shards are rebuilt.
+# A leader that is stopped rather than killed hands over before it exits.
 # A follower that misses more than the log the leader keeps catches up through a snapshot, while
 # writes go on.
 # A follower that hangs holds up one write for seconds, not a minute.
@@ -331,6 +332,18 @@ echo "ok: an idle node leaves nothing to replay"
 
 rg "header from client timeout" "$WORK"/n*.log && fail "idle connections are logged as warnings"
 echo "ok: idle connections close quietly"
+
+# A leader that is stopped hands over first: another leads by the time it exits, with no wait for
+# an election.
+for _ in $(seq 100); do [ "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$(ep "$F")/_health")" = 200 ] && break; sleep 0.1; done
+L=$(leader 1 2 3); mapfile -t REST < <(printf '%s\n' 1 2 3 | rg -v "^$L$")
+kill "${PIDS[$L]}"; wait "${PIDS[$L]}" 2>/dev/null
+for n in "${REST[@]}"; do curl -s -m 1 "$(ep "$n")/_metrics"; done | rg -q '^objelith_leader 1' || fail "no node leads as node $L exits"
+expect 200 "$(s3 -T "$WORK/small" "$(ep "${REST[0]}")/bkt/handed-over")" "PUT right after leader $L stopped"
+start "$L"
+for _ in $(seq 100); do same "$L" handed-over "$WORK/small" && break; sleep 0.1; done
+same "$L" handed-over "$WORK/small" || fail "node $L did not catch up after it handed over"
+echo "ok: node $L handed leadership over before it stopped"
 
 # With two of three nodes down, node 1 is alive but serves neither reads nor writes, and says so;
 # its diagnostics still answer, and show the dead nodes' disks offline.

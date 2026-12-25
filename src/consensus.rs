@@ -62,6 +62,10 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// TICK apart, though the first may come at once: (ELECTION - 1) × TICK, with a margin.
 const LEASE: Duration = TICK.saturating_mul(raft::ELECTION - 1).saturating_mul(2).checked_div(3).expect("nonzero");
 
+/// How long a node that stops waits for another to lead. Elections by timeout take longer, so
+/// waiting on would not help.
+const HAND_OVER_TIMEOUT: Duration = Duration::from_secs(1);
+
 pub static LAST_APPLIED_INDEX: AtomicU64 = AtomicU64::new(0);
 
 pub enum Input {
@@ -78,6 +82,8 @@ pub enum Input {
     LeaderIndex(Option<u64>),
     /// Another node asks this one, as leader, for its read index.
     AskIndex(oneshot::Sender<Option<u64>>),
+    /// This node stops: hand leadership over if it leads, and answer once another node leads.
+    HandOver(oneshot::Sender<()>),
     CompactionWritten(io::Result<()>),
     /// A snapshot transfer to a node ended: through which entry, if it succeeded.
     SnapshotSent(Id, Option<u64>),
@@ -142,7 +148,7 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         }
     })?;
     LAST_APPLIED_INDEX.store(applied, Ordering::Relaxed);
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), recovering: BTreeSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), tx, rt, leads, last_ran };
+    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), recovering: BTreeSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), handing_over: None, tx, rt, leads, last_ran };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
 }
@@ -269,6 +275,16 @@ async fn answers_raft(peer: &crate::cluster::Peer, from: Id) -> bool {
     h.insert("x-objelith-node", from.into());
     let empty = codec::encode(&Vec::<Msg>::new());
     matches!(tokio::time::timeout(SEND_TIMEOUT, peer.post("/_node/v1/raft", h, empty)).await, Ok(Ok(_)))
+}
+
+/// Has another node lead before this one stops, so the others need not wait to find out that it
+/// is gone.
+pub async fn hand_over(node: &Node) {
+    let Some(raft) = node.raft.get().filter(|_| node.voters > 1) else { return };
+    let (tx, rx) = oneshot::channel();
+    if raft.send(Input::HandOver(tx)).is_ok() && tokio::time::timeout(HAND_OVER_TIMEOUT, rx).await.is_err() {
+        warn!("stopping while no other node leads");
+    }
 }
 
 /// Answers the other nodes' Raft requests: `/_node/v1/raft` delivers messages, with the sender
@@ -528,6 +544,7 @@ struct Driver {
     asked: Option<Vec<ReadReply>>,
     catching_up: Vec<CatchUp>,
     confirming: Vec<Confirming>,
+    handing_over: Option<oneshot::Sender<()>>,
     tx: mpsc::Sender<Input>,
     rt: tokio::runtime::Handle,
     leads: Arc<AtomicBool>,
@@ -570,6 +587,7 @@ impl Driver {
                     Input::AskIndex(r) => self.give_read_index(Box::new(move |i| {
                         let _ = r.send(i);
                     })),
+                    Input::HandOver(done) => self.handing_over = Some(done),
                     Input::CompactionWritten(written) => {
                         if let Err(e) = written.and_then(|()| self.log.finish_compaction()) {
                             return warn!("the metadata log failed, writes stop until restart: {e}");
@@ -608,8 +626,16 @@ impl Driver {
             if !jobs.is_empty() {
                 self.propose(jobs);
             }
+            if self.handing_over.is_some() && self.raft.hand_over() {
+                info!("handing leadership over");
+            }
             if let Err(e) = self.ready() {
                 return warn!("the metadata log failed, writes stop until restart: {e}");
+            }
+            if self.raft.settled_leader().is_some_and(|l| l != self.node.id)
+                && let Some(done) = self.handing_over.take()
+            {
+                let _ = done.send(());
             }
             if ticks.any() {
                 self.expire();
