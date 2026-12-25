@@ -123,6 +123,8 @@ pub fn chunked(data: &[u8]) -> bool {
     })
 }
 
+const SHORT_FRAME: usize = 3032;
+
 /// A compressed blob's frame table and frames.
 pub fn frames(data: &[u8]) -> bool {
     let read = |at: u64, n: usize| match data.get(at as usize..(at as usize).saturating_add(n)) {
@@ -130,7 +132,8 @@ pub fn frames(data: &[u8]) -> bool {
         None => Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "past the end")),
     };
     let Ok(frames) = compress::Frames::load(data.len() as u64, read) else { return false };
-    (0..).map_while(|i| frames.frame(i, compress::FRAME, read).ok()).count() > 0
+    // Each frame as a whole one and as a short last one, whatever became of those before it.
+    (0..frames.count()).flat_map(|i| [compress::FRAME, SHORT_FRAME].map(|plain| frames.frame(i, plain, read).is_ok())).filter(|ok| *ok).count() > 0
 }
 
 /// A stored or sent record of each kind.
@@ -260,9 +263,10 @@ pub(crate) mod tests {
     fn fuzz_parsers() {
         let mut corpus: Vec<(Target, Vec<Vec<u8>>)> = TARGETS.iter().map(|&(t, run)| (run, seeds(t).into_iter().map(|s| s.1).collect())).collect();
         let (mut c, mut blob) = (compress::Compressor::default(), Vec::new());
-        c.push(&[7; 3000], &mut blob);
+        c.push(&[7; SHORT_FRAME - 32], &mut blob);
         c.push(b"text that does not compress well", &mut blob);
         c.finish(&mut blob);
+        assert!(frames(&blob));
         corpus.push((frames, vec![blob]));
         let meta = crate::store::ObjectMeta::new(1, vec![]);
         corpus.push((records, vec![crate::codec::encode(&meta)]));
