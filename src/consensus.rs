@@ -78,7 +78,7 @@ pub enum Input {
     LeaderIndex(Option<u64>),
     /// Another node asks this one, as leader, for its read index.
     AskIndex(oneshot::Sender<Option<u64>>),
-    CompactionWritten(io::Result<File>),
+    CompactionWritten(io::Result<()>),
     /// A snapshot transfer to a node ended: through which entry, if it succeeded.
     SnapshotSent(Id, Option<u64>),
 }
@@ -570,8 +570,8 @@ impl Driver {
                     Input::AskIndex(r) => self.give_read_index(Box::new(move |i| {
                         let _ = r.send(i);
                     })),
-                    Input::CompactionWritten(file) => {
-                        if let Err(e) = file.and_then(|f| self.finish_compaction(f)) {
+                    Input::CompactionWritten(written) => {
+                        if let Err(e) = written.and_then(|()| self.log.finish_compaction()) {
                             return warn!("the metadata log failed, writes stop until restart: {e}");
                         }
                     }
@@ -893,24 +893,12 @@ impl Driver {
         }
         if self.ap.all_durable()
             && self.log.bytes_before(self.applied) > self.keep as u64
-            && let Some(rest) = self.log.drop_applied(self.applied)?
+            && let Some(new) = self.log.drop_applied(self.applied)?
         {
-            let dir = self.dir.clone();
-            self.write_compacted(move || write_rest(&dir, &rest))?;
+            let tx = self.tx.clone();
+            std::thread::Builder::new().name("raft-compaction".into()).spawn(move || tx.send(Input::CompactionWritten(new.write())))?;
         }
         Ok(())
-    }
-
-    fn finish_compaction(&mut self, file: File) -> io::Result<()> {
-        match self.log.finish_compaction(&file)? {
-            Some(backlog) => self.write_compacted(move || backlog.write_at_half_speed(&file).map(|()| file)),
-            None => Ok(()),
-        }
-    }
-
-    fn write_compacted(&self, write: impl FnOnce() -> io::Result<File> + Send + 'static) -> io::Result<()> {
-        let tx = self.tx.clone();
-        std::thread::Builder::new().name("raft-compaction".into()).spawn(move || tx.send(Input::CompactionWritten(write()))).map(drop)
     }
 }
 
@@ -1010,6 +998,9 @@ impl Log {
         }
         if let Some(r) = &mut self.rewrite {
             r.overwritten |= self.end < r.end;
+            if !r.overwritten {
+                r.file.set_len(self.end - r.cut)?;
+            }
         }
         let mut buf = Vec::new();
         for e in entries {
@@ -1020,6 +1011,9 @@ impl Log {
             buf.extend_from_slice(&body);
         }
         std::os::unix::fs::FileExt::write_all_at(&self.file, &buf, self.end)?;
+        if let Some(r) = self.rewrite.as_ref().filter(|r| !r.overwritten) {
+            std::os::unix::fs::FileExt::write_all_at(&r.file, &buf, self.end - r.cut)?;
+        }
         self.end += buf.len() as u64;
         self.file.sync_data()
     }
@@ -1028,39 +1022,35 @@ impl Log {
         index.checked_sub(self.first).and_then(|i| self.starts.get(i as usize)).copied().unwrap_or(0)
     }
 
-    fn drop_applied(&mut self, applied: u64) -> io::Result<Option<Vec<u8>>> {
+    fn drop_applied(&mut self, applied: u64) -> io::Result<Option<NewLog>> {
         self.begin_compaction(applied.saturating_sub(1))
     }
 
-    fn begin_compaction(&mut self, index: u64) -> io::Result<Option<Vec<u8>>> {
+    /// Starts a log without the entries through `index`. Until `finish_compaction`, appends go
+    /// to both files, so the caller writes only what the log holds now, however fast it grows.
+    fn begin_compaction(&mut self, index: u64) -> io::Result<Option<NewLog>> {
         let drop = (index + 1).saturating_sub(self.first).min(self.starts.len() as u64) as usize;
         if drop == 0 || self.rewrite.is_some() {
             return Ok(None);
         }
         let cut = self.starts.get(drop).copied().unwrap_or(self.end);
         let rest = self.read(cut)?;
-        self.rewrite = Some(Rewrite { drop, cut, end: self.end, overwritten: false });
-        Ok(Some(rest))
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join("log.tmp"))?;
+        self.rewrite = Some(Rewrite { file: file.try_clone()?, drop, cut, end: self.end, overwritten: false });
+        Ok(Some(NewLog { file, rest }))
     }
 
-    fn finish_compaction(&mut self, file: &File) -> io::Result<Option<Backlog>> {
-        let Some(Rewrite { drop, cut, end, overwritten: false }) = self.rewrite.take() else { return Ok(None) };
-        let since = self.read(end)?;
-        if since.len() > SYNC_EVERY {
-            self.rewrite = Some(Rewrite { drop, cut, end: self.end, overwritten: false });
-            return Ok(Some(Backlog { at: end - cut, entries: since }));
-        }
-        if !since.is_empty() {
-            std::os::unix::fs::FileExt::write_all_at(file, &since, end - cut)?;
-            file.sync_data()?;
-        }
+    /// Switches to the new log, once `NewLog::write` is done.
+    fn finish_compaction(&mut self) -> io::Result<()> {
+        let Some(Rewrite { file, drop, cut, overwritten: false, .. }) = self.rewrite.take() else { return Ok(()) };
+        file.sync_data()?;
         fs::rename(self.dir.join("log.tmp"), self.dir.join("log"))?;
         File::open(&self.dir)?.sync_all()?;
-        self.file = file.try_clone()?;
+        self.file = file;
         self.starts = self.starts[drop..].iter().map(|s| s - cut).collect();
         self.first += drop as u64;
         self.end -= cut;
-        Ok(None)
+        Ok(())
     }
 
     fn read(&self, from: u64) -> io::Result<Vec<u8>> {
@@ -1070,43 +1060,34 @@ impl Log {
     }
 
     fn compact(&mut self, index: u64) -> io::Result<()> {
-        match self.begin_compaction(index)? {
-            Some(rest) => self.finish_compaction(&write_rest(&self.dir, &rest)?).map(drop),
-            None => Ok(()),
+        if let Some(new) = self.begin_compaction(index)? {
+            new.write()?;
+            self.finish_compaction()?;
         }
+        Ok(())
     }
 }
 
 struct Rewrite {
+    file: File,
     drop: usize,
     cut: u64,
+    /// The log's end when this began. A change before it reaches what `NewLog::write` writes.
     end: u64,
     overwritten: bool,
 }
 
-fn write_rest(dir: &Path, rest: &[u8]) -> io::Result<File> {
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("log.tmp"))?;
-    f.write_all(rest)?;
-    f.sync_all()?;
-    Ok(f)
+struct NewLog {
+    file: File,
+    rest: Vec<u8>,
 }
 
-const SYNC_EVERY: usize = 256 << 10;
-
-struct Backlog {
-    at: u64,
-    entries: Vec<u8>,
-}
-
-impl Backlog {
-    fn write_at_half_speed(&self, file: &File) -> io::Result<()> {
-        for (offset, chunk) in (self.at..).step_by(SYNC_EVERY).zip(self.entries.chunks(SYNC_EVERY)) {
-            std::os::unix::fs::FileExt::write_all_at(file, chunk, offset)?;
-            let synced = Instant::now();
-            file.sync_data()?;
-            std::thread::sleep(synced.elapsed());
-        }
-        Ok(())
+impl NewLog {
+    fn write(&self) -> io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(&self.file, &self.rest, 0)?;
+        self.file.sync_data()?;
+        // What was appended during the first sync, so that little is left for the Raft thread's.
+        self.file.sync_data()
     }
 }
 
@@ -1164,8 +1145,9 @@ mod tests {
     }
 
     fn finish(log: &mut Log, applied: u64) {
-        if let Some(rest) = log.drop_applied(applied).unwrap() {
-            assert!(log.finish_compaction(&write_rest(&log.dir, &rest).unwrap()).unwrap().is_none());
+        if let Some(new) = log.drop_applied(applied).unwrap() {
+            new.write().unwrap();
+            log.finish_compaction().unwrap();
         }
     }
 
@@ -1226,50 +1208,30 @@ mod tests {
     }
 
     #[test]
-    fn entries_that_arrive_during_a_compaction_are_written_off_the_raft_thread() {
+    fn entries_that_arrive_during_a_compaction_are_kept() {
         let entry = |index, term| Entry { term, index, data: Bytes::from(vec![index as u8; 10_000]) };
-        for overwritten in [false, true] {
+        // The next append continues the log, replaces an entry that came during the compaction, or
+        // replaces one that it copies.
+        for last in [entry(81, 1), entry(70, 2), entry(49, 2)] {
+            let overwritten = last.index < 51;
             let (dir, mut entries) = compacted(50, 0);
             let (mut log, ..) = Log::open(&dir).unwrap();
-            let rest = log.drop_applied(48).unwrap().unwrap();
-            let file = write_rest(&dir, &rest).unwrap();
+            let new = log.drop_applied(48).unwrap().unwrap();
             let late: Vec<Entry> = (51..=80).map(|i| entry(i, 1)).collect();
             log.append(&late).unwrap();
-            let backlog = log.finish_compaction(&file).unwrap().expect("the late entries");
-            assert!(Log::open(&dir).unwrap().2.len() == 80, "the old log stays until they are durable");
-            backlog.write_at_half_speed(&file).unwrap();
-            let last = if overwritten { entry(70, 2) } else { entry(81, 1) };
+            assert!(Log::open(&dir).unwrap().2.len() == 80, "the old log stays until the new one is whole");
             log.append(std::slice::from_ref(&last)).unwrap();
-            assert!(log.finish_compaction(&file).unwrap().is_none());
+            new.write().unwrap();
+            log.finish_compaction().unwrap();
             entries.extend(late);
             entries.truncate(last.index as usize - 1);
             entries.push(last);
             assert!(Log::open(&dir).unwrap().2 == entries[if overwritten { 0 } else { 47 }..], "overwritten: {overwritten}");
-            finish(&mut log, 60);
-            assert!(Log::open(&dir).unwrap().2 == entries[59..], "overwritten: {overwritten}");
+            let applied = entries.last().unwrap().index;
+            finish(&mut log, applied);
+            assert!(Log::open(&dir).unwrap().2 == entries[entries.len() - 1..], "overwritten: {overwritten}");
             fs::remove_dir_all(dir).unwrap();
         }
-    }
-
-    #[test]
-    fn a_large_backlog_stays_off_the_raft_thread_until_it_is_small() {
-        let entry = |index| Entry { term: 1, index, data: Bytes::from(vec![index as u8; 10_000]) };
-        let (dir, mut entries) = compacted(50, 0);
-        let (mut log, ..) = Log::open(&dir).unwrap();
-        let file = write_rest(&dir, &log.drop_applied(48).unwrap().unwrap()).unwrap();
-        for late in [51..=80, 81..=110] {
-            let late: Vec<Entry> = late.map(entry).collect();
-            log.append(&late).unwrap();
-            entries.extend(late);
-            let backlog = log.finish_compaction(&file).unwrap().expect("a backlog of over 256 KiB");
-            backlog.write_at_half_speed(&file).unwrap();
-        }
-        let last = entry(111);
-        log.append(std::slice::from_ref(&last)).unwrap();
-        entries.push(last);
-        assert!(log.finish_compaction(&file).unwrap().is_none(), "a small rest is written on the Raft thread");
-        assert!(Log::open(&dir).unwrap().2 == entries[47..]);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     const HOLD: u32 = 4 * raft::ELECTION;
@@ -1316,17 +1278,15 @@ mod tests {
             }
         }
 
-        fn start_compaction(&mut self) -> Vec<u8> {
+        fn start_compaction(&mut self) -> NewLog {
             let applied = self.applied.last().unwrap().index;
             self.raft.compact(applied / 2);
             self.log.drop_applied(applied).unwrap().unwrap()
         }
 
-        fn end_compaction(&mut self, rest: &[u8]) {
-            let file = write_rest(&self.log.dir, rest).unwrap();
-            while let Some(backlog) = self.log.finish_compaction(&file).unwrap() {
-                backlog.write_at_half_speed(&file).unwrap();
-            }
+        fn end_compaction(&mut self, new: &NewLog) {
+            new.write().unwrap();
+            self.log.finish_compaction().unwrap();
         }
 
         fn on_disk(&self) -> Vec<Entry> {
