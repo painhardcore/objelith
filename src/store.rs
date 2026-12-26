@@ -97,8 +97,12 @@ const ORPHAN_AGE: Duration = Duration::from_secs(3600);
 /// grace each time a read that chose the blob before still streams it, on any node. Zero removes
 /// them at once.
 pub const REMOVE_GRACE: u64 = 300;
-/// Compaction copies this many bytes of live records per round of commits.
-const COMPACT_CHUNK: usize = 8 << 20;
+/// Compaction copies at most this many bytes or records of live data per commit round, paced so
+/// it does not stall the Raft thread or saturate CPU on busy nodes.
+const COMPACT_CHUNK: usize = 512 << 10;
+const COMPACT_OPS: usize = 32;
+#[cfg(not(test))]
+const COMPACT_MIBPS: f64 = 32.0;
 /// How much logged work a crash can make startup replay.
 #[cfg(not(test))]
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(1);
@@ -3251,9 +3255,16 @@ impl Store {
     fn move_live(&self, seg: u64) -> Result<(), S3Error> {
         let mut pending = Vec::new();
         let mut pending_bytes = 0;
+        let mut read: Option<(redb::ReadTransaction, usize)> = None;
+        #[cfg(not(test))]
+        let (start, mut moved) = (Instant::now(), 0usize);
         segment::scan(&self.primary().segments.path(seg), 0, |rec| -> Result<(), S3Error> {
             let old = Loc { seg, offset: rec.offset };
-            let tx = self.primary().db.begin_read()?;
+            if read.as_ref().is_none_or(|(_, n)| *n >= 64) {
+                read = Some((self.primary().db.begin_read()?, 0));
+            }
+            let (tx, n) = read.as_mut().expect("read transaction set above");
+            *n += 1;
             let (objs, versions) = (tx.open_table(OBJECTS)?, tx.open_table(VERSIONS)?);
             let Some(current) = body_at(&objs, &versions, &rec.bucket, &rec.key, rec.proposed_seq, old)? else {
                 return Ok(()); // garbage: deleted, or a record whose write never committed
@@ -3263,12 +3274,22 @@ impl Store {
             pending_bytes += rec.body.len();
             let op = Op::Relocate { bucket: rec.bucket.clone(), key: rec.key.clone(), seq: current.seq, from: old };
             pending.push(self.submit(op, Some((&rec.bucket, &rec.key, current.seq, &rec.body)))?);
-            if pending_bytes > COMPACT_CHUNK {
+            if pending_bytes >= COMPACT_CHUNK || pending.len() >= COMPACT_OPS {
+                read = None;
                 wait_all(&mut pending)?;
+                #[cfg(not(test))]
+                {
+                    moved += pending_bytes;
+                    let due = start + Duration::from_secs_f64(moved as f64 / (COMPACT_MIBPS * MIB));
+                    if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                }
                 pending_bytes = 0;
             }
             Ok(())
         })?;
+        drop(read);
         wait_all(&mut pending)
     }
 
@@ -5451,6 +5472,32 @@ mod tests {
         let tx = store.primary().db.begin_read().unwrap();
         let live: u64 = tx.open_table(SEGMENTS).unwrap().iter().unwrap().map(|e| e.unwrap().1.value()).sum();
         assert_eq!(live, (0..200).map(|i| segment::record_len("b", &key(i), 1000)).sum::<u64>());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_relocates_in_small_rounds() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        // ~180 tiny live objects and ~220 overwritten ones so the first 64 KiB segment is under
+        // half live while still holding > COMPACT_OPS live records.
+        for i in 0..400u32 {
+            put_small(&store, "b", format!("k{i:03}"), vec![i as u8; 100]).await.unwrap();
+        }
+        for i in (0..400u32).filter(|i| i % 5 != 0) {
+            put_small(&store, "b", format!("k{i:03}"), vec![i as u8; 100]).await.unwrap();
+        }
+        let first = store.primary().segments.ids().unwrap()[0];
+        let before = METRICS.commit_batches.load(Ordering::Relaxed);
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
+        let rounds = METRICS.commit_batches.load(Ordering::Relaxed) - before;
+        assert!(!store.primary().segments.ids().unwrap().contains(&first), "first segment was not compacted");
+        // At least 3 rounds (2+ relocate chunks plus retire), rather than dumping all live records at once.
+        assert!(rounds >= 3, "expected compaction to split relocations into small rounds, got {rounds}");
+        for i in 0..400u32 {
+            assert_eq!(body(&store, &format!("k{i:03}"), None).unwrap(), vec![i as u8; 100]);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
