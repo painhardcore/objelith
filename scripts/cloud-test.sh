@@ -9,6 +9,7 @@
 #
 # Faults: kill-leader kill-follower cut-leader cut-follower cut-leader-in cut-leader-out
 #         rtt-1 rtt-5 rtt-20 loss-1 crash-all none
+# DISKS=2 gives each node two disks: 3 data + 3 parity shards on 3 nodes, instead of 2 + 1.
 # NODES=12 NODE_TYPE=n2d-standard-2 CLIENT_TYPE=n2d-highcpu-16 needs a paid account's quota.
 # Every measurement goes to RESULTS (cloud-results/<date> by default): each request as CSV, raw
 # iperf3 and fio output, metrics of every node around each fault, server logs and all that this prints.
@@ -19,9 +20,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 STATE=${STATE:-$ROOT/target/cloud-test}; mkdir -p "$STATE"; chmod 700 "$STATE"
 # shellcheck disable=SC1091
 [ -f "$STATE/env" ] && . "$STATE/env"
-: "${PROJECT:?set PROJECT}" "${ZONE:=us-central1-a}" "${NODES:=3}" "${NODE_TYPE:=e2-standard-2}" "${CLIENT_TYPE:=e2-standard-2}" "${DISK_GB:=50}" "${MAX_HOURS:=14}"
+: "${PROJECT:?set PROJECT}" "${ZONE:=us-central1-a}" "${NODES:=3}" "${NODE_TYPE:=e2-standard-2}" "${CLIENT_TYPE:=e2-standard-2}" "${DISKS:=1}" "${DISK_GB:=50}" "${MAX_HOURS:=14}"
 RESULTS=${RESULTS:-$ROOT/cloud-results/$(date +%Y-%m-%d)-${NODES}n}; mkdir -p "$RESULTS"
 NAME=objelith-test REGION=${ZONE%-*}
+MOUNTS=/data DIRS=/data/d # of one node; further disks are /data2, /data3, ...
+for ((d = 2; d <= DISKS; d++)); do MOUNTS+=" /data$d" DIRS+=" /data$d/d"; done
 gc() { gcloud --project "$PROJECT" --quiet "$@"; }
 say() { echo "$(date +%H:%M:%S) $*"; }
 fail() { say "FAIL: $*"; exit 1; }
@@ -55,7 +58,7 @@ up() {
   [ -f "$STATE/env" ] && fail "$STATE/env exists: run down first"
   me=$(curl -sS -m 10 https://checkip.amazonaws.com) || fail "can't tell this machine's address"
   [[ $me =~ ^[0-9.]+$ ]] || fail "not an IPv4 address: $me"
-  for v in RESULTS PROJECT ZONE NODES NODE_TYPE CLIENT_TYPE DISK_GB MAX_HOURS; do echo "$v=${!v}"; done > "$STATE/env"
+  for v in RESULTS PROJECT ZONE NODES NODE_TYPE CLIENT_TYPE DISKS DISK_GB MAX_HOURS; do echo "$v=${!v}"; done > "$STATE/env"
   rm -f "$STATE/key" "$STATE/key.pub" "$STATE/known_hosts"; ssh-keygen -q -t ed25519 -N '' -C tester -f "$STATE/key"
   (umask 077; for v in OBJELITH_SECRET_KEY OBJELITH_NODE_SECRET; do echo "$v=$(openssl rand -hex 20)"; done > "$STATE/creds"; echo OBJELITH_ACCESS_KEY=admin >> "$STATE/creds")
   echo "tester:$(cat "$STATE/key.pub")" > "$STATE/ssh-keys"
@@ -66,7 +69,8 @@ up() {
   gc compute firewall-rules create $NAME-internal --network=$NAME --allow=all --source-ranges=10.10.0.0/24 --format=none & p+=($!)
   say "VMs"
   for n in $(seq 0 "$NODES"); do
-    local type=$NODE_TYPE disk=(--create-disk="name=$NAME-$n-data,device-name=data,size=$DISK_GB,type=pd-ssd,auto-delete=yes")
+    local m type=$NODE_TYPE disk=()
+    for m in $MOUNTS; do disk+=(--create-disk="name=$NAME-$n-${m#/},device-name=${m#/},size=$DISK_GB,type=pd-ssd,auto-delete=yes"); done
     [ "$n" = 0 ] && { type=$CLIENT_TYPE; disk=(); }
     gc compute instances create "$NAME-$n" --zone="$ZONE" --machine-type="$type" --subnet=$NAME --private-network-ip="$(ip "$n")" \
       --image-family=debian-12 --image-project=debian-cloud --boot-disk-size=20GB --boot-disk-type=pd-standard ${disk[@]+"${disk[@]}"} \
@@ -90,9 +94,9 @@ setup() { # node tar
     tar -xzf objelith.tar.gz && sudo install */objelith /usr/local/bin/objelith && rm -rf objelith-*/" || return 1
   if [ "$1" = 0 ]; then put 0 "$ROOT/scripts/cloud-load.py" load.py && on 0 "python3 load.py selftest" >/dev/null; return; fi
   on "$1" "sudo modprobe sch_netem || echo 'no netem on node $1'
-    sudo mkfs.ext4 -q -F /dev/disk/by-id/google-data && sudo mkdir -p /data && echo '/dev/disk/by-id/google-data /data ext4 defaults 0 2' | sudo tee -a /etc/fstab >/dev/null && sudo mount /data || exit 1
+    for m in $MOUNTS; do sudo mkfs.ext4 -q -F /dev/disk/by-id/google-\${m#/} && sudo mkdir -p \$m && echo \"/dev/disk/by-id/google-\${m#/} \$m ext4 defaults 0 2\" | sudo tee -a /etc/fstab >/dev/null && sudo mount \$m || exit 1; done
     sudo install -m 600 creds /etc/objelith.env && echo 'OBJELITH_LISTEN=0.0.0.0:9000' | sudo tee -a /etc/objelith.env >/dev/null
-    printf '[Unit]\nRequiresMountsFor=/data\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=0\n[Service]\nEnvironmentFile=/etc/objelith.env\nExecStart=/usr/local/bin/objelith $(for n in $(seq "$NODES"); do printf 'http://%s:9000/data/d ' "$(ip "$n")"; done)\nRestart=always\nRestartSec=1\nLimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/objelith.service >/dev/null
+    printf '[Unit]\nRequiresMountsFor=$MOUNTS\nAfter=network-online.target\nWants=network-online.target\nStartLimitIntervalSec=0\n[Service]\nEnvironmentFile=/etc/objelith.env\nExecStart=/usr/local/bin/objelith $(for n in $(seq "$NODES"); do for m in $DIRS; do printf 'http://%s:9000%s ' "$(ip "$n")" "$m"; done; done)\nRestart=always\nRestartSec=1\nLimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/objelith.service >/dev/null
     sudo systemctl daemon-reload; nohup iperf3 -s >/dev/null 2>&1 &"
 }
 
@@ -190,18 +194,20 @@ upgrade() { # tar [pause]: one node at a time, under load
 }
 
 wipe() { # GiB: fill, then empty a follower and time its rebuild while load goes on
-  local x tag want got t0 big="sudo find /data/d/blobs -type f -size +4000k | wc -l" # fill's shards, not the load's
+  local x tag want got t0 big
   tag="wipe-$(date +%H%M%S)"
   load fill --tag "$tag-data" --gib "${1:-20}"; x=$(follower)
+  # A shard holds a K-th of its object: count those of fill's 8 MiB objects, not of the load's 3 MB ones.
+  big="sudo find $DIRS -path '*/blobs/*' -type f -size +$((5120 / $(on "$x" "curl -s localhost:9000/_metrics" | awk '/^objelith_data_shards/ { print $2 }')))k | wc -l"
   want=$(on "$x" "$big")
-  say "=== wiping node $x, which holds $want shard files, $(on "$x" "sudo du -sh /data/d | cut -f1")"
-  on "$x" "sudo systemctl stop objelith; sudo find /data -mindepth 1 -maxdepth 1 -name d -exec rm -rf {} +; sudo systemctl start objelith"; t0=$(date +%s)
+  say "=== wiping node $x, which holds $want shard files, $(on "$x" "sudo du -shc $DIRS | tail -1 | cut -f1")"
+  on "$x" "sudo systemctl stop objelith; sudo find $MOUNTS -mindepth 1 -maxdepth 1 -name d -exec rm -rf {} +; sudo systemctl start objelith"; t0=$(date +%s)
   load run --tag "$tag" --seconds 120 > "$RESULTS/$tag.out" & local pid=$!
   healthy 180 && say "node $x takes writes after $(($(date +%s) - t0)) s"
   while got=$(on "$x" "$big"); [ "${got:-0}" -lt "$want" ]; do
     [ $(($(date +%s) - t0)) -gt 1800 ] && { say "FAIL: only $got of $want shard files after 30 min"; break; }; sleep 3
   done
-  say "node $x has $got shard files $(($(date +%s) - t0)) s after the wipe, $(on "$x" "sudo du -sh /data/d | cut -f1")"
+  say "node $x has $got shard files $(($(date +%s) - t0)) s after the wipe, $(on "$x" "sudo du -shc $DIRS | tail -1 | cut -f1")"
   wait $pid
   jq -c '{ok, errors, write_gap_s, violations, first_violations, PUT, GET}' "$RESULTS/$tag.out"
   load verify --tag "$tag"; load whole --tag "$tag" --seconds 300; load verify --tag "$tag-data"
@@ -209,7 +215,7 @@ wipe() { # GiB: fill, then empty a follower and time its rebuild while load goes
 }
 
 soak() { # seconds, in the background on the client
-  each "nohup sh -c 'while :; do echo \$(date +%s) \$(ps -o rss= -C objelith) \$(df --output=used /data | tail -1) \$(curl -s localhost:9000/_metrics | grep -c \"^objelith_leader 1\") \$(cat /proc/loadavg | cut -d\" \" -f1); sleep 30; done' > soak.log 2>&1 &"
+  each "nohup sh -c 'while :; do echo \$(date +%s) \$(ps -o rss= -C objelith) \$(df --total --output=used $MOUNTS | tail -1) \$(curl -s localhost:9000/_metrics | grep -c \"^objelith_leader 1\") \$(cat /proc/loadavg | cut -d\" \" -f1); sleep 30; done' > soak.log 2>&1 &"
   client "nohup python3 load.py run --hosts $(hosts) --tag soak --seconds $1 --rate ${RATE:-150} --keep 1000 > soak.out 2>&1 &"
   say "soak runs for $1 s"
 }
@@ -220,7 +226,7 @@ soak_end() {
   load verify --tag soak; load whole --tag soak --seconds 600; state
 }
 state() {
-  each "echo \"\$(hostname): \$(systemctl show -p NRestarts --value objelith) restarts, \$(sudo journalctl -u objelith -o cat | grep -ciE 'panic|[1-9][0-9]* blobs beyond repair') panics or lost blobs, \$(ps -o rss= -C objelith | awk '{print int(\$1/1024)}') MiB, \$(df -h --output=used /data | tail -1) used\"" | sort
+  each "echo \"\$(hostname): \$(systemctl show -p NRestarts --value objelith) restarts, \$(sudo journalctl -u objelith -o cat | grep -ciE 'panic|[1-9][0-9]* blobs beyond repair') panics or lost blobs, \$(ps -o rss= -C objelith | awk '{print int(\$1/1024)}') MiB, \$(df -h --total --output=used $MOUNTS | tail -1) used\"" | sort
 }
 
 down() {
