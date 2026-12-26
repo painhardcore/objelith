@@ -617,8 +617,10 @@ impl Driver {
                 }
             }
             if !local.is_empty() {
-                // Not in the Raft log, so durable before the reply.
-                let outcome = self.ap.apply_batch(&local, local.iter().any(|j| j.retire), true);
+                // Relocations stay unsynced until the periodic checkpoint or Op::Retire, which
+                // makes them durable before the old segment is removed.
+                let retire = local.iter().any(|j| j.retire);
+                let outcome = self.ap.apply_batch(&local, retire, retire);
                 if let Some(e) = store::deliver(local, outcome) {
                     return warn!("write failed, writes stop until restart: {}", e.message);
                 }
