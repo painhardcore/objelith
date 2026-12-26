@@ -118,7 +118,7 @@ for r in 150 300 450 600; do RATE=$r SECONDS_LOADED=180 scripts/cloud-test.sh fa
 **b) Overload it.** Push far more than it can handle. It may slow down and refuse requests, but it must not crash, run out of memory or lose data. Get the load tool once per cluster:
 
 ```bash
-scripts/cloud-test.sh client 'curl -fsSL https://github.com/painhardcore/s3anvil/releases/download/v1.0.0/s3anvil-v1.0.0-linux-amd64.tar.gz | tar -xz --strip-components=1 && ./s3anvil --version'
+scripts/cloud-test.sh client 'curl -fsSL https://github.com/painhardcore/s3anvil/releases/download/v1.1.0/s3anvil-v1.1.0-linux-amd64.tar.gz | tar -xz --strip-components=1 && ./s3anvil --version'
 ```
 
 Then run this for each `SIZE CONCURRENCY` pair: `4096 512`, `65536 256`, `8388608 32`. A small checked load runs next to it:
