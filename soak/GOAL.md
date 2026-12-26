@@ -2,7 +2,7 @@
 
 Run objelith on three cloud VMs, prove that it takes heavy load without dying, then keep it under steady load for 8 hours. If anything goes wrong, find the cause, fix it in the code, and run the full soak again on the fixed build. You know nothing about this project yet; everything you need is below.
 
-**You are done when** one build has passed the overload test and then a full, uninterrupted 8-hour soak with every pass criterion met, all cloud resources are deleted, and the report is written. Nobody is watching overnight, so don't wait for answers unless you reach a limit in section 2.
+**You are done when** one build has passed the overload test and then a full, uninterrupted 8-hour soak with every pass criterion met, the same build has passed the two-disk round in step 5, all cloud resources are deleted, and the report is written. Nobody is watching overnight, so don't wait for answers unless you reach a limit in section 2.
 
 ## 1. What you are testing
 
@@ -20,7 +20,7 @@ Run objelith on three cloud VMs, prove that it takes heavy load without dying, t
 
 ## 2. Limits
 
-- **Money:** a cluster costs about $0.35 per hour, so a full attempt of about 10 hours costs about $3.50. That is an estimate. Stop and ask the user before the total passes **$10** or before a **4th** cluster.
+- **Money:** a cluster costs about $0.35 per hour, so a full attempt of about 10 hours costs about $3.50. That is an estimate. Stop and ask the user before the total passes **$10** or before a **4th** soak cluster. The short cluster of step 5 doesn't count as one of these, but its cost does.
 - **Cloud:** use only the Google Cloud project in `$PROJECT`. Never upgrade the account, change billing, or touch resources whose names don't start with `objelith-test`. Keep the default 3 nodes and VM types.
 - **Always delete the cluster** with `scripts/cloud-test.sh down` when you finish, stop or give up. The VMs delete themselves 14 hours after creation, but the network and firewall rules do not.
 - **One load at a time.** Never run a benchmark or fault test during the soak. The one exception is the overload test in step 3, which runs two loads on purpose.
@@ -158,7 +158,26 @@ scripts/cloud-test.sh soak-end
 
 It saves the results, reads every live object back through all nodes, and checks that all shards are intact.
 
-## 4. Pass criteria
+### Step 5: Lose two shards at once (about 1 hour)
+
+Do this only after a soak has passed. With one disk per node, a lost node takes one shard of each large object with it. With two, it takes two. Use the build that passed. The VM names are the same, so delete the soak's cluster first:
+
+```bash
+scripts/cloud-test.sh down
+DISKS=2 RESULTS=$PWD/cloud-results/soak/two-disks scripts/cloud-test.sh up cloud-results/soak/build/objelith-soak.tar.gz
+scripts/cloud-test.sh on 1 'curl -s localhost:9000/_metrics | grep -E "^objelith_(data|parity)_shards"'
+for f in none kill-follower kill-leader crash-all; do scripts/cloud-test.sh fault $f; done
+scripts/cloud-test.sh wipe
+scripts/cloud-test.sh state
+```
+
+The metrics must show 3 data and 3 parity shards; if not, stop, because the round would test the wrong layout. `wipe` writes 20 GiB, erases both disks of one node and waits until all its shards are rebuilt. This option of the script has never run on real VMs, so a failure may be the script's.
+
+**It passes if** every fault and the wipe show 0 `violations`, 0 `bad` and 0 `not_whole`, the script prints no `FAIL`, and `state` shows no panics or lost blobs. Failed requests while a node is down are normal. For comparison, with one disk per node writes paused for 1.0 s after a killed follower, 1.4 s after a killed leader and 25 s when all nodes crashed, and a wiped node was whole again after about 15 minutes.
+
+If objelith is at fault, follow section 5. A fix changes the build, so it needs a new soak too.
+
+## 4. Pass criteria for the soak
 
 All of these must hold, on the same build, for the full 28,800 seconds:
 
@@ -216,6 +235,7 @@ Stop and report instead of continuing if the same failure survives two fixes, or
    - the table from section 4 with the measured values
    - the sustained limit, and what happened under overload
    - memory, disk and p99 for each hour of the final soak
+   - the results of the two-disk round
    - every failure: symptom, cause, evidence, fix commit, and how you verified it
    - anything unexplained, skipped or not tested
 
