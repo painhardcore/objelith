@@ -423,7 +423,11 @@ impl Segments {
     /// Deletes a segment. Readers that already hold its handle can still finish.
     pub fn remove(&self, seg: u64) -> io::Result<()> {
         fs::remove_file(self.path(seg))?;
-        self.files.write().expect("segment map lock").remove(&seg);
+        // Drop the `Arc<File>` after releasing the map lock: closing the last fd of an unlinked
+        // segment synchronously evicts its page cache and frees its extents, which would otherwise
+        // block every concurrent `read_body` on `self.files.read()`.
+        let file = self.files.write().expect("segment map lock").remove(&seg);
+        drop(file);
         Ok(())
     }
 
