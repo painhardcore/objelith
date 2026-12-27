@@ -4836,6 +4836,13 @@ impl Applier {
         Ok(quorum?)
     }
 
+    pub(crate) fn next_checkpoint_wait(&self) -> Duration {
+        if !self.dirty {
+            return CHECKPOINT_EVERY;
+        }
+        CHECKPOINT_EVERY.saturating_sub(self.last_checkpoint.elapsed())
+    }
+
     pub(crate) fn checkpoint_if_due(&mut self) -> Result<(), S3Error> {
         if self.last_checkpoint.elapsed() < CHECKPOINT_EVERY {
             return Ok(());
@@ -4881,8 +4888,19 @@ impl Applier {
         Ok((get("raft_index")?, get("raft_term")?))
     }
 
-    /// A job, for another thread, that writes a snapshot of this node's metadata into a
-    /// directory while writes go on, and returns the Raft entry it goes through.
+    /// A handle for taking metadata snapshots from another thread without owning [`Applier`].
+    pub(crate) fn snapshotter(&self) -> Snapshotter {
+        Snapshotter { replicas: self.replicas.clone(), disks: self.disks.clone() }
+    }
+}
+
+/// Writes a consistent metadata snapshot while writes and compaction go on.
+pub(crate) struct Snapshotter {
+    replicas: Replicas,
+    disks: Arc<Disks>,
+}
+
+impl Snapshotter {
     pub(crate) fn snapshot(&self) -> impl FnOnce(&Path) -> Result<u64, S3Error> + Send + 'static {
         let (replicas, disks) = (self.replicas.clone(), self.disks.clone());
         move |to| write_snapshot(&Store::primary_of(&replicas, &disks), to)

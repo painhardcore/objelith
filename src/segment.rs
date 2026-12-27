@@ -435,12 +435,17 @@ impl Segments {
     }
 }
 
+/// Unsynced segment appends kick async kernel writeback every `FLUSH_EVERY` bytes so periodic
+/// checkpoints do not hit a large dirty-page stall on `fdatasync`.
+const FLUSH_EVERY: u64 = 4 << 20;
+
 pub struct Writer {
     segments: Arc<Segments>,
     file: Arc<File>,
     seg: u64,
     len: u64,
     unsynced: bool,
+    flushed_to: u64,
 }
 
 impl Writer {
@@ -453,7 +458,7 @@ impl Writer {
     fn on(segments: Arc<Segments>, file: Arc<File>, at: Loc) -> Writer {
         segments.files.write().expect("segment map lock").insert(at.seg, file.clone());
         segments.active.store(at.seg, Ordering::Release);
-        Writer { segments, file, seg: at.seg, len: at.offset, unsynced: false }
+        Writer { segments, file, seg: at.seg, len: at.offset, unsynced: false, flushed_to: at.offset }
     }
 
     pub fn position(&self) -> Loc {
@@ -483,15 +488,38 @@ impl Writer {
         self.unsynced = true;
         if sync {
             self.sync()?;
+            self.len += total;
+            self.flushed_to = self.len;
+        } else {
+            self.len += total;
+            if self.len - self.flushed_to >= FLUSH_EVERY {
+                self.flush_async();
+            }
         }
-        self.len += total;
         Ok(locs)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn flush_async(&mut self) {
+        let len = self.len - self.flushed_to;
+        // SAFETY: advisory async writeback hint on an open fd; errors are non-fatal because
+        // `sync()` still performs a full `fdatasync` at checkpoint time.
+        unsafe {
+            libc::sync_file_range(self.file.as_raw_fd(), self.flushed_to as libc::off64_t, len as libc::off64_t, libc::SYNC_FILE_RANGE_WRITE);
+        }
+        self.flushed_to = self.len;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn flush_async(&mut self) {
+        self.flushed_to = self.len;
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
         if self.unsynced {
             self.file.sync_data()?;
             self.unsynced = false;
+            self.flushed_to = self.len;
         }
         Ok(())
     }

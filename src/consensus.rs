@@ -87,6 +87,21 @@ pub enum Input {
     CompactionWritten(io::Result<()>),
     /// A snapshot transfer to a node ended: through which entry, if it succeeded.
     SnapshotSent(Id, Option<u64>),
+    /// The applier thread finished applying through `index` (and durably checkpointed through
+    /// `durable_through`).
+    Applied { index: u64, durable_through: u64 },
+    /// The applier thread lost its quorum of metadata disks and stopped.
+    ApplyFailed(String),
+}
+
+enum ApplyWork {
+    Local(Vec<Pending>),
+    Committed {
+        last_index: u64,
+        last_term: u64,
+        batches: Vec<Batch>,
+        mine: Vec<Option<Vec<Pending>>>,
+    },
 }
 
 /// A Raft entry's data: a batch of log records, each with the length of the op it ends in.
@@ -148,9 +163,86 @@ pub fn start(node: Arc<Node>, ap: Applier, tx: mpsc::Sender<Input>, queue: mpsc:
         }
     })?;
     LAST_APPLIED_INDEX.store(applied, Ordering::Relaxed);
-    let driver = Driver { raft, log, ap, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), recovering: BTreeSet::new(), applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), handing_over: None, tx, rt, leads, last_ran };
+    let snapshotter = ap.snapshotter();
+    let (apply_tx, apply_rx) = mpsc::channel();
+    let apply_reply = tx.clone();
+    std::thread::Builder::new().name("applier".into()).spawn(move || run_applier(ap, apply_rx, apply_reply, applied))?;
+    let driver = Driver { raft, log, apply_tx, snapshotter, node, outboxes, sent: VecDeque::new(), inflight: HashMap::new(), next_batch: random_start(), kept, keep, dir, snapshots: HashMap::new(), recovering: BTreeSet::new(), applied, durable_applied: applied, reads: Vec::new(), asked: None, catching_up: Vec::new(), confirming: Vec::new(), handing_over: None, tx, rt, leads, last_ran };
     std::thread::Builder::new().name("raft".into()).spawn(move || driver.run(queue))?;
     Ok(())
+}
+
+/// Applies committed Raft entries, local compaction ops, and periodic checkpoints on a dedicated
+/// thread so disk flushes never block Raft heartbeats, proposals, or `ReadIndex` barriers.
+fn run_applier(mut ap: Applier, rx: mpsc::Receiver<ApplyWork>, tx: mpsc::Sender<Input>, mut last_applied: u64) {
+    let mut durable_through = last_applied;
+    loop {
+        match rx.recv_timeout(ap.next_checkpoint_wait()) {
+            Ok(ApplyWork::Local(local)) => {
+                // Relocations stay unsynced until the periodic checkpoint or Op::Retire, which
+                // makes them durable before the old segment is removed.
+                let retire = local.iter().any(|j| j.retire);
+                let outcome = ap.apply_batch(&local, retire, retire);
+                if let Some(e) = store::deliver(local, outcome) {
+                    let _ = tx.send(Input::ApplyFailed(e.message));
+                    return;
+                }
+                if ap.all_durable() && last_applied > durable_through {
+                    durable_through = last_applied;
+                    let _ = tx.send(Input::Applied { index: last_applied, durable_through });
+                }
+            }
+            Ok(ApplyWork::Committed { last_index, last_term, batches, mine }) => {
+                let count = batches.iter().map(|b| b.records.len()).sum();
+                // First, so replay can tell a torn apply from a whole one.
+                let (entry, entry_op) = store::entry_record(last_index, last_term, count);
+                let mut records: Vec<&[u8]> = vec![&entry];
+                let mut ops: Vec<&[u8]> = vec![&entry[entry.len() - entry_op..]];
+                for b in &batches {
+                    for (op_len, r) in &b.records {
+                        records.push(r);
+                        ops.push(&r[r.len() - *op_len as usize..]);
+                    }
+                }
+                // The Raft log holds the entries until the store has checkpointed them.
+                let mut results = match ap.apply(&records, &ops, false, false) {
+                    Ok(r) => r.into_iter().skip(1),
+                    Err(e) => {
+                        let _ = tx.send(Input::ApplyFailed(e.message));
+                        return;
+                    }
+                };
+                for (b, jobs) in batches.into_iter().zip(mine) {
+                    let batch_results: Vec<_> = results.by_ref().take(b.records.len()).collect();
+                    if let Some(jobs) = jobs {
+                        for (job, r) in jobs.into_iter().zip(batch_results) {
+                            job.reply(r);
+                        }
+                    }
+                }
+                last_applied = last_index;
+                LAST_APPLIED_INDEX.store(last_index, Ordering::Relaxed);
+                if ap.all_durable() {
+                    durable_through = last_applied;
+                }
+                let _ = tx.send(Input::Applied { index: last_applied, durable_through });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(e) = ap.checkpoint_if_due() {
+                    let _ = tx.send(Input::ApplyFailed(e.message));
+                    return;
+                }
+                if ap.all_durable() && last_applied > durable_through {
+                    durable_through = last_applied;
+                    let _ = tx.send(Input::Applied { index: last_applied, durable_through });
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = ap.idle();
+                return;
+            }
+        }
+    }
 }
 
 fn local_raft_dirs(disks: &Disks) -> impl Iterator<Item = PathBuf> + '_ {
@@ -521,7 +613,8 @@ struct InFlight {
 struct Driver {
     raft: Raft,
     log: Log,
-    ap: Applier,
+    apply_tx: mpsc::Sender<ApplyWork>,
+    snapshotter: store::Snapshotter,
     node: Arc<Node>,
     /// Per node, the queue of its outgoing messages; `None` for this one.
     outboxes: Vec<Option<tokio::sync::mpsc::Sender<Msg>>>,
@@ -539,6 +632,8 @@ struct Driver {
     snapshots: HashMap<Id, Option<Instant>>,
     recovering: BTreeSet<Id>,
     applied: u64,
+    /// Highest Raft index durably checkpointed in `meta.redb`; safe to drop from the Raft log.
+    durable_applied: u64,
     /// Reads waiting for a read index request to start, and those whose request is out.
     reads: Vec<ReadReply>,
     asked: Option<Vec<ReadReply>>,
@@ -567,7 +662,7 @@ impl Driver {
             *self.last_ran.lock().expect("last_ran lock") = Instant::now();
             let (mut jobs, mut local) = (Vec::new(), Vec::new());
             let mut input = Some(first);
-            let (mut taken, mut ticks) = (0, BatchTicks::default());
+            let (mut taken, mut ticks, mut applied_advanced) = (0, BatchTicks::default(), false);
             while let Some(i) = input.take() {
                 taken += 1;
                 match i {
@@ -611,19 +706,21 @@ impl Driver {
                             None => asked.into_iter().for_each(|r| drop(r.send(Err(no_leader())))),
                         }
                     }
+                    Input::Applied { index, durable_through } => {
+                        self.applied = self.applied.max(index);
+                        self.durable_applied = self.durable_applied.max(durable_through);
+                        applied_advanced = true;
+                    }
+                    Input::ApplyFailed(msg) => {
+                        return warn!("write failed, writes stop until restart: {msg}");
+                    }
                 }
                 if taken < MAX_INPUTS {
                     input = queue.try_recv().ok();
                 }
             }
-            if !local.is_empty() {
-                // Relocations stay unsynced until the periodic checkpoint or Op::Retire, which
-                // makes them durable before the old segment is removed.
-                let retire = local.iter().any(|j| j.retire);
-                let outcome = self.ap.apply_batch(&local, retire, retire);
-                if let Some(e) = store::deliver(local, outcome) {
-                    return warn!("write failed, writes stop until restart: {}", e.message);
-                }
+            if !local.is_empty() && self.apply_tx.send(ApplyWork::Local(local)).is_err() {
+                return warn!("the applier thread stopped, writes stop until restart");
             }
             if !jobs.is_empty() {
                 self.propose(jobs);
@@ -641,12 +738,11 @@ impl Driver {
             }
             if ticks.any() {
                 self.expire();
-                if let Err(e) = self.ap.checkpoint_if_due() {
-                    return warn!("writes stop until restart: {e}");
-                }
-                if let Err(e) = self.compact() {
-                    return warn!("the metadata log failed, writes stop until restart: {e}");
-                }
+            }
+            if (ticks.any() || applied_advanced)
+                && let Err(e) = self.compact()
+            {
+                return warn!("the metadata log failed, writes stop until restart: {e}");
             }
             self.confirm_reads();
             self.serve_reads();
@@ -824,7 +920,7 @@ impl Driver {
         self.snapshots.insert(p, None);
         self.recovering.insert(p);
         let dir = self.dir.join(format!("snapshot-{p}"));
-        let (peer, tx, build, from) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.ap.snapshot(), self.node.id);
+        let (peer, tx, build, from) = (self.node.peers[p].clone().expect("snapshots go to other nodes"), self.tx.clone(), self.snapshotter.snapshot(), self.node.id);
         self.rt.spawn(async move {
             if !answers_raft(&peer, from).await {
                 let _ = tx.send(Input::SnapshotSent(p, None));
@@ -865,45 +961,29 @@ impl Driver {
         }
     }
 
-    /// Applies committed entries, and answers this node's batches among them.
+    /// Hands committed entries to the applier thread, along with this node's in-flight batches.
     fn apply(&mut self, committed: Vec<Entry>) -> io::Result<()> {
         let mut batches = Vec::new();
+        let mut mine = Vec::new();
         for e in &committed {
             if !e.data.is_empty() {
                 let b: Batch = codec::decode(&e.data).map_err(|err| io::Error::other(format!("entry {}: {err}", e.index)))?;
+                let jobs = (b.origin as usize == self.node.id)
+                    .then(|| self.inflight.remove(&b.id).map(|f| f.jobs))
+                    .flatten();
                 batches.push(b);
+                mine.push(jobs);
             }
         }
         let last = committed.last().expect("entries to apply");
-        let count = batches.iter().map(|b| b.records.len()).sum();
-        // First, so replay can tell a torn apply from a whole one.
-        let (entry, entry_op) = store::entry_record(last.index, last.term, count);
-        let mut records: Vec<&[u8]> = vec![&entry];
-        let mut ops: Vec<&[u8]> = vec![&entry[entry.len() - entry_op..]];
-        for b in &batches {
-            for (op_len, r) in &b.records {
-                records.push(r);
-                ops.push(&r[r.len() - *op_len as usize..]);
-            }
-        }
-        // The Raft log holds the entries until the store has checkpointed them.
-        let mut results = self.ap.apply(&records, &ops, false, false).map_err(|e| io::Error::other(e.message))?.into_iter().skip(1);
-        for b in batches {
-            let mine: Vec<_> = results.by_ref().take(b.records.len()).collect();
-            if b.origin as usize == self.node.id
-                && let Some(InFlight { jobs, .. }) = self.inflight.remove(&b.id)
-            {
-                for (job, r) in jobs.into_iter().zip(mine) {
-                    job.reply(r);
-                }
-            }
-        }
-        self.give_up("the leader changed before the write committed; it may still", |b| b.term < last.term);
+        let (last_index, last_term) = (last.index, last.term);
+        self.give_up("the leader changed before the write committed; it may still", |b| b.term < last_term);
         for e in &committed {
             self.kept.push_back((e.index, e.data.len()));
         }
-        self.applied = last.index;
-        LAST_APPLIED_INDEX.store(last.index, Ordering::Relaxed);
+        self.apply_tx
+            .send(ApplyWork::Committed { last_index, last_term, batches, mine })
+            .map_err(|_| io::Error::other("the applier thread stopped"))?;
         self.compact()
     }
 
@@ -916,12 +996,11 @@ impl Driver {
             });
         }
         let limit = if self.recovering.is_empty() { self.keep } else { self.keep * SNAPSHOT_KEEP_FACTOR };
-        if let Some(through) = trim(&mut self.kept, limit, self.keep / 2) {
+        if let Some(through) = trim(&mut self.kept, limit, self.keep / 2, self.applied) {
             self.raft.compact(through);
         }
-        if self.ap.all_durable()
-            && self.log.bytes_before(self.applied) > self.keep as u64
-            && let Some(new) = self.log.drop_applied(self.applied)?
+        if self.log.bytes_before(self.durable_applied) > self.keep as u64
+            && let Some(new) = self.log.drop_applied(self.durable_applied)?
         {
             let tx = self.tx.clone();
             std::thread::Builder::new().name("raft-compaction".into()).spawn(move || tx.send(Input::CompactionWritten(new.write())))?;
@@ -930,13 +1009,14 @@ impl Driver {
     }
 }
 
-fn trim(kept: &mut VecDeque<(u64, usize)>, limit: usize, rest: usize) -> Option<u64> {
+fn trim(kept: &mut VecDeque<(u64, usize)>, limit: usize, rest: usize, max_index: u64) -> Option<u64> {
     let mut total: usize = kept.iter().map(|k| k.1).sum();
     if total <= limit {
         return None;
     }
     let mut through = None;
     while total > rest
+        && kept.front().is_some_and(|&(index, _)| index <= max_index)
         && let Some((index, len)) = kept.pop_front()
     {
         (total, through) = (total - len, Some(index));
@@ -1204,9 +1284,11 @@ mod tests {
     fn a_recovering_node_keeps_the_log_longer() {
         let kept: VecDeque<(u64, usize)> = (1..=20).map(|i| (i, 10)).collect();
         let mut usual = kept.clone();
-        assert_eq!((trim(&mut usual, 100, 50), usual.len()), (Some(15), 5));
+        assert_eq!((trim(&mut usual, 100, 50, 20), usual.len()), (Some(15), 5));
+        let mut bounded = kept.clone();
+        assert_eq!((trim(&mut bounded, 100, 50, 10), bounded.len()), (Some(10), 10));
         let mut recovering = kept;
-        assert_eq!((trim(&mut recovering, 100 * SNAPSHOT_KEEP_FACTOR, 50), recovering.len()), (None, 20));
+        assert_eq!((trim(&mut recovering, 100 * SNAPSHOT_KEEP_FACTOR, 50, 20), recovering.len()), (None, 20));
     }
 
     #[test]
