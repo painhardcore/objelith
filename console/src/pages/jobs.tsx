@@ -13,7 +13,7 @@ import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { Status } from '@/components/status'
 import { useAction, useConfirm } from '@/lib/feedback'
-import { bytes, count, plural } from '@/lib/format'
+import { bytes, count, plural, dateTime } from '@/lib/format'
 import { useSession } from '@/lib/session'
 
 type State = 'running' | 'paused' | 'done' | 'failed' | 'cancelled'
@@ -116,7 +116,7 @@ export default function JobsPage() {
                   <TableRow key={j.id}>
                     <TableCell>
                       <span className="block font-mono text-xs">{j.id}</span>
-                      <span className="text-xs text-muted-foreground">{new Date(j.created).toLocaleString()}</span>
+                      <span className="text-xs text-muted-foreground">{dateTime(j.created)}</span>
                     </TableCell>
                     <TableCell className="max-w-md whitespace-normal">{what(j)}</TableCell>
                     <TableCell className="whitespace-normal">
@@ -174,7 +174,7 @@ function NewJob({ onClose }: { onClose: () => void }) {
   const buckets = useQuery({ queryKey: ['buckets'], queryFn: () => client.buckets() }).data ?? []
   const [d, setD] = useState<Draft>({ action: 'expire', bucket: '', prefix: '', versions: 'current', older: '', newer: '', tag: '', min: '', max: '', markers: false, kms: '', dryRun: true })
   const set = (p: Partial<Draft>) => setD({ ...d, ...p })
-  const bucket = d.bucket || buckets[0]?.name || ''
+  const bucket = d.bucket
   const num = (s: string) => (s.trim() ? Number(s) : undefined)
   const [tagKey = '', ...tagValue] = d.tag.split('=')
   const start = useAction(
@@ -220,6 +220,9 @@ function NewJob({ onClose }: { onClose: () => void }) {
             <Field>
               <FieldLabel htmlFor="job-bucket">Bucket</FieldLabel>
               <NativeSelect id="job-bucket" value={bucket} onChange={(e) => set({ bucket: e.target.value })}>
+                <option value="" disabled>
+                  Choose a bucket
+                </option>
                 {buckets.map((b) => (
                   <option key={b.name} value={b.name}>
                     {b.name}

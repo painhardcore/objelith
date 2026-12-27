@@ -6,16 +6,13 @@ import { NativeSelect } from '@/components/kit'
 import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { Search } from '@/components/search'
-import { count, host } from '@/lib/format'
+import { count, host, dateTime } from '@/lib/format'
 import { useStream } from '@/lib/stream'
 import { cn } from '@/lib/utils'
 
 type Line = { time: string; level: 'info' | 'warning'; text: string; node?: string }
 
 const KEEP = 2000
-
-
-const when = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' })
 
 export default function Logs() {
   const [paused, setPaused] = useState(false)
@@ -96,7 +93,7 @@ export default function Logs() {
           {shown.map((r, i) => (
             <li key={i} className="flex gap-4 px-3 py-1.5 hover:bg-muted/60">
               <time dateTime={r.time} className="shrink-0 text-muted-foreground">
-                {when.format(new Date(r.time))}
+                {dateTime(r.time)}
               </time>
               {nodes.length > 1 && <span className="w-36 shrink-0 truncate text-muted-foreground">{r.node ? host(r.node) : 'This node'}</span>}
               <span className={cn('break-words whitespace-pre-wrap', r.level === 'warning' && 'text-warn')}>{r.text}</span>

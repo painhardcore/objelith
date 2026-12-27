@@ -224,8 +224,8 @@ function PolicyEditor({ policy, onClose }: { policy: Policy | null; onClose: () 
           }}
         >
           <DialogHeader>
-            <DialogTitle>{policy ? `Edit ${policy.name}` : 'New policy'}</DialogTitle>
-            <DialogDescription>An IAM policy document, as AWS writes them. Saving replaces a policy of the same name.</DialogDescription>
+            <DialogTitle>{policy?.builtin ? `${policy.name}, built in` : policy ? `Edit ${policy.name}` : 'New policy'}</DialogTitle>
+            <DialogDescription>{policy?.builtin ? 'Comes with the server and cannot be changed. Copy it into a new policy to start from it.' : 'An IAM policy document, as AWS writes them. Saving replaces a policy of the same name.'}</DialogDescription>
           </DialogHeader>
           <FieldGroup>
             {!policy && (
@@ -236,15 +236,17 @@ function PolicyEditor({ policy, onClose }: { policy: Policy | null; onClose: () 
             )}
             <Field data-invalid={jsonError ? true : undefined}>
               <FieldLabel htmlFor="policy-doc">Document</FieldLabel>
-              <Textarea id="policy-doc" rows={14} spellCheck={false} value={doc} onChange={(e) => setDoc(e.target.value)} aria-invalid={!!jsonError} className="font-mono text-xs" />
+              <Textarea id="policy-doc" rows={14} spellCheck={false} readOnly={policy?.builtin} value={doc} onChange={(e) => setDoc(e.target.value)} aria-invalid={!!jsonError} className="font-mono text-xs" />
               {jsonError && <FieldError>Not valid JSON: {jsonError}</FieldError>}
             </Field>
           </FieldGroup>
-          <DialogFooter>
-            <Button type="submit" disabled={!!jsonError || !name || save.isPending}>
-              Save policy
-            </Button>
-          </DialogFooter>
+          {!policy?.builtin && (
+            <DialogFooter>
+              <Button type="submit" disabled={!!jsonError || !name || save.isPending}>
+                Save policy
+              </Button>
+            </DialogFooter>
+          )}
         </form>
       </DialogContent>
     </Dialog>
