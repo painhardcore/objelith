@@ -1,10 +1,10 @@
 ---
 title: Benchmarks
-description: How objelith compares with MinIO, Silo, RustFS and Garage, in a cluster and as a single server.
+description: How objelith compares with Silo (the MinIO fork), RustFS and Garage, in a cluster and as a single server.
 ---
 
 import BenchTable from '../../../components/BenchTable.astro';
-import { arm64, cluster, clusterNodeDown, clusterServers, x86 } from '../../../data/benchmarks';
+import { arm64Anvil, arm64Warp, cluster, clusterNodeDown, x86Anvil, x86Warp } from '../../../data/benchmarks';
 
 We compared objelith with other S3 servers in a cluster of four nodes, and as a single server.
 
@@ -13,7 +13,7 @@ We compared objelith with other S3 servers in a cluster of four nodes, and as a 
 December 2026, objelith 1.2.0. objelith had the highest throughput in every test but one: Silo read
 8 MiB objects 6% faster.
 
-<BenchTable rows={cluster} servers={clusterServers} />
+<BenchTable rows={cluster} />
 
 objelith is behind in three places:
 
@@ -31,7 +31,7 @@ objelith is behind in three places:
 
 One run of 20 seconds per test. No server failed a request.
 
-<BenchTable rows={clusterNodeDown} servers={clusterServers} />
+<BenchTable rows={clusterNodeDown} />
 
 ### How we measured the cluster
 
@@ -40,8 +40,7 @@ One run of 20 seconds per test. No server failed a request.
 - The servers ran one after another on the same VMs, each on newly formatted disks. The tables show
   the median of three rounds of 20 to 30 seconds per test, after a warmup.
 - objelith built from the server code of 1.2.0, Silo of 26 December 2026, RustFS 1.1.0 and Garage
-  2.6.0. Silo is a maintained fork of MinIO, which we did not test in a
-  cluster.
+  2.6.0. Silo is a maintained fork of MinIO.
 - All four survive the loss of one node. Garage keeps three copies of each object. The others split
   objects into two data and two parity shards, objelith only those above 128 KiB.
 - The load came from [s3anvil](https://github.com/painhardcore/s3anvil) 1.1.0, which we also write.
@@ -52,43 +51,77 @@ One run of 20 seconds per test. No server failed a request.
 
 ## Single server
 
-We ran five S3 servers on the same machine, one at a time, under the same limits, and measured
-each one with [warp](https://github.com/minio/warp). objelith was fastest in every test. It used
-the second least memory at idle; Garage used less. These results are for objelith 1.0. We have not
-measured this comparison again for 1.2.0.
+December 2026, objelith 1.2.0. We ran four S3 servers on the same machine, one at a time, each with
+two CPU cores and 4 GiB of RAM. We measured each one with two load generators:
+[warp](https://github.com/minio/warp), and [s3anvil](https://github.com/painhardcore/s3anvil), which
+we also write. objelith had the highest throughput in every test with both, but one result is a tie:
+with warp on x86-64, its lead over Silo in 8 MiB downloads was 2%, within the variation between rounds.
+
+### x86-64: AMD EPYC Milan
+
+Measured with warp:
+
+<BenchTable rows={x86Warp} />
+
+Measured with s3anvil:
+
+<BenchTable rows={x86Anvil} />
+
+### arm64: Google Axion (Neoverse V2)
+
+Measured with warp:
+
+<BenchTable rows={arm64Warp} />
+
+Measured with s3anvil:
+
+<BenchTable rows={arm64Anvil} />
+
+objelith is behind in two places:
+
+- **Memory.** Garage needs about a tenth of the memory objelith does.
+- **Slowest reads under light load.** objelith had the lowest GET p99 at 50 requests per second, but
+  a few reads took much longer: with warp, one in 350 on x86-64 and one in 540 on arm64 took more
+  than 5 ms. The slowest took 44 ms and 22 ms. Silo's slowest took 18 ms and 11 ms.
 
 ### How we measured the single server
 
-- One server at a time in Docker, limited to one CPU core (`--cpus 1`), pinned to its own core.
-  The load generator ran on other cores and reached the server over loopback.
-- Each test ran in three rounds, with the order of servers rotated between rounds. The tables
-  show the median.
-- Servers: objelith 1.0 (pre-release build), MinIO, Silo (`pgsty/silo`, a maintained MinIO fork),
-  RustFS and Garage, each in its default single-node setup.
-- warp v1.8.2. "Mixed" is warp's mixed workload with 16 clients. "GET p99 at 50 req/s" is the
-  99th percentile GET latency under a fixed, light request rate.
+- Google Cloud VMs with four local SSDs in RAID 0: `n2d-standard-16` with one thread per core for
+  x86-64, and `c4a-standard-16-lssd` for arm64.
+- Each server ran in Docker with `--cpus 2 --memory 4g`, pinned to two cores of its own. The load
+  generator ran on the other cores and reached the server over loopback.
+- The tables show the median of five rounds of 45 seconds per test. Each server started with an empty
+  directory and cold caches for each load generator. The order of servers and load generators changed
+  between rounds. No request failed.
+- objelith 1.2.0, Silo of 26 December 2026, RustFS 1.1.0 and Garage 2.6.0, each as a single node
+  without redundancy. Garage ran with LMDB and without compression. By default it doesn't wait for
+  writes to reach the disk (`fsync`), and we left that as it is.
+- warp 1.8.2 and s3anvil 1.1.0, with 16 connections for 64 KiB objects and 8 for 8 MiB. "Mixed" is
+  45% GET, 30% HEAD, 15% PUT and 10% DELETE of 64 KiB objects. Both checked the length of what they
+  read, not every byte.
+- The objects fit in memory, so downloads measure the server and not the disks.
+- "GET p99 at 50 req/s" is the 99th percentile latency of 64 KiB downloads at a fixed, light rate.
+  Compare it within one table only: s3anvil counts from the moment a request was due, warp from the
+  moment it was sent. The x86-64 values for warp come from a separate run of five rounds, after the
+  mixed test only.
+- "Memory after the tests" is what the server's processes hold, without the page cache.
 
-### x86-64: AMD EPYC, 1 GiB of RAM per server
-
-December 2026, 4 vCPU host, `--memory 1g`.
-
-<BenchTable rows={x86} />
-
-### arm64: Ampere Altra (Neoverse N1), 4 GiB of RAM per server
-
-December 2026, 2-core host, `--memory 4g`, 45-second runs.
-
-<BenchTable rows={arm64} />
+warp needs more CPU than s3anvil. To read 64 KiB objects from objelith, it used 4.8 cores on x86-64
+and 5.6 on arm64, where s3anvil used 0.9 and 0.6. On x86-64, warp left objelith's two cores
+12% idle in that test, so objelith can do more than warp's table shows.
 
 ### Run it yourself
 
-Run warp against any of these servers with the same limits:
+[`scripts/single-bench.sh`](https://github.com/painhardcore/objelith/blob/master/scripts/single-bench.sh)
+repeats this comparison on a Google Cloud VM, and its `down` command deletes the VM. To try one
+server on your own machine, start it with the same limits and run warp:
 
 ```sh
-docker run -d --cpus 1 --memory 1g -p 9000:9000 \
+docker run -d --cpus 2 --memory 4g -p 9000:9000 \
   -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
   ghcr.io/painhardcore/objelith
-warp get --host 127.0.0.1:9000 --access-key admin --secret-key change-me-please --obj.size 64KiB
+warp get --host 127.0.0.1:9000 --access-key admin --secret-key change-me-please \
+  --obj.size 64KiB --concurrent 16 --duration 45s
 ```
 
 Short runs mislead: a 5-second run once showed a fifth of the throughput a 45-second run

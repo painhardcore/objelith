@@ -6,7 +6,7 @@ objelith is a **fast, S3-compatible object storage server** in a single Rust bin
 on one disk or on a whole cluster. It's an open-source **alternative to MinIO** with no paid tier:
 every feature is in this repo.
 
-- **Up to 4x faster than MinIO** on small objects, in a quarter of the memory
+- **Up to 6x faster than Silo, the MinIO fork,** on small objects, in half the memory
 - **One binary, zero dependencies.** No JVM, no external database, no sidecars.
 - **Cluster-ready.** Erasure coding survives lost disks and nodes. Raft keeps metadata consistent.
 - **Built-in web console** for buckets, users, policies and monitoring
@@ -37,17 +37,17 @@ A cluster of four nodes with 2 vCPUs each, measured on objelith 1.2.0. Higher is
 | PUT 8 MiB (MiB/s) | **384** | 286 | 186 | 148 |
 | Mixed load (ops/s) | **2,771** | 854 | 850 | 1,519 |
 
-A single server with one CPU core and 1 GiB of RAM, measured on objelith 1.0 with
+A single server with two CPU cores and 4 GiB of RAM on x86-64, measured on objelith 1.2.0 with
 [warp](https://github.com/minio/warp). Higher is better, except memory.
 
-| | **objelith** | MinIO | RustFS | Garage |
+| | **objelith** | Silo (MinIO fork) | RustFS | Garage |
 |---|---:|---:|---:|---:|
-| GET 64 KiB (obj/s) | **6,336** | 1,399 | 2,431 | 780 |
-| PUT 64 KiB (obj/s) | **1,352** | 419 | 428 | 269 |
-| GET 8 MiB (MiB/s) | **842** | 570 | 353 | 188 |
-| PUT 8 MiB (MiB/s) | **250** | 215 | 139 | 54 |
-| Mixed load (ops/s) | **6,316** | 1,606 | 2,472 | 1,772 |
-| Idle memory (MiB) | 116 | 476 | 212 | **9** |
+| GET 64 KiB (obj/s) | **33,704** | 6,122 | 7,904 | 1,643 |
+| PUT 64 KiB (obj/s) | **3,953** | 1,134 | 1,579 | 900 |
+| GET 8 MiB (MiB/s) | **3,578** | 3,498 | 3,104 | 540 |
+| PUT 8 MiB (MiB/s) | **725** | 388 | 379 | 155 |
+| Mixed load (ops/s) | **14,632** | 3,480 | 3,529 | 1,724 |
+| Memory after the tests (MiB) | 151 | 321 | 252 | **15** |
 
 [How we measured, and where objelith is behind](https://painhardcore.github.io/objelith/v1.2.0/reference/benchmarks/)
 

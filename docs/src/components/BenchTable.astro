@@ -1,7 +1,7 @@
 ---
-import { servers as single, type Row } from '../data/benchmarks';
+import { servers, type Row } from '../data/benchmarks';
 
-const { rows, servers = single } = Astro.props as { rows: Row[]; servers?: readonly string[] };
+const { rows } = Astro.props as { rows: Row[] };
 const format = (v: number, decimals = 0) => v.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 ---
 

@@ -1,30 +1,46 @@
-export const servers = ['objelith', 'MinIO', 'Silo', 'RustFS', 'Garage'] as const;
+export const servers = ['objelith', 'Silo (MinIO fork)', 'RustFS', 'Garage'] as const;
 
 export type Row = { test: string; values: number[]; lowerIsBetter?: boolean; decimals?: number };
 
-export const x86: Row[] = [
-  { test: 'GET 64 KiB, objects/s', values: [6336, 1399, 1685, 2431, 780] },
-  { test: 'PUT 64 KiB, objects/s', values: [1352, 419, 458, 428, 269] },
-  { test: 'GET 8 MiB, MiB/s', values: [842, 570, 580, 353, 188] },
-  { test: 'PUT 8 MiB, MiB/s', values: [250, 215, 208, 139, 54] },
-  { test: 'Mixed, operations/s', values: [6316, 1606, 1856, 2472, 1772] },
-  { test: 'GET p99 at 50 req/s, ms', values: [8.0, 9.0, 10.8, 15.4, 19.2], lowerIsBetter: true, decimals: 1 },
-  { test: 'Initial fill, MiB/s', values: [119, 100, 94, 58, 44] },
-  { test: 'Idle memory, MiB', values: [116, 476, 499, 212, 9], lowerIsBetter: true },
+export const x86Warp: Row[] = [
+  { test: 'GET 64 KiB, objects/s', values: [33704, 6122, 7904, 1643] },
+  { test: 'PUT 64 KiB, objects/s', values: [3953, 1134, 1579, 900] },
+  { test: 'GET 8 MiB, MiB/s', values: [3578, 3498, 3104, 540] },
+  { test: 'PUT 8 MiB, MiB/s', values: [725, 388, 379, 155] },
+  { test: 'Mixed, operations/s', values: [14632, 3480, 3529, 1724] },
+  { test: 'GET p99 at 50 req/s, ms', values: [0.49, 0.95, 1.35, 1.69], lowerIsBetter: true, decimals: 2 },
+  { test: 'Memory after the tests, MiB', values: [151, 321, 252, 15], lowerIsBetter: true },
 ];
 
-export const arm64: Row[] = [
-  { test: 'GET 64 KiB, objects/s', values: [4402, 1451, 1723, 2020, 789] },
-  { test: 'PUT 64 KiB, objects/s', values: [903, 255, 257, 291, 278] },
-  { test: 'GET 8 MiB, MiB/s', values: [1389, 740, 749, 362, 192] },
-  { test: 'PUT 8 MiB, MiB/s', values: [142, 128, 126, 105, 44] },
-  { test: 'Mixed, operations/s', values: [3980, 1562, 1751, 1784, 1285] },
-  { test: 'GET p99 at 50 req/s, ms', values: [2.0, 4.1, 3.9, 3.8, 5.8], lowerIsBetter: true, decimals: 1 },
-  { test: 'Initial fill, MiB/s', values: [47.4, 44.2, 43.3, 40.7, 34.0], decimals: 1 },
-  { test: 'Idle memory, MiB', values: [128, 512, 472, 131, 8.4], lowerIsBetter: true, decimals: 1 },
+export const x86Anvil: Row[] = [
+  { test: 'GET 64 KiB, objects/s', values: [38054, 5965, 8111, 1674] },
+  { test: 'PUT 64 KiB, objects/s', values: [4357, 1160, 1624, 1020] },
+  { test: 'GET 8 MiB, MiB/s', values: [4798, 3725, 3327, 540] },
+  { test: 'PUT 8 MiB, MiB/s', values: [715, 415, 390, 241] },
+  { test: 'Mixed, operations/s', values: [16173, 3678, 3541, 1849] },
+  { test: 'GET p99 at 50 req/s, ms', values: [1.67, 1.88, 1.97, 2.75], lowerIsBetter: true, decimals: 2 },
+  { test: 'Memory after the tests, MiB', values: [157, 339, 410, 15], lowerIsBetter: true },
 ];
 
-export const clusterServers = ['objelith', 'Silo', 'RustFS', 'Garage'] as const;
+export const arm64Warp: Row[] = [
+  { test: 'GET 64 KiB, objects/s', values: [48229, 7949, 8229, 2686] },
+  { test: 'PUT 64 KiB, objects/s', values: [5206, 1831, 1805, 1065] },
+  { test: 'GET 8 MiB, MiB/s', values: [6538, 3734, 3410, 800] },
+  { test: 'PUT 8 MiB, MiB/s', values: [768, 465, 448, 198] },
+  { test: 'Mixed, operations/s', values: [18648, 5014, 3736, 2456] },
+  { test: 'GET p99 at 50 req/s, ms', values: [0.34, 0.65, 1.17, 0.93], lowerIsBetter: true, decimals: 2 },
+  { test: 'Memory after the tests, MiB', values: [168, 322, 213, 15], lowerIsBetter: true },
+];
+
+export const arm64Anvil: Row[] = [
+  { test: 'GET 64 KiB, objects/s', values: [48706, 7441, 8217, 2739] },
+  { test: 'PUT 64 KiB, objects/s', values: [5550, 1886, 1822, 1192] },
+  { test: 'GET 8 MiB, MiB/s', values: [6755, 3818, 3333, 801] },
+  { test: 'PUT 8 MiB, MiB/s', values: [773, 493, 465, 252] },
+  { test: 'Mixed, operations/s', values: [19776, 5161, 3610, 2587] },
+  { test: 'GET p99 at 50 req/s, ms', values: [1.45, 1.56, 2.17, 1.89], lowerIsBetter: true, decimals: 2 },
+  { test: 'Memory after the tests, MiB', values: [163, 327, 336, 17], lowerIsBetter: true },
+];
 
 export const clusterGet64k: Row = { test: 'GET 64 KiB, objects/s', values: [16093, 2485, 1737, 2836] };
 
