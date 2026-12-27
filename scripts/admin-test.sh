@@ -192,7 +192,11 @@ expect 200 "$(as "$RK" "$RS" "$EP/data/w")" "a key limited to readonly reads"
 expect 403 "$(as "$RK" "$RS" -T "$WORK/one" "$EP/data/erin")" "a key limited to readonly writes"
 expect 200 "$(as "$FK" "$FS" -T "$WORK/one" "$EP/data/erin")" "the same user's unlimited key writes"
 admin users | jq -e '.[] | select(.id == "erin") | .keys[] | select(.name == "reader") | .policies == ["readonly"]' > /dev/null || fail "users does not show the key's limit"
-echo "ok: a key limited to some of its user's policies gets only those"
+allowed() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$1:$2" -d "$3" "$EP/_admin/v1/me/allowed"; }
+allowed "$RK" "$RS" '{"bucket":"data"}' | jq -e 'length > 0 and all(.[]; not)' > /dev/null || fail "a key limited to readonly may write: $(allowed "$RK" "$RS" '{"bucket":"data"}')"
+allowed "$FK" "$FS" '{"bucket":"data"}' | jq -e '.["s3:PutObject"] and (.["s3:DeleteObject"] | not)' > /dev/null || fail "the unlimited key may not write: $(allowed "$FK" "$FS" '{"bucket":"data"}')"
+expect 403 "$(curl -s -o /dev/null -w '%{http_code}' -d '{"bucket":"data"}' "$EP/_admin/v1/me/allowed")" "an anonymous me/allowed"
+echo "ok: a key limited to some of its user's policies gets only those, and is told so"
 
 root "$EP/data?cors" > /dev/null; root "$EP/nosuch?cors" > /dev/null
 M=$(curl -s "$EP/_metrics")

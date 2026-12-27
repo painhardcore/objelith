@@ -83,6 +83,8 @@ sts() { curl -sS -X POST "$EP/" -d Action=AssumeRoleWithWebIdentity -d Version=2
 field() { sed -n "s:.*<$1>\([^<]*\)</$1>.*:\1:p"; }
 as_session() { local ak=$1 sk=$2 tok=$3; shift 3; code --aws-sigv4 "aws:amz:us-east-1:s3" --user "$ak:$sk" -H "x-amz-security-token: $tok" "$@"; }
 
+allowed() { curl -sS --fail-with-body --aws-sigv4 "aws:amz:us-east-1:s3" --user "$1:$2" -H "x-amz-security-token: $3" -d '{"bucket":"docs"}' "$EP/_admin/v1/me/allowed"; }
+
 # Group readwrite names a policy: full access.
 R=$(sts "$(mint 'sub=alice&groups=staff,readwrite')")
 AK=$(echo "$R" | field AccessKeyId); SK=$(echo "$R" | field SecretAccessKey); TOK=$(echo "$R" | field SessionToken)
@@ -90,6 +92,7 @@ AK=$(echo "$R" | field AccessKeyId); SK=$(echo "$R" | field SecretAccessKey); TO
 echo "$R" | grep -q '<SubjectFromWebIdentityToken>alice</SubjectFromWebIdentityToken>' || fail "no subject in $R"
 expect 200 "$(as_session "$AK" "$SK" "$TOK" "$EP/docs/a")" "readwrite session GET"
 expect 200 "$(as_session "$AK" "$SK" "$TOK" -T "$WORK/body" "$EP/docs/b")" "readwrite session PUT"
+A=$(allowed "$AK" "$SK" "$TOK"); grep -q '"s3:PutObject":true' <<< "$A" || fail "a readwrite session is told it may not write: $A"
 expect 403 "$(code --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AK:$SK" "$EP/docs/a")" "temporary keys without their token"
 FORGED="$(echo "$TOK" | cut -d. -f1)x.$(echo "$TOK" | cut -d. -f2)"
 expect 400 "$(as_session "$AK" "$SK" "$FORGED" "$EP/docs/a")" "forged session token"
@@ -101,6 +104,7 @@ R=$(sts "$(mint 'sub=bob&groups=staff')")
 AK=$(echo "$R" | field AccessKeyId); SK=$(echo "$R" | field SecretAccessKey); TOK=$(echo "$R" | field SessionToken)
 expect 200 "$(as_session "$AK" "$SK" "$TOK" "$EP/docs/a")" "readonly session GET"
 expect 403 "$(as_session "$AK" "$SK" "$TOK" -T "$WORK/body" "$EP/docs/c")" "readonly session PUT"
+A=$(allowed "$AK" "$SK" "$TOK"); grep -q '"s3:PutObject":false' <<< "$A" && ! grep -q true <<< "$A" || fail "a readonly session is told it may write: $A"
 
 # Tokens that must get nothing.
 expect 400 "$(code -X POST "$EP/" -d Action=AssumeRoleWithWebIdentity --data-urlencode "WebIdentityToken=$(mint 'aud=someone-else')")" "another audience"
