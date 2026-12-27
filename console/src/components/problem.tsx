@@ -9,7 +9,7 @@ export function Problem({ error, retry }: { error: unknown; retry?: () => void }
     <Alert variant="destructive">
       <TriangleAlertIcon />
       <AlertTitle>{title}</AlertTitle>
-      <AlertDescription>{detail}</AlertDescription>
+      {detail && <AlertDescription>{detail}</AlertDescription>}
       {retry && (
         <AlertAction>
           <Button variant="outline" size="sm" onClick={retry}>
