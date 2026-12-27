@@ -46,3 +46,24 @@ warp get --host 127.0.0.1:9000 --access-key admin --secret-key change-me-please 
 
 Short runs mislead: a 5-second run once showed a fifth of the throughput a 45-second run
 showed. Run each test for at least 45 seconds.
+
+## Measure your own server
+
+`objelith bench` puts load on any S3 server and prints requests per second, MiB/s and latency for
+each operation:
+
+```sh
+export OBJELITH_ACCESS_KEY=admin OBJELITH_SECRET_KEY=change-me-please
+objelith bench http://localhost:9000 --size 64k --concurrency 16 --duration 45s --cleanup
+```
+
+It runs `head`, `get`, `put`, `list` and `mixed` in turn; pick one with `--op`. `mixed` is 70% GET,
+20% PUT and 10% HEAD. Each operation starts with a warmup of one second that is not counted. The
+command exits with an error if any request failed.
+
+It writes 128 objects, named `bench-000000` and up, to the bucket `objelith-bench`. `--objects` and
+`--bucket` change that. If you name a bucket of your own, objects with those names are overwritten.
+With `--cleanup` it deletes the objects at the end, and the bucket if it created it. Without, they
+stay.
+
+Run it from another machine: on the same one, it competes with the server for the CPU.
