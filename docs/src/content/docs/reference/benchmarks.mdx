@@ -1,16 +1,63 @@
 ---
 title: Benchmarks
-description: How objelith compares with MinIO, Silo, RustFS and Garage on the same machine.
+description: How objelith compares with MinIO, Silo, RustFS and Garage, in a cluster and as a single server.
 ---
 
 import BenchTable from '../../../components/BenchTable.astro';
-import { x86, arm64 } from '../../../data/benchmarks';
+import { arm64, cluster, clusterNodeDown, clusterServers, x86 } from '../../../data/benchmarks';
+
+We compared objelith with other S3 servers in a cluster of four nodes, and as a single server.
+
+## Cluster of four nodes
+
+December 2026, objelith 1.2.0. objelith had the highest throughput in every test but one: Silo read
+8 MiB objects 6% faster.
+
+<BenchTable rows={cluster} servers={clusterServers} />
+
+objelith is behind in three places:
+
+- **Disk space for small objects.** objelith keeps objects of up to 128 KiB on every node, so each
+  node can read them from its own disk. New ones are also in the Raft log until it is compacted.
+  Together that took about 2.5 times the disk space Silo and RustFS needed. Larger objects take the
+  same space as theirs.
+- **Slowest reads under light load.** The GET p99 at 50 requests per second was 8 ms in the first
+  round, and 50 to 54 ms in the next two, while objelith compacted what the round before had
+  deleted. The median stayed at 2.7 ms, the lowest of the four.
+- **Slowest writes under full load.** The p99 of 64 KiB uploads was the highest of the four. In the
+  mixed test, Garage's was lower.
+
+### With one node stopped
+
+One run of 20 seconds per test. No server failed a request.
+
+<BenchTable rows={clusterNodeDown} servers={clusterServers} />
+
+### How we measured the cluster
+
+- Four Google Cloud `e2-standard-2` VMs, each with 2 vCPUs, 8 GiB of RAM and one 50 GB `pd-ssd`
+  disk, and an `e2-standard-4` VM for the load generator.
+- The servers ran one after another on the same VMs, each on newly formatted disks. The tables show
+  the median of three rounds of 20 to 30 seconds per test, after a warmup.
+- objelith built from the server code of 1.2.0, Silo of 26 December 2026, RustFS 1.1.0 and Garage
+  2.6.0. Silo is a maintained fork of MinIO, which we did not test in a
+  cluster.
+- All four survive the loss of one node. Garage keeps three copies of each object. The others split
+  objects into two data and two parity shards, objelith only those above 128 KiB.
+- The load came from [s3anvil](https://github.com/painhardcore/s3anvil) 1.1.0, which we also write.
+  It used 32 connections for objects of up to 129 KiB, 16 at 1 MiB and 8 at 8 MiB, and checked every
+  byte it read. "Mixed" is 70% GET, 20% PUT and 10% HEAD of 64 KiB objects.
+- Reads near 1,000 MiB/s are close to the limit of the load generator's network.
+- We left out multipart uploads, because Garage refused how s3anvil completes them.
+
+## Single server
 
 We ran five S3 servers on the same machine, one at a time, under the same limits, and measured
 each one with [warp](https://github.com/minio/warp). objelith was fastest in every test. It used
-the second least memory at idle; Garage used less.
+the second least memory at idle; Garage used less. These results are for objelith 1.0. We have not
+measured this comparison again for 1.2.0.
 
-## Method
+### How we measured the single server
 
 - One server at a time in Docker, limited to one CPU core (`--cpus 1`), pinned to its own core.
   The load generator ran on other cores and reached the server over loopback.
@@ -21,19 +68,19 @@ the second least memory at idle; Garage used less.
 - warp v1.8.2. "Mixed" is warp's mixed workload with 16 clients. "GET p99 at 50 req/s" is the
   99th percentile GET latency under a fixed, light request rate.
 
-## x86-64: AMD EPYC, 1 GiB of RAM per server
+### x86-64: AMD EPYC, 1 GiB of RAM per server
 
 December 2026, 4 vCPU host, `--memory 1g`.
 
 <BenchTable rows={x86} />
 
-## arm64: Ampere Altra (Neoverse N1), 4 GiB of RAM per server
+### arm64: Ampere Altra (Neoverse N1), 4 GiB of RAM per server
 
 December 2026, 2-core host, `--memory 4g`, 45-second runs.
 
 <BenchTable rows={arm64} />
 
-## Run it yourself
+### Run it yourself
 
 Run warp against any of these servers with the same limits:
 

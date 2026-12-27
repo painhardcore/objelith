@@ -1,12 +1,12 @@
 ---
 import { LinkButton } from '@astrojs/starlight/components';
-import { servers, x86 } from '../data/benchmarks';
+import { clusterGet64k, clusterServers } from '../data/benchmarks';
 
 const { data } = Astro.locals.starlightRoute.entry;
 const { title = data.title, tagline, actions = [] } = data.hero || {};
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 
-const bench = x86[0].values.map((value, i) => ({ name: servers[i], value })).sort((a, b) => b.value - a.value);
+const bench = clusterGet64k.values.map((value, i) => ({ name: clusterServers[i], value })).sort((a, b) => b.value - a.value);
 const max = bench[0].value;
 ---
 
@@ -23,7 +23,7 @@ const max = bench[0].value;
     )}
   </div>
   <figure class="bench">
-    <figcaption>Objects read per second, 64 KiB each, one CPU core per server</figcaption>
+    <figcaption>Objects read per second, 64 KiB each, from a cluster of four nodes</figcaption>
     <ol>
       {bench.map(({ name, value }, i) => (
         <li class:list={{ lead: i === 0 }}>
@@ -92,7 +92,7 @@ const max = bench[0].value;
 
   .bench li {
     display: grid;
-    grid-template-columns: 5.5rem 1fr 3.5rem;
+    grid-template-columns: 5.5rem 1fr 4rem;
     align-items: center;
     gap: 0.75rem;
     color: var(--sl-color-gray-2);
