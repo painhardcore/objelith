@@ -10,7 +10,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Facts, Loading, NativeSelect, TagEditor } from '@/components/kit'
+import { Facts, Loading, Lock, LockedNote, NativeSelect, TagEditor } from '@/components/kit'
 import { Problem } from '@/components/problem'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Status } from '@/components/status'
@@ -18,6 +18,7 @@ import type { Client, ObjectEntry, Retention, VersionListing } from '@/lib/api'
 import { lock, useBucketConfig, versioning } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date } from '@/lib/format'
+import { useMay, type May } from '@/lib/may'
 import { useSession } from '@/lib/session'
 
 export async function download(client: Client, bucket: string, keys: string[], versionId?: string) {
@@ -35,12 +36,16 @@ export async function download(client: Client, bucket: string, keys: string[], v
 const HIDDEN = new Set(['x-amz-request-id', 'content-length', 'accept-ranges', 'content-security-policy', 'x-content-type-options', 'connection', 'date', 'vary', 'server', 'keep-alive', 'last-modified'])
 const TEXT = /^(text\/|application\/(json|xml|yaml|x-yaml|javascript|toml|x-sh|sql|csv|x-ndjson))|\+(json|xml)$/
 const TEXT_EXT = /\.(txt|md|csv|tsv|json|ndjson|xml|ya?ml|toml|ini|conf|cfg|log|sh|py|rs|go|ts|tsx|js|jsx|css|html?|sql|env)$/i
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|avif|svg|bmp)$/i
 const PREVIEW_BYTES = 128 << 10
 
 function Preview({ bucket, o, type }: { bucket: string; o: ObjectEntry; type: string }) {
   const { client } = useSession()
-  const kind = type.startsWith('image/') ? 'image' : type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : type === 'application/pdf' ? 'pdf' : TEXT.test(type) || TEXT_EXT.test(o.key) ? 'text' : null
-  const url = useQuery({ queryKey: ['inline', bucket, o.key, o.etag], queryFn: () => client.shareUrl(bucket, o.key, 900), enabled: kind != null && kind !== 'text', staleTime: 600_000 })
+  // Many uploads carry no type, so an image is also known by its name and served as what it is.
+  const ext = IMAGE_EXT.exec(o.key)?.[1]?.toLowerCase()
+  const imageType = /^$|octet-stream$/.test(type) && ext ? `image/${ext === 'jpg' ? 'jpeg' : ext === 'svg' ? 'svg+xml' : ext}` : undefined
+  const kind = type.startsWith('image/') || imageType ? 'image' : type.startsWith('video/') ? 'video' : type.startsWith('audio/') ? 'audio' : type === 'application/pdf' ? 'pdf' : TEXT.test(type) || TEXT_EXT.test(o.key) ? 'text' : null
+  const url = useQuery({ queryKey: ['inline', bucket, o.key, o.etag, imageType], queryFn: () => client.shareUrl(bucket, o.key, 900, { type: imageType }), enabled: kind != null && kind !== 'text', staleTime: 600_000 })
   const body = useQuery({
     queryKey: ['peek', bucket, o.key, o.etag],
     queryFn: async () => new TextDecoder().decode(await client.read(bucket, o.key, PREVIEW_BYTES)),
@@ -79,12 +84,18 @@ const EXPIRY = [
   [604800, '7 days, the longest a signature lasts'],
 ] as const
 
+const SHARE_ADDRESS = 'share-address'
+
 function Share({ bucket, o, versionId, onClose }: { bucket: string; o: ObjectEntry; versionId?: string; onClose: () => void }) {
   const { client } = useSession()
   const [seconds, setSeconds] = useState<number>(86400)
+  // The console may be on another port or host than the one those given the link can reach.
+  const [address, setAddress] = useState(() => localStorage.getItem(SHARE_ADDRESS) || location.origin)
+  const origin = URL.canParse(address) && /^https?:$/.test(new URL(address).protocol) ? new URL(address).origin : null
   const link = useQuery({
-    queryKey: ['share', bucket, o.key, versionId, seconds],
-    queryFn: async () => ({ url: await client.shareUrl(bucket, o.key, seconds, versionId), until: new Date(Date.now() + seconds * 1000).toISOString() }),
+    queryKey: ['share', bucket, o.key, versionId, seconds, origin],
+    queryFn: async () => ({ url: await client.shareUrl(bucket, o.key, seconds, { versionId, origin: origin! }), until: new Date(Date.now() + seconds * 1000).toISOString() }),
+    enabled: origin != null,
     staleTime: Infinity,
   })
   return (
@@ -105,6 +116,21 @@ function Share({ bucket, o, versionId, onClose }: { bucket: string; o: ObjectEnt
           </NativeSelect>
           {link.data && <FieldDescription>Until {date(link.data.until)}.</FieldDescription>}
         </Field>
+        <Field data-invalid={!origin || undefined}>
+          <FieldLabel htmlFor="share-address">Server address</FieldLabel>
+          <Input
+            id="share-address"
+            value={address}
+            aria-invalid={!origin}
+            spellCheck={false}
+            onChange={(e) => {
+              setAddress(e.target.value)
+              localStorage.setItem(SHARE_ADDRESS, e.target.value)
+            }}
+            className="font-mono text-xs"
+          />
+          <FieldDescription>Where those you share with reach the S3 API, such as https://s3.example.com.</FieldDescription>
+        </Field>
         <Field>
           <FieldLabel htmlFor="share-link">Link</FieldLabel>
           <Input id="share-link" readOnly value={link.data?.url ?? ''} onFocus={(e) => e.currentTarget.select()} className="font-mono text-xs" />
@@ -120,7 +146,7 @@ function Share({ bucket, o, versionId, onClose }: { bucket: string; o: ObjectEnt
   )
 }
 
-function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locked: boolean }) {
+function Versions({ bucket, o, locked, may }: { bucket: string; o: ObjectEntry; locked: boolean; may: May }) {
   const { client } = useSession()
   const qc = useQueryClient()
   const confirm = useConfirm()
@@ -157,8 +183,8 @@ function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locke
               {pages.flatMap((p) => p.versions).map((v) => (
                 <li key={v.id} className="flex flex-col gap-1 px-3 py-2 text-sm">
                   <div className="flex items-center gap-2">
-                    <span className="font-mono text-xs" title={v.id}>
-                      {v.id === 'null' ? 'unversioned' : v.id.slice(0, 12)}
+                    <span className="min-w-0 font-mono text-xs break-all">
+                      {v.id === 'null' ? 'unversioned' : v.id}
                     </span>
                     {v.latest && <Status level="ok">Current</Status>}
                     {v.marker && <Status level="warn">Deleted</Status>}
@@ -172,11 +198,11 @@ function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locke
                       </Button>
                     )}
                     {!v.marker && !v.latest && (
-                      <Button variant="ghost" size="icon-sm" aria-label="Make this version current" disabled={restore.isPending} onClick={() => restore.mutate(v.id)}>
+                      <Button variant="ghost" size="icon-sm" aria-label="Make this version current" disabled={restore.isPending || !may('s3:PutObject')} onClick={() => restore.mutate(v.id)}>
                         <RotateCcwIcon />
                       </Button>
                     )}
-                    <Button variant="ghost" size="icon-sm" aria-label={v.marker ? 'Remove delete marker' : 'Delete this version'} onClick={() => remove(v.id, v.marker)}>
+                    <Button variant="ghost" size="icon-sm" aria-label={v.marker ? 'Remove delete marker' : 'Delete this version'} disabled={!may('s3:DeleteObjectVersion')} onClick={() => remove(v.id, v.marker)}>
                       <Trash2Icon />
                     </Button>
                   </div>
@@ -195,11 +221,15 @@ function Versions({ bucket, o, locked }: { bucket: string; o: ObjectEntry; locke
   )
 }
 
-function Tags({ bucket, o }: { bucket: string; o: ObjectEntry }) {
+function Tags({ bucket, o, may }: { bucket: string; o: ObjectEntry; may: May }) {
   const { client } = useSession()
   const q = useQuery({ queryKey: ['object-tags', bucket, o.key], queryFn: () => client.objectTags(bucket, o.key) })
   const save = useAction((t: { key: string; value: string }[]) => client.putObjectTags(bucket, o.key, t), { done: () => 'Tags saved.', invalidate: [['object-tags', bucket, o.key]] })
-  return <Loading query={q}>{(tags) => <TagEditor key={JSON.stringify(tags)} value={tags} onSave={(t) => save.mutate(t)} busy={save.isPending} />}</Loading>
+  return (
+    <Lock locked={!may('s3:PutObjectTagging')}>
+      <Loading query={q}>{(tags) => <TagEditor key={JSON.stringify(tags)} value={tags} onSave={(t) => save.mutate(t)} busy={save.isPending} />}</Loading>
+    </Lock>
+  )
 }
 
 const localInput = (iso: string) => {
@@ -207,57 +237,67 @@ const localInput = (iso: string) => {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
 
-function Retain({ bucket, o }: { bucket: string; o: ObjectEntry }) {
+function Retain({ bucket, o, may }: { bucket: string; o: ObjectEntry; may: May }) {
   const { client } = useSession()
   const r = useQuery({ queryKey: ['retention', bucket, o.key], queryFn: () => client.retention(bucket, o.key) })
   const hold = useQuery({ queryKey: ['legal-hold', bucket, o.key], queryFn: () => client.legalHold(bucket, o.key) })
   const [draft, setDraft] = useState<NonNullable<Retention> | null>(null)
   const [bypass, setBypass] = useState(false)
+  const confirm = useConfirm()
   const [month] = useState(() => new Date(Date.now() + 30 * 86400000).toISOString())
   const saveHold = useAction((on: boolean) => client.putLegalHold(bucket, o.key, on), { done: (on) => (on ? 'Legal hold placed.' : 'Legal hold lifted.'), invalidate: [['legal-hold', bucket, o.key]] })
   const saveRet = useAction((x: NonNullable<Retention>) => client.putRetention(bucket, o.key, x, undefined, bypass), { done: () => 'Retention saved.', invalidate: [['retention', bucket, o.key]] })
   const cur = r.data
   const failed = r.error ?? hold.error
   const d = draft ?? cur ?? { mode: 'GOVERNANCE' as const, until: month }
+  // What the server refuses while the lock lasts, governance without the bypass and compliance always.
+  const weaker = !!cur && Date.parse(cur.until) > Date.now() && (d.mode !== cur.mode || Date.parse(d.until) < Date.parse(cur.until))
+  const refused = weaker && (cur.mode === 'COMPLIANCE' || !bypass)
   return (
     <div className="flex flex-col gap-6">
       {failed && <Problem error={failed} retry={() => (r.refetch(), hold.refetch())} />}
       <Field orientation="horizontal">
-        <Switch id="legal-hold" checked={!!hold.data} disabled={!hold.isSuccess || saveHold.isPending} onCheckedChange={(on) => saveHold.mutate(on)} />
+        <Switch id="legal-hold" checked={!!hold.data} disabled={!hold.isSuccess || saveHold.isPending || !may('s3:PutObjectLegalHold')} onCheckedChange={(on) => saveHold.mutate(on)} />
         <FieldLabel htmlFor="legal-hold" className="flex flex-col items-start gap-0.5 font-normal">
           <span className="font-medium">Legal hold</span>
           <span className="text-muted-foreground">Keeps this version from deletion until lifted, whatever its retention says.</span>
         </FieldLabel>
       </Field>
-      <form
-        className="flex flex-col gap-3"
-        onSubmit={(e) => {
-          e.preventDefault()
-          saveRet.mutate(d, { onSuccess: () => setDraft(null) })
-        }}
-      >
-        <p className="text-sm font-medium">
-          Retention {cur ? <span className="font-normal text-muted-foreground">until {date(cur.until)}, {cur.mode.toLowerCase()} mode</span> : <span className="font-normal text-muted-foreground">{r.isSuccess ? 'none' : r.error ? 'unknown' : ''}</span>}
-        </p>
-        <div className="flex flex-wrap gap-3">
-          <NativeSelect aria-label="Mode" value={d.mode} onChange={(e) => setDraft({ ...d, mode: e.target.value as 'GOVERNANCE' })}>
-            <option value="GOVERNANCE">Governance</option>
-            <option value="COMPLIANCE">Compliance</option>
-          </NativeSelect>
-          <Input aria-label="Retain until" type="datetime-local" value={localInput(d.until)} onChange={(e) => setDraft({ ...d, until: new Date(e.target.value).toISOString() })} className="w-auto" />
-        </div>
-        {cur?.mode === 'GOVERNANCE' && (
-          <Field orientation="horizontal">
-            <Checkbox id="bypass" checked={bypass} onCheckedChange={(v) => setBypass(!!v)} />
-            <FieldLabel htmlFor="bypass" className="font-normal">
-              Bypass governance, to shorten it or change the mode
-            </FieldLabel>
-          </Field>
-        )}
-        <Button type="submit" className="self-start" disabled={!draft || saveRet.isPending}>
-          Save retention
-        </Button>
-      </form>
+      <Lock locked={!may('s3:PutObjectRetention')}>
+        <form
+          className="flex flex-col gap-3"
+          onSubmit={(e) => {
+            e.preventDefault()
+            const save = () => saveRet.mutate(d, { onSuccess: () => setDraft(null) })
+            if (d.mode !== 'COMPLIANCE') return save()
+            void confirm({ title: 'Lock this version in compliance mode?', detail: `Nobody, root included, can delete it or shorten the lock until ${date(d.until)}.`, action: 'Lock' }).then((ok) => ok && save())
+          }}
+        >
+          <p className="text-sm font-medium">
+            Retention {cur ? <span className="font-normal text-muted-foreground">until {date(cur.until)}, {cur.mode.toLowerCase()} mode</span> : <span className="font-normal text-muted-foreground">{r.isSuccess ? 'none' : r.error ? 'unknown' : ''}</span>}
+          </p>
+          <div className="flex flex-wrap gap-3">
+            <NativeSelect aria-label="Mode" value={d.mode} onChange={(e) => setDraft({ ...d, mode: e.target.value as 'GOVERNANCE' })}>
+              <option value="GOVERNANCE">Governance</option>
+              <option value="COMPLIANCE">Compliance</option>
+            </NativeSelect>
+            <Input aria-label="Retain until" type="datetime-local" value={localInput(d.until)} onChange={(e) => e.target.value && setDraft({ ...d, until: new Date(e.target.value).toISOString() })} className="w-auto" />
+          </div>
+          {cur?.mode === 'GOVERNANCE' && (
+            <Field orientation="horizontal">
+              <Checkbox id="bypass" disabled={!may('s3:PutObjectRetention')} checked={bypass} onCheckedChange={(v) => setBypass(!!v)} />
+              <FieldLabel htmlFor="bypass" className="font-normal">
+                Bypass governance, to shorten it or change the mode
+              </FieldLabel>
+            </Field>
+          )}
+          {refused && cur.mode === 'COMPLIANCE' && <FieldDescription>A compliance lock can only be made longer.</FieldDescription>}
+          <Button type="submit" className="self-start" disabled={refused || !r.isSuccess || (!draft && !!cur) || saveRet.isPending || !may('s3:PutObjectRetention')}>
+            Save retention
+          </Button>
+        </form>
+      </Lock>
+      {!may('s3:PutObjectRetention') && <LockedNote />}
     </div>
   )
 }
@@ -368,12 +408,13 @@ export function ObjectDetails({ bucket, o, onClose, onDelete }: { bucket: string
   const l = useBucketConfig(bucket, 'object-lock')
   const locked = lock(l.data).enabled
   const versioned = versioning(v.data) !== 'Off'
+  const may = useMay(bucket, o.key)
   const type = head.data?.find(([k]) => k === 'content-type')?.[1] ?? ''
   const meta = head.data?.filter(([k]) => !HIDDEN.has(k)) ?? []
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
-        <SheetHeader>
+        <SheetHeader className="pr-12">
           <SheetTitle className="break-all">{o.key.split('/').at(-1)}</SheetTitle>
           <SheetDescription className="break-all">
             {bucket}/{o.key}
@@ -390,7 +431,8 @@ export function ObjectDetails({ bucket, o, onClose, onDelete }: { bucket: string
             {root && <TabsTrigger value="storage">Storage</TabsTrigger>}
           </TabsList>
           <TabsContent value="details" className="flex flex-col gap-4 overflow-y-auto pb-4">
-            <Preview bucket={bucket} o={o} type={type} />
+            {/* What to show depends on the type, which the head answers. */}
+            {!head.isPending && <Preview bucket={bucket} o={o} type={type} />}
             <Facts
               items={[
                 ['Size', `${bytes(o.size)} (${count(o.size)} bytes)`],
@@ -403,15 +445,15 @@ export function ObjectDetails({ bucket, o, onClose, onDelete }: { bucket: string
           </TabsContent>
           {versioned && (
             <TabsContent value="versions" className="overflow-y-auto pb-4">
-              <Versions bucket={bucket} o={o} locked={locked} />
+              <Versions bucket={bucket} o={o} locked={locked} may={may} />
             </TabsContent>
           )}
           <TabsContent value="tags" className="pb-4">
-            <Tags bucket={bucket} o={o} />
+            <Tags bucket={bucket} o={o} may={may} />
           </TabsContent>
           {locked && (
             <TabsContent value="lock" className="pb-4">
-              <Retain bucket={bucket} o={o} />
+              <Retain bucket={bucket} o={o} may={may} />
             </TabsContent>
           )}
           {root && (
@@ -433,7 +475,7 @@ export function ObjectDetails({ bucket, o, onClose, onDelete }: { bucket: string
             <CopyIcon data-icon="inline-start" />
             Copy key
           </Button>
-          <Button variant="destructive" className="ml-auto" onClick={onDelete}>
+          <Button variant="destructive" className="ml-auto" disabled={!may('s3:DeleteObject')} onClick={onDelete}>
             <Trash2Icon data-icon="inline-start" />
             Delete
           </Button>
