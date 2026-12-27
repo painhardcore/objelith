@@ -20,7 +20,9 @@ function byApi(m: Sample[]) {
     if (s.name === 'objelith_requests_total') {
       row(api).requests += s.value
       if (Number(s.labels.code) >= 400) row(api).errors += s.value
-    } else if (s.name === 'objelith_request_duration_seconds_sum') row(api).time += s.value
+    } // 404s, but no failures: the console reads every setting of a bucket, made or not.
+    else if (s.name === 'objelith_unset_settings_total') row(api).errors -= s.value
+    else if (s.name === 'objelith_request_duration_seconds_sum') row(api).time += s.value
     else if (s.name === 'objelith_request_duration_seconds_count') row(api).timed += s.value
   }
   return [...rows].sort((a, b) => b[1].requests - a[1].requests)

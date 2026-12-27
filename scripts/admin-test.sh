@@ -194,6 +194,11 @@ expect 200 "$(as "$FK" "$FS" -T "$WORK/one" "$EP/data/erin")" "the same user's u
 admin users | jq -e '.[] | select(.id == "erin") | .keys[] | select(.name == "reader") | .policies == ["readonly"]' > /dev/null || fail "users does not show the key's limit"
 echo "ok: a key limited to some of its user's policies gets only those"
 
+root "$EP/data?cors" > /dev/null; root "$EP/nosuch?cors" > /dev/null
+M=$(curl -s "$EP/_metrics")
+grep -qx 'objelith_unset_settings_total{api="GetBucketCORS"} 1' <<< "$M" && grep -qx 'objelith_requests_total{api="GetBucketCORS",method="GET",code="404"} 2' <<< "$M" || fail "settings never made and missing buckets: $(grep GetBucketCORS <<< "$M")"
+echo "ok: reading a setting never made is told apart from a bucket that is not there"
+
 admin restart > /dev/null || fail "restart"
 for _ in $(seq 100); do [ "$(grep -c "serving " "$WORK/server.log")" -ge 3 ] && break; sleep 0.1; done
 grep -q "restarting" "$WORK/server.log" || fail "no restart in the log"
