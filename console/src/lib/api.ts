@@ -365,21 +365,25 @@ export class Client {
     return this.request('PUT', objectPath(bucket, key), { query: { 'legal-hold': '', versionId }, body: `<LegalHold><Status>${on ? 'ON' : 'OFF'}</Status></LegalHold>` })
   }
 
-  async upload(bucket: string, key: string, file: File, onProgress: (sent: number, total: number) => void, replace = false) {
+  async upload(bucket: string, key: string, file: File, onProgress: (sent: number, total: number) => void, replace = false, signal?: AbortSignal) {
+    signal?.throwIfAborted()
     const path = objectPath(bucket, key)
     const condition: Record<string, string> = replace ? {} : { 'if-none-match': '*' }
-    if (file.size <= PART) return void (await this.put(url(path), file, file.type, (sent) => onProgress(sent, file.size), condition))
+    if (file.size <= PART) return void (await this.put(url(path), file, file.type, (sent) => onProgress(sent, file.size), condition, signal))
     if (!replace && (await this.exists(bucket, key))) throw new ApiError(412, 'PreconditionFailed', `${key} exists`)
+    signal?.throwIfAborted()
     const headers: Record<string, string> = file.type ? { 'content-type': file.type } : {}
     const id = text(xml(await (await this.request('POST', path, { query: { uploads: '' }, headers })).text()), 'UploadId')
+    // Not passed to the request above: cut off there, the upload it started could not be aborted.
     try {
       const parts = []
       const part = Math.max(PART, Math.ceil(file.size / 10_000)) // S3 takes 10,000 parts
       for (let n = 1, start = 0; start < file.size; n++, start += part) {
         const from = start
-        const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(from, from + part), null, (sent) => onProgress(from + sent, file.size))
+        const etag = await this.put(url(path, { partNumber: n, uploadId: id }), file.slice(from, from + part), null, (sent) => onProgress(from + sent, file.size), {}, signal)
         parts.push(`<Part><PartNumber>${n}</PartNumber><ETag>${etag}</ETag></Part>`)
       }
+      signal?.throwIfAborted()
       await this.request('POST', path, { query: { uploadId: id }, headers: condition, body: `<CompleteMultipartUpload>${parts.join('')}</CompleteMultipartUpload>` })
     } catch (e) {
       await this.request('DELETE', path, { query: { uploadId: id } }).catch((abort) => console.warn('Aborting the upload failed too:', abort))
@@ -387,10 +391,15 @@ export class Client {
     }
   }
 
-  private async put(u: string, body: Blob, type: string | null, onProgress: (sent: number) => void, extra: Record<string, string> = {}) {
+  private async put(u: string, body: Blob, type: string | null, onProgress: (sent: number) => void, extra: Record<string, string> = {}, signal?: AbortSignal) {
     const headers = await sign({ method: 'PUT', url: u, payloadHash: UNSIGNED, credentials: this.credentials })
+    signal?.throwIfAborted()
     return new Promise<string | null>((resolve, reject) => {
       const xhr = new XMLHttpRequest()
+      const abort = () => xhr.abort()
+      signal?.addEventListener('abort', abort, { once: true })
+      xhr.onabort = () => reject(signal?.reason)
+      xhr.onloadend = () => signal?.removeEventListener('abort', abort)
       xhr.open('PUT', u)
       for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
       if (type) xhr.setRequestHeader('content-type', type)
