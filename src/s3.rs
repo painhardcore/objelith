@@ -1,6 +1,7 @@
 //! S3 REST API: routing, request handlers and XML responses (path-style addressing).
 
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     io,
     pin::Pin,
@@ -1586,7 +1587,7 @@ where
     let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
     if bucket == admin::PREFIX {
         let payload = make_payload(body, mode, &h)?;
-        return admin::handle(st, &method, key, payload, user).await;
+        return admin::handle(st, &method, key, payload, user, &users).await;
     }
     let is_read = matches!(method, Method::GET | Method::HEAD);
     let op = rate::Op {
@@ -1626,7 +1627,7 @@ where
             _ => Err(S3Error::access_denied()),
         };
     }
-    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None, source: None };
+    let request = |action, b: &str, k: &str| policy::Request { action, resource: arn(b, k), user: who, headers: &h, query: &q.0, ip, tags: None, source: None, at_best: false };
     // DeleteObjects authorizes each key.
     let mut meta: Option<Arc<BucketMeta>> = None;
     if !bucket.is_empty() && !(method == Method::POST && q.has("delete")) {
@@ -2043,7 +2044,7 @@ async fn list_buckets(st: &State, users: &auth::Users, user: &auth::User, h: &He
     let visible = |name: &str, owner: &str| match &identity {
         None => user.is_root() || owner == user.id,
         Some(policies) => {
-            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None, tags: None, source: None };
+            let r = policy::Request { action: "s3:ListBucket", resource: arn(name, ""), user: Some(&user.id), headers: h, query: &[], ip: None, tags: None, source: None, at_best: false };
             policies.iter().any(|p| p.evaluate(&r) == Effect::Allow) && !policies.iter().any(|p| p.evaluate(&r) == Effect::Deny)
         }
     };
@@ -2308,6 +2309,40 @@ fn verdict(bucket: Option<&BucketMeta>, r: &policy::Request, identity: Option<&[
     }
 }
 
+/// What of the console's writes `user` may do in `bucket`, those on objects to some key under
+/// `prefix`; without a bucket, whether it may create one. What depends on the request, such as a
+/// policy's conditions, counts as a yes: each request is authorized again when it comes.
+pub(crate) fn may(bucket: Option<(&str, &BucketMeta)>, users: &auth::Users, user: &str, prefix: &str) -> BTreeMap<&'static str, bool> {
+    const OBJECT: &[&str] = &["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion", "s3:PutObjectTagging", "s3:PutObjectRetention", "s3:PutObjectLegalHold"];
+    const BUCKET: &[&str] = &[
+        "s3:DeleteBucket",
+        "s3:PutBucketVersioning",
+        "s3:PutBucketObjectLockConfiguration",
+        "s3:PutEncryptionConfiguration",
+        "s3:PutBucketTagging",
+        "s3:PutBucketWebsite",
+        "s3:DeleteBucketWebsite",
+        "s3:PutBucketLogging",
+        "s3:PutBucketCORS",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:PutBucketPolicy",
+        "s3:DeleteBucketPolicy",
+        "s3:PutLifecycleConfiguration",
+        "s3:PutInventoryConfiguration",
+        "s3:PutBucketNotification",
+        "s3:PutReplicationConfiguration",
+    ];
+    let identity = users.identity(user);
+    let headers = HeaderMap::new();
+    let ask = |action: &'static str, resource: String| {
+        let r = policy::Request { action, resource, user: Some(user), headers: &headers, query: &[], ip: None, tags: None, source: None, at_best: true };
+        (action, verdict(bucket.map(|(_, meta)| meta), &r, identity.as_deref(), users) == Verdict::Allow)
+    };
+    let Some((name, _)) = bucket else { return BTreeMap::from([ask("s3:CreateBucket", arn("*", ""))]) };
+    let under = arn(name, &format!("{prefix}*"));
+    OBJECT.iter().map(|a| ask(a, under.clone())).chain(BUCKET.iter().map(|a| ask(a, arn(name, "")))).collect()
+}
+
 /// `users` are the request's: with the holder of its temporary keys, if any.
 async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, bucket: &str, key: &str, q: &Query) -> Result<Option<Arc<BucketMeta>>, S3Error> {
     // The bucket table is cached in Store, so this skips the blocking pool and redb.
@@ -2322,7 +2357,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
     let r = if uses_tags && !key.is_empty() {
         let (b, k, version) = (bucket.to_owned(), key.to_owned(), version_param(q)?);
         tags = db(st, move |s| Ok(s.get(&b, &k, version, false).ok().map(|(m, _, _)| m.tags.clone()))).await?;
-        with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref(), source: None };
+        with_tags = policy::Request { action: r.action, resource: r.resource.clone(), user: r.user, headers: r.headers, query: r.query, ip: r.ip, tags: tags.as_deref(), source: None, at_best: false };
         &with_tags
     } else {
         r
@@ -2348,7 +2383,7 @@ async fn authorize(st: &State, users: &auth::Users, r: &policy::Request<'_>, buc
         // The handler reports a missing object to whoever may list its key, as S3 does.
         None => {
             let prefix = [("prefix".to_owned(), key.to_owned())];
-            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None, source: None };
+            let list = policy::Request { action: "s3:ListBucket", resource: arn(bucket, ""), user: r.user, headers: r.headers, query: &prefix, ip: r.ip, tags: None, source: None, at_best: false };
             verdict(meta.as_deref(), &list, identity.as_deref(), users) == Verdict::Allow
         }
     };
@@ -3408,7 +3443,7 @@ async fn put_object_with_flags(
 /// `user` may take `action` on `bucket`/`key`, by the same policies, ACLs and blocks as requests.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn allowed(st: &State, users: &auth::Users, user: &str, action: &'static str, bucket: &str, key: &str, h: &HeaderMap, ip: Option<std::net::IpAddr>) -> Result<(), S3Error> {
-    let r = policy::Request { action, resource: arn(bucket, key), user: Some(user), headers: h, query: &[], ip, tags: None, source: None };
+    let r = policy::Request { action, resource: arn(bucket, key), user: Some(user), headers: h, query: &[], ip, tags: None, source: None, at_best: false };
     authorize(st, users, &r, bucket, key, &Query(Vec::new())).await.map(drop)
 }
 
@@ -3537,7 +3572,7 @@ async fn post_object(st: &State, bucket: String, h: &HeaderMap, body: InBody, ip
         let tags: Vec<String> = parse_tagging(xml, 10)?.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect();
         fields.insert("x-amz-tagging", header::HeaderValue::from_str(&tags.join("&")).map_err(|_| S3Error::malformed_xml())?);
     }
-    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None };
+    let r = policy::Request { action: "s3:PutObject", resource: arn(&bucket, &key), user: user.map(|u| u.id.as_str()), headers: &fields, query: &[], ip, tags: None, source: None, at_best: false };
     let meta = authorize(st, &users, &r, &bucket, &key, &Query(Vec::new())).await?;
     authorize_side_actions(meta.as_deref(), r, side_actions(&Method::PUT, true, &Query(Vec::new()), &fields), &users)?;
     if let Some(m) = &meta {
@@ -4708,6 +4743,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_settings_never_made_are_unset() {
+        assert!(never_set("NoSuchCORSConfiguration"));
+        assert!(!["NoSuchBucket", "NoSuchKey", "NoSuchVersion"].into_iter().any(never_set));
+    }
+
+    #[test]
+    fn may_says_no_only_to_what_would_be_refused() {
+        let creds = |k: &str| auth::Credentials { access_key: k.into(), secret_key: "secret123".into() };
+        let user = |id: &str, policies: &[&str]| store::IamUser {
+            id: id.into(),
+            email: None,
+            access_key: id.into(),
+            secret_key: "secret123".into(),
+            policies: policies.iter().map(|p| p.to_string()).collect(),
+            keys: Vec::new(),
+            disabled: false,
+            rate: None,
+            limits: Default::default(),
+        };
+        let allow = |rest: &str| format!(r#"{{"Statement":[{{"Effect":"Allow","Action":"s3:*",{rest}}}]}}"#);
+        let policies = [
+            ("home", allow(r#""Resource":"arn:aws:s3:::b/home/*""#)),
+            ("office", allow(r#""Resource":"arn:aws:s3:::*","Condition":{"IpAddress":{"aws:SourceIp":"10.0.0.0/8"}}"#)),
+        ];
+        let iam = store::Iam {
+            users: vec![user("owner", &[]), user("other", &[]), user("reader", &["readonly"]), user("writer", &["readwrite"]), user("homely", &["home"]), user("office", &["office"])],
+            policies: policies.into_iter().map(|(n, p)| (n.to_owned(), p)).collect(),
+            ..Default::default()
+        };
+        let users = auth::Users::load(creds("root"), None).unwrap().with_stored(iam).unwrap();
+        let mut bucket = BucketMeta {
+            created: 0,
+            versioning: Versioning::Unversioned,
+            tags: Vec::new(),
+            object_lock: false,
+            default_retention: None,
+            lifecycle: Vec::new(),
+            encryption: None,
+            cors: Vec::new(),
+            acl: None,
+            policy: None,
+            public_block: None,
+            owner: "owner".into(),
+            notification: Vec::new(),
+            replication: Vec::new(),
+            quota: None,
+            versioning_exclusions: Default::default(),
+            rate: None,
+            inventory: Vec::new(),
+            limits: Default::default(),
+        };
+        let ask = |b: &BucketMeta, user: &str, prefix: &str| {
+            let may = may(Some(("b", b)), &users, user, prefix);
+            (may["s3:PutObject"], may["s3:PutBucketTagging"])
+        };
+        assert_eq!(ask(&bucket, "owner", ""), (true, true));
+        assert_eq!(ask(&bucket, "writer", ""), (true, true));
+        assert_eq!(ask(&bucket, "other", ""), (false, false), "someone else's bucket");
+        assert_eq!(ask(&bucket, "reader", ""), (false, false));
+        assert_eq!(ask(&bucket, "office", ""), (true, true), "a condition may hold");
+        assert_eq!(ask(&bucket, "homely", ""), (true, false), "a folder below may be written");
+        assert_eq!(ask(&bucket, "homely", "home/a/"), (true, false));
+        assert_eq!(ask(&bucket, "homely", "work/"), (false, false));
+
+        let deny = |rest: &str| Some(policy::parse(&format!(r#"{{"Statement":[{{"Effect":"Deny","Principal":"*","Action":"s3:*",{rest}}}]}}"#), "b").unwrap());
+        bucket.policy = deny(r#""Resource":"arn:aws:s3:::b/home/*""#);
+        assert_eq!(ask(&bucket, "writer", ""), (true, true), "only a folder below is closed");
+        assert_eq!(ask(&bucket, "writer", "home/"), (false, true));
+        bucket.policy = deny(r#""Resource":["arn:aws:s3:::b","arn:aws:s3:::b/*"],"Condition":{"Bool":{"aws:SecureTransport":"false"}}"#);
+        assert_eq!(ask(&bucket, "writer", ""), (true, true), "a condition may not hold");
+        assert_eq!(ask(&bucket, "reader", ""), (false, false), "a conditional Deny grants nothing");
+
+        bucket.policy = Some(policy::parse(r#"{"Statement":[{"Effect":"Allow","Principal":{"AWS":"other"},"Action":["s3:DeleteBucketPolicy","s3:DeleteBucketWebsite"],"Resource":"arn:aws:s3:::b"}]}"#, "b").unwrap());
+        let other = may(Some(("b", &bucket)), &users, "other", "");
+        let yes: Vec<_> = other.into_iter().filter(|(_, yes)| *yes).map(|(a, _)| a).collect();
+        assert_eq!(yes, ["s3:DeleteBucketPolicy", "s3:DeleteBucketWebsite"], "removing is allowed apart from changing");
+
+        let create = |user: &str| may(None, &users, user, "")["s3:CreateBucket"];
+        assert_eq!(["owner", "writer", "reader", "homely"].map(create), [true, true, false, false]);
+    }
+
+    #[test]
     fn iso8601_times_keep_their_instant() {
         let t = parse_iso8601_ms("2030-01-02T03:04:05Z").unwrap();
         assert_eq!(iso8601(t), "2030-01-02T03:04:05.000Z");
@@ -4738,12 +4855,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(cold > before, "a read the page cache misses reads blocks");
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
-    }
-
-    #[test]
-    fn only_settings_never_made_are_unset() {
-        assert!(never_set("NoSuchCORSConfiguration"));
-        assert!(!["NoSuchBucket", "NoSuchKey", "NoSuchVersion"].into_iter().any(never_set));
     }
 
     #[test]

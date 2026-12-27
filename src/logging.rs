@@ -182,6 +182,7 @@ pub fn allowed(st: &State, source: &str, owner: &str, config: &Logging) -> Resul
         ip: None,
         tags: None,
         source: Some((&source_arn, account)),
+        at_best: false,
     };
     match target.policy.as_ref().map_or(Effect::None, |p| p.evaluate(&r)) {
         Effect::Allow => Ok(account.to_owned()),

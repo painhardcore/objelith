@@ -71,6 +71,9 @@ pub struct Request<'a> {
     /// For a service's request, the resource and account it acts for: `aws:SourceArn` and
     /// `aws:SourceAccount`.
     pub source: Option<(&'a str, &'a str)>,
+    /// Asks whether requests not made yet could be allowed: an Allow applies if it may, and a
+    /// Deny only if it must. A `resource` ending in `*` then stands for every one it begins.
+    pub at_best: bool,
 }
 
 /// How a statement names a service principal (`{"Service": "<name>"}`) among its users: no user
@@ -221,9 +224,25 @@ impl Statement {
         // refuses it too.
         (self.anyone && (self.deny || !r.user.is_some_and(|u| u.starts_with(SERVICE))) || r.user.is_some_and(|u| self.users.iter().any(|p| p == u)))
             && self.actions.iter().any(|a| glob(a, &r.action.to_ascii_lowercase()))
-            && self.resources.iter().any(|res| glob(res, &r.resource))
-            && self.conditions.iter().all(|c| c.holds(r))
+            && self.resources.iter().any(|res| self.reaches(res, r))
+            && if r.at_best { !self.deny || self.conditions.is_empty() } else { self.conditions.iter().all(|c| c.holds(r)) }
     }
+
+    fn reaches(&self, pattern: &str, r: &Request) -> bool {
+        match r.resource.strip_suffix('*').filter(|_| r.at_best) {
+            None => glob(pattern, &r.resource),
+            Some(start) if self.deny => pattern.ends_with('*') && glob(pattern, start),
+            // A pattern with a slash names keys, and a bucket's name has none.
+            Some(start) => may_match(pattern, start) && (start.contains('/') || !pattern.contains('/')),
+        }
+    }
+}
+
+/// Whether `pattern` matches some value that begins with `start`: up to its first `*`, or to the
+/// end of `start`, the two must agree.
+fn may_match(pattern: &str, start: &str) -> bool {
+    let (head, open) = pattern.split_once('*').map_or((pattern, false), |(head, _)| (head, true));
+    (open || head.chars().count() >= start.chars().count()) && head.chars().zip(start.chars()).all(|(p, c)| p == '?' || p == c)
 }
 
 impl Policy {
@@ -240,7 +259,7 @@ impl Policy {
     }
 
     fn check_supported(&self) -> Result<(), S3Error> {
-        let any = Request { action: "", resource: String::new(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None, source: None };
+        let any = Request { action: "", resource: String::new(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None, source: None, at_best: false };
         let known = |k: &str| FIXING_KEYS.contains(&k) || any.look_up(k).is_ok();
         for s in &self.statements {
             if let Some(c) = s.conditions.iter().find(|c| !known(&c.key)) {
@@ -445,7 +464,7 @@ mod tests {
         assert!(with(r#"{"StringLike":{"aws:SourceArn":"arn:*"}}"#), "a wildcard source");
         assert!(!with(r#"{"IpAddress":{"aws:SourceIp":["10.0.0.0/8","2001:db8::/32"]}}"#));
         assert!(!with(r#"{"StringEquals":{"aws:SourceVpc":"vpc-1"},"StringLike":{"aws:UserAgent":"*"}}"#));
-        let req = Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None, source: None };
+        let req = Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &HeaderMap::new(), query: &[], ip: None, tags: None, source: None, at_best: false };
         assert_eq!(req.value("aws:securetransport").as_deref(), Some("false"));
         SECURE_TRANSPORT.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(req.value("aws:securetransport").as_deref(), Some("true"));
@@ -461,7 +480,7 @@ mod tests {
         let p = parse(raw, "b1").unwrap();
         assert!(p.is_public());
         let mut h = HeaderMap::new();
-        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), user: None, headers: h, query: &[], ip: ip.parse().ok(), tags: None, source: None });
+        let req = |action, key: &str, ip: &str, h: &HeaderMap| p.evaluate(&Request { action, resource: format!("arn:aws:s3:::b1/{key}"), user: None, headers: h, query: &[], ip: ip.parse().ok(), tags: None, source: None, at_best: false });
         assert_eq!(req("s3:GetObject", "pub/a", "10.1.2.3", &h), Effect::Allow);
         assert_eq!(req("s3:GetObject", "private/a", "10.1.2.3", &h), Effect::None);
         assert_eq!(req("s3:GetObject", "pub/a", "192.168.0.1", &h), Effect::Deny);
@@ -478,7 +497,7 @@ mod tests {
         let named = r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/alt","arn:aws:iam::bob:root"],"CanonicalUser":"carol"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::b1"}}"#;
         let p = parse(named, "b1").unwrap();
         assert!(!p.is_public());
-        let as_user = |user| p.evaluate(&Request { action: "s3:ListBucket", resource: "arn:aws:s3:::b1".into(), user, headers: &h, query: &[], ip: None, tags: None, source: None });
+        let as_user = |user| p.evaluate(&Request { action: "s3:ListBucket", resource: "arn:aws:s3:::b1".into(), user, headers: &h, query: &[], ip: None, tags: None, source: None, at_best: false });
         for u in ["alt", "bob", "carol"] {
             assert_eq!(as_user(Some(u)), Effect::Allow, "{u}");
         }
@@ -495,7 +514,7 @@ mod tests {
             parse(&raw, "logs").unwrap()
         };
         let h = HeaderMap::new();
-        let deliver = |p: &Policy, user, source| p.evaluate(&Request { action: "s3:PutObject", resource: "arn:aws:s3:::logs/log/".into(), user, headers: &h, query: &[], ip: None, tags: None, source });
+        let deliver = |p: &Policy, user, source| p.evaluate(&Request { action: "s3:PutObject", resource: "arn:aws:s3:::logs/log/".into(), user, headers: &h, query: &[], ip: None, tags: None, source, at_best: false });
         let service = r#"{"Service":"logging.s3.amazonaws.com"}"#;
         let p = policy(service, "ArnLike");
         assert!(!p.is_public());
@@ -518,7 +537,7 @@ mod tests {
         assert!(p.uses_object_tags());
         let h = HeaderMap::new();
         let tags = |t: &[(&str, &str)]| t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        let get = |t: Option<&[(String, String)]>| p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: t, source: None });
+        let get = |t: Option<&[(String, String)]>| p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: t, source: None, at_best: false });
         assert_eq!(get(Some(&tags(&[("foo", "bar"), ("Security", "public")]))), Effect::Allow);
         assert_eq!(get(Some(&tags(&[("Security", "private")]))), Effect::None);
         assert_eq!(get(Some(&tags(&[("Security1", "public")]))), Effect::None, "another key");
@@ -536,7 +555,7 @@ mod tests {
             if let Some(t) = tagging {
                 h.insert("x-amz-tagging", t.parse().unwrap());
             }
-            p.evaluate(&Request { action: "s3:PutObject", resource: "arn:aws:s3:::b1/k".into(), user: Some("alt"), headers: &h, query: &[], ip: None, tags: None, source: None })
+            p.evaluate(&Request { action: "s3:PutObject", resource: "arn:aws:s3:::b1/k".into(), user: Some("alt"), headers: &h, query: &[], ip: None, tags: None, source: None, at_best: false })
         };
         let p = policy("security", "public");
         assert_eq!(put(&p, Some("security=public")), Effect::Allow);
@@ -555,7 +574,7 @@ mod tests {
             if let Some(r) = referer {
                 h.insert("referer", r.parse().unwrap());
             }
-            p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: None, source: None })
+            p.evaluate(&Request { action: "s3:GetObject", resource: "arn:aws:s3:::b1/k".into(), user: None, headers: &h, query: &[], ip: None, tags: None, source: None, at_best: false })
         };
         assert_eq!(get(Some("http://www.example.com/index.html")), Effect::Allow);
         assert_eq!(get(Some("http://example.com")), Effect::None);
@@ -567,7 +586,7 @@ mod tests {
         let raw = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::logs","arn:aws:s3:::logs/*"]}]}"#;
         let p = parse_new_identity(raw).unwrap();
         let h = HeaderMap::new();
-        let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None, tags: None, source: None });
+        let req = |action, resource: &str| p.evaluate(&Request { action, resource: resource.into(), user: Some("alice"), headers: &h, query: &[], ip: None, tags: None, source: None, at_best: false });
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::logs/a"), Effect::Allow, "applies to whoever it is attached to");
         assert_eq!(req("s3:PutObject", "arn:aws:s3:::logs/a"), Effect::None);
         assert_eq!(req("s3:GetObject", "arn:aws:s3:::other/a"), Effect::None);

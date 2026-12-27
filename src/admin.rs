@@ -33,8 +33,13 @@ pub const PREFIX: &str = "_admin";
 /// at a time, so a stored set never conflicts.
 pub(crate) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payload, user: Option<&auth::User>) -> Result<Response<Body>, S3Error> {
-    // The one call for users other than root: a new secret for the key the request is signed with.
+pub async fn handle(st: &State, method: &Method, path: &str, mut payload: Payload, user: Option<&auth::User>, signed: &auth::Users) -> Result<Response<Body>, S3Error> {
+    // For users other than root too: what they may change, so the console offers only that.
+    if (method, path) == (&Method::POST, "v1/me/allowed") {
+        let Some(me) = user else { return Err(S3Error::access_denied()) };
+        return allowed(st, signed, &me.id, &body(&mut payload).await?);
+    }
+    // And a new secret for the key the request is signed with.
     if (method, path) == (&Method::POST, "v1/me/secret") {
         let Some(me) = user.filter(|u| u.stored) else { return Err(S3Error::access_denied()) };
         let secret = new_secret();
@@ -779,6 +784,23 @@ async fn import_settings(st: &State, body: &str) -> Result<Response<Body>, S3Err
     settings::Connections::parse(next).map_err(|e| bad(&e))?;
     st.store.put_settings(given.into_iter().collect(), remove).await?;
     Ok(Response::new(full("")))
+}
+
+fn allowed(st: &State, users: &auth::Users, user: &str, body: &str) -> Result<Response<Body>, S3Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ask {
+        bucket: Option<String>,
+        #[serde(default)]
+        prefix: String,
+    }
+    let ask: Ask = serde_json::from_str(body).map_err(|e| bad(&e.to_string()))?;
+    if ask.prefix.len() > 1024 {
+        return Err(bad("prefix is longer than a key may be"));
+    }
+    let meta = ask.bucket.as_ref().map(|b| st.store.bucket(b)).transpose()?;
+    let bucket = ask.bucket.as_deref().zip(meta.as_deref());
+    json(json!(crate::s3::may(bucket, users, user, &ask.prefix)))
 }
 
 async fn queue(st: &State) -> Result<Response<Body>, S3Error> {
