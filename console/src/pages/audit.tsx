@@ -12,7 +12,7 @@ import { RequestTable } from '@/components/requests'
 import { Search } from '@/components/search'
 import type { Client } from '@/lib/api'
 import { useServerConfig } from '@/lib/bucket'
-import { count } from '@/lib/format'
+import { count, dateTime } from '@/lib/format'
 import { bucketHref } from '@/lib/paths'
 import { matching, type Only, type RequestRecord } from '@/lib/requests'
 import { useSession } from '@/lib/session'
@@ -27,8 +27,6 @@ const RANGES: [number, string][] = [
 const LIMIT = 20000
 const SHOWN = 500
 const NONE: RequestRecord[] = []
-
-const when = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 
 /** The hourly folders, newest first, that can hold records from `from` on: objects are dated when their first record came, so the hour before too. */
 function hours(from: number, to: number) {
@@ -169,7 +167,7 @@ export default function Audit() {
           </EmptyHeader>
         </Empty>
       ) : (
-        <RequestTable records={shown.slice(0, SHOWN)} time={(t) => when.format(new Date(t))} />
+        <RequestTable records={shown.slice(0, SHOWN)} time={dateTime} />
       )}
     </Page>
   )

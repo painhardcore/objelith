@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import { Problem } from '@/components/problem'
 import { Search } from '@/components/search'
-import { bytes, count } from '@/lib/format'
+import { bytes, count, clock } from '@/lib/format'
 import { bucketHref } from '@/lib/paths'
 import { useStream } from '@/lib/stream'
 import { cn } from '@/lib/utils'
@@ -101,7 +101,7 @@ export default function Activity({ bucket }: { bucket?: string }) {
                 const w = what(r.event)
                 return (
                   <tr key={`${r.time}-${r.key}-${r.versionId ?? i}`} className="h-9 border-b last:border-0 hover:bg-muted/60 [&>td]:px-3 [&>td]:whitespace-nowrap">
-                    <td className="font-mono text-xs text-muted-foreground">{r.time.slice(11, 23)}</td>
+                    <td className="font-mono text-xs text-muted-foreground">{clock(r.time)}</td>
                     <td className={cn('font-medium', w.tone)}>{w.label}</td>
                     {!bucket && (
                       <td>

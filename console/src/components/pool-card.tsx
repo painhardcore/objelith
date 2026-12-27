@@ -14,7 +14,7 @@ function summary(p: Pool) {
   const writeSpare = p.online - writeQuorum(p)
   return writeSpare < 0
     ? 'Too few disks online for writes.'
-    : `${plural(Math.max(readSpare, 0), 'more disk')} can fail and reads go on; ${count(writeSpare)} and writes do.`
+    : `Reads survive ${plural(Math.max(readSpare, 0), 'more failed disk')}, writes ${count(writeSpare)}.`
 }
 
 function Capacity({ p }: { p: Pool }) {

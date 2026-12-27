@@ -9,7 +9,7 @@ import { Page, PageHeader } from '@/components/page'
 import { Problem } from '@/components/problem'
 import { RequestTable } from '@/components/requests'
 import { Search } from '@/components/search'
-import { count } from '@/lib/format'
+import { count, clock } from '@/lib/format'
 import { matching, type Only, type RequestRecord } from '@/lib/requests'
 import { useStream } from '@/lib/stream'
 
@@ -66,7 +66,7 @@ export default function Trace() {
         <NodePicker allowAll value={node} onChange={setNode} />
         {node === ALL_NODES && <MissingNodes nodes={silent} />}
         <p className="text-sm text-muted-foreground" aria-live="polite">
-          {count(records.length)} kept, {count(errors)} failed, 99% answered within {p99.toFixed(1)} ms
+          {count(records.length)} kept, {count(errors)} failed{records.length > 0 && `, 99% answered within ${p99.toFixed(1)} ms`}
           {skipped > 0 && `, ${count(skipped)} missed while the console fell behind`}
           {paused && ', paused'}
         </p>
@@ -79,7 +79,7 @@ export default function Trace() {
           </EmptyHeader>
         </Empty>
       ) : (
-        <RequestTable records={shown.slice(0, SHOWN)} time={(t) => t.slice(11, 23)} />
+        <RequestTable records={shown.slice(0, SHOWN)} time={clock} />
       )}
     </Page>
   )
