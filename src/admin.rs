@@ -791,7 +791,17 @@ async fn queue(st: &State) -> Result<Response<Body>, S3Error> {
             json!({"target": target, "number": number, "key": key, "attempts": p.attempts, "error": p.error, "parked": iso8601(p.at)})
         })
         .collect();
-    json(json!({"waiting": waiting, "parked": parked, "jobs": jobs}))
+    // Only the leader delivers, so the reasons are on whichever node that is.
+    let asks: Vec<_> = peers(st).into_iter().map(|p| tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(2), p.queue_errors()).await })).collect();
+    let mut errors = notify::errors(&st.store);
+    for ask in asks {
+        // A node that does not answer is not delivering for long; the queue shows without it.
+        if let Ok(Ok(Ok(theirs))) = ask.await {
+            errors.extend(theirs);
+        }
+    }
+    errors.retain(|target, _| waiting.contains_key(target));
+    json(json!({"waiting": waiting, "parked": parked, "jobs": jobs, "errors": errors}))
 }
 
 fn users(st: &State) -> Result<Response<Body>, S3Error> {

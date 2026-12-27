@@ -663,13 +663,43 @@ impl Sink for Nats {
     }
 }
 
+/// Why each queue's next record has not gone yet, on the node that delivers.
+static ERRORS: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// None from a node that does not lead: what it kept may be from before the leader changed.
+pub fn errors(store: &Store) -> BTreeMap<String, String> {
+    if !store.leads() {
+        return BTreeMap::new();
+    }
+    ERRORS.lock().expect("delivery errors poisoned").clone()
+}
+
+/// Forgets a queue's error when its worker stops, as when its target is removed.
+struct Forget(String);
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        set_error(&self.0, None);
+    }
+}
+
+fn set_error(arn: &str, error: Option<&str>) {
+    let mut errors = ERRORS.lock().expect("delivery errors poisoned");
+    match error {
+        Some(e) => _ = errors.insert(arn.to_owned(), e.to_owned()),
+        None => _ = errors.remove(arn),
+    }
+}
+
 /// Sends the records queued under `arn` to `sink`, in order, for as long as the server runs.
 pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
     let mut backoff = Duration::from_millis(100);
     let mut strikes = Strikes::default();
+    let _forget = Forget(arn.clone());
     loop {
         // In a cluster the leader delivers; a change of leader may deliver a batch twice.
         if !store.leads() {
+            set_error(&arn, None);
             tokio::time::sleep(Duration::from_secs(1)).await;
             continue;
         }
@@ -684,6 +714,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
             }
         };
         if batch.is_empty() {
+            set_error(&arn, None);
             // Polls an idle queue; wake on enqueue if this latency matters.
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
@@ -691,6 +722,7 @@ pub async fn deliver(store: Store, arn: String, mut sink: impl Sink) {
         let (numbers, bodies): (Vec<u64>, Vec<Vec<u8>>) = batch.into_iter().unzip();
         let (done, failure) = sink.send_many(bodies).await;
         let (sent, mut failed, mut park) = (done.checked_sub(1).map(|i| numbers[i]), false, None);
+        set_error(&arn, failure.as_ref().map(|e| e.to_string()).as_deref());
         match failure {
             Some(e) if strikes.fail(numbers[done], &e) => park = Some((numbers[done], e)),
             Some(e) => {
