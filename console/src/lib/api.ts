@@ -91,11 +91,11 @@ function objectPath(bucket: string, key: string) {
 
 type Query = Record<string, string | number | null | undefined>
 
-function url(path: string, query: Query = {}) {
+function url(path: string, query: Query = {}, origin = location.origin) {
   const q = Object.entries(query)
     .filter(([, v]) => v != null)
     .map(([k, v]) => `${uriEncode(k)}=${uriEncode(String(v))}`)
-  return location.origin + path + (q.length ? '?' + q.join('&') : '')
+  return origin + path + (q.length ? '?' + q.join('&') : '')
 }
 
 /** One element a line. Never breaks inside an empty element: `<Prefix></Prefix>` would become a newline. */
@@ -276,8 +276,9 @@ export class Client {
     return presign({ url: u, credentials: this.credentials, expires: 300 })
   }
 
-  shareUrl(bucket: string, key: string, seconds: number, versionId?: string) {
-    return presign({ url: url(objectPath(bucket, key), { versionId }), credentials: this.credentials, expires: seconds })
+  /** A presigned GET. `origin` is where its reader reaches the server; `type` overrides the content type served. */
+  shareUrl(bucket: string, key: string, seconds: number, { versionId, origin, type }: { versionId?: string; origin?: string; type?: string } = {}) {
+    return presign({ url: url(objectPath(bucket, key), { versionId, 'response-content-type': type }, origin), credentials: this.credentials, expires: seconds })
   }
 
   async read(bucket: string, key: string, limit: number, versionId?: string) {
