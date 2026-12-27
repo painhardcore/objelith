@@ -15,7 +15,7 @@ A transfer that takes longer is cut off, and the client must send it again.
 Replace the binary, then tell the server to restart from the new one:
 
 ```bash
-sudo install objelith-v1.1.0-linux-amd64/objelith /usr/local/bin/
+sudo install objelith-v1.2.0-linux-amd64/objelith /usr/local/bin/
 objelith admin restart
 ```
 
@@ -29,9 +29,9 @@ restart the service instead.
 Pull the new tag and recreate the container with the same volumes and settings:
 
 ```bash
-docker pull ghcr.io/painhardcore/objelith:1.1.0
+docker pull ghcr.io/painhardcore/objelith:1.2.0
 docker rm -f objelith
-docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.1.0
+docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.2.0
 ```
 
 ## Clusters
@@ -47,7 +47,8 @@ The command exits with an error while the node is not ready.
 
 A node that leads the cluster hands leadership to another before it stops, so writes and reads go
 on without waiting for an election. Clients may see a few `503` answers at that moment, which S3
-SDKs retry. Up to 1.2.0-rc.2, stopping the leader interrupts them for 1 to 2 seconds.
+SDKs retry. Both nodes must run 1.2.0 or newer for this. While either runs an older release,
+stopping the leader interrupts writes and reads for 1 to 2 seconds.
 
 Until the last node of a cluster is upgraded from 1.0.2 or older, the cluster takes replicas from
 another server as 1.0.2 does: the one that arrives last wins, not the newest. `site-resync` leaves
@@ -64,6 +65,9 @@ The table shows the version each node runs. Nodes on 1.0.2 or older show as `Unk
 restart those on the node itself.
 
 ## Go back to an older release
+
+You can go back from 1.2.0 to 1.1.0 the way you upgraded: put the older binary back and restart. In
+a cluster, do it one node at a time. The rest of this section is about 1.0.2 and older.
 
 In a cluster, you can put 1.0.2 back on a node as long as another node still runs it. Once every node
 is upgraded, do not start 1.0.2 or older on any of them again: that node would apply some writes
