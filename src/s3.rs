@@ -64,6 +64,8 @@ struct BodyReport {
     api: &'static str,
     method: &'static str,
     status: u16,
+    /// Asked for a setting that was never made.
+    unset: bool,
     to_head: Duration,
     began: Instant,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -93,7 +95,7 @@ impl Drop for BodyReport {
         let m = &metrics::METRICS;
         m.received_bytes.fetch_add(self.received, Ordering::Relaxed);
         m.sent_bytes.fetch_add(self.sent, Ordering::Relaxed);
-        m.request(self.api, self.method, self.status, self.to_head);
+        m.request(self.api, self.method, self.status, self.unset, self.to_head);
         if let Some(mut extra) = self.extra.take() {
             if let Some((config, mut r)) = extra.access_log.take() {
                 (r.sent, r.total_ms) = (self.sent, self.began.elapsed().as_millis());
@@ -1249,8 +1251,29 @@ where
     let principal = caller.principal;
     let extra = (access_log.is_some() || audit.is_some()).then(|| Box::new(BodyReportExtra { access_log, audit, principal, head, declared }));
     // Bytes sent and the request's time are counted when its body ends, or the client leaves.
-    res.body_mut().report = Some(BodyReport { sent: 0, received, api, method, status, to_head, began, permit, extra });
+    let unset = method == "GET" && site.is_none() && code.is_some_and(never_set);
+    res.body_mut().report = Some(BodyReport { sent: 0, received, api, method, status, unset, to_head, began, permit, extra });
     Ok(res)
+}
+
+/// Whether an error code says that the setting read was never made, rather than that its bucket or
+/// object is not there.
+fn never_set(code: &str) -> bool {
+    matches!(
+        code,
+        "NoSuchBucketPolicy"
+            | "NoSuchConfiguration"
+            | "NoSuchCORSConfiguration"
+            | "NoSuchLifecycleConfiguration"
+            | "NoSuchObjectLockConfiguration"
+            | "NoSuchPublicAccessBlockConfiguration"
+            | "NoSuchTagSet"
+            | "NoSuchWebsiteConfiguration"
+            | "ObjectLockConfigurationNotFoundError"
+            | "OwnershipControlsNotFoundError"
+            | "ReplicationConfigurationNotFoundError"
+            | "ServerSideEncryptionConfigurationNotFoundError"
+    )
 }
 
 #[derive(Default)]
@@ -4715,6 +4738,12 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(cold > before, "a read the page cache misses reads blocks");
         assert_eq!(disk_blocks_read().unwrap(), cold, "a read the page cache serves reads none");
+    }
+
+    #[test]
+    fn only_settings_never_made_are_unset() {
+        assert!(never_set("NoSuchCORSConfiguration"));
+        assert!(!["NoSuchBucket", "NoSuchKey", "NoSuchVersion"].into_iter().any(never_set));
     }
 
     #[test]

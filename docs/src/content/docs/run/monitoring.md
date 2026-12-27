@@ -40,6 +40,7 @@ curl -s http://localhost:9000/_metrics | grep -E '^objelith_(disk_online|leader|
 | Metric | |
 |---|---|
 | `objelith_requests_total` | S3 requests by `api`, `method` and `code` |
+| `objelith_unset_settings_total` | requests by `api` that read a bucket or object setting that was never made: 404s above, but not failures |
 | `objelith_request_duration_seconds` | histogram of the time to the response head, by `api` |
 | `objelith_received_bytes_total`, `objelith_sent_bytes_total` | request and response body bytes |
 | `objelith_requests_rate_limited_total`, `objelith_requests_throttled_total` | requests refused by [rate limits](../../security/rate-limits/) and by `OBJELITH_MAX_REQUESTS` |

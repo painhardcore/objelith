@@ -138,7 +138,7 @@ impl AtomicLatency {
             running += src.load(Ordering::Relaxed);
             *dst = running;
         }
-        Some(Latency { codes, sum: self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, buckets })
+        Some(Latency { codes, unset: 0, sum: self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, buckets })
     }
 }
 
@@ -177,6 +177,8 @@ struct Totals {
 #[derive(Default)]
 struct Latency {
     codes: BTreeMap<u16, u64>,
+    /// Those of `codes` that read a setting that was never made.
+    unset: u64,
     sum: f64,
     /// Requests at or under each bound; the count covers the rest.
     buckets: [u64; BOUNDS.len()],
@@ -198,8 +200,9 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// Counts a request answered with `code` after `took` (to the response head).
-    pub fn request(&self, api: &'static str, method: &'static str, code: u16, took: Duration) {
+    /// Counts a request answered with `code` after `took` (to the response head). `unset`: it read
+    /// a setting that was never made, as the console does on every bucket page.
+    pub fn request(&self, api: &'static str, method: &'static str, code: u16, unset: bool, took: Duration) {
         if let Some(slot) = fast_slot(api, method) {
             self.fast[slot].record(code, took);
             return;
@@ -208,6 +211,7 @@ impl Metrics {
         let mut all = self.requests.lock().expect("metrics lock");
         let l = all.entry((api, method)).or_default();
         *l.codes.entry(code).or_default() += 1;
+        l.unset += unset as u64;
         l.sum += secs;
         for (i, b) in BOUNDS.iter().enumerate() {
             if secs <= *b {
@@ -228,6 +232,7 @@ impl Metrics {
             for (&code, &n) in &l.codes {
                 *entry.codes.entry(code).or_default() += n;
             }
+            entry.unset += l.unset;
             entry.sum += l.sum;
             for (dst, src) in entry.buckets.iter_mut().zip(l.buckets) {
                 *dst += src;
@@ -247,6 +252,7 @@ impl Metrics {
                     _ => {}
                 }
             }
+            t.client_errors -= l.unset;
             for (sum, n) in t.buckets.iter_mut().zip(l.buckets) {
                 *sum += n;
             }
@@ -292,6 +298,10 @@ impl Metrics {
             for (code, n) in &l.codes {
                 let _ = writeln!(out, "objelith_requests_total{{api=\"{api}\",method=\"{method}\",code=\"{code}\"}} {n}");
             }
+        }
+        out += "# HELP objelith_unset_settings_total Requests that read a setting that was never made, by API: in objelith_requests_total they are 404s.\n# TYPE objelith_unset_settings_total counter\n";
+        for ((api, _), l) in all.iter().filter(|(_, l)| l.unset > 0) {
+            let _ = writeln!(out, "objelith_unset_settings_total{{api=\"{api}\"}} {}", l.unset);
         }
         out += "# HELP objelith_request_duration_seconds Time to the response head.\n# TYPE objelith_request_duration_seconds histogram\n";
         for ((api, method), l) in all.iter() {
@@ -403,8 +413,8 @@ mod tests {
     #[test]
     fn renders_counters_and_histograms() {
         let m = Metrics::default();
-        m.request("GetObject", "GET", 200, Duration::from_millis(3));
-        m.request("GetObject", "GET", 404, Duration::from_secs(20));
+        m.request("GetObject", "GET", 200, false, Duration::from_millis(3));
+        m.request("GetObject", "GET", 404, false, Duration::from_secs(20));
         m.received_bytes.fetch_add(5, Ordering::Relaxed);
         let text = m.render(&[("disk_online", "Whether a disk is online.", format!("{{disk=\"{}\"}}", escape_label("/d\"1")), 1.0)]);
         for line in [
@@ -418,6 +428,16 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "missing {line} in\n{text}");
         }
+    }
+
+    #[test]
+    fn unset_settings_are_not_failed_requests() {
+        let m = Metrics::default();
+        m.request("GetBucketCors", "GET", 404, true, Duration::ZERO);
+        m.request("GetBucketCors", "GET", 404, false, Duration::ZERO);
+        m.request("GetBucketCors", "GET", 403, false, Duration::ZERO);
+        let t = m.totals();
+        assert_eq!((t.requests, t.client_errors), (3, 2));
     }
 
     #[test]
