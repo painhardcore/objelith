@@ -242,7 +242,7 @@ export class Client {
   }
 
   async deleteObjects(bucket: string, keys: (string | { key: string; id: string })[], bypass = false) {
-    const failed: { key: string; message: string }[] = []
+    const failed: { key: string; code: string; message: string }[] = []
     const one = (k: string | { key: string; id: string }) =>
       typeof k === 'string' ? `<Object><Key>${escapeXml(k)}</Key></Object>` : `<Object><Key>${escapeXml(k.key)}</Key><VersionId>${escapeXml(k.id)}</VersionId></Object>`
     for (let i = 0; i < keys.length; i += 1000) {
@@ -250,7 +250,7 @@ export class Client {
       const body = `<Delete><Quiet>true</Quiet>${objects.join('')}</Delete>`
       const headers: Record<string, string> = bypass ? { 'x-amz-bypass-governance-retention': 'true' } : {}
       const doc = xml(await (await this.request('POST', bucketPath(bucket), { query: { delete: '' }, body, headers })).text())
-      for (const e of all(doc, 'Error')) failed.push({ key: text(e, 'Key'), message: text(e, 'Message') || text(e, 'Code') })
+      for (const e of all(doc, 'Error')) failed.push({ key: text(e, 'Key'), code: text(e, 'Code'), message: text(e, 'Message') || text(e, 'Code') })
     }
     return failed
   }
