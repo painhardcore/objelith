@@ -43,11 +43,12 @@ Create a bucket here, with versioning or Object Lock.
 Opening a bucket shows its objects by folder. You can:
 
 - upload files and folders by dragging them in, four at a time, with no limit on
-  a file's size: large ones go up in parts;
+  a file's size: large ones go up in parts. Cancel an upload, or retry one that stopped;
 - download one object, or several objects and folders as a ZIP built in the browser, up to
   2 GiB;
 - open an object to preview it, see its metadata, versions, tags and retention, and create a
-  share link that lasts an hour, a day or 7 days;
+  share link that lasts an hour, a day or 7 days. The link uses the console's address, so set
+  **Server address** to where those you share with reach the S3 API;
 - in a versioned bucket, show deleted objects and restore them, or **Rewind** to see the bucket
   as it was at an earlier time.
 
@@ -61,7 +62,9 @@ Rules can also be edited as XML or JSON. The console sends that document as you 
 server checks it.
 
 What a user can do in the console is what their policies allow. The console runs the same S3
-requests an SDK would.
+requests an SDK would, and hides or turns off the controls whose requests would be refused. Where
+that depends on the request, as with a policy that has conditions or covers only some folders, it
+leaves them on and the server decides.
 
 ## Pages for root
 
