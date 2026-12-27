@@ -36,7 +36,7 @@ export async function signIn(client: Client): Promise<Outcome> {
     return { signed: { client, root }, message: null }
   } catch (e) {
     const { title, detail } = explain(e)
-    return { signed: null, message: `${title} ${detail}` }
+    return { signed: null, message: detail ? `${title} ${detail}` : title }
   }
 }
 
