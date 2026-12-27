@@ -33,11 +33,11 @@ hosts() { local h; h=$(for n in $(seq "$NODES"); do ip "$n"; done | paste -sd, -
 addr() { awk -v n="$1" '$1 == n { print $2 }' "$STATE/addrs"; }
 on() { # node command...
   local n=$1; shift
-  ssh -n -i "$STATE/key" -o UserKnownHostsFile="$STATE/known_hosts" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \
+  ssh -n -i "$STATE/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$STATE/known_hosts" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 \
     -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -o LogLevel=ERROR -o ControlMaster=auto -o ControlPath="/tmp/oct-%C" -o ControlPersist=60 \
     "tester@$(addr "$n")" "$@"
 }
-put() { scp -q -i "$STATE/key" -o UserKnownHostsFile="$STATE/known_hosts" -o StrictHostKeyChecking=accept-new "$2" "tester@$(addr "$1"):$3"; }
+put() { scp -q -i "$STATE/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$STATE/known_hosts" -o StrictHostKeyChecking=accept-new "$2" "tester@$(addr "$1"):$3"; }
 each() { local p=() n rc=0; for n in $(seq "$NODES"); do on "$n" "$@" & p+=($!); done; for n in "${p[@]}"; do wait "$n" || rc=1; done; return $rc; }
 client() { on 0 "set -a; . ./creds; set +a; $*"; }
 load() { put 0 "$ROOT/scripts/cloud-load.py" load.py; client "python3 load.py $1 --hosts $(hosts) ${*:2}"; }
