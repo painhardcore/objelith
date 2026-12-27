@@ -15,6 +15,7 @@ import { useSession } from '@/lib/session'
 type Queue = {
   waiting: Record<string, number>
   parked: Record<string, number>
+  errors: Record<string, string>
   jobs: { target: string; number: number; key: string | null; attempts: number; error: string; parked: string }[]
 }
 
@@ -64,6 +65,7 @@ export default function QueuePage() {
                     <TableCell className="whitespace-normal">
                       <span className="block">{name(t)}</span>
                       <span className="font-mono text-xs text-muted-foreground">{t}</span>
+                      {q.data?.errors[t] && <span className="block text-xs text-warn">Waiting: {q.data.errors[t]}</span>}
                     </TableCell>
                     <TableCell className="text-right">{waiting ? <Status level="drain">{count(waiting)}</Status> : '0'}</TableCell>
                     <TableCell className="text-right">{parked ? <Status level="fault">{count(parked)}</Status> : '0'}</TableCell>

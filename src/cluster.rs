@@ -566,6 +566,10 @@ impl Peer {
         serde_json::from_slice(&self.get("/_node/v1/samples").await?).map_err(io::Error::other)
     }
 
+    pub async fn queue_errors(&self) -> io::Result<std::collections::BTreeMap<String, String>> {
+        serde_json::from_slice(&self.get("/_node/v1/queue-errors").await?).map_err(io::Error::other)
+    }
+
     pub async fn metrics(&self) -> io::Result<Bytes> {
         self.get("/_node/v1/metrics").await
     }
@@ -692,7 +696,8 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Response<Body> {
 /// `GET /_node/v1/diag` for its part of a diagnostics bundle (see [`crate::diag`]), `POST /_node/v1/rate`
 /// for what another node charged rate limits (see [`crate::rate`]), `GET /_node/v1/status` for its
 /// [`NodeStatus`], `POST /_node/v1/restart` to restart it, `GET /_node/v1/trace`, `/_node/v1/metrics`
-/// and `/_node/v1/samples` for its live requests, metrics and graph data, `GET
+/// and `/_node/v1/samples` for its live requests, metrics and graph data, `/_node/v1/queue-errors`
+/// for why its deliveries wait, `GET
 /// /_node/v1/small?bucket=<name>&key=<key>&seq=<n>` for a small version's stored body, `POST
 /// /_node/v1/profile/<seconds>` for a CPU profile, and its Raft driver, through
 /// `/_node/v1/raft` and `/_node/v1/propose`.
@@ -720,6 +725,7 @@ pub async fn handle(node: &Node, st: &crate::s3::State, req: Request<Incoming>) 
         "/_node/v1/trace" => Ok(Response::new(heartbeats(crate::audit::trace_here(), STALL / 3))),
         "/_node/v1/small" => small(&req, &st.store).await,
         "/_node/v1/samples" => Ok(json(&crate::metrics::history())),
+        "/_node/v1/queue-errors" => Ok(json(&crate::notify::errors(&st.store))),
         "/_node/v1/metrics" => crate::s3::metrics_response(st, true).await.or_else(refused),
         p if p.starts_with("/_node/v1/profile/") && req.method() == Method::POST => crate::admin::profile(&p["/_node/v1/profile/".len()..]).await.map(|p| json(&p)).or_else(refused),
         "/_node/v1/diag" => Ok(reply(StatusCode::OK, crate::diag::node(&node.local).to_string())),
