@@ -18,7 +18,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -26,7 +26,7 @@ use std::{
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::checksum::Crc32c;
+use crate::{checksum::Crc32c, pool::BufPool};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"OBJ2");
 const HEADER: u64 = 28;
@@ -39,11 +39,11 @@ const SEGMENT_MAX: u64 = 64 << 10;
 const SEG_BUF: usize = 140 << 10;
 const OP_PREFETCH: usize = 512;
 
-static SEG_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static SEG_POOL: BufPool = BufPool::new(64);
 
 fn seg_buf(min_len: usize) -> Vec<u8> {
     if min_len <= SEG_BUF {
-        if let Some(buf) = SEG_POOL.lock().expect("segment buf pool lock").pop() {
+        if let Some(buf) = SEG_POOL.take() {
             return buf;
         }
         return vec![0; SEG_BUF];
@@ -52,11 +52,8 @@ fn seg_buf(min_len: usize) -> Vec<u8> {
 }
 
 fn recycle_seg_buf(buf: Vec<u8>) {
-    if buf.len() == SEG_BUF
-        && let Ok(mut pool) = SEG_POOL.lock()
-        && pool.len() < 64
-    {
-        pool.push(buf);
+    if buf.len() == SEG_BUF {
+        SEG_POOL.put(buf);
     }
 }
 
@@ -142,9 +139,12 @@ pub fn record_len(bucket: &str, key: &str, body_len: u64) -> u64 {
     HEADER + bucket.len() as u64 + key.len() as u64 + body_len
 }
 
-static SEG_WRITE_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_SEG_WRITE_BUFS: usize = 64;
+static SEG_WRITE_POOL: BufPool = BufPool::new(64);
 const SEG_WRITE_CAP_LIMIT: usize = 144 << 10;
+
+pub(crate) fn trim_pools() -> usize {
+    SEG_POOL.trim() + SEG_WRITE_POOL.trim()
+}
 
 /// Pooled buffer holding an encoded segment record until the commit batch drops it.
 pub struct RecordBuf(Vec<u8>);
@@ -171,12 +171,8 @@ impl From<Vec<u8>> for RecordBuf {
 impl Drop for RecordBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096
-            && v.capacity() <= SEG_WRITE_CAP_LIMIT
-            && let Ok(mut pool) = SEG_WRITE_POOL.lock()
-            && pool.len() < MAX_SEG_WRITE_BUFS
-        {
-            pool.push(v);
+        if v.capacity() >= 4096 && v.capacity() <= SEG_WRITE_CAP_LIMIT {
+            SEG_WRITE_POOL.put(v);
         }
     }
 }
@@ -185,15 +181,7 @@ impl Drop for RecordBuf {
 pub fn encode_pooled(bucket: &str, key: &str, version: u64, body: &[u8], op: &[u8]) -> RecordBuf {
     let need = (record_len(bucket, key, body.len() as u64) as usize) + op.len();
     let mut r = if (4096..=SEG_WRITE_CAP_LIMIT).contains(&need) {
-        let mut pool = SEG_WRITE_POOL.lock().expect("segment write pool");
-        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= need) {
-            let mut v = pool.swap_remove(pos);
-            v.clear();
-            v
-        } else {
-            drop(pool);
-            Vec::with_capacity(need)
-        }
+        SEG_WRITE_POOL.take_with_cap(need).unwrap_or_else(|| Vec::with_capacity(need))
     } else {
         Vec::with_capacity(need)
     };

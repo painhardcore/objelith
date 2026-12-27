@@ -2997,20 +2997,20 @@ fn check_md5(want: Option<[u8; 16]>, got: [u8; 16]) -> Result<(), S3Error> {
     }
 }
 
-static RECV_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_RECV_BUFS: usize = 32;
+static RECV_POOL: crate::pool::BufPool = crate::pool::BufPool::new(32);
+
+pub(crate) fn trim_pools() -> usize {
+    RECV_POOL.trim() + BLOCKS.trim() + SSE_POOL.trim()
+}
 
 struct RecvBuf(Vec<u8>);
 
 impl RecvBuf {
     fn take(cap: usize) -> Self {
-        if (4096..=INLINE_MAX + 64).contains(&cap) {
-            let mut pool = RECV_POOL.lock().expect("recv pool");
-            if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
-                let mut v = pool.swap_remove(pos);
-                v.clear();
-                return RecvBuf(v);
-            }
+        if (4096..=INLINE_MAX + 64).contains(&cap)
+            && let Some(v) = RECV_POOL.take_with_cap(cap)
+        {
+            return RecvBuf(v);
         }
         RecvBuf(Vec::with_capacity(cap))
     }
@@ -3026,12 +3026,8 @@ impl std::ops::Deref for RecvBuf {
 impl Drop for RecvBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096
-            && v.capacity() <= INLINE_MAX + (16 << 10)
-            && let Ok(mut pool) = RECV_POOL.lock()
-            && pool.len() < MAX_RECV_BUFS
-        {
-            pool.push(v);
+        if v.capacity() >= 4096 && v.capacity() <= INLINE_MAX + (16 << 10) {
+            RECV_POOL.put(v);
         }
     }
 }
@@ -3117,8 +3113,7 @@ impl<'a> Encoding<'a> {
     }
 }
 
-static BLOCKS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_POOLED_BLOCKS: usize = 32;
+static BLOCKS: crate::pool::BufPool = crate::pool::BufPool::new(32);
 
 /// Pooled 1 MiB staging block for streaming blob uploads. Wrapped in `Bytes::from_owner` so the
 /// underlying `Vec<u8>` returns to `BLOCKS` only once every slice (including remote shard uploads)
@@ -3128,9 +3123,7 @@ struct PooledBlock(Vec<u8>);
 impl PooledBlock {
     fn take() -> Self {
         let v = BLOCKS
-            .lock()
-            .expect("block pool")
-            .pop()
+            .take()
             .map(|mut v| {
                 v.clear();
                 v
@@ -3154,12 +3147,8 @@ impl AsRef<[u8]> for PooledBlock {
 impl Drop for PooledBlock {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= erasure::BLOCK
-            && v.capacity() <= erasure::BLOCK + (256 << 10)
-            && let Ok(mut pool) = BLOCKS.lock()
-            && pool.len() < MAX_POOLED_BLOCKS
-        {
-            pool.push(v);
+        if v.capacity() >= erasure::BLOCK && v.capacity() <= erasure::BLOCK + (256 << 10) {
+            BLOCKS.put(v);
         }
     }
 }
@@ -4086,21 +4075,13 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> io::Result<T> + Send + 
     tokio::task::spawn_blocking(f).await.map_err(io::Error::other)?
 }
 
-static SSE_POOL: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
-const MAX_SSE_BUFS: usize = 32;
+static SSE_POOL: crate::pool::BufPool = crate::pool::BufPool::new(32);
 
 struct SseBuf(Vec<u8>);
 
 impl SseBuf {
     fn take(cap: usize) -> Vec<u8> {
-        let mut pool = SSE_POOL.lock().expect("sse pool");
-        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
-            let mut v = pool.swap_remove(pos);
-            v.clear();
-            return v;
-        }
-        drop(pool);
-        Vec::with_capacity(cap)
+        SSE_POOL.take_with_cap(cap).unwrap_or_else(|| Vec::with_capacity(cap))
     }
 }
 
@@ -4113,12 +4094,8 @@ impl AsRef<[u8]> for SseBuf {
 impl Drop for SseBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096
-            && v.capacity() <= sse::CHUNK + 64
-            && let Ok(mut pool) = SSE_POOL.lock()
-            && pool.len() < MAX_SSE_BUFS
-        {
-            pool.push(v);
+        if v.capacity() >= 4096 && v.capacity() <= sse::CHUNK + 64 {
+            SSE_POOL.put(v);
         }
     }
 }

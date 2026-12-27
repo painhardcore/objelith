@@ -3,21 +3,24 @@
 //! their stored lengths (u32 LE each, top bit set for a frame kept as is because it did not
 //! shrink), then the number of frames (u32 LE).
 
-use std::{io, sync::Mutex};
+use std::io;
 
 use bytes::Bytes;
 
-use crate::erasure::BLOCK;
+use crate::{erasure::BLOCK, pool::BufPool};
 
 pub const FRAME: usize = BLOCK;
 const RAW: u32 = 1 << 31;
 
 /// Buffers of [`FRAME`] bytes that held a frame's plaintext, kept for the next ones: zeroing a new
 /// one for each frame makes reads slower and takes several times the memory.
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-const POOLED: usize = 32;
+static POOL: BufPool = BufPool::new(32);
 /// Frames shorter than this get a buffer of their own size, not to hold a whole one.
 const POOL_MIN: usize = 64 << 10;
+
+pub(crate) fn trim_pools() -> usize {
+    POOL.trim()
+}
 
 /// A frame's plaintext: the first `len` bytes of a pooled buffer.
 struct Plain {
@@ -33,10 +36,9 @@ impl AsRef<[u8]> for Plain {
 
 impl Drop for Plain {
     fn drop(&mut self) {
-        if let Ok(mut pool) = POOL.lock()
-            && pool.len() < POOLED
-        {
-            pool.push(std::mem::take(&mut self.buf));
+        let buf = std::mem::take(&mut self.buf);
+        if buf.len() == FRAME {
+            POOL.put(buf);
         }
     }
 }
@@ -168,7 +170,7 @@ impl Frames {
         let frame = if len & RAW != 0 {
             stored
         } else if (POOL_MIN..=FRAME).contains(&plain) {
-            let buf = POOL.lock().expect("frame pool").pop().unwrap_or_else(|| vec![0; FRAME]);
+            let buf = POOL.take().unwrap_or_else(|| vec![0; FRAME]);
             let mut out = Plain { buf, len: 0 };
             out.len = lz4_flex::block::decompress_into(&stored, &mut out.buf[..plain]).map_err(|e| bad(e.to_string()))?;
             Bytes::from_owner(out)

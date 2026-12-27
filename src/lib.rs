@@ -44,6 +44,7 @@ mod segment;
 mod select;
 mod threads;
 mod policy;
+mod pool;
 mod post;
 mod profile;
 mod settings;
@@ -277,6 +278,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     tokio::spawn(replicate::note_upgrade(state.clone()));
     tokio::spawn(erasure::watch_free(disks.clone()));
     tokio::spawn(metrics::sample());
+    tokio::spawn(pool::reap());
     tokio::spawn(notify::queue_reads(state.store.clone()));
     tokio::spawn(inventory::run(state.clone()));
     tokio::spawn(batch::run(state.clone()));

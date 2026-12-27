@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     checksum::Crc32c,
     cluster::{Chunk, Endpoint, Peer},
+    pool::BufPool,
     threads,
 };
 
@@ -126,8 +127,11 @@ impl Pool {
     }
 }
 
-static PARITY_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-const MAX_PARITY_BUFS: usize = 32;
+static PARITY_POOL: BufPool = BufPool::new(32);
+
+pub(crate) fn trim_pools() -> usize {
+    POOL.trim() + PARITY_POOL.trim()
+}
 
 /// Pooled shard buffer for RS parity / padded data shards. Wrapped in `Bytes::from_owner` so it
 /// returns to `PARITY_POOL` only after all slices (including remote shard uploads) drop.
@@ -135,14 +139,7 @@ struct ParityBuf(Vec<u8>);
 
 impl ParityBuf {
     fn take(cap: usize) -> Vec<u8> {
-        let mut pool = PARITY_POOL.lock().expect("parity pool");
-        if let Some(pos) = pool.iter().rposition(|v| v.capacity() >= cap) {
-            let mut v = pool.swap_remove(pos);
-            v.clear();
-            return v;
-        }
-        drop(pool);
-        Vec::with_capacity(cap)
+        PARITY_POOL.take_with_cap(cap).unwrap_or_else(|| Vec::with_capacity(cap))
     }
 }
 
@@ -155,12 +152,8 @@ impl AsRef<[u8]> for ParityBuf {
 impl Drop for ParityBuf {
     fn drop(&mut self) {
         let v = std::mem::take(&mut self.0);
-        if v.capacity() >= 4096
-            && v.capacity() <= BLOCK + 4096
-            && let Ok(mut pool) = PARITY_POOL.lock()
-            && pool.len() < MAX_PARITY_BUFS
-        {
-            pool.push(v);
+        if v.capacity() >= 4096 && v.capacity() <= BLOCK + 4096 {
+            PARITY_POOL.put(v);
         }
     }
 }
@@ -768,7 +761,7 @@ const POOLED: usize = BLOCK + 4096;
 const _: () = assert!(Direct::SIZE + Direct::ALIGN <= POOLED);
 
 /// Idle buffers of `POOLED` bytes. They are reused, not zeroed: users overwrite what they use.
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: BufPool = BufPool::new(64);
 
 static READING: Mutex<BTreeMap<u128, usize>> = Mutex::new(BTreeMap::new());
 
@@ -806,18 +799,14 @@ pub fn read_here(ids: &[u128]) -> Vec<u128> {
 }
 
 fn pooled() -> Vec<u8> {
-    let idle = POOL.lock().expect("no panics under the lock").pop();
-    idle.unwrap_or_else(|| vec![0; POOLED])
+    POOL.take().unwrap_or_else(|| vec![0; POOLED])
 }
 
 fn recycle(buf: Vec<u8>) {
     // At most 64 idle buffers (64 MiB) kept, shared by shard writes and block reads;
     // more at once allocate and free their own.
-    if buf.len() == POOLED
-        && let Ok(mut pool) = POOL.lock()
-        && pool.len() < 64
-    {
-        pool.push(buf);
+    if buf.len() == POOLED {
+        POOL.put(buf);
     }
 }
 
