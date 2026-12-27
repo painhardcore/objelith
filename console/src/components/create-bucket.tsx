@@ -11,6 +11,8 @@ import { bucketHref } from '@/lib/paths'
 import { useSession } from '@/lib/session'
 
 const NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+// As the server has it: no empty or hyphen-edged label, and nothing that reads as an IP address.
+const valid = (n: string) => NAME.test(n) && !/\.\.|\.-|-\.|^\d+\.\d+\.\d+\.\d+$/.test(n)
 
 export function CreateBucket({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const { client } = useSession()
@@ -25,7 +27,7 @@ export function CreateBucket({ open, onOpenChange }: { open: boolean; onOpenChan
     },
     { done: (n) => `Created bucket ${n}.`, invalidate: [['buckets'], ['usage']] },
   )
-  const bad = name !== '' && !NAME.test(name)
+  const bad = name !== '' && !valid(name)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
@@ -52,7 +54,7 @@ export function CreateBucket({ open, onOpenChange }: { open: boolean; onOpenChan
             <Field data-invalid={bad || undefined}>
               <FieldLabel htmlFor="bucket-name">Name</FieldLabel>
               <Input id="bucket-name" autoFocus required spellCheck={false} autoComplete="off" placeholder="logs-2026" value={name} aria-invalid={bad} onChange={(e) => setName(e.target.value.toLowerCase())} />
-              {bad ? <FieldError>Use 3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or digit.</FieldError> : <FieldDescription>3 to 63 lowercase letters, digits, dots and hyphens.</FieldDescription>}
+              {bad ? <FieldError>Use 3 to 63 lowercase letters, digits, dots and hyphens, starting and ending with a letter or digit. No dot next to another dot or a hyphen, and not an IP address.</FieldError> : <FieldDescription>3 to 63 lowercase letters, digits, dots and hyphens.</FieldDescription>}
             </Field>
             <Field orientation="horizontal">
               <Switch id="bucket-versioning" checked={versioned || locked} disabled={locked} onCheckedChange={setVersioned} />
@@ -70,7 +72,7 @@ export function CreateBucket({ open, onOpenChange }: { open: boolean; onOpenChan
             </Field>
           </FieldGroup>
           <DialogFooter>
-            <Button type="submit" disabled={!NAME.test(name) || create.isPending}>
+            <Button type="submit" disabled={!valid(name) || create.isPending}>
               Create bucket
             </Button>
           </DialogFooter>

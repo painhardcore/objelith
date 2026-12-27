@@ -19,10 +19,23 @@ export function useServerConfig() {
   return useQuery({ queryKey: ['server-config'], queryFn: () => client.admin<Config>('GET', 'config'), enabled: root, staleTime: 60_000 })
 }
 
+function useRemoteListing(remote: string) {
+  const { client, root } = useSession()
+  return useQuery({ queryKey: ['remote-buckets', remote], queryFn: () => client.admin<string[]>('GET', `connections/remote/${encodeURIComponent(remote)}/buckets`), enabled: root && remote !== '', retry: false })
+}
+
 /** The buckets on a remote server, offered where a form asks for one there; none until it answers. */
 export function useRemoteBuckets(remote: string) {
-  const { client, root } = useSession()
-  return useQuery({ queryKey: ['remote-buckets', remote], queryFn: () => client.admin<string[]>('GET', `connections/remote/${encodeURIComponent(remote)}/buckets`), enabled: root && remote !== '', retry: false }).data ?? []
+  return useRemoteListing(remote).data ?? []
+}
+
+/** Why sending to `bucket` on a remote may not work: only a hint, as its keys may be right but not
+ * allowed to list buckets. */
+export function useRemoteWarning(remote: string, bucket: string) {
+  const q = useRemoteListing(remote)
+  if (q.error) return `${q.error.message.replace(/\.?$/, '.')} If its address or keys are wrong, nothing can be copied there.`
+  if (bucket && q.data && !q.data.includes(bucket)) return `${remote} lists no bucket ${bucket}. Nothing can be copied there until it exists.`
+  return null
 }
 
 export type EncryptionUse = {

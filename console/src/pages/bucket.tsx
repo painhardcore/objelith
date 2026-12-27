@@ -11,12 +11,13 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Checkbox } from '@/components/ui/checkbox'
 import { BucketHeader } from '@/components/bucket-header'
-import { Facts, Loading, NativeSelect, RawEditor, Section, TagEditor } from '@/components/kit'
+import { MissingBucket } from '@/components/missing-bucket'
+import { Facts, Loading, Lock as Locked, LockedNote, NativeSelect, RawEditor, Section, TagEditor } from '@/components/kit'
 import { Page } from '@/components/page'
 import { QuotaDialog } from '@/components/quota'
 import { RateDialog } from '@/components/rate'
 import { Status } from '@/components/status'
-import { tagsXml, type BucketSub, type Group, type Policy, type Tags, type User } from '@/lib/api'
+import { ApiError, tagsXml, type BucketSub, type Group, type Policy, type Tags, type User } from '@/lib/api'
 import {
   BLOCKS,
   accessLogging,
@@ -54,6 +55,7 @@ import {
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, plural, rateText } from '@/lib/format'
 import { bucketHref, type BucketTab } from '@/lib/paths'
+import { useMay } from '@/lib/may'
 import { useSession } from '@/lib/session'
 
 const Rules = lazy(() => import('@/pages/bucket-rules'))
@@ -72,8 +74,10 @@ function VersioningSection({ bucket }: { bucket: string }) {
   const l = useBucketConfig(bucket, 'object-lock')
   const save = useSave(bucket, 'versioning', 'Versioning updated.')
   const confirm = useConfirm()
+  const may = useMay(bucket)
   return (
     <Section
+      locked={!may('s3:PutBucketVersioning')}
       title="Versioning"
       description="Keeps every version of an object, so overwrites and deletes can be undone. Once on, it can be suspended but not removed."
       status={q.data !== undefined && <Status level={versioning(q.data) === 'Enabled' ? 'ok' : versioning(q.data) === 'Suspended' ? 'warn' : 'off'}>{versioning(q.data) === 'Off' ? 'Off' : versioning(q.data)}</Status>}
@@ -82,7 +86,7 @@ function VersioningSection({ bucket }: { bucket: string }) {
           <Switch
             aria-label="Versioning"
             checked={versioning(q.data) === 'Enabled'}
-            disabled={save.isPending || (lock(l.data).enabled && versioning(q.data) === 'Enabled')}
+            disabled={save.isPending || !may('s3:PutBucketVersioning') || (lock(l.data).enabled && versioning(q.data) === 'Enabled')}
             onCheckedChange={async (on) => {
               const left = exclusions(q.data)
               const cleared = left.prefixes.length || left.folders ? ' The prefixes and folders left out are cleared: set them again after you turn versioning back on.' : ''
@@ -95,7 +99,7 @@ function VersioningSection({ bucket }: { bucket: string }) {
     >
       {lock(l.data).enabled && <p className="text-sm text-muted-foreground">Object lock needs versioning, so it stays on.</p>}
       {versioning(q.data) === 'Enabled' && l.data !== undefined && !lock(l.data).enabled && (
-        <LeftOut current={exclusions(q.data)} busy={save.isPending} onSave={(ex) => save.mutateAsync(versioningXml(true, ex))} />
+        <LeftOut current={exclusions(q.data)} busy={save.isPending || !may('s3:PutBucketVersioning')} onSave={(ex) => save.mutateAsync(versioningXml(true, ex))} />
       )}
       {q.error && <Loading query={q}>{() => null}</Loading>}
     </Section>
@@ -115,7 +119,7 @@ function LeftOut({ current, busy, onSave }: { current: Exclusions; busy: boolean
         <FieldDescription>One per line, up to 10; * matches any characters. Objects under them keep only their latest copy.</FieldDescription>
       </Field>
       <Field orientation="horizontal">
-        <Checkbox id="ver-folders" checked={d.folders} onCheckedChange={(v) => setDraft({ ...d, folders: !!v })} />
+        <Checkbox id="ver-folders" disabled={busy} checked={d.folders} onCheckedChange={(v) => setDraft({ ...d, folders: !!v })} />
         <FieldLabel htmlFor="ver-folders" className="font-normal">
           Leave out folders (keys ending in /)
         </FieldLabel>
@@ -138,12 +142,14 @@ function LockSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'object-lock')
   const save = useSave(bucket, 'object-lock', 'Object lock updated.')
   const confirm = useConfirm()
+  const may = useMay(bucket)
   const current = lock(q.data)
   const [draft, setDraft] = useState<Lock | null>(null)
   const d = draft ?? current
   const unit = d.years != null ? 'years' : 'days'
   return (
     <Section
+      locked={!may('s3:PutBucketObjectLockConfiguration')}
       title="Object lock"
       description="Write once, read many: locked versions cannot be deleted or overwritten until their retention ends. It cannot be turned off once on."
       status={q.data !== undefined && (current.enabled ? <Status level="lead">On</Status> : <Status level="off">Off</Status>)}
@@ -170,7 +176,9 @@ function LockSection({ bucket }: { bucket: string }) {
               className="flex flex-wrap items-end gap-3"
               onSubmit={(e) => {
                 e.preventDefault()
-                save.mutate(lockXml(d), { onSuccess: () => setDraft(null) })
+                const store = () => save.mutate(lockXml(d), { onSuccess: () => setDraft(null) })
+                if (d.mode !== 'COMPLIANCE') return store()
+                void confirm({ title: 'Lock new objects in compliance mode?', detail: `Nobody, root included, will be able to delete them or shorten their lock for ${d.years != null ? plural(d.years, 'year') : plural(d.days ?? 0, 'day')}.`, action: 'Save' }).then((ok) => ok && store())
               }}
             >
               <Field className="w-auto">
@@ -191,7 +199,7 @@ function LockSection({ bucket }: { bucket: string }) {
                       min="1"
                       required
                       className="w-24"
-                      value={d.years ?? d.days ?? ''}
+                      value={(d.years ?? d.days) || ''}
                       onChange={(e) => setDraft(unit === 'years' ? { ...d, years: Number(e.target.value), days: null } : { ...d, days: Number(e.target.value), years: null })}
                     />
                     <NativeSelect aria-label="Unit" value={unit} onChange={(e) => setDraft(e.target.value === 'years' ? { ...d, years: d.days ?? 1, days: null } : { ...d, days: d.years ?? 1, years: null })}>
@@ -215,6 +223,7 @@ function LockSection({ bucket }: { bucket: string }) {
 function EncryptionSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'encryption')
   const save = useSave(bucket, 'encryption', 'Default encryption updated.')
+  const may = useMay(bucket)
   const cfg = useServerConfig()
   const kms = cfg.data?.settings.some((s) => s.name === 'OBJELITH_KMS_SECRET' || s.name === 'OBJELITH_KMS_VAULT_ENDPOINT')
   const keys = useKmsKeys()
@@ -223,6 +232,7 @@ function EncryptionSection({ bucket }: { bucket: string }) {
   const d = draft ?? current
   return (
     <Section
+      locked={!may('s3:PutEncryptionConfiguration')}
       title="Default encryption"
       description="Encrypts new objects at rest when the upload asks for no encryption of its own."
       status={q.data !== undefined && (current.algorithm === 'none' ? <Status level="off">Off</Status> : <Status level="ok">{current.algorithm === 'AES256' ? 'SSE-S3' : 'SSE-KMS'}</Status>)}
@@ -269,6 +279,7 @@ function EncryptionSection({ bucket }: { bucket: string }) {
 function QuotaSection({ bucket }: { bucket: string }) {
   const u = useUsage(bucket)
   const [open, setOpen] = useState(false)
+  const versioned = versioning(useBucketConfig(bucket, 'versioning').data) !== 'Off'
   if (!u.data) return null
   const used = u.data.quota ? Math.min(100, (u.data.bytes / u.data.quota) * 100) : null
   return (
@@ -285,7 +296,7 @@ function QuotaSection({ bucket }: { bucket: string }) {
       <Facts
         items={[
           ['Stored', `${bytes(u.data.bytes)}${used != null ? `, ${used.toFixed(1)}% of the quota` : ''}`],
-          ['Object versions', plural(u.data.objects, 'version')],
+          [versioned ? 'Object versions' : 'Objects', plural(u.data.objects, versioned ? 'version' : 'object')],
         ]}
       />
       {open && <QuotaDialog usage={u.data} onClose={() => setOpen(false)} />}
@@ -322,8 +333,9 @@ function TagsSection({ bucket }: { bucket: string }) {
     done: () => 'Bucket tags saved.',
     invalidate: [configKey(bucket, 'tagging')],
   })
+  const may = useMay(bucket)
   return (
-    <Section title="Tags" description="Labels for the bucket, for your own bookkeeping and for policies that match on them.">
+    <Section locked={!may('s3:PutBucketTagging')} title="Tags" description="Labels for the bucket, for your own bookkeeping and for policies that match on them.">
       <Loading query={q}>{(body) => <TagEditor key={body ?? ''} value={parseTags(body)} onSave={(t) => save.mutate(t)} busy={save.isPending} />}</Loading>
     </Section>
   )
@@ -332,6 +344,7 @@ function TagsSection({ bucket }: { bucket: string }) {
 function WebsiteSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'website')
   const save = useSave(bucket, 'website', 'Website settings saved.')
+  const may = useMay(bucket)
   const cfg = useServerConfig()
   const domain = cfg.data?.settings.find((s) => s.name === 'OBJELITH_WEBSITE_DOMAIN')?.value
   const current = website(q.data)
@@ -341,6 +354,15 @@ function WebsiteSection({ bucket }: { bucket: string }) {
   const e = error ?? current?.error ?? ''
   return (
     <Section
+      locked={!may('s3:PutBucketWebsite')}
+      removable={!!current && may('s3:DeleteBucketWebsite')}
+      open={
+        current && (
+          <Button variant="outline" disabled={save.isPending || !may('s3:DeleteBucketWebsite')} onClick={() => save.mutate(null)}>
+            Turn off
+          </Button>
+        )
+      }
       title="Static website"
       description={
         domain ? (
@@ -377,11 +399,6 @@ function WebsiteSection({ bucket }: { bucket: string }) {
             <Button type="submit" disabled={save.isPending || (current != null && index == null && error == null)}>
               {current ? 'Save' : 'Turn on'}
             </Button>
-            {current && (
-              <Button type="button" variant="outline" disabled={save.isPending} onClick={() => save.mutate(null)}>
-                Turn off
-              </Button>
-            )}
           </form>
         )}
       </Loading>
@@ -401,6 +418,7 @@ function LoggingSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'logging')
   // Asked again on each visit, so a target bucket made elsewhere moments ago is offered.
   const buckets = useQuery({ queryKey: ['buckets'], queryFn: () => client.buckets(), refetchOnMount: 'always' })
+  const may = useMay(bucket)
   const current = accessLogging(q.data)
   const [form, setForm] = useState<AccessLogging | null>(null)
   const f = form ?? current ?? { target: '', prefix: `${bucket}/`, format: 'simple' }
@@ -419,6 +437,7 @@ function LoggingSection({ bucket }: { bucket: string }) {
   )
   return (
     <Section
+      locked={!may('s3:PutBucketLogging')}
       title="Access logging"
       description={
         current ? (
@@ -503,15 +522,18 @@ const CORS_TEMPLATE = `<CORSConfiguration>
 function CorsSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'cors')
   const save = useSave(bucket, 'cors', 'CORS rules saved.')
+  const may = useMay(bucket)
   const rules = q.data ? (q.data.match(/<CORSRule>/g) ?? []).length : 0
   const origins = q.data ? [...new Set([...q.data.matchAll(/<AllowedOrigin>([^<]*)<\/AllowedOrigin>/g)].map((m) => m[1]))] : []
   return (
     <Section
+      locked={!may('s3:PutBucketCORS')}
       title="CORS"
       description="Lets web pages on other sites call this bucket from the browser."
       status={q.data !== undefined && (rules ? <Status level="ok">{plural(rules, 'rule')}</Status> : <Status level="off">Off</Status>)}
-      actions={
+      open={
         <RawEditor
+          locked={!may('s3:PutBucketCORS')}
           title={`CORS rules of ${bucket}`}
           description="A CORSConfiguration document, as S3 takes it."
           kind="xml"
@@ -519,7 +541,7 @@ function CorsSection({ bucket }: { bucket: string }) {
           template={CORS_TEMPLATE}
           busy={save.isPending}
           onSave={(b) => save.mutateAsync(b)}
-          onClear={() => save.mutateAsync(null)}
+          onClear={may('s3:PutBucketCORS') ? () => save.mutateAsync(null) : undefined}
         />
       }
     >
@@ -531,10 +553,12 @@ function CorsSection({ bucket }: { bucket: string }) {
 function PublicBlockSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'publicAccessBlock')
   const save = useSave(bucket, 'publicAccessBlock', 'Public access settings saved.')
+  const may = useMay(bucket)
   const current = block(q.data)
   const on = BLOCKS.filter(([k]) => current[k]).length
   return (
     <Section
+      locked={!may('s3:PutBucketPublicAccessBlock')}
       title="Block public access"
       description="Guards against making the bucket public by mistake, whatever its policy or ACLs say."
       status={q.data !== undefined && (on === BLOCKS.length ? <Status level="ok">All blocked</Status> : on ? <Status level="warn">{on} of 4</Status> : <Status level="off">Off</Status>)}
@@ -544,7 +568,7 @@ function PublicBlockSection({ bucket }: { bucket: string }) {
           <ul className="grid gap-3 sm:grid-cols-2">
             {BLOCKS.map(([k, label, detail]) => (
               <li key={k} className="flex items-start gap-3">
-                <Switch id={k} checked={current[k]} disabled={save.isPending} onCheckedChange={(v) => save.mutate(blockXml({ ...current, [k]: v } as Block))} />
+                <Switch id={k} checked={current[k]} disabled={save.isPending || !may('s3:PutBucketPublicAccessBlock')} onCheckedChange={(v) => save.mutate(blockXml({ ...current, [k]: v } as Block))} />
                 <label htmlFor={k} className="flex flex-col gap-0.5 text-sm">
                   <span className="font-medium">{label}</span>
                   <span className="text-muted-foreground">{detail}</span>
@@ -564,6 +588,7 @@ function DangerSection({ bucket }: { bucket: string }) {
   const confirm = useConfirm()
   const [, navigate] = useLocation()
   const [busy, setBusy] = useState<string | null>(null)
+  const may = useMay(bucket)
 
   const empty = async () => {
     if (!(await confirm({ title: `Empty ${bucket}?`, detail: 'Every object and every earlier version is deleted for good. Locked versions stay.', action: 'Empty bucket' }))) return
@@ -606,11 +631,11 @@ function DangerSection({ bucket }: { bucket: string }) {
   return (
     <Section title="Delete" description="Emptying deletes every object version, delete markers included; a bucket must be empty before it can be deleted." className="border-destructive/40">
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="outline" disabled={!!busy} onClick={empty}>
+        <Button variant="outline" disabled={!!busy || !may('s3:DeleteObjectVersion')} onClick={empty}>
           {busy ? <Spinner data-icon="inline-start" /> : <Trash2Icon data-icon="inline-start" />}
           {busy ?? 'Empty bucket'}
         </Button>
-        <Button variant="destructive" disabled={!!busy} onClick={remove}>
+        <Button variant="destructive" disabled={!!busy || !may('s3:DeleteBucket')} onClick={remove}>
           Delete bucket
         </Button>
       </div>
@@ -642,11 +667,15 @@ const ACCESS_LABEL: Record<Anonymous['access'], string> = { read: 'Read and list
 function AnonymousSection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'policy')
   const save = useSave(bucket, 'policy', 'Anonymous access saved.')
+  const may = useMay(bucket)
   const confirm = useConfirm()
   const [prefix, setPrefix] = useState('')
   const [access, setAccess] = useState<Anonymous['access']>('read')
   const policy = parsePolicy(q.data)
   const rules = anonymous(policy)
+  const without = (r: Anonymous) => rules.filter((x) => x.prefix !== r.prefix)
+  // A policy left with no statement is deleted.
+  const removable = (r: Anonymous) => may(withAnonymous(policy, bucket, without(r)).Statement.length ? 's3:PutBucketPolicy' : 's3:DeleteBucketPolicy')
   const store = (next: Anonymous[]) => {
     const p = withAnonymous(policy, bucket, next)
     save.mutate(p.Statement.length ? JSON.stringify(p) : null)
@@ -657,6 +686,7 @@ function AnonymousSection({ bucket }: { bucket: string }) {
       description="What anyone, without keys, may do under a prefix. Anonymous reads make plain links work, as for a website or downloads."
       status={q.data !== undefined && (rules.length ? <Status level="warn">Public</Status> : <Status level="ok">Private</Status>)}
     >
+      {!may('s3:PutBucketPolicy') && <LockedNote removable={rules.some(removable)} />}
       <Loading query={q}>
         {() => (
           <>
@@ -680,8 +710,8 @@ function AnonymousSection({ bucket }: { bucket: string }) {
                       variant="ghost"
                       size="icon-sm"
                       aria-label={`Remove anonymous access to ${r.prefix || 'the bucket'}`}
-                      disabled={save.isPending}
-                      onClick={() => store(rules.filter((x) => x.prefix !== r.prefix))}
+                      disabled={save.isPending || !removable(r)}
+                      onClick={() => store(without(r))}
                     >
                       <XIcon />
                     </Button>
@@ -689,34 +719,36 @@ function AnonymousSection({ bucket }: { bucket: string }) {
                 ))}
               </ul>
             )}
-            <form
-              className="flex flex-wrap items-end gap-3"
-              onSubmit={async (e) => {
-                e.preventDefault()
-                if (!(await confirm({ title: `Open ${prefix ? `${prefix}*` : bucket} to anyone?`, detail: 'Anyone who can reach the server gets this access, without keys.', action: 'Allow' }))) return
-                store([...rules.filter((r) => r.prefix !== prefix), { prefix, access }])
-                setPrefix('')
-              }}
-            >
-              <Field className="w-auto">
-                <FieldLabel htmlFor="anon-prefix">Prefix</FieldLabel>
-                <Input id="anon-prefix" placeholder="Empty for the whole bucket" value={prefix} onChange={(e) => setPrefix(e.target.value)} className="w-64" />
-              </Field>
-              <Field className="w-auto">
-                <FieldLabel htmlFor="anon-access">Access</FieldLabel>
-                <NativeSelect id="anon-access" value={access} onChange={(e) => setAccess(e.target.value as Anonymous['access'])}>
-                  {Object.entries(ACCESS_LABEL).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-              <Button type="submit" variant="outline" disabled={save.isPending}>
-                <PlusIcon data-icon="inline-start" />
-                Add rule
-              </Button>
-            </form>
+            <Locked locked={!may('s3:PutBucketPolicy')}>
+              <form
+                className="flex flex-wrap items-end gap-3"
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  if (!(await confirm({ title: `Open ${prefix ? `${prefix}*` : bucket} to anyone?`, detail: 'Anyone who can reach the server gets this access, without keys.', action: 'Allow' }))) return
+                  store([...rules.filter((r) => r.prefix !== prefix), { prefix, access }])
+                  setPrefix('')
+                }}
+              >
+                <Field className="w-auto">
+                  <FieldLabel htmlFor="anon-prefix">Prefix</FieldLabel>
+                  <Input id="anon-prefix" placeholder="Empty for the whole bucket" value={prefix} onChange={(e) => setPrefix(e.target.value)} className="w-64" />
+                </Field>
+                <Field className="w-auto">
+                  <FieldLabel htmlFor="anon-access">Access</FieldLabel>
+                  <NativeSelect id="anon-access" value={access} onChange={(e) => setAccess(e.target.value as Anonymous['access'])}>
+                    {Object.entries(ACCESS_LABEL).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </Field>
+                <Button type="submit" variant="outline" disabled={save.isPending}>
+                  <PlusIcon data-icon="inline-start" />
+                  Add rule
+                </Button>
+              </form>
+            </Locked>
           </>
         )}
       </Loading>
@@ -730,14 +762,18 @@ const POLICY_TEMPLATE = (bucket: string) =>
 function PolicySection({ bucket }: { bucket: string }) {
   const q = useBucketConfig(bucket, 'policy')
   const save = useSave(bucket, 'policy', 'Bucket policy saved.')
+  const may = useMay(bucket)
   const n = q.data ? parsePolicy(q.data).Statement.length : 0
   return (
     <Section
+      locked={!may('s3:PutBucketPolicy')}
+      removable={!!q.data && may('s3:DeleteBucketPolicy')}
       title="Bucket policy"
       description="The full policy, for rules beyond anonymous access: other accounts, IP ranges, conditions."
       status={q.data !== undefined && <Status level={n ? 'ok' : 'off'}>{n ? plural(n, 'statement') : 'None'}</Status>}
-      actions={
+      open={
         <RawEditor
+          locked={!may('s3:PutBucketPolicy')}
           title={`Policy of ${bucket}`}
           description="An IAM policy document in JSON. Statements need a Principal."
           kind="json"
@@ -745,7 +781,7 @@ function PolicySection({ bucket }: { bucket: string }) {
           template={POLICY_TEMPLATE(bucket)}
           busy={save.isPending}
           onSave={(b) => save.mutateAsync(b)}
-          onClear={() => save.mutateAsync(null)}
+          onClear={may('s3:DeleteBucketPolicy') ? () => save.mutateAsync(null) : undefined}
         />
       }
     >
@@ -791,6 +827,8 @@ function Access({ bucket }: { bucket: string }) {
 }
 
 export default function Bucket({ bucket, tab }: { bucket: string; tab: BucketTab }) {
+  const v = useBucketConfig(bucket, 'versioning')
+  if (v.error instanceof ApiError && v.error.code === 'NoSuchBucket') return <MissingBucket bucket={bucket} error={v.error} />
   return (
     <Page wide>
       <BucketHeader bucket={bucket} current={tab} />

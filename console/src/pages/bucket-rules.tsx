@@ -27,6 +27,7 @@ import {
   replicationXml,
   useBucketConfig,
   useRemoteBuckets,
+  useRemoteWarning,
   useServerConfig,
   versioning,
   type EventRule,
@@ -36,6 +37,7 @@ import {
 } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { plural } from '@/lib/format'
+import { useMay } from '@/lib/may'
 import { useSession } from '@/lib/session'
 
 const newId = () => crypto.randomUUID().slice(0, 8)
@@ -165,7 +167,7 @@ function Days({ id, label, value, onChange, hint }: { id: string; label: string;
         {label}
         {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
       </FieldLabel>
-      <Input id={id} aria-label={`${label}, days`} type="number" min="1" disabled={value == null} value={value ?? ''} onChange={(e) => onChange(Number(e.target.value) || 1)} className="w-20" />
+      <Input id={id} aria-label={`${label}, days`} type="number" min="1" disabled={value == null} value={value == null || Number.isNaN(value) ? '' : value} required onChange={(e) => onChange(e.target.value === '' ? NaN : Number(e.target.value))} className="w-20" />
       <span className="text-sm text-muted-foreground">days</span>
     </Field>
   )
@@ -196,24 +198,24 @@ function Lifecycle({ bucket }: { bucket: string }) {
   const r = edit?.rule
   const set = (p: Partial<LifecycleRule>) => edit && setEdit({ ...edit, rule: { ...edit.rule, ...p } })
   const tiers = cfg.data?.tiers ?? []
+  const may = useMay(bucket)
   return (
     <Section
+      locked={!may('s3:PutLifecycleConfiguration')}
       title="Lifecycle rules"
       description="Delete or move objects by age, without anyone asking. The server applies the rules once a day."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'rule') : 'None'}</Status>}
+      open={<RawEditor locked={!may('s3:PutLifecycleConfiguration')} title={`Lifecycle of ${bucket}`} description="A LifecycleConfiguration document, as S3 takes it." kind="xml" value={q.data ?? null} template={lifecycleXml([blankLifecycle()])} busy={raw.isPending} onSave={raw.mutateAsync} />}
       actions={
-        <>
-          <RawEditor title={`Lifecycle of ${bucket}`} description="A LifecycleConfiguration document, as S3 takes it." kind="xml" value={q.data ?? null} template={lifecycleXml([blankLifecycle()])} busy={raw.isPending} onSave={raw.mutateAsync} />
-          <Button
-            onClick={() => {
-              also.reset()
-              setEdit({ rule: blankLifecycle() })
-            }}
-          >
-            <PlusIcon data-icon="inline-start" />
-            Add rule
-          </Button>
-        </>
+        <Button
+          onClick={() => {
+            also.reset()
+            setEdit({ rule: blankLifecycle() })
+          }}
+        >
+          <PlusIcon data-icon="inline-start" />
+          Add rule
+        </Button>
       }
     >
       <Loading query={q}>
@@ -248,7 +250,7 @@ function Lifecycle({ bucket }: { bucket: string }) {
           open
           onOpenChange={(o) => !o && setEdit(null)}
           busy={save.isPending}
-          valid={!r.raw && (r.transitionDays == null || !!r.transitionClass)}
+          valid={!r.raw && (r.transitionDays == null || !!r.transitionClass) && [r.expireDays, r.noncurrentDays, r.transitionDays, r.abortDays, r.markerDays].every((d) => d == null || (Number.isInteger(d) && d >= 1))}
           onSubmit={() =>
             put(r, edit?.was).then(
               () => {
@@ -323,7 +325,7 @@ function Lifecycle({ bucket }: { bucket: string }) {
                 </FieldLabel>
               </Field>
               {!edit?.was && also.field}
-              {tiers.length === 0 && cfg.data && <FieldDescription>No tiers are configured, so rules can only delete. A tier is OBJELITH_TIER_&lt;CLASS&gt;, naming a bucket on a remote server.</FieldDescription>}
+              {tiers.length === 0 && cfg.data && <FieldDescription>No tiers are configured, so rules can only delete. Add one on the Configuration page.</FieldDescription>}
             </div>
           )}
         </RuleDialog>
@@ -346,17 +348,19 @@ function Events({ bucket }: { bucket: string }) {
     const t = targets.find((x) => x.arn === arn)
     return t ? `${t.kind} ${arn.split(':')[4]}, ${t.where}` : arn
   }
+  const may = useMay(bucket)
   return (
     <Section
+      locked={!may('s3:PutBucketNotification')}
       title="Event notifications"
       description="Sends a record of each write or delete to a webhook, Kafka topic or NATS subject. Records wait in a queue until the target takes them."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'rule') : 'None'}</Status>}
+      open={<RawEditor locked={!may('s3:PutBucketNotification')} title={`Notifications of ${bucket}`} description="A NotificationConfiguration document with QueueConfiguration entries." kind="xml" value={q.data ?? null} template={eventsXml([blankEvent(targets[0]?.arn)])} busy={raw.isPending} onSave={raw.mutateAsync} />}
       actions={
         <>
           <Button variant="outline" render={<Link href="/queue" />}>
             Queue
           </Button>
-          <RawEditor title={`Notifications of ${bucket}`} description="A NotificationConfiguration document with QueueConfiguration entries." kind="xml" value={q.data ?? null} template={eventsXml([blankEvent(targets[0]?.arn)])} busy={raw.isPending} onSave={raw.mutateAsync} />
           <Button onClick={() => setEdit({ rule: blankEvent(targets[0]?.arn) })}>
             <PlusIcon data-icon="inline-start" />
             Add rule
@@ -382,7 +386,7 @@ function Events({ bucket }: { bucket: string }) {
             <Empty className="border border-dashed">
               <EmptyHeader>
                 <EmptyTitle>No event rules</EmptyTitle>
-                <EmptyDescription>{cfg.data && !targets.length ? 'No targets are configured. Add one with OBJELITH_NOTIFY_WEBHOOK_ENDPOINT_<ID> and its Kafka or NATS kin, then restart.' : 'Add one to tell another system what changes in this bucket.'}</EmptyDescription>
+                <EmptyDescription>{cfg.data && !targets.length ? 'No targets are configured. Add a webhook, Kafka or NATS target on the Configuration page.' : 'Add one to tell another system what changes in this bucket.'}</EmptyDescription>
               </EmptyHeader>
             </Empty>
           )
@@ -444,20 +448,23 @@ function Replication({ bucket }: { bucket: string }) {
   const [edit, setEdit] = useState<{ rule: ReplicationRule; was?: string } | null>(null)
   const r = edit?.rule
   const there = useRemoteBuckets(r?.remote ?? '')
+  const unreachable = useRemoteWarning(r?.remote ?? '', r?.bucket ?? '')
   const set = (p: Partial<ReplicationRule>) => edit && setEdit({ ...edit, rule: { ...edit.rule, ...p } })
   const versioned = versioning(v.data) === 'Enabled'
   const host = (id: string) => remotes.find((x) => x.id === id)?.host ?? id
+  const may = useMay(bucket)
   return (
     <Section
+      locked={!may('s3:PutReplicationConfiguration')}
       title="Replication"
       description="Copies each new version, and optionally deletes and the objects already here, to a bucket on another S3 server. Copies wait in a queue that survives restarts and outages."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'rule') : 'Off'}</Status>}
+      open={<RawEditor locked={!may('s3:PutReplicationConfiguration')} title={`Replication of ${bucket}`} description="A ReplicationConfiguration document. Destinations are arn:objelith:s3::<remote>:<bucket>." kind="xml" value={q.data ?? null} template={replicationXml([blank()])} busy={raw.isPending} onSave={raw.mutateAsync} />}
       actions={
         <>
           <Button variant="outline" render={<Link href="/queue" />}>
             Queue
           </Button>
-          <RawEditor title={`Replication of ${bucket}`} description="A ReplicationConfiguration document. Destinations are arn:objelith:s3::<remote>:<bucket>." kind="xml" value={q.data ?? null} template={replicationXml([blank()])} busy={raw.isPending} onSave={raw.mutateAsync} />
           <Button
             disabled={!versioned}
             onClick={() => {
@@ -491,7 +498,7 @@ function Replication({ bucket }: { bucket: string }) {
             <Empty className="border border-dashed">
               <EmptyHeader>
                 <EmptyTitle>Not replicated</EmptyTitle>
-                <EmptyDescription>{cfg.data && !remotes.length ? 'No remote servers are configured. Add one with OBJELITH_REMOTE_ENDPOINT_<ID> and its keys, then restart.' : 'Add a rule to keep a copy of this bucket elsewhere.'}</EmptyDescription>
+                <EmptyDescription>{cfg.data && !remotes.length ? 'No remote servers are configured. Add one on the Configuration page.' : 'Add a rule to keep a copy of this bucket elsewhere.'}</EmptyDescription>
               </EmptyHeader>
             </Empty>
           )
@@ -536,6 +543,7 @@ function Replication({ bucket }: { bucket: string }) {
                 </datalist>
               </Field>
             </div>
+            {unreachable && <FieldDescription className="text-warn">{unreachable}</FieldDescription>}
             <Field>
               <FieldLabel htmlFor="rp-prefix">Prefix</FieldLabel>
               <Input id="rp-prefix" placeholder="Every object" value={r.prefix} onChange={(e) => set({ prefix: e.target.value })} />
@@ -593,8 +601,10 @@ function Inventory({ bucket }: { bucket: string }) {
     done: (x) => `Delivered report ${x.id} to ${x.destination}.`,
     invalidate: [['usage']],
   })
+  const may = useMay(bucket)
   return (
     <Section
+      locked={!may('s3:PutInventoryConfiguration')}
       title="Inventory reports"
       description="A list of the bucket's objects, or of all their versions, written daily or weekly to a bucket of yours as gzipped CSV, Parquet or ORC files with a manifest, as S3 Inventory writes them."
       status={q.data !== undefined && <Status level={rules.length ? 'ok' : 'off'}>{rules.length ? plural(rules.length, 'report') : 'None'}</Status>}
