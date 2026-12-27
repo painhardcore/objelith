@@ -19,6 +19,7 @@ import type { Usage } from '@/lib/api'
 import { isDenied } from '@/lib/errors'
 import { useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date, plural } from '@/lib/format'
+import { useMay } from '@/lib/may'
 import { bucketHref, bucketTabs, manageHref } from '@/lib/paths'
 import { useSession } from '@/lib/session'
 import { cn } from '@/lib/utils'
@@ -81,12 +82,24 @@ function OpenByName({ lead }: { lead: string }) {
   )
 }
 
+// Of its own, so what these keys may do in a bucket is asked only once its menu opens.
+function DeleteItem({ bucket, onClick }: { bucket: string; onClick: () => void }) {
+  const may = useMay(bucket)
+  return (
+    <DropdownMenuItem variant="destructive" disabled={!may('s3:DeleteBucket')} onClick={onClick}>
+      <Trash2Icon />
+      Delete
+    </DropdownMenuItem>
+  )
+}
+
 type Key = 'name' | 'objects' | 'bytes' | 'created'
 
 export default function Buckets() {
   const { client, root } = useSession()
   const confirm = useConfirm()
   const [, navigate] = useLocation()
+  const may = useMay()
   const [creating, setCreating] = useState(false)
   const [quotaFor, setQuotaFor] = useState<Usage | null>(null)
   const [filter, setFilter] = useState('')
@@ -103,7 +116,7 @@ export default function Buckets() {
     (b, k) => (k === 'name' ? b.name : k === 'created' ? b.created : (use.get(b.name)?.[k] ?? -1)),
   )
 
-  const actions = (
+  const actions = may('s3:CreateBucket') && (
     <Button onClick={() => setCreating(true)}>
       <PlusIcon data-icon="inline-start" />
       Create bucket
@@ -128,7 +141,7 @@ export default function Buckets() {
               <DatabaseIcon />
             </EmptyMedia>
             <EmptyTitle>No buckets yet</EmptyTitle>
-            <EmptyDescription>Create one, then drop files into it.</EmptyDescription>
+            <EmptyDescription>{actions ? 'Create one, then drop files into it.' : 'These keys may not create one.'}</EmptyDescription>
           </EmptyHeader>
           <EmptyContent>{actions}</EmptyContent>
         </Empty>
@@ -207,15 +220,12 @@ export default function Buckets() {
                             </DropdownMenuGroup>
                             <DropdownMenuSeparator />
                             <DropdownMenuGroup>
-                              <DropdownMenuItem
-                                variant="destructive"
+                              <DeleteItem
+                                bucket={b.name}
                                 onClick={async () => {
                                   if (await confirm({ title: `Delete bucket ${b.name}?`, detail: 'The bucket must be empty. Its name becomes free for anyone to take.', action: 'Delete bucket' })) remove.mutate(b.name)
                                 }}
-                              >
-                                <Trash2Icon />
-                                Delete
-                              </DropdownMenuItem>
+                              />
                             </DropdownMenuGroup>
                           </DropdownMenuContent>
                         </DropdownMenu>

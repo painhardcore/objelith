@@ -39,6 +39,7 @@ import { Palette, type Command } from '@/components/palette'
 import { UploadsPanel } from '@/components/uploads-panel'
 import { CreateBucket } from '@/components/create-bucket'
 import { BUCKET_TABS, bucketHref, bucketTabs, folders, manageHref, parseBucketPath, parseManagePath } from '@/lib/paths'
+import { useMay } from '@/lib/may'
 import { useSession } from '@/lib/session'
 import { saved } from '@/lib/api'
 import { notify, useAction } from '@/lib/feedback'
@@ -162,12 +163,13 @@ function useCommands(onCreate: () => void): Command[] {
   const { root, signOut } = useSession()
   const [path, navigate] = useLocation()
   const buckets = useBucketNames()
+  const may = useMay()
   const here = bucketOf(path)
   return [
     ...NAV.filter((n) => root || !n.admin).map((n) => ({ id: n.href, group: 'Pages', label: n.label, icon: n.icon, run: () => navigate(n.href) })),
     ...(here ? bucketTabs(root).map(([t, l]) => ({ id: `tab-${t}`, group: here, label: `${here}: ${l}`, icon: SettingsIcon, run: () => navigate(manageHref(here, t)) })) : []),
     ...buckets.map((b) => ({ id: `b-${b.name}`, group: 'Buckets', label: b.name, icon: DatabaseIcon, run: () => navigate(bucketHref(b.name)) })),
-    { id: 'create', group: 'Actions', label: 'Create bucket', icon: PlusIcon, run: onCreate },
+    ...(may('s3:CreateBucket') ? [{ id: 'create', group: 'Actions', label: 'Create bucket', icon: PlusIcon, run: onCreate }] : []),
     ...THEMES.map((t) => ({ id: `theme-${t.value}`, group: 'Actions', label: `Theme: ${t.label}`, icon: t.icon, run: () => setTheme(t.value) })),
     { id: 'signout', group: 'Actions', label: 'Sign out', icon: LogOutIcon, run: signOut },
   ]
@@ -273,14 +275,15 @@ function Nav() {
   return (
     <SidebarContent>
       {groups.map((g) => (
-        <SidebarGroup key={g}>
-          {root && <SidebarGroupLabel>{g}</SidebarGroupLabel>}
+        <SidebarGroup key={g} className="py-1">
+          {/* On short screens the groups are told apart by space alone, leaving room for buckets. */}
+          {root && <SidebarGroupLabel className="[@media(max-height:900px)]:hidden">{g}</SidebarGroupLabel>}
           <SidebarMenu>
             {shown
               .filter((n) => n.group === g)
               .map((n) => (
                 <SidebarMenuItem key={n.href}>
-                  <SidebarMenuButton render={<Link href={n.href} />} isActive={path === n.href} tooltip={n.label}>
+                  <SidebarMenuButton render={<Link href={n.href} />} isActive={path === n.href} tooltip={n.label} className="[@media(max-height:900px)]:h-7">
                     <n.icon />
                     <span>{n.label}</span>
                   </SidebarMenuButton>

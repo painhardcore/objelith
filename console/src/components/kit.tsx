@@ -10,7 +10,22 @@ import { Problem } from '@/components/problem'
 import { prettyXml, xml, type Tags } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
-export function Section({ title, description, status, actions, children, className }: { title: string; description?: ReactNode; status?: ReactNode; actions?: ReactNode; children?: ReactNode; className?: string }) {
+// A disabled fieldset disables every native control in it, though not a Switch or Checkbox, which
+// need `disabled` of their own. `contents` keeps it out of the layout.
+export function Lock({ locked, children }: { locked?: boolean; children: ReactNode }) {
+  return (
+    <fieldset disabled={locked} className="contents">
+      {children}
+    </fieldset>
+  )
+}
+
+export function LockedNote({ removable }: { removable?: boolean }) {
+  return <p className="text-sm text-muted-foreground">{removable ? 'Your keys can remove this, but not change it.' : 'Read only: your keys cannot change this.'}</p>
+}
+
+/** `open` holds controls that stay usable when the section is locked. */
+export function Section({ title, description, status, open, actions, children, className, locked, removable }: { title: string; description?: ReactNode; status?: ReactNode; open?: ReactNode; removable?: boolean; actions?: ReactNode; children?: ReactNode; className?: string; locked?: boolean }) {
   return (
     <section className={cn('flex flex-col gap-4 rounded-lg border bg-card p-5', className)} aria-label={title}>
       <header className="flex flex-wrap items-start justify-between gap-3">
@@ -21,9 +36,15 @@ export function Section({ title, description, status, actions, children, classNa
           </h2>
           {description && <p className="max-w-[72ch] text-sm text-muted-foreground">{description}</p>}
         </div>
-        {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+        {(open || actions) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {open}
+            {actions && <Lock locked={locked}>{actions}</Lock>}
+          </div>
+        )}
       </header>
-      {children}
+      {locked && <LockedNote removable={removable} />}
+      {children && <Lock locked={locked}>{children}</Lock>}
     </section>
   )
 }
@@ -116,6 +137,7 @@ export function RawEditor({
   onSave,
   onClear,
   busy,
+  locked,
 }: {
   title: string
   description: string
@@ -125,6 +147,8 @@ export function RawEditor({
   onSave: (body: string) => Promise<unknown>
   onClear?: () => Promise<unknown>
   busy?: boolean
+  /** Shows the document to keys that may not change it; with `onClear` they may still remove it. */
+  locked?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [body, setBody] = useState('')
@@ -134,13 +158,14 @@ export function RawEditor({
     <>
       <Button
         variant="outline"
+        disabled={locked && !value}
         onClick={() => {
           setBody(value ? pretty(value) : template)
           setOpen(true)
         }}
       >
         <CodeIcon data-icon="inline-start" />
-        Edit {kind.toUpperCase()}
+        {locked ? 'View' : 'Edit'} {kind.toUpperCase()}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-3xl">
@@ -149,19 +174,23 @@ export function RawEditor({
             <DialogDescription>{description}</DialogDescription>
           </DialogHeader>
           <Field data-invalid={!!error}>
-            <Textarea aria-label={title} spellCheck={false} value={body} onChange={(e) => setBody(e.target.value)} className="h-[50vh] font-mono text-xs" aria-invalid={!!error} />
+            <Textarea aria-label={title} spellCheck={false} readOnly={locked} value={body} onChange={(e) => setBody(e.target.value)} className="h-[50vh] font-mono text-xs" aria-invalid={!!error} />
             {error && <FieldError>{error}</FieldError>}
           </Field>
-          <DialogFooter>
-            {onClear && value && (
-              <Button variant="outline" disabled={busy} onClick={() => onClear().then(() => setOpen(false), () => undefined)} className="mr-auto">
-                Remove configuration
-              </Button>
-            )}
-            <Button disabled={!!error || !body.trim() || busy} onClick={() => onSave(body).then(() => setOpen(false), () => undefined)}>
-              Save
-            </Button>
-          </DialogFooter>
+          {(!locked || onClear) && (
+            <DialogFooter>
+              {onClear && value && (
+                <Button variant="outline" disabled={busy} onClick={() => onClear().then(() => setOpen(false), () => undefined)} className="mr-auto">
+                  Remove configuration
+                </Button>
+              )}
+              {!locked && (
+                <Button disabled={!!error || !body.trim() || busy} onClick={() => onSave(body).then(() => setOpen(false), () => undefined)}>
+                  Save
+                </Button>
+              )}
+            </DialogFooter>
+          )}
         </DialogContent>
       </Dialog>
     </>

@@ -12,7 +12,7 @@ import { Problem } from '@/components/problem'
 import { RestartButton } from '@/components/restart-button'
 import { Status } from '@/components/status'
 import type { Config, From, General } from '@/lib/api'
-import { useEncryption, useRemoteBuckets, useServerConfig, useSite, useTls, useVaultKeys } from '@/lib/bucket'
+import { useEncryption, useRemoteBuckets, useRemoteWarning, useServerConfig, useSite, useTls, useVaultKeys } from '@/lib/bucket'
 import { notify, useAction, useConfirm } from '@/lib/feedback'
 import { bytes, count, date, plural } from '@/lib/format'
 import { useSession } from '@/lib/session'
@@ -21,7 +21,7 @@ const FEATURES: [string, string, (has: (n: string) => boolean) => boolean][] = [
   ['HTTPS', 'OBJELITH_TLS_CERT or OBJELITH_TLS_ACME_DOMAINS', (h) => h('OBJELITH_TLS_CERT') || h('OBJELITH_TLS_ACME_DOMAINS')],
   ['Encryption at rest', 'OBJELITH_KMS_VAULT_ENDPOINT or OBJELITH_KMS_SECRET', (h) => h('OBJELITH_KMS_VAULT_ENDPOINT') || h('OBJELITH_KMS_SECRET')],
   ['Single sign-on', 'OBJELITH_OIDC_ISSUER', (h) => h('OBJELITH_OIDC_ISSUER')],
-  ['Audit log', 'OBJELITH_AUDIT_WEBHOOK_ENDPOINT', (h) => h('OBJELITH_AUDIT_WEBHOOK_ENDPOINT')],
+  ['Audit log', 'OBJELITH_AUDIT_WEBHOOK_ENDPOINT or OBJELITH_AUDIT_BUCKET', (h) => h('OBJELITH_AUDIT_WEBHOOK_ENDPOINT') || h('OBJELITH_AUDIT_BUCKET')],
   ['Static websites', 'OBJELITH_WEBSITE_DOMAIN', (h) => h('OBJELITH_WEBSITE_DOMAIN')],
   ['Protected metrics', 'OBJELITH_METRICS_TOKEN', (h) => h('OBJELITH_METRICS_TOKEN')],
   ['Request limit', 'OBJELITH_MAX_REQUESTS', (h) => h('OBJELITH_MAX_REQUESTS')],
@@ -158,14 +158,16 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
   const spec = KINDS[kind]
   const options = (f: Spec) => (kind === 'tier' && f.key === 'remote' ? remotes : f.options)
   const value = (f: Spec) => values[f.key] ?? options(f)?.[0] ?? ''
-  const tierBuckets = useRemoteBuckets(kind === 'tier' ? (values.remote ?? remotes[0] ?? '') : '')
+  const tierRemote = kind === 'tier' ? (values.remote ?? remotes[0] ?? '') : ''
+  const tierBuckets = useRemoteBuckets(tierRemote)
+  const tierWarning = useRemoteWarning(tierRemote, values.bucket ?? '')
   const add = useAction(
     () => {
       const fields = Object.fromEntries(spec.fields.filter((f) => !(editing && f.secret && !value(f))).map((f) => [f.key, value(f)]))
       const body = kind === 'tier' ? { arn: `arn:objelith:s3::${fields.remote}:${fields.bucket}` } : fields
       return client.admin('PUT', `connections/${kind}/${id}`, body)
     },
-    { done: () => `${editing ? 'Saved' : 'Added'} ${noun(spec)} ${id}.`, invalidate: [['server-config']] },
+    { done: () => `${editing ? 'Saved' : 'Added'} ${noun(spec)} ${id}.`, invalidate: [['server-config'], ['remote-buckets', id]] },
   )
   const idBad = id !== '' && !/^[A-Za-z0-9_]{1,64}$/.test(id)
   return (
@@ -175,7 +177,13 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
           className="flex flex-col gap-6"
           onSubmit={(e) => {
             e.preventDefault()
-            add.mutate(undefined, { onSuccess: onClose })
+            add.mutate(undefined, {
+              onSuccess: () => {
+                // Saved either way, so a server that is down for now can still be added.
+                if (kind === 'remote') client.admin('GET', `connections/remote/${id}/buckets`).catch((e: Error) => notify.error(new Error(`Saved, but check its address and keys. ${e.message}`)))
+                onClose()
+              },
+            })
           }}
         >
           <DialogHeader>
@@ -241,6 +249,7 @@ function AddConnection({ kinds, remotes, editing, settings, onClose }: { kinds: 
                 </Field>
               )
             })}
+            {kind === 'tier' && tierWarning && <FieldDescription className="text-warn">{tierWarning}</FieldDescription>}
           </FieldGroup>
           <DialogFooter>
             <Button type="submit" disabled={add.isPending || idBad || (kind === 'tier' && !remotes.length)}>
@@ -447,7 +456,9 @@ function SiteReplication({ remotes }: { remotes: Config['remotes'] }) {
           className="flex flex-wrap items-end gap-2"
           onSubmit={(e) => {
             e.preventDefault()
-            turnOn.mutate(undefined, { onSuccess: (r) => notify.ok(`Mirroring to ${chosen}. Copying ${plural(r.queued, 'existing object')}.`) })
+            void confirm({ title: `Mirror this site to ${chosen}?`, detail: 'Versioning is switched on in every bucket and stays on, and every object, user and policy is copied to the peer.', action: 'Turn on' }).then(
+              (ok) => ok && turnOn.mutate(undefined, { onSuccess: (r) => notify.ok(`Mirroring to ${chosen}. Copying ${plural(r.queued, 'existing object')}.`) }),
+            )
           }}
         >
           <Field className="w-auto">
