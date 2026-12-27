@@ -15,7 +15,7 @@ A transfer that takes longer is cut off, and the client must send it again.
 Replace the binary, then tell the server to restart from the new one:
 
 ```bash
-sudo install objelith-v1.2.0-linux-amd64/objelith /usr/local/bin/
+sudo install objelith-v1.2.1-linux-amd64/objelith /usr/local/bin/
 objelith admin restart
 ```
 
@@ -29,9 +29,9 @@ restart the service instead.
 Pull the new tag and recreate the container with the same volumes and settings:
 
 ```bash
-docker pull ghcr.io/painhardcore/objelith:1.2.0
+docker pull ghcr.io/painhardcore/objelith:1.2.1
 docker rm -f objelith
-docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.2.0
+docker run -d --name objelith ... ghcr.io/painhardcore/objelith:1.2.1
 ```
 
 ## Clusters
@@ -66,7 +66,7 @@ restart those on the node itself.
 
 ## Go back to an older release
 
-You can go back from 1.2.0 to 1.1.0 the way you upgraded: put the older binary back and restart. In
+You can go back from 1.2.1 to 1.2.0 or 1.1.0 the way you upgraded: put the older binary back and restart. In
 a cluster, do it one node at a time. The rest of this section is about 1.0.2 and older.
 
 In a cluster, you can put 1.0.2 back on a node as long as another node still runs it. Once every node
