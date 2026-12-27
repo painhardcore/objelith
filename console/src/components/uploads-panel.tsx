@@ -1,26 +1,29 @@
 import { useEffect, useState } from 'react'
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CircleAlertIcon, XIcon } from 'lucide-react'
+import { BanIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CircleAlertIcon, RotateCwIcon, XIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Spinner } from '@/components/ui/spinner'
 import { bytes, plural } from '@/lib/format'
-import { clearFinished, useUploads } from '@/lib/uploads'
+import { cancel, cancelAll, clearFinished, retry, useUploads } from '@/lib/uploads'
 
 export function UploadsPanel() {
   const uploads = useUploads()
   const [open, setOpen] = useState(true)
   const active = uploads.filter((u) => u.state === 'queued' || u.state === 'sending')
   const failed = uploads.filter((u) => u.state === 'failed').length
-  const settled = uploads.length > 0 && !active.length && !failed
+  const cancelled = uploads.filter((u) => u.state === 'cancelled').length
+  // Ones that can be retried stay until closed.
+  const settled = uploads.length > 0 && !active.length && !failed && !cancelled
   useEffect(() => {
     if (!settled) return
     const t = setTimeout(clearFinished, 6000)
     return () => clearTimeout(t)
   }, [settled])
   if (!uploads.length) return null
-  const total = uploads.reduce((t, u) => t + u.size, 0)
-  const sent = uploads.reduce((t, u) => t + u.sent, 0)
-  const title = active.length ? `Uploading ${plural(active.length, 'file')}` : failed ? `${plural(failed, 'upload')} failed` : `${plural(uploads.length, 'upload')} done`
+  const counted = uploads.filter((u) => u.state !== 'cancelled')
+  const total = counted.reduce((t, u) => t + u.size, 0)
+  const sent = counted.reduce((t, u) => t + u.sent, 0)
+  const title = active.length ? `Uploading ${plural(active.length, 'file')}` : failed ? `${plural(failed, 'upload')} failed` : cancelled ? `${plural(cancelled, 'upload')} cancelled` : `${plural(uploads.length, 'upload')} done`
 
   return (
     <section aria-label="Uploads" className="fixed right-4 bottom-4 z-40 flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-lg">
@@ -36,6 +39,11 @@ export function UploadsPanel() {
         <Button variant="ghost" size="icon-sm" aria-label={open ? 'Collapse uploads' : 'Expand uploads'} aria-expanded={open} onClick={() => setOpen(!open)}>
           {open ? <ChevronDownIcon /> : <ChevronUpIcon />}
         </Button>
+        {active.length > 0 && (
+          <Button variant="ghost" size="sm" onClick={cancelAll}>
+            Cancel all
+          </Button>
+        )}
         {!active.length && (
           <Button variant="ghost" size="icon-sm" aria-label="Close uploads" onClick={clearFinished}>
             <XIcon />
@@ -52,6 +60,8 @@ export function UploadsPanel() {
                   <CheckIcon className="size-4 text-ok" />
                 ) : u.state === 'failed' ? (
                   <CircleAlertIcon className="size-4 text-destructive" />
+                ) : u.state === 'cancelled' || u.state === 'kept' ? (
+                  <BanIcon className="size-4 text-muted-foreground" />
                 ) : u.state === 'sending' ? (
                   <Spinner className="size-4" />
                 ) : (
@@ -63,9 +73,19 @@ export function UploadsPanel() {
                   {u.key.split('/').at(-1)}
                 </span>
                 <span className={u.state === 'failed' ? 'text-xs text-destructive' : 'text-xs text-muted-foreground'}>
-                  {u.state === 'failed' ? u.error : u.state === 'kept' ? 'Kept the existing object' : u.state === 'sending' ? `${bytes(u.sent)} of ${bytes(u.size)}` : u.state === 'queued' ? 'Waiting' : bytes(u.size)}
+                  {u.state === 'failed' ? u.error : u.state === 'kept' ? 'Kept the existing object' : u.state === 'cancelled' ? 'Cancelled' : u.state === 'sending' ? `${bytes(u.sent)} of ${bytes(u.size)}` : u.state === 'queued' ? 'Waiting' : bytes(u.size)}
                 </span>
               </div>
+              {(u.state === 'queued' || u.state === 'sending') && (
+                <Button variant="ghost" size="icon-sm" aria-label={`Cancel ${u.key}`} onClick={() => cancel(u.id)}>
+                  <XIcon />
+                </Button>
+              )}
+              {(u.state === 'failed' || u.state === 'cancelled') && (
+                <Button variant="ghost" size="icon-sm" aria-label={`Retry ${u.key}`} onClick={() => retry(u.id)}>
+                  <RotateCwIcon />
+                </Button>
+              )}
             </li>
           ))}
         </ul>

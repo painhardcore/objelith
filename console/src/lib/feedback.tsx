@@ -1,4 +1,4 @@
-import { createContext, use, useCallback, useRef, useState, type ReactNode } from 'react'
+import { createContext, use, useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import {
   AlertDialog,
@@ -21,27 +21,45 @@ export const notify = {
   },
 }
 
-type Ask = { title: string; detail?: string; action: string; danger?: boolean }
+// An ask with a `signal` is about work in the background: it outlives navigation, and is withdrawn
+// when that work is aborted.
+type Ask = { title: string; detail?: string; action: string; danger?: boolean; signal?: AbortSignal }
 type Confirm = (ask: Ask) => Promise<boolean>
 
 const ConfirmContext = createContext<Confirm>(() => Promise.resolve(false))
 export const useConfirm = () => use(ConfirmContext)
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
-  const [ask, setAsk] = useState<Ask | null>(null)
-  const resolver = useRef<(ok: boolean) => void>(() => {})
-  const confirm = useCallback<Confirm>((a) => {
-    setAsk(a)
-    return new Promise((resolve) => (resolver.current = resolve))
-  }, [])
+  // Asks queue up: several callers may be waiting at once, such as parallel uploads.
+  const [asks, setAsks] = useState<(Ask & { resolve: (ok: boolean) => void })[]>([])
+  const ask = asks[0]
+  const confirm = useCallback<Confirm>(
+    (a) =>
+      new Promise((resolve) => {
+        const asked = { ...a, resolve }
+        setAsks((q) => [...q, asked])
+        a.signal?.addEventListener('abort', () => {
+          resolve(false)
+          setAsks((q) => q.filter((x) => x !== asked))
+        })
+      }),
+    [],
+  )
   const answer = (ok: boolean) => {
-    resolver.current(ok)
-    setAsk(null)
+    ask?.resolve(ok)
+    setAsks((q) => q.filter((x) => x !== ask))
   }
+  // A question about the page being left is answered no.
+  useEffect(() => {
+    // Answering twice does nothing to a promise, so the updater may safely run twice.
+    const leave = () => setAsks((q) => q.filter((a) => a.signal || (a.resolve(false), false)))
+    addEventListener('hashchange', leave)
+    return () => removeEventListener('hashchange', leave)
+  }, [])
   return (
     <ConfirmContext value={confirm}>
       {children}
-      <AlertDialog open={ask != null} onOpenChange={(open) => !open && answer(false)}>
+      <AlertDialog open={ask !== undefined} onOpenChange={(open) => !open && answer(false)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{ask?.title}</AlertDialogTitle>

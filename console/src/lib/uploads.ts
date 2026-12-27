@@ -8,7 +8,7 @@ export type Upload = {
   key: string
   size: number
   sent: number
-  state: 'queued' | 'sending' | 'done' | 'failed' | 'kept'
+  state: 'queued' | 'sending' | 'done' | 'failed' | 'kept' | 'cancelled'
   error?: string
 }
 
@@ -32,31 +32,67 @@ function subscribe(l: () => void) {
 export const useUploads = () => useSyncExternalStore(subscribe, () => items)
 
 export function clearFinished() {
-  items = items.filter((u) => u.state === 'queued' || u.state === 'sending')
+  items = items.filter(pending)
+  for (const id of controls.keys()) if (!items.some((u) => u.id === id)) controls.delete(id)
   for (const l of listeners) l()
 }
 
-export async function enqueue(client: Client, bucket: string, jobs: Job[], replace: (key: string) => Promise<boolean>, done: () => void) {
+// What it takes to stop each upload, or send it again.
+const controls = new Map<number, { stop: AbortController; retry: () => void }>()
+
+const pending = (u: Upload) => u.state === 'queued' || u.state === 'sending'
+
+export function cancel(id: number) {
+  controls.get(id)?.stop.abort()
+  if (items.some((u) => u.id === id && pending(u))) update(id, { state: 'cancelled' })
+}
+
+export const cancelAll = () => items.filter(pending).forEach((u) => cancel(u.id))
+
+export const retry = (id: number) => controls.get(id)?.retry()
+
+// Closing or reloading the tab would cut uploads off without a word.
+if (typeof addEventListener === 'function') addEventListener('beforeunload', (e) => items.some(pending) && e.preventDefault())
+
+export async function enqueue(client: Client, bucket: string, jobs: Job[], replace: (key: string, signal: AbortSignal) => Promise<boolean>, done: () => void) {
   const queue = jobs.map((job) => ({ job, id: nextId++ }))
   items = [...items, ...queue.map(({ job, id }) => ({ id, bucket, key: job.key, size: job.file.size, sent: 0, state: 'queued' as const }))]
   for (const l of listeners) l()
 
   const send = async ({ job, id }: (typeof queue)[number]) => {
-    update(id, { state: 'sending' })
+    // A retry takes its upload out of turn, so a worker may come to one already sent or cancelled.
+    if (items.find((u) => u.id === id)?.state !== 'queued') return
+    const { signal } = controls.get(id)!.stop
+    update(id, { state: 'sending', sent: 0, error: undefined })
     const progress = (sent: number) => update(id, { sent })
     try {
       try {
-        await client.upload(bucket, job.key, job.file, progress)
+        await client.upload(bucket, job.key, job.file, progress, false, signal)
       } catch (e) {
         if (!(e instanceof ApiError && e.code === 'PreconditionFailed')) throw e
-        if (!(await replace(job.key))) return update(id, { state: 'kept' })
-        await client.upload(bucket, job.key, job.file, progress, true)
+        signal.throwIfAborted()
+        const ok = await replace(job.key, signal)
+        signal.throwIfAborted()
+        if (!ok) return update(id, { state: 'kept' })
+        await client.upload(bucket, job.key, job.file, progress, true, signal)
       }
+      // Cancelled too late to stop, then retried: the retry speaks for this upload now.
+      if (controls.get(id)?.stop.signal !== signal) return
       update(id, { state: 'done', sent: job.file.size })
     } catch (e) {
+      if (signal.aborted) return
       const { title, detail } = explain(e)
-      update(id, { state: 'failed', error: `${title} ${detail}` })
+      update(id, { state: 'failed', error: detail ? `${title} ${detail}` : title })
     }
+  }
+
+  for (const next of queue) {
+    const again = () => {
+      controls.set(next.id, { stop: new AbortController(), retry: again })
+      update(next.id, { state: 'queued', sent: 0 })
+      send(next).then(done)
+    }
+    controls.set(next.id, { stop: new AbortController(), retry: again })
   }
 
   const workers = Array.from({ length: Math.min(PARALLEL, queue.length) }, async () => {
