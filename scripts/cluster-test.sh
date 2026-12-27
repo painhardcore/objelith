@@ -239,8 +239,11 @@ echo "ok: node $F caught up through a snapshot after missing 3 MB of writes; $(w
 
 # CopyObject across nodes: whole when it can copy every shard file, rebuilt when the source has
 # lost so many that a plain copy would not make a write quorum (3 of 6 here; it needs 4).
+blob_ids() { finished "$WORK"/n*/d*/blobs | awk -F/ '{print $NF}' | sort -u; }
+new_shards() { finished "$WORK"/n*/d*/blobs | awk -F/ 'NR==FNR{seen[$0]=1;next} !seen[$NF]' "$1" -; }
+blob_ids > "$WORK/before-src"
 expect 200 "$(s3 -T "$WORK/big" "$(ep 1)/bkt/src")" "PUT src"
-finished "$WORK"/n*/d*/blobs -0 | xargs -0 ls -t | head -n 6 > "$WORK/src-shards" # src's, the newest
+new_shards "$WORK/before-src" > "$WORK/src-shards"
 expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 2)/bkt/copy1")" "copy src through node 2"
 # Node 3 looks for a node that was away every 10 seconds, and leaves it out of copies until then.
 all_online() { curl -sS --aws-sigv4 "aws:amz:us-east-1:s3" --user rootkey:rootsecret123 "$(ep 3)/_admin/v1/cluster" | python3 -I -c 'import json, sys; sys.exit(not all(d["online"] for d in json.load(sys.stdin)["disks"]))'; }
@@ -248,10 +251,10 @@ for _ in $(seq 150); do all_online && break; sleep 0.2; done
 all_online || fail "node 3 does not find every disk"
 rg "/n2/" "$WORK/src-shards" | xargs rm -f
 rg -m1 "/n3/" "$WORK/src-shards" | xargs rm -f
-all_shards() { finished "$WORK"/n*/d*/blobs | wc -l; }
-before=$(all_shards)
+blob_ids > "$WORK/before-copy2"
 expect 200 "$(s3 -X PUT -H "x-amz-copy-source: /bkt/src" "$(ep 3)/bkt/copy2")" "copy src with 3 shards lost, through node 3"
-[ $(($(all_shards) - before)) = 6 ] || fail "copy2 has $(($(all_shards) - before)) shard files, want all 6"
+copy2_shards=$(new_shards "$WORK/before-copy2" | wc -l)
+[ "$copy2_shards" = 6 ] || fail "copy2 has $copy2_shards shard files, want all 6"
 for n in 1 2 3; do
   same "$n" copy1 "$WORK/big" && same "$n" copy2 "$WORK/big" || fail "a copy reads back wrong on node $n"
 done
