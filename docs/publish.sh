@@ -7,7 +7,8 @@ cp -R "$dist" "$site/$version"
 # GitHub Pages runs Jekyll otherwise, which drops Astro's _astro/ directory.
 touch "$site/.nojekyll"
 
-releases=$(find "$site" -mindepth 1 -maxdepth 1 -type d -name 'v*' -exec basename {} \; | sort -rV)
+# sort -V puts v1.2.0-rc.1 after v1.2.0, but v1.2.0~rc.1 before it.
+releases=$(find "$site" -mindepth 1 -maxdepth 1 -type d -name 'v*' -exec basename {} \; | sed 's/-/~/' | sort -rV | sed 's/~/-/')
 latest=$(printf '%s\n' "$releases" | grep -v -- - | head -n 1)
 latest=${latest:-next}
 
