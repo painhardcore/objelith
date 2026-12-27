@@ -882,7 +882,11 @@ async fn lookup_inline_unless_cold<T: Send + 'static>(st: &State, f: impl FnOnce
     if before.is_none() || pooled_at(start) {
         return db(st, f).await;
     }
-    let out = f(&st.store);
+    run_inline_checked(start, before, || f(&st.store))
+}
+
+fn run_inline_checked<T>(start: Duration, before: Option<i64>, f: impl FnOnce() -> T) -> T {
+    let out = f();
     if disk_blocks_read() != before {
         POOLED_UNTIL_MS.store((start + POOL_AFTER_DISK).as_millis() as u64, Ordering::Relaxed);
     }
@@ -3803,15 +3807,35 @@ async fn get_object<F: FnOnce() -> Origin>(st: &State, bucket: &str, key: &str, 
     let version = if q.0.is_empty() { None } else { version_param(q)? };
     let part = if q.0.is_empty() { None } else { q.get("partNumber").map(|_| part_number(q)).transpose()? };
     let sse_req = if flags.has(HeaderFlags::SSE) { sse::supplied(h)? } else { None };
-    let (meta, small, b, cached_etag, cached_lm) = if version.is_none()
-        && let Some((cached, b)) = st.store.get_cached_head(bucket, key)?
-        && (head || !matches!(cached.meta.data, store::Data::Segment(_)))
-    {
-        (cached.meta, None, b, cached.etag, Some(cached.last_modified))
-    } else {
-        let (k, bk) = (key.to_owned(), bucket.to_owned());
-        let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?;
-        (meta, small, b, None, None)
+    let cached = if version.is_none() { st.store.get_cached_head(bucket, key)? } else { None };
+    let (meta, small, b, cached_etag, cached_lm) = match cached {
+        Some((cached, b)) => match (head, &cached.meta.data) {
+            (true, _) | (false, store::Data::Blobs(_) | store::Data::Remote(_)) => (cached.meta, None, b, cached.etag, Some(cached.last_modified)),
+            (false, &store::Data::Segment(loc)) => {
+                let stored_len = cached.meta.stored_len();
+                let start = LOOKUP_CLOCK.elapsed();
+                let before = disk_blocks_read();
+                let body = if before.is_none() || pooled_at(start) {
+                    let (bk, k) = (bucket.to_owned(), key.to_owned());
+                    db(st, move |s| s.read_segment_body(loc, &bk, &k, stored_len)).await?
+                } else {
+                    run_inline_checked(start, before, || st.store.read_segment_body(loc, bucket, key, stored_len))?
+                };
+                match body {
+                    Some(body) => (cached.meta, Some(body), b, cached.etag, Some(cached.last_modified)),
+                    None => {
+                        let (k, bk) = (key.to_owned(), bucket.to_owned());
+                        let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, None, true)).await?;
+                        (meta, small, b, None, None)
+                    }
+                }
+            }
+        },
+        None => {
+            let (k, bk) = (key.to_owned(), bucket.to_owned());
+            let (meta, small, b) = lookup_inline_unless_cold(st, move |s| s.get(&bk, &k, version, !head)).await?;
+            (meta, small, b, None, None)
+        }
     };
     if flags.has(HeaderFlags::PRECOND) {
         preconditions(h, "", &meta)?;
@@ -4177,7 +4201,12 @@ impl Pieces {
                 self.store.disks.report_damage(o.blob.id, o.blob.stored);
             }
             let Some((blob, pos, stop)) = self.todo.next() else { return Ok(None) };
-            self.open = Some(OpenBlob { blob, reader: ShardReader::new(self.store.disks.clone(), blob.id, blob.stored), frames: None, pos, stop });
+            let mut reader = ShardReader::new(self.store.disks.clone(), blob.id, blob.stored);
+            if !blob.compressed {
+                let stored_stop = if self.key.is_some() { sse::stored_len(stop) } else { stop };
+                reader.set_prefetch_end(stored_stop);
+            }
+            self.open = Some(OpenBlob { blob, reader, frames: None, pos, stop });
         }
     }
 }

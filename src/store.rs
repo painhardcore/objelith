@@ -2786,8 +2786,8 @@ impl Store {
         find_seq(&tx.open_table(OBJECTS)?, &tx.open_table(VERSIONS)?, bucket, key, seq)
     }
 
-    /// Fast path for HEAD and cached large-blob GET of the latest version when both bucket and
-    /// object metadata are cached: touches neither redb nor disk. Returns `Ok(None)` on cache miss.
+    /// Fast path for HEAD and cached GET (small or large) of the latest version when both bucket
+    /// and object metadata are cached: touches neither redb nor disk. Returns `Ok(None)` on miss.
     #[allow(clippy::type_complexity)]
     pub fn get_cached_head(&self, bucket: &str, key: &str) -> Result<Option<(CachedObject, Arc<BucketMeta>)>, S3Error> {
         let b = self.bucket(bucket)?;
@@ -2796,6 +2796,27 @@ impl Store {
             return Err(S3Error::no_such_key().with_header("x-amz-delete-marker", "true").with_header("x-amz-version-id", cached.meta.version_id()));
         }
         Ok(Some((cached, b)))
+    }
+
+    /// Reads a segment-stored object body from the first intact current replica. Returns
+    /// `Ok(None)` if compaction removed the segment so the caller can re-read metadata.
+    pub fn read_segment_body(&self, loc: Loc, bucket: &str, key: &str, stored_len: u64) -> Result<Option<Bytes>, S3Error> {
+        let (mut failure, mut missing_maybe_compacted) = (None, false);
+        for (d, r) in self.replicas.iter().enumerate() {
+            let Some(r) = r.read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d)) else { continue };
+            match r.segments.read_body(loc, bucket, key, stored_len) {
+                Ok(body) => return Ok(Some(body)),
+                Err(e) if e.kind() == ErrorKind::NotFound => missing_maybe_compacted = true,
+                Err(e) => {
+                    self.segment_damaged(loc.seg);
+                    failure = Some(e.into());
+                }
+            }
+        }
+        match (missing_maybe_compacted, failure) {
+            (false, Some(e)) => Err(e),
+            _ => Ok(None),
+        }
     }
 
     /// A version's metadata (the newest if `version` is None) and, if requested, the body of a
@@ -2836,21 +2857,8 @@ impl Store {
             if !with_data {
                 return Ok((meta, None, b));
             }
-            // Every disk has the body; the first intact copy wins.
-            let (mut failure, mut missing_maybe_compacted) = (None, false);
-            for (d, r) in self.replicas.iter().enumerate() {
-                let Some(r) = r.read().expect("replica lock").clone().filter(|_| self.disks.meta_current(d)) else { continue };
-                match r.segments.read_body(loc, bucket, key, meta.stored_len()) {
-                    Ok(body) => return Ok((meta, Some(body), b)),
-                    Err(e) if e.kind() == ErrorKind::NotFound => missing_maybe_compacted = true,
-                    Err(e) => {
-                        self.segment_damaged(loc.seg);
-                        failure = Some(e.into());
-                    }
-                }
-            }
-            if let (false, Some(e)) = (missing_maybe_compacted, failure) {
-                return Err(e);
+            if let Some(body) = self.read_segment_body(loc, bucket, key, meta.stored_len())? {
+                return Ok((meta, Some(body), b));
             }
         }
         Err(S3Error::internal(format!("{bucket}/{key}: segment kept moving during the read")))
@@ -4857,9 +4865,30 @@ impl Applier {
         }
         let writers = self.writers.clone();
         let mut writers = writers.lock().expect("writers lock");
-        for w in writers.iter_mut() {
-            if let Err(err) = checkpoint(&w.meta.db, &mut w.log) {
-                self.disks.meta_failed(w.disk, &format!("checkpoint failed: {err}"));
+        if writers.len() > 1 {
+            let jobs: Vec<_> = std::mem::take(&mut *writers)
+                .into_iter()
+                .map(|mut w| {
+                    threads::run(move || {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checkpoint(&w.meta.db, &mut w.log)))
+                            .unwrap_or_else(|_| Err(S3Error::internal("a checkpoint thread panicked")));
+                        (w, r)
+                    })
+                })
+                .collect();
+            for job in jobs {
+                let (w, r) = job.recv().expect("a disk's checkpoint catches its panic");
+                let d = w.disk;
+                writers.push(w);
+                if let Err(err) = r {
+                    self.disks.meta_failed(d, &format!("checkpoint failed: {err}"));
+                }
+            }
+        } else {
+            for w in writers.iter_mut() {
+                if let Err(err) = checkpoint(&w.meta.db, &mut w.log) {
+                    self.disks.meta_failed(w.disk, &format!("checkpoint failed: {err}"));
+                }
             }
         }
         // Done with too few disks left too: those that are have it.
@@ -6225,6 +6254,55 @@ mod tests {
         // Bucket deletion clears all cached pages.
         store.delete_bucket("b1").await.unwrap();
         assert!(store.list_cache_get(&k2).is_none());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_segment_body_returns_none_after_compaction() {
+        let (dir, store) = temp_store();
+        store.create_bucket("b", false, "o", None, None).await.unwrap();
+        let data = |i: u32, generation: u32| vec![(i + generation) as u8; 1000];
+        for i in 0..200u32 {
+            put_small(&store, "b", format!("k{i:03}"), data(i, 0)).await.unwrap();
+        }
+        for i in (0..200u32).filter(|i| i % 10 != 0) {
+            put_small(&store, "b", format!("k{i:03}"), data(i, 1)).await.unwrap();
+        }
+        let first = store.primary().segments.ids().unwrap()[0];
+
+        // Populate object cache and hold the pre-compaction segment location, as an in-flight GET
+        // fast path would if compaction retires the segment between cache hit and body read.
+        let (_, b0, _) = store.get("b", "k000", None, true).unwrap();
+        assert_eq!(b0.unwrap().as_ref(), data(0, 0).as_slice());
+        let cached = store.get_cached_head("b", "k000").unwrap().unwrap().0;
+        let stale_loc = match cached.meta.data {
+            Data::Segment(loc) => loc,
+            _ => panic!("expected segment storage"),
+        };
+        assert_eq!(stale_loc.seg, first);
+        assert_eq!(
+            store.read_segment_body(stale_loc, "b", "k000", cached.meta.stored_len()).unwrap().unwrap().as_ref(),
+            data(0, 0).as_slice()
+        );
+
+        let s = store.clone();
+        tokio::task::spawn_blocking(move || s.compact()).await.unwrap().unwrap();
+        assert!(!store.primary().segments.ids().unwrap().contains(&first), "first segment was not compacted");
+
+        // Stale location returns Ok(None) rather than an error, and fallback Store::get succeeds.
+        assert!(store.read_segment_body(stale_loc, "b", "k000", cached.meta.stored_len()).unwrap().is_none());
+        let (meta, body, _) = store.get("b", "k000", None, true).unwrap();
+        assert_eq!(body.unwrap().as_ref(), data(0, 0).as_slice());
+        let new_loc = match meta.data {
+            Data::Segment(loc) => loc,
+            _ => panic!("expected segment storage"),
+        };
+        assert_ne!(new_loc.seg, first);
+        assert_eq!(
+            store.read_segment_body(new_loc, "b", "k000", meta.stored_len()).unwrap().unwrap().as_ref(),
+            data(0, 0).as_slice()
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -162,7 +162,7 @@ pub fn endpoints(args: &[String], listen: SocketAddr, secret: &str, voters: Opti
         let node = match nodes.iter().find(|n| n.base == base) {
             Some(n) => n.clone(),
             None => {
-                let n = Arc::new(Peer { base, host: host.to_owned(), port, tls, key: key.clone(), set: set.clone(), pool: Mutex::new(Vec::new()), reachable: true.into(), leads: false.into() });
+                let n = Arc::new(Peer::new(base, host.to_owned(), port, tls, key.clone(), set.clone())?);
                 nodes.push(n.clone());
                 n
             }
@@ -363,12 +363,25 @@ pub struct Peer {
     tls: bool,
     key: String,
     set: String,
+    host_hdr: hyper::header::HeaderValue,
+    auth_hdr: hyper::header::HeaderValue,
+    set_hdr: hyper::header::HeaderValue,
     /// Idle connections.
     pool: Mutex<Vec<SendRequest<Body>>>,
     /// Whether the last Raft message to the node got through.
     pub reachable: std::sync::atomic::AtomicBool,
     /// Whether this node's Raft driver sees the node as the leader.
     pub leads: std::sync::atomic::AtomicBool,
+}
+
+impl Peer {
+    pub(crate) fn new(base: String, host: String, port: u16, tls: bool, key: String, set: String) -> Result<Peer, String> {
+        let host_port = base.split("://").nth(1).unwrap_or_default();
+        let host_hdr = host_port.parse().map_err(|e| format!("bad host header {host_port}: {e}"))?;
+        let auth_hdr = format!("Node {key}").parse().map_err(|e| format!("bad auth header: {e}"))?;
+        let set_hdr = set.parse().map_err(|e| format!("bad set header: {e}"))?;
+        Ok(Peer { base, host, port, tls, key, set, host_hdr, auth_hdr, set_hdr, pool: Mutex::new(Vec::new()), reachable: true.into(), leads: false.into() })
+    }
 }
 
 pub enum Chunk {
@@ -434,9 +447,9 @@ impl Peer {
         let mut req = Request::builder().method(method).uri(uri).body(body).map_err(io::Error::other)?;
         *req.headers_mut() = headers;
         let h = req.headers_mut();
-        h.insert(header::HOST, self.host_port().parse().map_err(io::Error::other)?);
-        h.insert(header::AUTHORIZATION, format!("Node {}", self.key).parse().map_err(io::Error::other)?);
-        h.insert("x-objelith-set", self.set.parse().map_err(io::Error::other)?);
+        h.insert(header::HOST, self.host_hdr.clone());
+        h.insert(header::AUTHORIZATION, self.auth_hdr.clone());
+        h.insert("x-objelith-set", self.set_hdr.clone());
         // An idle connection the node has closed fails before the request goes out; the request
         // comes back and goes on a new connection.
         // One whose last answer is still arriving, such as a trace, would hold the request up.
@@ -502,11 +515,21 @@ impl Peer {
         if not_found(&res) {
             return Ok(None);
         }
-        let b = res.into_body().collect().await.map_err(io::Error::other)?.to_bytes();
-        if b.len() != n {
+        let mut buf = Vec::with_capacity(n);
+        let mut body = res.into_body();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(io::Error::other)?;
+            if let Ok(data) = frame.into_data() {
+                if buf.len() + data.len() > n {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: oversized shard read", self.base)));
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        if buf.len() != n {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("{}: short shard read", self.base)));
         }
-        Ok(Some(b))
+        Ok(Some(Bytes::from(buf)))
     }
 
     pub async fn len(&self, path: &str, id: u128) -> io::Result<Option<u64>> {
@@ -1041,7 +1064,7 @@ mod tests {
                 });
             }
         });
-        let peer = Peer { base: format!("http://127.0.0.1:{port}"), host: "127.0.0.1".into(), port, tls: false, key: "k".into(), set: "s".into(), pool: Mutex::new(Vec::new()), reachable: true.into(), leads: false.into() };
+        let peer = Peer::new(format!("http://127.0.0.1:{port}"), "127.0.0.1".into(), port, false, "k".into(), "s".into()).unwrap();
         let sent = std::time::Instant::now();
         let res = peer.request(Method::POST, "/slow", HeaderMap::new(), empty()).await.expect("a slow node that answers pings is waited for");
         assert!(res.status().is_success() && sent.elapsed() > PING_AFTER);
@@ -1150,5 +1173,42 @@ mod tests {
         let pools = [(1, vec![0, 1, 0, 1]), (2, vec![0, 1, 2, 2])];
         assert_eq!(removals_changing_voters(&pools, None), [1]);
         assert!(removals_changing_voters(&pools, Some(2)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_read_rejects_short_and_oversized_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (body, want, expect_err) in [
+            (b"abc".as_slice(), 4usize, Some(io::ErrorKind::UnexpectedEof)),
+            (b"abcdefg".as_slice(), 4usize, Some(io::ErrorKind::InvalidData)),
+            (b"abcd".as_slice(), 4usize, None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload = body.to_vec();
+            tokio::spawn(async move {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let (mut head, mut buf) = (Vec::new(), [0; 1024]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = c.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let resp = format!("HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", payload.len());
+                c.write_all(resp.as_bytes()).await.unwrap();
+                let mid = payload.len() / 2;
+                c.write_all(&payload[..mid]).await.unwrap();
+                c.write_all(&payload[mid..]).await.unwrap();
+            });
+            let peer = Peer::new(format!("http://127.0.0.1:{port}"), "127.0.0.1".into(), port, false, "k".into(), "s".into()).unwrap();
+            let res = peer.read("/d", 1, 0, want).await;
+            match expect_err {
+                Some(kind) => assert_eq!(res.unwrap_err().kind(), kind, "body len {} vs want {want}", body.len()),
+                None => assert_eq!(res.unwrap().unwrap().as_ref(), body),
+            }
+        }
     }
 }

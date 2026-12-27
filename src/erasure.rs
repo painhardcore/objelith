@@ -1788,6 +1788,9 @@ pub struct ShardReader {
     disks: Arc<Disks>,
     id: u128,
     len: u64,
+    /// End byte of the caller's sequential read; enables 1-block-ahead remote shard prefetching.
+    prefetch_end: u64,
+    prefetched: Option<(u64, Vec<Option<Fetch>>)>,
     /// Opened on first use; `None` once a disk's shard proved missing.
     files: Vec<Option<Option<Source>>>,
     cache: Option<(u64, Bytes)>,
@@ -1797,7 +1800,13 @@ pub struct ShardReader {
 impl ShardReader {
     pub fn new(disks: Arc<Disks>, id: u128, len: u64) -> ShardReader {
         let files = (0..disks.len()).map(|_| None).collect();
-        ShardReader { disks, id, len, files, cache: None, bad: Vec::new() }
+        ShardReader { disks, id, len, prefetch_end: 0, prefetched: None, files, cache: None, bad: Vec::new() }
+    }
+
+    /// Tells the reader how far this sequential read will go so multi-block reads can overlap
+    /// block `b + 1`'s remote shard fetches with block `b`.
+    pub fn set_prefetch_end(&mut self, end: u64) {
+        self.prefetch_end = end.min(self.len);
     }
 
     pub fn read_at(&mut self, at: u64, n: usize) -> io::Result<Bytes> {
@@ -1830,7 +1839,7 @@ impl ShardReader {
 
     fn shard(&mut self, d: usize, b: u64, s: usize) -> Option<Vec<u8>> {
         let mut buf = vec![0; s + 4];
-        self.shard_into(d, b, &mut buf, None).then(|| {
+        self.shard_into(d, b, &mut buf, None, false).then(|| {
             buf.truncate(s);
             buf
         })
@@ -1850,13 +1859,35 @@ impl ShardReader {
 
     /// Reads shard `d` of block `b` and its CRC into `buf` (shard length + 4 bytes), from
     /// `fetched` if it was started already; whether it was readable and intact.
-    fn shard_into(&mut self, d: usize, b: u64, buf: &mut [u8], fetched: Option<Fetch>) -> bool {
+    ///
+    /// When `is_prefetch` is true, `fetched` is treated as a hint: a stale error or bad payload
+    /// from an earlier prefetch is discarded and retried synchronously so a slow client cannot
+    /// take a recovered node offline with an old error.
+    fn shard_into(&mut self, d: usize, b: u64, buf: &mut [u8], fetched: Option<Fetch>, is_prefetch: bool) -> bool {
         if !self.disks.is_online(d) {
+            if let Some(f) = fetched {
+                f.abort();
+            }
             return false;
         }
         let (disks, id) = (self.disks.clone(), self.id);
         let src = self.files[d].get_or_insert_with(|| disks.source(d, id)).as_ref();
         let s = buf.len() - 4;
+        let fetched = if is_prefetch && let Some(f) = fetched {
+            if let Ok(got) = disks.wait(f)
+                && got.len() == buf.len()
+            {
+                buf.copy_from_slice(&got);
+                let mut crc = Crc32c::new();
+                crc.update(&buf[..s]);
+                if crc.value().to_le_bytes() == buf[s..] {
+                    return true;
+                }
+            }
+            None
+        } else {
+            fetched
+        };
         let read = match (fetched, disks.pool(id)) {
             (Some(f), _) => Some(disks.wait(f).map(|got| buf.copy_from_slice(&got))),
             (None, Ok(pool)) => src.map(|src| disks.read_exact_at(src, id, buf, pool.shard_offset(b))),
@@ -1918,7 +1949,21 @@ impl ShardReader {
         };
         let mut fetches_stack: [Option<Fetch>; 32] = std::array::from_fn(|_| None);
         let mut fetches_heap = Vec::new();
-        let fetches: &mut [Option<Fetch>] = if k <= fetches_stack.len() {
+        let reused = match self.prefetched.take() {
+            Some((pb, pf)) if pb == b && pf.len() == k => Some(pf),
+            Some((_, pf)) => {
+                for f in pf.into_iter().flatten() {
+                    f.abort();
+                }
+                None
+            }
+            None => None,
+        };
+        let from_prefetch = reused.is_some();
+        let fetches: &mut [Option<Fetch>] = if let Some(pf) = reused {
+            fetches_heap = pf;
+            &mut fetches_heap
+        } else if k <= fetches_stack.len() {
             for i in 0..k {
                 fetches_stack[i] = self.fetch(disks[i], b, s + 4);
             }
@@ -1937,7 +1982,7 @@ impl ShardReader {
         };
         let mut missing = 0usize;
         for i in 0..k {
-            let ok = self.shard_into(disks[i], b, &mut block.as_mut()[i * s..(i + 1) * s + 4], fetches[i].take());
+            let ok = self.shard_into(disks[i], b, &mut block.as_mut()[i * s..(i + 1) * s + 4], fetches[i].take(), from_prefetch);
             intact[i] = ok;
             if !ok {
                 missing += 1;
@@ -1968,6 +2013,17 @@ impl ShardReader {
                 block.as_mut()[d * s..(d + 1) * s].copy_from_slice(&shard);
             }
         }
+        // Start fetching block `b + 1`'s remote shards after block `b` finishes so block 0 never
+        // competes with block 1 for TTFB and failed disks never trigger doomed prefetches.
+        let next_start = (b + 1).saturating_mul(BLOCK as u64);
+        if missing == 0 && self.bad.is_empty() && next_start < self.prefetch_end {
+            let next_len = (self.len - next_start).min(BLOCK as u64) as usize;
+            let next_s = pool.shard_len(next_len);
+            let next_fetches: Vec<Option<Fetch>> = (0..k).map(|i| self.fetch(disks[i], b + 1, next_s + 4)).collect();
+            if next_fetches.iter().any(Option::is_some) {
+                self.prefetched = Some((b + 1, next_fetches));
+            }
+        }
         block.truncate(block_len);
         Ok(Bytes::from_owner(block))
     }
@@ -1978,6 +2034,16 @@ impl ShardReader {
             self.cache = Some((b, data));
         }
         Ok(self.cache.as_ref().expect("cached above").1.clone())
+    }
+}
+
+impl Drop for ShardReader {
+    fn drop(&mut self) {
+        if let Some((_, fetches)) = self.prefetched.take() {
+            for f in fetches.into_iter().flatten() {
+                f.abort();
+            }
+        }
     }
 }
 
@@ -2464,5 +2530,105 @@ mod tests {
                 assert_eq!(got[data + p].as_ref(), expected[p].as_slice(), "({data}+{parity}) len={len} p={p}");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_prefetch_error_does_not_fail_recovered_node() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("objelith-prefetch-{}", uuid::Uuid::new_v4().simple()));
+        let (d0, d1, d2) = (root.join("d0"), root.join("d1"), root.join("d2"));
+        let local = Arc::new(Disks::open(vec![d0.clone(), d1.clone(), d2.clone()], Some(1)).unwrap());
+        let id = local.new_id();
+        let body: Vec<u8> = (0..BLOCK + 100).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        write(&local, id, &body);
+        let shard1 = Arc::new(fs::read(shard_path(&d1, id)).unwrap());
+        let shard2 = Arc::new(fs::read(shard_path(&d2, id)).unwrap());
+        drop(local);
+
+        let block1_attempts = Arc::new(AtomicUsize::new(0));
+        let block1_failed = Arc::new(AtomicBool::new(false));
+        let spawn_mock = |shard: Arc<Vec<u8>>, attempts: Arc<AtomicUsize>, failed: Arc<AtomicBool>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut c, _)) = listener.accept().await else { return };
+                    let shard = shard.clone();
+                    let attempts = attempts.clone();
+                    let failed = failed.clone();
+                    tokio::spawn(async move {
+                        let (mut head, mut buf) = (Vec::new(), [0; 2048]);
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = c.read(&mut buf).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            head.extend_from_slice(&buf[..n]);
+                        }
+                        let text = String::from_utf8_lossy(&head);
+                        let range = text
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_owned))
+                            .unwrap();
+                        let (a, b) = range.trim().split_once('-').unwrap();
+                        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                        // Fail the first request for block 1 (the prefetch) with 503 (a node-level
+                        // failure that would call `fail_node` on a foreground read), then succeed on
+                        // the fresh synchronous retry after recovery.
+                        if a > 0 && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let _ = c.write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 4\r\nconnection: close\r\n\r\ndown").await;
+                            let _ = c.shutdown().await;
+                            failed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        let slice = &shard[a..=b];
+                        let resp = format!("HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", slice.len());
+                        let _ = c.write_all(resp.as_bytes()).await;
+                        let _ = c.write_all(slice).await;
+                    });
+                }
+            });
+            port
+        };
+        let port1 = spawn_mock(shard1, block1_attempts.clone(), block1_failed.clone()).await;
+        let port2 = spawn_mock(shard2, block1_attempts.clone(), block1_failed.clone()).await;
+
+        let peer1 = Arc::new(Peer::new(format!("http://127.0.0.1:{port1}"), "127.0.0.1".into(), port1, false, "k".into(), "s".into()).unwrap());
+        let peer2 = Arc::new(Peer::new(format!("http://127.0.0.1:{port2}"), "127.0.0.1".into(), port2, false, "k".into(), "s".into()).unwrap());
+        let eps = vec![
+            Endpoint::Local(d0),
+            Endpoint::Remote { node: peer1, path: d1.to_string_lossy().into_owned() },
+            Endpoint::Remote { node: peer2, path: d2.to_string_lossy().into_owned() },
+        ];
+        let disks = Arc::new(Disks::open_set(vec![(eps, None)], Some(1), false).unwrap());
+        let len = body.len() as u64;
+        let got = tokio::task::spawn_blocking({
+            let disks = disks.clone();
+            let failed = block1_failed.clone();
+            move || {
+                let mut reader = ShardReader::new(disks, id, len);
+                reader.set_prefetch_end(len);
+                let b0 = reader.read_at(0, BLOCK).unwrap();
+                // Wait for the prefetched block 1 request to fail before resuming.
+                let start = Instant::now();
+                while !failed.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(failed.load(Ordering::SeqCst), "block 1 prefetch did not run");
+                let b1 = reader.read_at(BLOCK as u64, 100).unwrap();
+                assert!(reader.bad.is_empty(), "stale prefetch error must not mark shard bad");
+                (b0, b1)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(&got.0[..], &body[..BLOCK]);
+        assert_eq!(&got.1[..], &body[BLOCK..]);
+        assert!(disks.is_online(1) && disks.is_online(2), "stale prefetch error must not take recovered node offline");
+        assert!(block1_attempts.load(Ordering::SeqCst) >= 2, "expected failed prefetch + fresh retry");
+        fs::remove_dir_all(root).unwrap();
     }
 }
