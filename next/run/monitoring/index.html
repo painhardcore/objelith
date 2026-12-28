@@ -105,6 +105,10 @@ scripts and container health checks.</p>
 <td>S3 requests by <code dir="auto">api</code>, <code dir="auto">method</code> and <code dir="auto">code</code></td>
 </tr>
 <tr>
+<td><code dir="auto">objelith_unset_settings_total</code></td>
+<td>requests by <code dir="auto">api</code> that read a bucket or object setting that was never made: 404s above, but not failures</td>
+</tr>
+<tr>
 <td><code dir="auto">objelith_request_duration_seconds</code></td>
 <td>histogram of the time to the response head, by <code dir="auto">api</code></td>
 </tr>
