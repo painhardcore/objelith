@@ -19,9 +19,11 @@ Some settings can also change while the server runs:
 - A variable set in the environment always wins. `admin set` refuses a name the environment
   sets.
 
-In the Docker image, any variable can come from a file: `OBJELITH_SECRET_KEY_FILE=/run/secrets/key`
-sets `OBJELITH_SECRET_KEY` to the file's contents. Don't use this for variables whose value is a
-path, such as `OBJELITH_TLS_CERT`.
+Any variable can come from a file: `OBJELITH_SECRET_KEY_FILE=/run/secrets/key`
+sets `OBJELITH_SECRET_KEY` to the file's contents (for the server and `objelith admin` /
+`import` commands alike). Do not set both a variable and its `_FILE` counterpart at the same
+time, and don't use `_FILE` for variables whose value is already a path, such as
+`OBJELITH_TLS_CERT` or `OBJELITH_USERS_FILE`.
 
 ## Server
 

@@ -1,0 +1,32 @@
+[Unit]
+Description=objelith S3-compatible object storage server
+Documentation=https://painhardcore.github.io/objelith/
+Wants=network-online.target
+After=network-online.target local-fs.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=objelith
+Group=objelith
+EnvironmentFile=/etc/default/objelith
+ExecStart=/usr/bin/objelith $OBJELITH_DISKS
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+LimitNOFILE=1048576
+
+# ProtectSystem=full mounts /usr, /boot, /efi and /etc read-only while allowing
+# data drives mounted under /var/lib/objelith, /mnt, /srv or /data to be written
+# without requiring a systemd ReadWritePaths drop-in.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+
+[Install]
+WantedBy=multi-user.target

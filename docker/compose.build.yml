@@ -1,0 +1,10 @@
+# Compose override that builds objelith from local source instead of pulling the published image:
+#   docker compose -f docker/compose.yml -f docker/compose.build.yml up -d --build
+x-build: &build
+  image: objelith
+  build: ..
+
+services:
+  node1: *build
+  node2: *build
+  node3: *build

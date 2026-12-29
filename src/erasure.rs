@@ -586,6 +586,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
     }
     let format = |index: usize| Format { set: set.set.clone(), disks: n, parity: set.parity, index };
     let mut down_until = Vec::new();
+    let mut created_local = false;
     for (i, (e, f)) in endpoints.iter().zip(formats).enumerate() {
         let up = match (e, f) {
             (Endpoint::Remote { .. }, _) => true,
@@ -596,7 +597,10 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
                 false
             }
             (Endpoint::Local(p), Ok(None)) => match fs::create_dir_all(p).and_then(|()| write_format(p, &format(i))) {
-                Ok(()) => true,
+                Ok(()) => {
+                    created_local = true;
+                    true
+                }
                 Err(err) => {
                     warn!("disk {e} is offline: {err}");
                     false
@@ -609,7 +613,7 @@ fn open_pool(endpoints: &[Endpoint], parity: Option<usize>, set: Option<String>,
         }
         down_until.push(AtomicU64::new(if up { 0 } else { u64::MAX }));
     }
-    if new {
+    if new && created_local {
         info!("created a new, empty pool on {}", names());
     }
     let tag = u16::from_be_bytes(crate::auth::hmac(b"objelith pool", set.set.as_bytes())[..2].try_into().expect("2 bytes"));

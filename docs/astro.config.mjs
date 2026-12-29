@@ -62,7 +62,7 @@ export default defineConfig({
         },
         {
           label: 'Run',
-          items: ['run/cluster', 'run/upgrade', 'run/healing', 'run/monitoring', 'run/logs', 'run/troubleshooting', 'run/console'],
+          items: ['run/cluster', 'run/kubernetes', 'run/upgrade', 'run/healing', 'run/monitoring', 'run/logs', 'run/troubleshooting', 'run/console'],
         },
         { label: 'Guides', items: ['guides/migrate', 'guides/mc', 'guides/iceberg'] },
         {

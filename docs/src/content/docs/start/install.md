@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Run objelith from the Docker image, the release binary, or source.
+description: Run objelith from Docker, Kubernetes Helm, deb/rpm packages, the release binary, or source.
 ---
 
 objelith is one binary for Linux on amd64 and arm64. Pick the way that fits how you run
@@ -25,8 +25,67 @@ docker run -d -p 9000:9000 -p 9001:9001 \
 Tags follow the release: `1.2.1` for one release, `1.2` for the newest patch of 1.2, and
 `latest` for the newest release.
 
-For Docker or Kubernetes secrets, give any variable as a file: `OBJELITH_SECRET_KEY_FILE=/run/secrets/objelith`
-sets `OBJELITH_SECRET_KEY` from that file.
+For Docker, Kubernetes or systemd secrets, any variable can be read from a file:
+`OBJELITH_SECRET_KEY_FILE=/run/secrets/objelith` sets `OBJELITH_SECRET_KEY` from that file
+(in both the server and `objelith admin` / `import` commands).
+
+## Kubernetes (Helm)
+
+Install the official OCI Helm chart from GitHub Container Registry:
+
+```bash
+# Single node
+helm install objelith oci://ghcr.io/painhardcore/charts/objelith \
+  --namespace objelith --create-namespace
+
+# Three-node cluster (2 disks per node, survives losing any node)
+helm install objelith oci://ghcr.io/painhardcore/charts/objelith \
+  --namespace objelith --create-namespace \
+  --set mode=cluster --set replicas=3 --set disksPerNode=2
+```
+
+See [Kubernetes](../../run/kubernetes/) for TLS, existing Secrets, Ingress, and Prometheus
+`ServiceMonitor` configuration.
+
+## Debian, Ubuntu, Fedora and RHEL packages (.deb / .rpm)
+
+Each release ships `.deb` and `.rpm` packages for amd64 and arm64 with a hardened `systemd`
+unit, dedicated `objelith` system user, and `/etc/default/objelith` configuration file.
+
+Debian / Ubuntu:
+
+```bash
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith_1.2.1_amd64.deb
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith_1.2.1_amd64.deb.sha256
+sha256sum -c objelith_1.2.1_amd64.deb.sha256
+sudo apt install ./objelith_1.2.1_amd64.deb
+```
+
+Fedora / RHEL 9+ / Rocky 9+:
+
+```bash
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-1.2.1-1.x86_64.rpm
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-1.2.1-1.x86_64.rpm.sha256
+sha256sum -c objelith-1.2.1-1.x86_64.rpm.sha256
+sudo dnf install ./objelith-1.2.1-1.x86_64.rpm
+```
+
+Set `OBJELITH_SECRET_KEY` (and `OBJELITH_DISKS` if using dedicated mounts, owned by
+`objelith:objelith`) in `/etc/default/objelith`, then start the service:
+
+```bash
+sudo systemctl enable --now objelith
+```
+
+## Quick install script
+
+Install the newest Linux binary to `/usr/local/bin` with SHA-256 verification:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/painhardcore/objelith/master/scripts/install.sh | sh
+```
+
+Pin a release with `VERSION=v1.2.1`, or choose another directory with `INSTALL_DIR=$HOME/.local/bin`.
 
 ## Release binary
 
@@ -41,8 +100,9 @@ tar xzf objelith-v1.2.1-linux-amd64.tar.gz
 sudo install objelith-v1.2.1-linux-amd64/objelith /usr/local/bin/
 ```
 
-The binary needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12, RHEL 10 and later. Each
-archive has a build provenance attestation. To verify it:
+The binary needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 / Rocky 9 /
+AlmaLinux 9, Amazon Linux 2023 and later. Each archive and package has a build provenance
+attestation. To verify it:
 
 ```bash
 gh attestation verify objelith-v1.2.1-linux-amd64.tar.gz --repo painhardcore/objelith

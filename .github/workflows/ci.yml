@@ -79,3 +79,52 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run build
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint packaging and install scripts
+        run: shellcheck scripts/install.sh packaging/build-packages.sh packaging/scripts/postinstall.sh packaging/scripts/preremove.sh
+      - uses: azure/setup-helm@v4
+      - name: Lint and render Helm chart
+        run: |
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          chart_ver=$(sed -n 's/^version: \(.*\)/\1/p' charts/objelith/Chart.yaml | head -1)
+          app_ver=$(sed -n 's/^appVersion: "\(.*\)"/\1/p' charts/objelith/Chart.yaml | head -1)
+          [ "$cargo_ver" = "$chart_ver" ] && [ "$cargo_ver" = "$app_ver" ] || {
+            echo "version mismatch: Cargo.toml=$cargo_ver Chart.yaml version=$chart_ver appVersion=$app_ver" >&2
+            exit 1
+          }
+          helm lint charts/objelith
+          helm template test charts/objelith > /dev/null
+          helm template test charts/objelith \
+            --set mode=cluster --set replicas=3 --set disksPerNode=2 \
+            --set tls.enabled=true --set tls.existingSecret=objelith-tls \
+            --set tls.caCertKey=ca.crt \
+            --set updateStrategy.type=OnDelete \
+            --set metrics.serviceMonitor.enabled=true \
+            --set metrics.serviceMonitor.tlsConfig.serverName=test-objelith-0.test-objelith-headless.default.svc.cluster.local \
+            --set ingress.s3.enabled=true --set ingress.console.enabled=true > /dev/null
+          helm template test charts/objelith \
+            --set mode=cluster --set replicas=3 \
+            --set tls.caExistingSecret=corp-ca \
+            --set 'pools[0]=http://p1-{0...2}.p1-headless.ns.svc.cluster.local:9000/data1' \
+            --set 'pools[1]=http://p2-{0...2}.p2-headless.ns.svc.cluster.local:9000/data1' > /dev/null
+      - name: Verify deb and rpm packaging config
+        run: |
+          tmp=$(mktemp -d)
+          printf '#!/bin/sh\n' > "$tmp/objelith"
+          chmod +x "$tmp/objelith"
+          printf 'licenses\n' > "$tmp/THIRD-PARTY-LICENSES"
+          printf 'console licenses\n' > "$tmp/CONSOLE-THIRD-PARTY-LICENSES.md"
+          for arch in amd64 arm64; do
+            VERSION=1.2.1 \
+            ARCH="$arch" \
+            BINARY_PATH="$tmp/objelith" \
+            LICENSES_PATH="$tmp/THIRD-PARTY-LICENSES" \
+            CONSOLE_LICENSES_PATH="$tmp/CONSOLE-THIRD-PARTY-LICENSES.md" \
+            OUT_DIR="$tmp" \
+              ./packaging/build-packages.sh
+          done
+          ls -la "$tmp"/*.deb "$tmp"/*.rpm

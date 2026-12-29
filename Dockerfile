@@ -32,7 +32,6 @@ COPY --from=build /objelith /usr/local/bin/objelith
 COPY LICENSE NOTICE /usr/share/doc/objelith/
 COPY --from=build /THIRD-PARTY-LICENSES /usr/share/doc/objelith/
 COPY --from=console /console/dist/licenses.md /usr/share/doc/objelith/CONSOLE-THIRD-PARTY-LICENSES.md
-COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV OBJELITH_LISTEN=0.0.0.0:9000 \
     OBJELITH_CONSOLE_LISTEN=0.0.0.0:9001
 # Runs as root, as Silo's and MinIO's images do, so any volume or host directory works as a
@@ -41,5 +40,5 @@ VOLUME /data
 EXPOSE 9000 9001
 HEALTHCHECK --interval=10s --timeout=3s --start-period=20s \
     CMD ["objelith", "admin", "health"]
-ENTRYPOINT ["entrypoint.sh"]
+ENTRYPOINT ["objelith"]
 CMD ["/data"]

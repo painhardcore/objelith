@@ -21,7 +21,7 @@ environment gives can't be changed there.
 |---|---|
 | `OBJELITH_OIDC_ISSUER` | The provider's issuer URL, exactly as its tokens' `iss` names it. Setting it turns SSO on. objelith reads `<issuer>/.well-known/openid-configuration` when SSO is first used, and again after an hour, so a change at the provider needs no restart. If that fails, it goes on with what it read last. |
 | `OBJELITH_OIDC_CLIENT_ID` | Required. Tokens must name it in `aud`. |
-| `OBJELITH_OIDC_CLIENT_SECRET` | The client secret, for providers that require one in the code exchange. Leave it unset for a public client. In the Docker image, `OBJELITH_OIDC_CLIENT_SECRET_FILE` reads it from a file. |
+| `OBJELITH_OIDC_CLIENT_SECRET` | The client secret, for providers that require one in the code exchange. Leave it unset for a public client. `OBJELITH_OIDC_CLIENT_SECRET_FILE` reads it from a file. |
 | `OBJELITH_OIDC_CLAIM` | The claim that names IAM policies. Default `policy`. A string (comma-separated) or an array, such as a `groups` claim. |
 | `OBJELITH_OIDC_POLICY` | Policies (comma-separated) for tokens whose claim names none of this server's policies. |
 | `OBJELITH_OIDC_SCOPES` | Scopes the console asks for. Default `openid profile email`. Add the scope that puts your claim in the token, such as `groups`. |

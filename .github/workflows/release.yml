@@ -34,8 +34,19 @@ jobs:
         run: bun install --frozen-lockfile && bun run build
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check glibc compatibility (<= 2.34)
+        run: |
+          max=$(objdump -T "target/${{ matrix.target }}/release/objelith" \
+            | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1 || true)
+          echo "Max GLIBC symbol required: ${max:-none}"
+          [ -n "$max" ] || { echo "could not read GLIBC symbols from binary" >&2; exit 1; }
+          if [ "$(printf '%s\nGLIBC_2.34\n' "$max" | sort -V | tail -n 1)" != "GLIBC_2.34" ]; then
+            echo "binary requires $max (> GLIBC_2.34), which would break RHEL 9 / Rocky 9 / Alma 9" >&2
+            exit 1
+          fi
       - name: Package
         run: |
+          version=${GITHUB_REF_NAME#v}
           dir=objelith-$GITHUB_REF_NAME-linux-${{ matrix.arch }}
           mkdir "$dir"
           cp target/${{ matrix.target }}/release/objelith LICENSE NOTICE README.md "$dir/"
@@ -43,13 +54,32 @@ jobs:
           cp console/dist/licenses.md "$dir/CONSOLE-THIRD-PARTY-LICENSES.md"
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
+          VERSION="$version" \
+          ARCH="${{ matrix.arch }}" \
+          BINARY_PATH="target/${{ matrix.target }}/release/objelith" \
+          LICENSES_PATH="$dir/THIRD-PARTY-LICENSES" \
+          CONSOLE_LICENSES_PATH="console/dist/licenses.md" \
+          OUT_DIR=. \
+            ./packaging/build-packages.sh
+          for f in objelith_*.deb objelith-*.rpm; do
+            # GitHub Release assets replace '~' (used by nfpm for pre-releases like 1.3.0~rc.1) with '.'.
+            g=$(printf '%s' "$f" | tr '~' '.')
+            [ "$f" = "$g" ] || mv "$f" "$g"
+            sha256sum "$g" > "$g.sha256"
+          done
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: objelith-*.tar.gz
+          subject-path: |
+            objelith-*.tar.gz
+            objelith_*.deb
+            objelith-*.rpm
       - uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.arch }}
-          path: objelith-*.tar.gz*
+          path: |
+            objelith-*.tar.gz*
+            objelith_*.deb*
+            objelith-*.rpm*
 
   image:
     strategy:
@@ -87,6 +117,7 @@ jobs:
     needs: [binary, image]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -106,6 +137,18 @@ jobs:
           tags=$(echo "${{ steps.meta.outputs.tags }}" | sed 's/^/-t /' | tr '\n' ' ')
           docker buildx imagetools create $tags \
             "$IMAGE:$GITHUB_REF_NAME-amd64" "$IMAGE:$GITHUB_REF_NAME-arm64"
+      - uses: azure/setup-helm@v4
+      - name: Publish Helm chart to GHCR
+        env:
+          HELM_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          owner=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          helm lint charts/objelith
+          helm package charts/objelith --version "$version" --app-version "$version"
+          printf '%s' "$HELM_TOKEN" | helm registry login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+          helm push "objelith-$version.tgz" "oci://ghcr.io/$owner/charts"
       - uses: actions/download-artifact@v8
         with:
           pattern: binary-*
@@ -116,4 +159,6 @@ jobs:
         run: |
           prerelease=$([[ "$GITHUB_REF_NAME" == *-* ]] && echo --prerelease || true)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes $prerelease \
-            objelith-*.tar.gz objelith-*.tar.gz.sha256
+            objelith-*.tar.gz objelith-*.tar.gz.sha256 \
+            objelith_*.deb objelith_*.deb.sha256 \
+            objelith-*.rpm objelith-*.rpm.sha256

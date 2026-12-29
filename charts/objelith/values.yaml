@@ -1,0 +1,204 @@
+# Default values for objelith.
+# Single-node standalone works out of the box; set mode: cluster, replicas: 3+,
+# and disksPerNode: 2+ for an erasure-coded, Raft-backed cluster.
+
+# Deployment mode: "standalone" or "cluster".
+mode: standalone
+
+# Number of objelith pods. Must be 1 for standalone and >= 2 (typically 3 or 4) for cluster.
+replicas: 1
+
+# Persistent volumes mounted per pod (/data1 .. /dataN).
+# For a 3-node cluster with 2 disks/node (6 disks total, 3 parity), any single node can fail.
+disksPerNode: 1
+
+# Optional explicit list of all pool endpoint arguments (overrides the auto-generated
+# single-pool endpoint). Use this when deploying a second StatefulSet/release for a new pool
+# so every node in every pool receives the exact same ordered list of pools.
+pools: []
+
+# Kubernetes DNS domain used to build headless pod FQDNs in cluster mode.
+clusterDomain: cluster.local
+
+image:
+  repository: ghcr.io/painhardcore/objelith
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  # objelith does not call the Kubernetes API, so no service account token is needed.
+  automount: false
+  annotations: {}
+  name: ""
+
+auth:
+  # Name of an existing Secret containing credentials. When set, the chart does not create a Secret.
+  # Required for GitOps tools (Argo CD, Flux) or `helm template`, where Helm's `lookup` function
+  # cannot read existing cluster Secrets and would otherwise regenerate random secrets on each render.
+  existingSecret: ""
+  # Optional annotations on the generated Secret (for example {"helm.sh/resource-policy": "keep"}
+  # so `helm uninstall` retains credentials alongside PVCs).
+  secretAnnotations: {}
+  # Keys inside the Secret (whether generated or existing).
+  secretKeys:
+    accessKey: access-key
+    secretKey: secret-key
+    nodeSecret: node-secret
+  # Root credentials used when existingSecret is empty.
+  # If secretKey is left empty, a random 32-character secret is generated and preserved on
+  # direct `helm upgrade` (not on `helm template` / GitOps).
+  # Rotating credentials via Helm requires restarting pods (`kubectl rollout restart statefulset/...`).
+  accessKey: admin
+  secretKey: ""
+  # Cluster inter-node secret (>= 16 chars, distinct from secretKey).
+  # In cluster mode, a random 32-character secret is generated if left empty.
+  nodeSecret: ""
+
+s3:
+  port: 9000
+
+console:
+  enabled: true
+  port: 9001
+
+tls:
+  # Enable TLS for S3 (and inter-node traffic in cluster mode).
+  enabled: false
+  # Secret containing tls.crt and tls.key (kubernetes.io/tls format).
+  existingSecret: ""
+  # Optional key inside tls.existingSecret holding the CA certificate to trust for
+  # inter-node HTTPS and outbound TLS (e.g. "ca.crt" for cert-manager, or "tls.crt"
+  # for a self-signed certificate). Sets OBJELITH_TLS_CA.
+  caCertKey: ""
+  # Optional separate Secret containing a custom CA bundle (mutually exclusive with caCertKey).
+  caExistingSecret: ""
+  caSecretKey: ca.crt
+
+# StatefulSet updateStrategy (set type: OnDelete if changing cluster-wide TLS/secrets on a non-ready cluster).
+updateStrategy:
+  type: RollingUpdate
+
+# Extra OBJELITH_* environment variables (string values only — quote numbers and booleans,
+# e.g. OBJELITH_CACHE_MIB: "256"). Do not also set a plain variable when its *_FILE is mounted.
+env: {}
+
+# Extra envFrom entries (ConfigMaps or Secrets).
+envFrom: []
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 50Gi
+  annotations: {}
+
+service:
+  type: ClusterIP
+  s3Port: 9000
+  consolePort: 9001
+  annotations: {}
+
+consoleService:
+  type: ClusterIP
+  port: 9001
+  # Sticky sessions keep a browser on the same node in cluster mode.
+  sessionAffinity: ClientIP
+  annotations: {}
+
+ingress:
+  s3:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: s3.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+  console:
+    enabled: false
+    className: ""
+    annotations: {}
+    hosts:
+      - host: console.s3.local
+        paths:
+          - path: /
+            pathType: Prefix
+    tls: []
+
+podDisruptionBudget:
+  # Automatically enabled in cluster mode when replicas > 1.
+  enabled: true
+  maxUnavailable: 1
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    # Optional bearer token Secret if OBJELITH_METRICS_TOKEN is set.
+    bearerTokenSecret: {}
+    # Required when tls.enabled=true because Prometheus scrapes pod IPs while server certs
+    # usually contain DNS SANs (and/or a private CA). Example:
+    #   serverName: objelith-0.objelith-headless.objelith.svc.cluster.local
+    #   ca:
+    #     secret:
+    #       name: objelith-tls
+    #       key: ca.crt
+    tlsConfig: {}
+
+resources: {}
+  # requests:
+  #   cpu: 500m
+  #   memory: 512Mi
+  # limits:
+  #   memory: 4Gi
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext: {}
+  # fsGroup: 1000
+
+securityContext: {}
+  # runAsNonRoot: true
+  # runAsUser: 1000
+
+# In cluster mode, "soft" prefers spreading pods across different Kubernetes nodes;
+# "hard" requires separate nodes; "none" disables pod anti-affinity.
+podAntiAffinityPreset: soft
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+terminationGracePeriodSeconds: 60
+
+probes:
+  startup:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 30
+  liveness:
+    enabled: true
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
