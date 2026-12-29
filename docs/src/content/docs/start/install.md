@@ -9,7 +9,7 @@ services.
 ## Docker image
 
 ```bash
-docker pull ghcr.io/painhardcore/objelith:1.2.1
+docker pull ghcr.io/painhardcore/objelith:1.3.0
 ```
 
 The image holds the server with its console built in. It serves S3 on port 9000 and the
@@ -19,10 +19,10 @@ console on port 9001, and stores data in `/data`. Pass disks as arguments to use
 docker run -d -p 9000:9000 -p 9001:9001 \
   -e OBJELITH_ACCESS_KEY=admin -e OBJELITH_SECRET_KEY=change-me-please \
   -v /mnt/disk1:/disk1 -v /mnt/disk2:/disk2 \
-  ghcr.io/painhardcore/objelith:1.2.1 /disk1 /disk2
+  ghcr.io/painhardcore/objelith:1.3.0 /disk1 /disk2
 ```
 
-Tags follow the release: `1.2.1` for one release, `1.2` for the newest patch of 1.2, and
+Tags follow the release: `1.3.0` for one release, `1.3` for the newest patch of 1.3, and
 `latest` for the newest release.
 
 For Docker, Kubernetes or systemd secrets, any variable can be read from a file:
@@ -55,19 +55,19 @@ unit, dedicated `objelith` system user, and `/etc/default/objelith` configuratio
 Debian / Ubuntu:
 
 ```bash
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith_1.2.1_amd64.deb
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith_1.2.1_amd64.deb.sha256
-sha256sum -c objelith_1.2.1_amd64.deb.sha256
-sudo apt install ./objelith_1.2.1_amd64.deb
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith_1.3.0_amd64.deb
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith_1.3.0_amd64.deb.sha256
+sha256sum -c objelith_1.3.0_amd64.deb.sha256
+sudo apt install ./objelith_1.3.0_amd64.deb
 ```
 
 Fedora / RHEL 9+ / Rocky 9+:
 
 ```bash
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-1.2.1-1.x86_64.rpm
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-1.2.1-1.x86_64.rpm.sha256
-sha256sum -c objelith-1.2.1-1.x86_64.rpm.sha256
-sudo dnf install ./objelith-1.2.1-1.x86_64.rpm
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith-1.3.0-1.x86_64.rpm
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith-1.3.0-1.x86_64.rpm.sha256
+sha256sum -c objelith-1.3.0-1.x86_64.rpm.sha256
+sudo dnf install ./objelith-1.3.0-1.x86_64.rpm
 ```
 
 Set `OBJELITH_SECRET_KEY` (and `OBJELITH_DISKS` if using dedicated mounts, owned by
@@ -85,7 +85,7 @@ Install the newest Linux binary to `/usr/local/bin` with SHA-256 verification:
 curl -fsSL https://raw.githubusercontent.com/painhardcore/objelith/master/scripts/install.sh | sh
 ```
 
-Pin a release with `VERSION=v1.2.1`, or choose another directory with `INSTALL_DIR=$HOME/.local/bin`.
+Pin a release with `VERSION=v1.3.0`, or choose another directory with `INSTALL_DIR=$HOME/.local/bin`.
 
 ## Release binary
 
@@ -93,11 +93,11 @@ Download the archive for your CPU from the
 [releases page](https://github.com/painhardcore/objelith/releases), check it and unpack it:
 
 ```bash
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-v1.2.1-linux-amd64.tar.gz
-curl -LO https://github.com/painhardcore/objelith/releases/download/v1.2.1/objelith-v1.2.1-linux-amd64.tar.gz.sha256
-sha256sum -c objelith-v1.2.1-linux-amd64.tar.gz.sha256
-tar xzf objelith-v1.2.1-linux-amd64.tar.gz
-sudo install objelith-v1.2.1-linux-amd64/objelith /usr/local/bin/
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith-v1.3.0-linux-amd64.tar.gz
+curl -LO https://github.com/painhardcore/objelith/releases/download/v1.3.0/objelith-v1.3.0-linux-amd64.tar.gz.sha256
+sha256sum -c objelith-v1.3.0-linux-amd64.tar.gz.sha256
+tar xzf objelith-v1.3.0-linux-amd64.tar.gz
+sudo install objelith-v1.3.0-linux-amd64/objelith /usr/local/bin/
 ```
 
 The binary needs glibc 2.34 or newer: Ubuntu 22.04, Debian 12, RHEL 9 / Rocky 9 /
@@ -105,7 +105,7 @@ AlmaLinux 9, Amazon Linux 2023 and later. Each archive and package has a build p
 attestation. To verify it:
 
 ```bash
-gh attestation verify objelith-v1.2.1-linux-amd64.tar.gz --repo painhardcore/objelith
+gh attestation verify objelith-v1.3.0-linux-amd64.tar.gz --repo painhardcore/objelith
 ```
 
 Start it with the disks it should use:

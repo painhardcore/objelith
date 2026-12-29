@@ -2,7 +2,7 @@
 # Install the latest (or a pinned) objelith release binary on Linux (amd64 / arm64).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/painhardcore/objelith/master/scripts/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/painhardcore/objelith/master/scripts/install.sh | VERSION=v1.2.1 sh
+#   curl -fsSL https://raw.githubusercontent.com/painhardcore/objelith/master/scripts/install.sh | VERSION=v1.3.0 sh
 #   INSTALL_DIR=$HOME/.local/bin sh scripts/install.sh
 set -eu
 
