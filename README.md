@@ -22,8 +22,13 @@ docker run -d -p 9000:9000 -p 9001:9001 \
 
 S3 API on **:9000**, console on **:9001**. Any S3 SDK, `aws` CLI or `mc` works out of the box.
 
-Need a cluster? `docker compose -f docker/compose.yml up -d` starts three nodes that keep
-serving when one goes down.
+Need a cluster? Create `docker/.env` and start three nodes that keep serving when one goes down:
+
+```sh
+printf 'OBJELITH_SECRET_KEY=%s\nOBJELITH_NODE_SECRET=%s\n' \
+  "$(head -c 24 /dev/urandom | base64)" "$(head -c 24 /dev/urandom | base64)" > docker/.env
+docker compose -f docker/compose.yml up -d
+```
 
 ## Performance
 
@@ -74,8 +79,9 @@ inventory reports, quotas.
 **[painhardcore.github.io/objelith](https://painhardcore.github.io/objelith/)**: install, clusters,
 configuration, migration from MinIO, and the docs for every release.
 
-Prefer binaries? Every [release](https://github.com/painhardcore/objelith/releases) ships
-archives for Linux amd64 and arm64, with checksums and build provenance.
+Prefer packages, Kubernetes or binaries? Every [release](https://github.com/painhardcore/objelith/releases) ships
+`.deb`, `.rpm`, and `.tar.gz` archives for Linux amd64 and arm64 with checksums and build provenance,
+plus an OCI Helm chart at `oci://ghcr.io/painhardcore/charts/objelith`.
 
 ## License
 

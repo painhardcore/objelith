@@ -1,0 +1,23 @@
+apiVersion: v2
+name: objelith
+description: Fast, S3-compatible object storage server in a single Rust binary
+type: application
+version: 1.2.1
+appVersion: "1.2.1"
+home: https://painhardcore.github.io/objelith/
+icon: https://painhardcore.github.io/objelith/favicon.svg
+sources:
+  - https://github.com/painhardcore/objelith
+keywords:
+  - s3
+  - object-storage
+  - storage
+  - minio-alternative
+  - iceberg
+maintainers:
+  - name: objelith maintainers
+    url: https://github.com/painhardcore/objelith
+annotations:
+  org.opencontainers.image.source: https://github.com/painhardcore/objelith
+  org.opencontainers.image.licenses: Apache-2.0
+

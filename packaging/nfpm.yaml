@@ -1,0 +1,72 @@
+name: objelith
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: objelith maintainers <https://github.com/painhardcore/objelith>
+description: |
+  Fast, S3-compatible object storage server in a single Rust binary.
+  Supports single-disk, multi-disk erasure coding, and Raft-backed clusters
+  with a built-in web console, IAM, encryption, lifecycle rules, and Apache Iceberg.
+vendor: objelith
+homepage: https://painhardcore.github.io/objelith/
+license: Apache-2.0
+
+depends:
+  - ca-certificates
+
+overrides:
+  deb:
+    depends:
+      - ca-certificates
+      - libc6 (>= 2.34)
+      - libgcc-s1
+  rpm:
+    depends:
+      - ca-certificates
+      - glibc >= 2.34
+      - libgcc
+
+contents:
+  - src: ${BINARY_PATH}
+    dst: /usr/bin/objelith
+    file_info:
+      mode: 0755
+  - src: packaging/systemd/objelith.service
+    dst: /usr/lib/systemd/system/objelith.service
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/sysusers.conf
+    dst: /usr/lib/sysusers.d/objelith.conf
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/tmpfiles.conf
+    dst: /usr/lib/tmpfiles.d/objelith.conf
+    file_info:
+      mode: 0644
+  - src: packaging/systemd/objelith.env
+    dst: /etc/default/objelith
+    type: config|noreplace
+    file_info:
+      mode: 0640
+  - src: LICENSE
+    dst: /usr/share/doc/objelith/LICENSE
+    file_info:
+      mode: 0644
+  - src: NOTICE
+    dst: /usr/share/doc/objelith/NOTICE
+    file_info:
+      mode: 0644
+  - src: ${LICENSES_PATH}
+    dst: /usr/share/doc/objelith/THIRD-PARTY-LICENSES
+    file_info:
+      mode: 0644
+  - src: ${CONSOLE_LICENSES_PATH}
+    dst: /usr/share/doc/objelith/CONSOLE-THIRD-PARTY-LICENSES.md
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh

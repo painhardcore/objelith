@@ -1,0 +1,245 @@
+{{- include "objelith.validate" . }}
+{{- $fullname := include "objelith.fullname" . }}
+{{- $disks := int .Values.disksPerNode }}
+{{- $useNodeSecret := and .Values.auth.secretKeys.nodeSecret (or (eq .Values.mode "cluster") (ne .Values.auth.nodeSecret "")) }}
+{{- $tlsCaPath := include "objelith.tlsCaPath" . }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "objelith.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "objelith.headlessServiceName" . }}
+  replicas: {{ .Values.replicas }}
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if eq .Values.mode "cluster" }}
+  # Start all nodes in parallel so Raft can form quorum on first boot.
+  podManagementPolicy: Parallel
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "objelith.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "objelith.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "objelith.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: objelith
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          args:
+            {{- if .Values.pools }}
+            {{- range .Values.pools }}
+            - {{ . | quote }}
+            {{- end }}
+            {{- else }}
+            - {{ include "objelith.primaryPoolArg" . | quote }}
+            {{- end }}
+          env:
+            - name: OBJELITH_LISTEN
+              value: "0.0.0.0:{{ .Values.s3.port }}"
+            - name: OBJELITH_CONSOLE_LISTEN
+              {{- if .Values.console.enabled }}
+              value: "0.0.0.0:{{ .Values.console.port }}"
+              {{- else }}
+              value: ""
+              {{- end }}
+            - name: OBJELITH_ACCESS_KEY_FILE
+              value: "/run/secrets/objelith/{{ .Values.auth.secretKeys.accessKey }}"
+            - name: OBJELITH_SECRET_KEY_FILE
+              value: "/run/secrets/objelith/{{ .Values.auth.secretKeys.secretKey }}"
+            {{- if $useNodeSecret }}
+            - name: OBJELITH_NODE_SECRET_FILE
+              value: "/run/secrets/objelith/{{ .Values.auth.secretKeys.nodeSecret }}"
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if not (hasKey .Values.env "OBJELITH_ENDPOINT") }}
+            # Match the wildcard headless DNS SAN so `kubectl exec ... -- objelith admin` works
+            # even when the TLS certificate does not include IP:127.0.0.1.
+            - name: OBJELITH_ENDPOINT
+              value: "https://$(POD_NAME).{{ include "objelith.headlessServiceName" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.s3.port }}"
+            {{- end }}
+            - name: OBJELITH_TLS_CERT
+              value: /etc/objelith/tls/tls.crt
+            - name: OBJELITH_TLS_KEY
+              value: /etc/objelith/tls/tls.key
+            {{- end }}
+            {{- if $tlsCaPath }}
+            - name: OBJELITH_TLS_CA
+              value: {{ $tlsCaPath | quote }}
+            {{- end }}
+            {{- range $k, $v := .Values.env }}
+            {{- if not (kindIs "string" $v) }}
+            {{- fail (printf "env.%s must be a string (quote numbers and booleans in values.yaml)" $k) }}
+            {{- end }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: s3
+              containerPort: {{ .Values.s3.port }}
+              protocol: TCP
+            {{- if .Values.console.enabled }}
+            - name: console
+              containerPort: {{ .Values.console.port }}
+              protocol: TCP
+            {{- end }}
+          {{- if .Values.probes.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: /_health/live
+              port: s3
+              scheme: {{ include "objelith.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.liveness.enabled }}
+          livenessProbe:
+            httpGet:
+              path: /_health/live
+              port: s3
+              scheme: {{ include "objelith.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          {{- end }}
+          {{- if .Values.probes.readiness.enabled }}
+          readinessProbe:
+            httpGet:
+              path: /_health
+              port: s3
+              scheme: {{ include "objelith.probeScheme" . }}
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          volumeMounts:
+            {{- range $i := untilStep 1 (add $disks 1 | int) 1 }}
+            - name: data{{ $i }}
+              mountPath: /data{{ $i }}
+            {{- end }}
+            - name: auth
+              mountPath: /run/secrets/objelith
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/objelith/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.caExistingSecret }}
+            - name: tls-ca
+              mountPath: /etc/objelith/ca
+              readOnly: true
+            {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: auth
+          secret:
+            secretName: {{ include "objelith.secretName" . }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+        {{- if .Values.tls.caExistingSecret }}
+        - name: tls-ca
+          secret:
+            secretName: {{ .Values.tls.caExistingSecret }}
+        {{- end }}
+        {{- if not .Values.persistence.enabled }}
+        {{- range $i := untilStep 1 (add $disks 1 | int) 1 }}
+        - name: data{{ $i }}
+          emptyDir: {}
+        {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if and (eq .Values.mode "cluster") (ne .Values.podAntiAffinityPreset "none") }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.podAntiAffinityPreset "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "objelith.selectorLabels" . | nindent 18 }}
+              topologyKey: kubernetes.io/hostname
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "objelith.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+          {{- end }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    {{- range $i := untilStep 1 (add $disks 1 | int) 1 }}
+    - metadata:
+        name: data{{ $i }}
+        {{- with $.Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes:
+          {{- toYaml $.Values.persistence.accessModes | nindent 10 }}
+        {{- if $.Values.persistence.storageClass }}
+        storageClassName: {{ $.Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $.Values.persistence.size }}
+    {{- end }}
+  {{- end }}

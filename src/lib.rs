@@ -196,11 +196,78 @@ fn raise_open_files_limit() {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct EnvFile {
+    target: String,
+    key: String,
+    value: String,
+}
+
+/// Resolves `OBJELITH_<NAME>_FILE` entries into [`EnvFile`] records.
+/// Skips `OBJELITH_USERS_FILE` (a path the server reads itself) and empty `*_FILE` values.
+/// Errors if both a non-empty `OBJELITH_<NAME>` and a non-empty `OBJELITH_<NAME>_FILE` are set.
+fn resolve_env_files(vars: &[(std::ffi::OsString, std::ffi::OsString)]) -> Result<Vec<EnvFile>, Box<dyn Error>> {
+    let mut existing = std::collections::HashMap::<&str, bool>::new();
+    for (k, v) in vars {
+        if let Some(ks) = k.to_str() {
+            existing.insert(ks, !v.is_empty());
+        }
+    }
+    let mut out = Vec::new();
+    for (k, v) in vars {
+        let Some(key) = k.to_str() else { continue };
+        if key == "OBJELITH_USERS_FILE" || v.is_empty() {
+            continue;
+        }
+        let Some(target) = key.strip_suffix("_FILE").filter(|k| k.starts_with("OBJELITH_")) else {
+            continue;
+        };
+        if existing.get(target).copied().unwrap_or(false) {
+            return Err(format!("{target} and {key} cannot both be set").into());
+        }
+        let path = std::path::Path::new(v);
+        let value = std::fs::read_to_string(path).map_err(|e| format!("{key}: cannot read {}: {e}", path.display()))?;
+        out.push(EnvFile { target: target.to_owned(), key: key.to_owned(), value: value.trim_end_matches(['\r', '\n']).to_owned() });
+    }
+    Ok(out)
+}
+
+/// Sets each `OBJELITH_<NAME>` given as `OBJELITH_<NAME>_FILE` from that file, so Docker and
+/// Kubernetes secret mounts work directly for both the server and `objelith admin` / `import`
+/// without requiring a wrapper script. `OBJELITH_USERS_FILE` is a path the server reads itself.
+/// Must be called while the process is still single-threaded (before the Tokio runtime starts).
+fn load_env_files() -> Result<(), Box<dyn Error>> {
+    let vars: Vec<_> = std::env::vars_os().collect();
+    for EnvFile { target, key, value } in resolve_env_files(&vars)? {
+        // SAFETY: called in `main` before the Tokio runtime spawns any worker threads.
+        unsafe {
+            std::env::set_var(&target, &value);
+            std::env::remove_var(&key);
+        }
+    }
+    Ok(())
+}
+
 /// The `objelith` command; `src/main.rs` calls it. A library so that `cargo fuzz` can reach the
 /// parsers.
-#[tokio::main]
-pub async fn main() -> Result<(), Box<dyn Error>> {
+pub fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            println!("objelith {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
+    }
+    load_env_files()?;
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
+}
+
+async fn run(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     match args.get(1).map(String::as_str) {
         Some("import") => {
             if let Err(e) = import::run(&args[2..]).await {
@@ -221,10 +288,6 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 eprintln!("objelith bench: {e}");
                 std::process::exit(1);
             }
-            return Ok(());
-        }
-        Some("-h" | "--help") => {
-            println!("{USAGE}");
             return Ok(());
         }
         _ => {}
@@ -422,5 +485,44 @@ async fn serve(mut io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, pee
         // Clients leave, and connections that idle time out waiting for the next request.
         Err(e) if e.is_incomplete_message() || e.is_timeout() => {}
         Err(e) => warn!("connection from {peer}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod env_file_tests {
+    use super::{EnvFile, resolve_env_files};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn pair(k: &str, v: &str) -> (OsString, OsString) {
+        (OsString::from(k), OsString::from(v))
+    }
+
+    #[test]
+    fn loads_trims_skips_users_and_rejects_conflicts() {
+        let dir = std::env::temp_dir().join(format!("objelith-env-file-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_path = dir.join("secret");
+        std::fs::write(&secret_path, "top-secret\r\n").unwrap();
+        let sp = secret_path.to_str().unwrap();
+
+        // Loads file, trims trailing CR/LF, ignores empty target, ignores empty *_FILE,
+        // skips OBJELITH_USERS_FILE, and ignores non-UTF-8 unrelated variables.
+        let vars = vec![
+            pair("OBJELITH_SECRET_KEY", ""),
+            pair("OBJELITH_SECRET_KEY_FILE", sp),
+            pair("OBJELITH_NODE_SECRET_FILE", ""),
+            pair("OBJELITH_USERS_FILE", "/nonexistent/users.json"),
+            (OsString::from_vec(vec![0xff, 0xfe]), OsString::from("bad")),
+        ];
+        let resolved = resolve_env_files(&vars).unwrap();
+        assert_eq!(resolved, vec![EnvFile { target: "OBJELITH_SECRET_KEY".to_owned(), key: "OBJELITH_SECRET_KEY_FILE".to_owned(), value: "top-secret".to_owned() }]);
+
+        // Rejects setting both a non-empty plain variable and its _FILE counterpart.
+        let conflict = vec![pair("OBJELITH_SECRET_KEY", "inline"), pair("OBJELITH_SECRET_KEY_FILE", sp)];
+        let err = resolve_env_files(&conflict).unwrap_err().to_string();
+        assert!(err.contains("cannot both be set"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

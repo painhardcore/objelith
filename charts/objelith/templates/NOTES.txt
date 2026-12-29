@@ -1,0 +1,23 @@
+objelith has been deployed in {{ .Values.mode }} mode ({{ .Values.replicas }} replica(s), {{ .Values.disksPerNode }} disk(s) per node).
+
+- S3 API endpoint (inside the cluster):
+    {{ ternary "https" "http" .Values.tls.enabled }}://{{ include "objelith.fullname" . }}.{{ .Release.Namespace }}.svc.{{ .Values.clusterDomain }}:{{ .Values.service.s3Port }}
+  Port-forward locally:
+    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "objelith.fullname" . }} {{ .Values.service.s3Port }}:{{ .Values.service.s3Port }}
+
+{{- if .Values.console.enabled }}
+- Web console:
+    kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "objelith.fullname" . }}-console {{ .Values.consoleService.port }}:{{ .Values.consoleService.port }}
+  Then open {{ ternary "https" "http" .Values.tls.enabled }}://localhost:{{ .Values.consoleService.port }}/_console/
+{{- end }}
+
+{{- if not .Values.auth.existingSecret }}
+- Root credentials (stored in Secret {{ include "objelith.secretName" . }}):
+  Access key:
+    kubectl -n {{ .Release.Namespace }} get secret {{ include "objelith.secretName" . }} -o jsonpath='{.data.{{ .Values.auth.secretKeys.accessKey }}}' | base64 -d; echo
+  Secret key:
+    kubectl -n {{ .Release.Namespace }} get secret {{ include "objelith.secretName" . }} -o jsonpath='{.data.{{ .Values.auth.secretKeys.secretKey }}}' | base64 -d; echo
+{{- end }}
+
+- Admin CLI (from inside a pod):
+    kubectl -n {{ .Release.Namespace }} exec {{ include "objelith.fullname" . }}-0 -- objelith admin pools

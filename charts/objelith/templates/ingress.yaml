@@ -1,0 +1,71 @@
+{{- if .Values.ingress.s3.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "objelith.fullname" . }}-s3
+  labels:
+    {{- include "objelith.labels" . | nindent 4 }}
+  {{- with .Values.ingress.s3.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.s3.className }}
+  ingressClassName: {{ .Values.ingress.s3.className }}
+  {{- end }}
+  {{- with .Values.ingress.s3.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.s3.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "objelith.fullname" $ }}
+                port:
+                  number: {{ $.Values.service.s3Port }}
+          {{- end }}
+    {{- end }}
+{{- end }}
+{{- if and .Values.console.enabled .Values.ingress.console.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "objelith.fullname" . }}-console
+  labels:
+    {{- include "objelith.labels" . | nindent 4 }}
+  {{- with .Values.ingress.console.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.console.className }}
+  ingressClassName: {{ .Values.ingress.console.className }}
+  {{- end }}
+  {{- with .Values.ingress.console.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range .Values.ingress.console.hosts }}
+    - host: {{ .host | quote }}
+      http:
+        paths:
+          {{- range .paths }}
+          - path: {{ .path }}
+            pathType: {{ .pathType }}
+            backend:
+              service:
+                name: {{ include "objelith.fullname" $ }}-console
+                port:
+                  number: {{ $.Values.consoleService.port }}
+          {{- end }}
+    {{- end }}
+{{- end }}

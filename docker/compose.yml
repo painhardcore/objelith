@@ -4,10 +4,11 @@
 # docker/.env, which compose reads for every command, `down` included:
 #   printf 'OBJELITH_SECRET_KEY=%s\nOBJELITH_NODE_SECRET=%s\n' "$(head -c 24 /dev/urandom | base64)" "$(head -c 24 /dev/urandom | base64)" > docker/.env
 #   docker compose -f docker/compose.yml up -d
+# To build from local source instead of pulling the published image:
+#   docker compose -f docker/compose.yml -f docker/compose.build.yml up -d --build
 # Nodes talk over plain HTTP here: keep them on a trusted network, as this compose network is.
 x-node: &node
-  image: objelith
-  build: ..
+  image: ${OBJELITH_IMAGE:-ghcr.io/painhardcore/objelith:latest}
   # Every node gets the same endpoint list and secrets; each finds its own disks in it.
   command: ["http://node{1...3}:9000/data{1...2}"]
   environment:
